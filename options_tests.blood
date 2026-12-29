@@ -1,14 +1,380 @@
 namespace bdlp
 
-test "default options use yt-dlp and governor defaults" {
-    let opts: Options = Options {}
-    assert opts.format.is_none()
-    assert opts.concurrent_fragments == 1u64
-    assert opts.max_cpu == 50u64
-    assert opts.max_ram_mb == 512u64
-    assert opts.forcejson == false
+// Ports of yt-dlp test/test_config.py (8) and test/test_verbose_output.py (4).
+
+priv const TEST_EXE_DIR: str = "/opt/blood-dlp/bin"
+priv const TEST_HOME_FALLBACK: str = "/home/user"
+
+priv fn env_defaults() -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    out.push(("HOME", Option.None))
+    out.push(("XDG_CONFIG_HOME", .Some("/_xdg_config_home/")))
+    out.push(("USERPROFILE", .Some("C:/Users/testing/")))
+    out.push(("APPDATA", .Some("C:/Users/testing/AppData/Roaming/")))
+    out.push(("HOMEDRIVE", .Some("C:/")))
+    out.push(("HOMEPATH", .Some("Users/testing/")))
+    out
 }
 
-test "version_line matches the yt-dlp compatible version" {
-    assert version_line() == "2026.12.06"
+priv fn env_lookup(env: Vec<(str, Option<str>)>, name: str) -> Option<str> {
+    for (k, v) in env {
+        if k == name {
+            return v.clone()
+        }
+    }
+    Option.None
+}
+
+priv fn env_with(base: Vec<(str, Option<str>)>, name: str, value: Option<str>) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    for (k, v) in base {
+        if k == name {
+            out.push((k.clone(), value.clone()))
+        } else {
+            out.push((k.clone(), v.clone()))
+        }
+    }
+    out
+}
+
+priv fn test_rstrip_slash(s: str) -> str {
+    let n: u64 = s.len()
+    while n > 0 && s.byte(n - 1u64) == 47u8 {
+        n -= 1u64
+    }
+    s[0..n].clone()
+}
+
+/// Python posixpath.expanduser with the test's explicit passwd-home fallback.
+priv fn test_expanduser(env: Vec<(str, Option<str>)>, path: str, fallback: str) -> str {
+    if !path.starts_with("~") {
+        return path.clone()
+    }
+    let rest: str = path[1..path.len()].clone()
+    let rel: u64 = rest.find("/") ?? rest.len()
+    let i: u64 = 1u64 + rel
+    if i != 1u64 {
+        return path.clone()
+    }
+    let userhome: str = match env_lookup(env, "HOME") {
+        .Some(h) => h,
+        .None => fallback.clone(),
+    }
+    let trimmed: str = test_rstrip_slash(userhome)
+    let out: str = "$trimmed${path[i..path.len()]}"
+    if out.len() == 0 {
+        return "/"
+    }
+    out
+}
+
+/// pathlib.PosixPath string normalization (collapse '.' and duplicate slashes).
+priv fn path_norm(p: str) -> str {
+    let lead: u64 = 0
+    while lead < p.len() && p.byte(lead) == 47u8 {
+        lead += 1u64
+    }
+    let parts: Vec<str> = []
+    for seg in p.split("/") {
+        if seg.len() == 0 || seg == "." {
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    let body: str = std.text.join(parts, "/")
+    if lead >= 2u64 {
+        return "//$body"
+    }
+    if lead == 1u64 {
+        return "/$body"
+    }
+    if body.len() == 0 {
+        return "."
+    }
+    body
+}
+
+priv fn expected_groups(env: Vec<(str, Option<str>)>, exe_dir: str, home_fallback: str) -> Vec<(str, Vec<str>)> {
+    let xdg: str = match env_lookup(env.clone(), "XDG_CONFIG_HOME") {
+        .Some(v) => if v.len() > 0 { v } else { test_expanduser(env.clone(), "~/.config", home_fallback.clone()) },
+        .None => test_expanduser(env.clone(), "~/.config", home_fallback.clone()),
+    }
+    let appdata: Option<str> = env_lookup(env.clone(), "appdata")
+    let home_dir: str = test_expanduser(env.clone(), "~", home_fallback.clone())
+
+    let portable: Vec<str> = [path_norm(os_join(exe_dir.clone(), "yt-dlp.conf"))]
+    let home: Vec<str> = [path_norm("yt-dlp.conf")]
+    let user: Vec<str> = []
+    user.push(path_norm(os_join(xdg.clone(), "yt-dlp.conf")))
+    user.push(path_norm(os_join(os_join(xdg.clone(), "yt-dlp"), "config")))
+    user.push(path_norm(os_join(os_join(xdg.clone(), "yt-dlp"), "config.txt")))
+    match appdata {
+        .Some(ad) => {
+            if ad.len() > 0 {
+                user.push(path_norm(os_join(ad.clone(), "yt-dlp.conf")))
+                user.push(path_norm(os_join(os_join(ad.clone(), "yt-dlp"), "config")))
+                user.push(path_norm(os_join(os_join(ad.clone(), "yt-dlp"), "config.txt")))
+            }
+        },
+        .None => {},
+    }
+    user.push(path_norm(os_join(home_dir.clone(), "yt-dlp.conf")))
+    user.push(path_norm(os_join(home_dir.clone(), "yt-dlp.conf.txt")))
+    user.push(path_norm(os_join(os_join(home_dir.clone(), ".yt-dlp"), "config")))
+    user.push(path_norm(os_join(os_join(home_dir.clone(), ".yt-dlp"), "config.txt")))
+    let system: Vec<str> = ["/etc/yt-dlp.conf", "/etc/yt-dlp/config", "/etc/yt-dlp/config.txt"]
+
+    let out: Vec<(str, Vec<str>)> = []
+    out.push(("Portable", portable))
+    out.push(("Home", home))
+    out.push(("User", user))
+    out.push(("System", system))
+    out
+}
+
+priv fn flatten_groups(groups: Vec<(str, Vec<str>)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, paths) in groups {
+        for p in paths {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn make_expected(env: Vec<(str, Option<str>)>, exe_dir: str, home_fallback: str) -> Vec<str> {
+    flatten_groups(expected_groups(env, exe_dir, home_fallback))
+}
+
+priv fn expected_from_groups(groups: Vec<(str, Vec<str>)>, stop_paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, paths) in groups {
+        for p in paths {
+            out.push(p.clone())
+            if stop_paths.contains(p.clone()) {
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn simple_config_test(env: Vec<(str, Option<str>)>, exe_dir: str, home_fallback: str, stop_paths: Vec<str>) -> (Vec<str>, ParseOutcome) fails { DlpError } {
+    let seen: Vec<str> = []
+    let encountered: u64 = 0
+    let outcome: ParseOutcome = parse_opts_mock(
+        Option.Some(Vec.new<str>()),
+        Option.None,
+        false,
+        { name => env_lookup(env.clone(), name) },
+        { filename => {
+            let p: str = path_norm(filename.clone())
+            seen.push(p.clone())
+            if stop_paths.contains(p.clone()) {
+                encountered += 1u64
+                let args: Vec<str> = ["-o", "$encountered"]
+                .Ok(.Some(args))
+            } else {
+                .Ok(Option.None)
+            }
+        } },
+        { _path => false },
+        { _path => false },
+        { path => path.clone() },
+        { => Option.None },
+        exe_dir.clone(),
+        home_fallback.clone(),
+    )?
+    (seen, outcome)
+}
+
+priv fn simple_grouping_test(env: Vec<(str, Option<str>)>, exe_dir: str, home_fallback: str) fails { DlpError } {
+    let groups: Vec<(str, Vec<str>)> = expected_groups(env.clone(), exe_dir.clone(), home_fallback.clone())
+    for (_, group) in groups.clone() {
+        for existing_path in group {
+            let stop: Vec<str> = [existing_path.clone()]
+            let (result, outcome) = simple_config_test(env, exe_dir, home_fallback, stop)?
+            let expected: Vec<str> = expected_from_groups(groups, stop)
+            assert result == expected
+            assert kv_get(outcome.options.outtmpl.clone(), "default") == .Some("1")
+        }
+    }
+}
+
+priv fn early_exit_run(env: Vec<(str, Option<str>)>, exe_dir: str, home_fallback: str, override: Vec<str>, allowed_reads: u64) -> ParseOutcome fails { DlpError } {
+    let reads: u64 = 0
+    let outcome: ParseOutcome = parse_opts_mock(
+        Option.Some(override.clone()),
+        Option.None,
+        false,
+        { name => env_lookup(env.clone(), name) },
+        { _filename => {
+            reads += 1u64
+            assert reads <= allowed_reads
+            if reads == allowed_reads {
+                let args: Vec<str> = ["--ignore-config"]
+                .Ok(.Some(args))
+            } else {
+                .Ok(Option.None)
+            }
+        } },
+        { _path => false },
+        { _path => false },
+        { path => path.clone() },
+        { => Option.None },
+        exe_dir.clone(),
+        home_fallback.clone(),
+    )?
+    outcome
+}
+
+priv fn override_run(env: Vec<(str, Option<str>)>, exe_dir: str, home_fallback: str, start_index: u64, args: Vec<str>) -> ParseOutcome fails { DlpError } {
+    let index: u64 = 0
+    let outcome: ParseOutcome = parse_opts_mock(
+        Option.Some(args.clone()),
+        Option.None,
+        false,
+        { name => env_lookup(env.clone(), name) },
+        { _filename => {
+            index += 1u64
+            if index > start_index {
+                let a: Vec<str> = ["-o", "fail"]
+                .Ok(.Some(a))
+            } else if index == start_index {
+                let a: Vec<str> = ["-o", "pass"]
+                .Ok(.Some(a))
+            } else {
+                .Ok(Option.None)
+            }
+        } },
+        { _path => false },
+        { _path => false },
+        { path => path.clone() },
+        { => Option.None },
+        exe_dir.clone(),
+        home_fallback.clone(),
+    )?
+    outcome
+}
+
+priv fn verbose_run(args: Vec<str>) -> ParseOutcome fails { DlpError } {
+    let env: Vec<(str, Option<str>)> = env_defaults()
+    let outcome: ParseOutcome = parse_opts_mock(
+        Option.None,
+        Option.Some(args.clone()),
+        false,
+        { name => env_lookup(env.clone(), name) },
+        { _filename => .Ok(Option.None) },
+        { _path => false },
+        { _path => false },
+        { path => path.clone() },
+        { => Option.None },
+        TEST_EXE_DIR.clone(),
+        TEST_HOME_FALLBACK.clone(),
+    )?
+    outcome
+}
+
+test "test_config__ENVIRON_DEFAULTS_sanity" {
+    let expected: Vec<(str, Option<str>)> = env_defaults()
+    let keys: Vec<str> = []
+    for (k, _) in expected {
+        assert !keys.contains(k.clone())
+        keys.push(k.clone())
+    }
+    assert keys.len() == 6u64
+}
+
+test "test_config_all_environ_values" {
+    let base: Vec<(str, Option<str>)> = env_defaults()
+    for (name, value) in base.clone() {
+        let default_new: str = match value {
+            .Some(v) => if v.len() > 0 { v.clone() } else { "/some/dir" },
+            .None => "/some/dir",
+        }
+        let candidates: Vec<Option<str>> = [Option.None, .Some(""), .Some("."), .Some(default_new)]
+        for new_value in candidates {
+            let env: Vec<(str, Option<str>)> = env_with(base, name, new_value)
+            simple_grouping_test(env, TEST_EXE_DIR, TEST_HOME_FALLBACK)?
+        }
+    }
+}
+
+test "test_config_default_expected_locations" {
+    let env: Vec<(str, Option<str>)> = env_defaults()
+    let (files, _outcome) = simple_config_test(env.clone(), TEST_EXE_DIR.clone(), TEST_HOME_FALLBACK.clone(), Vec.new<str>())?
+    let expected: Vec<str> = make_expected(env, TEST_EXE_DIR.clone(), TEST_HOME_FALLBACK.clone())
+    assert files == expected
+}
+
+test "test_config_default_grouping" {
+    simple_grouping_test(env_defaults(), TEST_EXE_DIR.clone(), TEST_HOME_FALLBACK.clone())?
+}
+
+test "test_config_early_exit_commandline" {
+    let args: Vec<str> = ["--ignore-config"]
+    let _ = early_exit_run(env_defaults(), TEST_EXE_DIR.clone(), TEST_HOME_FALLBACK.clone(), args, 0u64)?
+}
+
+test "test_config_early_exit_files" {
+    let env: Vec<(str, Option<str>)> = env_defaults()
+    let total: u64 = make_expected(env.clone(), TEST_EXE_DIR.clone(), TEST_HOME_FALLBACK.clone()).len()
+    for index in 1..=total {
+        let _ = early_exit_run(env, TEST_EXE_DIR, TEST_HOME_FALLBACK, Vec.new<str>(), index)?
+    }
+}
+
+test "test_config_override_commandline" {
+    let args: Vec<str> = ["-o", "pass"]
+    let outcome: ParseOutcome = override_run(env_defaults(), TEST_EXE_DIR.clone(), TEST_HOME_FALLBACK.clone(), 0u64, args)?
+    assert kv_get(outcome.options.outtmpl.clone(), "default") == .Some("pass")
+}
+
+test "test_config_override_files" {
+    let env: Vec<(str, Option<str>)> = env_defaults()
+    let total: u64 = make_expected(env.clone(), TEST_EXE_DIR.clone(), TEST_HOME_FALLBACK.clone()).len()
+    for index in 1..=total {
+        let outcome: ParseOutcome = override_run(env, TEST_EXE_DIR, TEST_HOME_FALLBACK, index, Vec.new<str>())?
+        assert kv_get(outcome.options.outtmpl.clone(), "default") == .Some("pass")
+    }
+}
+
+test "test_private_info_arg" {
+    let args: Vec<str> = vec_str(["-v", "--ignore-config", "--username", "johnsmith@gmail.com", "--password", "my_secret_password"])
+    let outcome: ParseOutcome = verbose_run(args)?
+    let serr: str = outcome.verbose_output.clone()
+    assert serr.contains("--username")
+    assert !serr.contains("johnsmith")
+    assert serr.contains("--password")
+    assert !serr.contains("my_secret_password")
+}
+
+test "test_private_info_shortarg" {
+    let args: Vec<str> = vec_str(["-v", "--ignore-config", "-u", "johnsmith@gmail.com", "-p", "my_secret_password"])
+    let outcome: ParseOutcome = verbose_run(args)?
+    let serr: str = outcome.verbose_output.clone()
+    assert serr.contains("-u")
+    assert !serr.contains("johnsmith")
+    assert serr.contains("-p")
+    assert !serr.contains("my_secret_password")
+}
+
+test "test_private_info_eq" {
+    let args: Vec<str> = vec_str(["-v", "--ignore-config", "--username=johnsmith@gmail.com", "--password=my_secret_password"])
+    let outcome: ParseOutcome = verbose_run(args)?
+    let serr: str = outcome.verbose_output.clone()
+    assert serr.contains("--username")
+    assert !serr.contains("johnsmith")
+    assert serr.contains("--password")
+    assert !serr.contains("my_secret_password")
+}
+
+test "test_private_info_shortarg_eq" {
+    let args: Vec<str> = vec_str(["-v", "--ignore-config", "-u=johnsmith@gmail.com", "-p=my_secret_password"])
+    let outcome: ParseOutcome = verbose_run(args)?
+    let serr: str = outcome.verbose_output.clone()
+    assert serr.contains("-u")
+    assert !serr.contains("johnsmith")
+    assert serr.contains("-p")
+    assert !serr.contains("my_secret_password")
 }

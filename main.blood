@@ -10,6 +10,14 @@ priv fn print_err(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(line)
 }
 
+priv fn print_raw_out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) ?? ()
+}
+
+priv fn print_raw_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(s) ?? ()
+}
+
 pub fn prog_name() -> str {
     PROG_NAME
 }
@@ -28,47 +36,6 @@ priv fn usage_error(msg: str) -> u8 needs { std.sys.Stdio } {
 
 pub fn no_url_message() -> str {
     "You must provide at least one URL.\nType blood-dlp --help to see a list of all options."
-}
-
-priv fn is_private_opt(opt: str) -> bool {
-    match opt {
-        "-p" | "--password" | "-u" | "--username" | "--video-password" | "--ap-password" | "--ap-username" => true,
-        _ => false,
-    }
-}
-
-priv fn scrub_eq(arg: str) -> str {
-    if !arg.contains("=") {
-        return arg.clone()
-    }
-    let idx: u64 = arg.find("=") ?? 0u64
-    let key: str = arg[0u64..idx].clone()
-    let val_len: u64 = arg.len() - idx - 1u64
-    if val_len == 0u64 {
-        return arg.clone()
-    }
-    if is_private_opt(key.clone()) {
-        "${key}=PRIVATE"
-    } else {
-        arg.clone()
-    }
-}
-
-/// yt-dlp `Config.hide_login_info`: scrubs `--username`/`-u`/`--password`/`-p`/`--video-password`/
-/// `--ap-username`/`--ap-password` values (both `=value` and separate-argument forms).
-pub fn hide_login_info(args: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    for a in args {
-        out.push(scrub_eq(a))
-    }
-    let i: u64 = 0u64
-    while i < out.len() {
-        if is_private_opt(out[i].clone()) && i + 1u64 < out.len() {
-            out[i + 1u64] = "PRIVATE"
-        }
-        i = i + 1u64
-    }
-    out
 }
 
 priv fn py_quote(s: str) -> str {
@@ -135,40 +102,15 @@ priv fn print_extractor_names() needs { std.sys.Stdio } {
     }
 }
 
-priv fn early_exit(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio } {
-    for a in args {
-        if a == "--" {
-            break
-        }
-        if a == "--version" {
-            print_out(version_line())
-            return .Some(0u8)
-        }
-        if a == "--help" || a == "-h" {
-            print_out(help_text())
-            return .Some(0u8)
-        }
-        if a == "--list-extractors" {
-            print_extractor_names()
-            return .Some(0u8)
-        }
-    }
-    Option.None
-}
-
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
-    match early_exit(args.clone()) {
-        .Some(code) => return code,
-        .None => (),
-    }
-    if has_verbose(args.clone()) {
-        print_err("[debug] Command-line config: ${format_command_line_config(args.clone())}")
-    }
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let parsed: Result<ParseOutcome, DlpError> = try parse_args(args.view_of())
     match parsed {
         .Err(err) => {
             match err.kind {
-                DlpErrorKind.Usage => usage_error(err.msg),
+                DlpErrorKind.Usage => {
+                    print_raw_err("\n${std.text.replace(err.msg.clone(), PROGRAM_NAME.clone(), PROG_NAME.clone())}")
+                    2u8
+                },
                 _ => {
                     print_err("ERROR: ${err.msg}")
                     1u8
@@ -176,7 +118,13 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
             }
         },
         .Ok(outcome) => {
+            if outcome.verbose_output.len() > 0u64 {
+                print_raw_err(outcome.verbose_output.clone())
+            }
             if outcome.early_exit is .Some(code) {
+                if outcome.early_output.len() > 0u64 {
+                    print_raw_out(outcome.early_output.clone())
+                }
                 return code
             }
             let options: Options = outcome.options.clone()

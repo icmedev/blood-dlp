@@ -1,6 +1,225 @@
 namespace bdlp
 
-test "url_or_none accepts only http and https urls" {
-    assert url_or_none("https://example.com/a").is_some()
-    assert url_or_none("ftp://example.com/a").is_none()
+priv fn ut_opt_s(got: Option<str>, want: str) {
+    match got {
+        .Some(v) => assert v == want,
+        .None => assert false,
+    }
+}
+
+priv fn ut_url_or_none(got: Option<str>, want: Option<str>) {
+    match want {
+        .Some(w) => ut_opt_s(got, w),
+        .None => assert got.is_none(),
+    }
+}
+
+priv fn ut_uq(url: str, query: Vec<(str, Vec<str>)>, safe: str) -> str {
+    match update_url_query_full(url, query, safe) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+}
+
+priv fn ut_q_eq(got: str, want: str) {
+    assert parse_qs(got) == parse_qs(want)
+}
+
+priv fn ut_auth(url: str, want_url: str, want_auth: Option<str>) {
+    let r: (str, Option<str>) = extract_basic_auth(url)
+    assert r.0 == want_url
+    match want_auth {
+        .Some(a) => match r.1 {
+            .Some(g) => assert g == a,
+            .None => assert false,
+        },
+        .None => assert r.1.is_none(),
+    }
+}
+
+priv fn ut_iri(got: Result<str, str>, want: str) {
+    match got {
+        .Ok(v) => assert v == want,
+        .Err(_) => assert false,
+    }
+}
+
+test "test_url_basename" {
+    assert url_basename("http://foo.de/") == ""
+    assert url_basename("http://foo.de/bar/baz") == "baz"
+    assert url_basename("http://foo.de/bar/baz?x=y") == "baz"
+    assert url_basename("http://foo.de/bar/baz#x=y") == "baz"
+    assert url_basename("http://foo.de/bar/baz/") == "baz"
+    assert url_basename("http://media.w3.org/2010/05/sintel/trailer.mp4") == "trailer.mp4"
+}
+
+test "test_base_url" {
+    assert base_url("http://foo.de/") == "http://foo.de/"
+    assert base_url("http://foo.de/bar") == "http://foo.de/"
+    assert base_url("http://foo.de/bar/") == "http://foo.de/bar/"
+    assert base_url("http://foo.de/bar/baz") == "http://foo.de/bar/"
+    assert base_url("http://foo.de/bar/baz?x=z/x/c") == "http://foo.de/bar/"
+    assert base_url("http://foo.de/bar/baz&x=z&w=y/x/c") == "http://foo.de/bar/baz&x=z&w=y/x/"
+}
+
+test "test_urljoin" {
+    ut_opt_s(urljoin(.Some("http://foo.de/"), .Some("/a/b/c.txt")), "http://foo.de/a/b/c.txt")
+    ut_opt_s(urljoin_base_bytes(b"http://foo.de/", "/a/b/c.txt"), "http://foo.de/a/b/c.txt")
+    ut_opt_s(urljoin_path_bytes("http://foo.de/", b"/a/b/c.txt"), "http://foo.de/a/b/c.txt")
+    ut_opt_s(urljoin_bytes(b"http://foo.de/", b"/a/b/c.txt"), "http://foo.de/a/b/c.txt")
+    ut_opt_s(urljoin(.Some("//foo.de/"), .Some("/a/b/c.txt")), "//foo.de/a/b/c.txt")
+    ut_opt_s(urljoin(.Some("http://foo.de/"), .Some("a/b/c.txt")), "http://foo.de/a/b/c.txt")
+    ut_opt_s(urljoin(.Some("http://foo.de"), .Some("/a/b/c.txt")), "http://foo.de/a/b/c.txt")
+    ut_opt_s(urljoin(.Some("http://foo.de"), .Some("a/b/c.txt")), "http://foo.de/a/b/c.txt")
+    ut_opt_s(urljoin(.Some("http://foo.de/"), .Some("http://foo.de/a/b/c.txt")), "http://foo.de/a/b/c.txt")
+    ut_opt_s(urljoin(.Some("http://foo.de/"), .Some("//foo.de/a/b/c.txt")), "//foo.de/a/b/c.txt")
+    ut_opt_s(urljoin(Option.None, .Some("http://foo.de/a/b/c.txt")), "http://foo.de/a/b/c.txt")
+    ut_opt_s(urljoin(Option.None, .Some("//foo.de/a/b/c.txt")), "//foo.de/a/b/c.txt")
+    ut_opt_s(urljoin(.Some(""), .Some("http://foo.de/a/b/c.txt")), "http://foo.de/a/b/c.txt")
+    ut_opt_s(urljoin(Option.None, .Some("http://foo.de/a/b/c.txt")), "http://foo.de/a/b/c.txt")
+    assert urljoin(.Some("http://foo.de/"), Option.None).is_none()
+    assert urljoin(.Some("http://foo.de/"), .Some("")).is_none()
+    assert urljoin(.Some("http://foo.de/"), Option.None).is_none()
+    ut_opt_s(urljoin(.Some("http://foo.de/a/b/c.txt"), .Some(".././../d.txt")), "http://foo.de/d.txt")
+    ut_opt_s(urljoin(.Some("http://foo.de/a/b/c.txt"), .Some("rtmp://foo.de")), "rtmp://foo.de")
+    ut_opt_s(urljoin(Option.None, .Some("rtmp://foo.de")), "rtmp://foo.de")
+}
+
+test "test_url_or_none" {
+    ut_url_or_none(url_or_none(Option.None), Option.None)
+    ut_url_or_none(url_or_none(.Some("")), Option.None)
+    ut_url_or_none(url_or_none(.Some("foo")), Option.None)
+    ut_url_or_none(url_or_none(.Some("http://foo.de")), .Some("http://foo.de"))
+    ut_url_or_none(url_or_none(.Some("https://foo.de")), .Some("https://foo.de"))
+    ut_url_or_none(url_or_none(.Some("http$://foo.de")), Option.None)
+    ut_url_or_none(url_or_none(.Some("http://foo.de")), .Some("http://foo.de"))
+    ut_url_or_none(url_or_none(.Some("//foo.de")), .Some("//foo.de"))
+    ut_url_or_none(url_or_none(.Some("s3://foo.de")), Option.None)
+    ut_url_or_none(url_or_none(.Some("rtmpte://foo.de")), .Some("rtmpte://foo.de"))
+    ut_url_or_none(url_or_none(.Some("ftps://foo.de")), .Some("ftps://foo.de"))
+    ut_url_or_none(url_or_none(.Some("ws://foo.de")), .Some("ws://foo.de"))
+    ut_url_or_none(url_or_none(.Some("wss://foo.de")), .Some("wss://foo.de"))
+}
+
+test "test_update_url_query" {
+    let q1: Vec<(str, Vec<str>)> = [("quality", ["HD"].to_vec()), ("format", ["mp4"].to_vec())]
+    ut_q_eq(ut_uq("http://example.com/path", q1, ""), "http://example.com/path?quality=HD&format=mp4")
+    let q2: Vec<(str, Vec<str>)> = [("system", ["LINUX", "WINDOWS"].to_vec())]
+    ut_q_eq(ut_uq("http://example.com/path", q2, ""), "http://example.com/path?system=LINUX&system=WINDOWS")
+    let q3: Vec<(str, Vec<str>)> = [("fields", ["id,formats,subtitles"].to_vec())]
+    ut_q_eq(ut_uq("http://example.com/path", q3, ""), "http://example.com/path?fields=id,formats,subtitles")
+    let q4: Vec<(str, Vec<str>)> = [("fields", ["id,formats,subtitles", "thumbnails"].to_vec())]
+    ut_q_eq(ut_uq("http://example.com/path", q4, ""), "http://example.com/path?fields=id,formats,subtitles&fields=thumbnails")
+    let empty_vals: Vec<str> = []
+    let q5: Vec<(str, Vec<str>)> = [("manifest", empty_vals)]
+    ut_q_eq(ut_uq("http://example.com/path?manifest=f4m", q5, ""), "http://example.com/path")
+    let q6: Vec<(str, Vec<str>)> = [("system", ["LINUX"].to_vec())]
+    ut_q_eq(ut_uq("http://example.com/path?system=LINUX&system=WINDOWS", q6, ""), "http://example.com/path?system=LINUX")
+    let q7: Vec<(str, Vec<str>)> = [("fields", ["id,formats,subtitles"].to_vec())]
+    ut_q_eq(ut_uq("http://example.com/path", q7, ""), "http://example.com/path?fields=id,formats,subtitles")
+    let q8: Vec<(str, Vec<str>)> = [("width", ["1080"].to_vec()), ("height", ["720"].to_vec())]
+    ut_q_eq(ut_uq("http://example.com/path", q8, ""), "http://example.com/path?width=1080&height=720")
+    let q9: Vec<(str, Vec<str>)> = [("bitrate", ["5020.43"].to_vec())]
+    ut_q_eq(ut_uq("http://example.com/path", q9, ""), "http://example.com/path?bitrate=5020.43")
+    let q10: Vec<(str, Vec<str>)> = [("test", ["第二行тест"].to_vec())]
+    ut_q_eq(ut_uq("http://example.com/path", q10, ""), "http://example.com/path?test=%E7%AC%AC%E4%BA%8C%E8%A1%8C%D1%82%D0%B5%D1%81%D1%82")
+    let q11: Vec<(str, Vec<str>)> = [("filter", ["type(image/png)"].to_vec())]
+    assert ut_uq("http://example.com/path", q11, "()") == "http://example.com/path?filter=type(image%2Fpng)"
+    let empty: Vec<(str, Vec<str>)> = []
+    assert update_url_query_full("http://example.com/path", empty, "()").is_err()
+}
+
+test "test_multipart_encode" {
+    let d1: Vec<(Vec<u8>, Vec<u8>)> = [(b"field".to_vec(), b"value".to_vec())]
+    match multipart_encode(d1, .Some("AAAAAA")) {
+        .Ok(pair) => assert pair.0 == b"--AAAAAA\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--AAAAAA--\r\n".to_vec(),
+        .Err(_) => assert false,
+    }
+    let d2: Vec<(Vec<u8>, Vec<u8>)> = [(std.bytes.of_str("欄位"), std.bytes.of_str("值"))]
+    match multipart_encode(d2, .Some("AAAAAA")) {
+        .Ok(pair) => assert pair.0 == std.bytes.of_str("--AAAAAA\r\nContent-Disposition: form-data; name=\"欄位\"\r\n\r\n值\r\n--AAAAAA--\r\n"),
+        .Err(_) => assert false,
+    }
+    let d3: Vec<(Vec<u8>, Vec<u8>)> = [(b"field".to_vec(), b"value".to_vec())]
+    assert multipart_encode(d3, .Some("value")).is_err()
+}
+
+test "test_urlencode_postdata" {
+    let data: Vec<u8> = urlencode_postdata([("username", "foo@bar.com"), ("password", "1234")])
+    assert data == std.bytes.of_str("username=foo%40bar.com&password=1234")
+}
+
+test "test_escape_rfc3986" {
+    let reserved: str = "!*'();:@&=+$,/?#[]"
+    let unreserved: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+    assert escape_rfc3986(reserved) == reserved
+    assert escape_rfc3986(unreserved) == unreserved
+    assert escape_rfc3986("тест") == "%D1%82%D0%B5%D1%81%D1%82"
+    assert escape_rfc3986("%D1%82%D0%B5%D1%81%D1%82") == "%D1%82%D0%B5%D1%81%D1%82"
+    assert escape_rfc3986("foo bar") == "foo%20bar"
+    assert escape_rfc3986("foo%20bar") == "foo%20bar"
+}
+
+test "test_normalize_url" {
+    assert normalize_url("http://wowza.imust.org/srv/vod/telemb/new/UPLOAD/UPLOAD/20224_IncendieHavre\u{0301}_FD.mp4") == "http://wowza.imust.org/srv/vod/telemb/new/UPLOAD/UPLOAD/20224_IncendieHavre%CC%81_FD.mp4"
+    assert normalize_url("http://www.ardmediathek.de/tv/Sturm-der-Liebe/Folge-2036-Zu-Mann-und-Frau-erklärt/Das-Erste/Video?documentId=22673108&bcastId=5290") == "http://www.ardmediathek.de/tv/Sturm-der-Liebe/Folge-2036-Zu-Mann-und-Frau-erkl%C3%A4rt/Das-Erste/Video?documentId=22673108&bcastId=5290"
+    assert normalize_url("http://тест.рф/фрагмент") == "http://xn--e1aybc.xn--p1ai/%D1%84%D1%80%D0%B0%D0%B3%D0%BC%D0%B5%D0%BD%D1%82"
+    assert normalize_url("http://тест.рф/абв?абв=абв#абв") == "http://xn--e1aybc.xn--p1ai/%D0%B0%D0%B1%D0%B2?%D0%B0%D0%B1%D0%B2=%D0%B0%D0%B1%D0%B2#%D0%B0%D0%B1%D0%B2"
+    assert normalize_url("http://vimeo.com/56015672#at=0") == "http://vimeo.com/56015672#at=0"
+    assert normalize_url("http://www.example.com/../a/b/../c/./d.html") == "http://www.example.com/a/c/d.html"
+    assert normalize_url("file:///..//dir/media/video.mp4") == "file:///dir/media/video.mp4"
+    assert normalize_url("file:////server/share/dir/../video.mp4") == "file:////server/share/video.mp4"
+}
+
+test "test_remove_dot_segments" {
+    assert remove_dot_segments("/a/b/c/./../../g") == "/a/g"
+    assert remove_dot_segments("mid/content=5/../6") == "mid/6"
+    assert remove_dot_segments("/ad/../cd") == "/cd"
+    assert remove_dot_segments("/ad/../cd/") == "/cd/"
+    assert remove_dot_segments("/..") == "/"
+    assert remove_dot_segments("/../") == "/"
+    assert remove_dot_segments("/..//a") == "//a"
+    assert remove_dot_segments("/./") == "/"
+    assert remove_dot_segments("/./a") == "/a"
+    assert remove_dot_segments("/abc/./.././d/././e/.././f/./../../ghi") == "/ghi"
+    assert remove_dot_segments("/") == "/"
+    assert remove_dot_segments("/t") == "/t"
+    assert remove_dot_segments("t") == "t"
+    assert remove_dot_segments("") == ""
+    assert remove_dot_segments("/../a/b/c") == "/a/b/c"
+    assert remove_dot_segments("../a") == "a"
+    assert remove_dot_segments("a/..") == "/"
+    assert remove_dot_segments("a/../b") == "/b"
+    assert remove_dot_segments("./a") == "a"
+    assert remove_dot_segments(".") == ""
+    assert remove_dot_segments("////") == "////"
+}
+
+test "test_extract_basic_auth" {
+    ut_auth("http://:foo.bar", "http://:foo.bar", Option.None)
+    ut_auth("http://foo.bar", "http://foo.bar", Option.None)
+    ut_auth("http://@foo.bar", "http://foo.bar", .Some("Basic Og=="))
+    ut_auth("http://:pass@foo.bar", "http://foo.bar", .Some("Basic OnBhc3M="))
+    ut_auth("http://user:@foo.bar", "http://foo.bar", .Some("Basic dXNlcjo="))
+    ut_auth("http://user:pass@foo.bar", "http://foo.bar", .Some("Basic dXNlcjpwYXNz"))
+}
+
+test "test_iri_to_uri" {
+    ut_iri(iri_to_uri("https://www.google.com/search?q=foo&ie=utf-8&oe=utf-8&client=firefox-b"), "https://www.google.com/search?q=foo&ie=utf-8&oe=utf-8&client=firefox-b")
+    ut_iri(iri_to_uri("https://www.google.com/search?q=Käsesoßenrührlöffel"), "https://www.google.com/search?q=K%C3%A4seso%C3%9Fenr%C3%BChrl%C3%B6ffel")
+    ut_iri(iri_to_uri("https://www.google.com/search?q=lt<+gt>+eq%3D+amp%26+percent%25+hash%23+colon%3A+tilde~#trash=?&garbage=#"), "https://www.google.com/search?q=lt%3C+gt%3E+eq%3D+amp%26+percent%25+hash%23+colon%3A+tilde~#trash=?&garbage=#")
+    ut_iri(iri_to_uri("http://правозащита38.рф/category/news/"), "http://xn--38-6kcaak9aj5chl4a3g.xn--p1ai/category/news/")
+    ut_iri(iri_to_uri("http://www.правозащита38.рф/category/news/"), "http://www.xn--38-6kcaak9aj5chl4a3g.xn--p1ai/category/news/")
+    ut_iri(iri_to_uri("https://i❤.ws/emojidomain/👍👏🤝💪"), "https://xn--i-7iq.ws/emojidomain/%F0%9F%91%8D%F0%9F%91%8F%F0%9F%A4%9D%F0%9F%92%AA")
+    ut_iri(iri_to_uri("http://日本語.jp/"), "http://xn--wgv71a119e.jp/")
+    ut_iri(iri_to_uri("http://导航.中国/"), "http://xn--fet810g.xn--fiqs8s/")
+    ut_iri(iri_to_uri_schemes("file://example.org/run.exe", ["file"]), "file://example.org/run.exe")
+    assert iri_to_uri("file://example.org/run.exe").is_err()
+}
+
+test "test_clean_podcast_url" {
+    assert clean_podcast_url("https://www.podtrac.com/pts/redirect.mp3/chtbl.com/track/5899E/traffic.megaphone.fm/HSW7835899191.mp3") == "https://traffic.megaphone.fm/HSW7835899191.mp3"
+    assert clean_podcast_url("https://play.podtrac.com/npr-344098539/edge1.pod.npr.org/anon.npr-podcasts/podcast/npr/waitwait/2020/10/20201003_waitwait_wwdtmpodcast201003-015621a5-f035-4eca-a9a1-7c118d90bc3c.mp3") == "https://edge1.pod.npr.org/anon.npr-podcasts/podcast/npr/waitwait/2020/10/20201003_waitwait_wwdtmpodcast201003-015621a5-f035-4eca-a9a1-7c118d90bc3c.mp3"
+    assert clean_podcast_url("https://pdst.fm/e/2.gum.fm/chtbl.com/track/chrt.fm/track/34D33/pscrb.fm/rss/p/traffic.megaphone.fm/ITLLC7765286967.mp3?updated=1687282661") == "https://traffic.megaphone.fm/ITLLC7765286967.mp3?updated=1687282661"
+    assert clean_podcast_url("https://pdst.fm/e/https://mgln.ai/e/441/www.buzzsprout.com/1121972/13019085-ep-252-the-deep-life-stack.mp3") == "https://www.buzzsprout.com/1121972/13019085-ep-252-the-deep-life-stack.mp3"
 }

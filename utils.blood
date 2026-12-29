@@ -1,5 +1,96 @@
 namespace bdlp
 
+/// Compiles a regular expression; all patterns passed here are static and valid.
+pub fn re_compile(pattern: str) -> regex.Matcher {
+    match (try regex.Matcher.compile(pattern, regex.CompileOptions {})) {
+        .Ok(m) => m,
+        .Err(_) => loop {
+            let m: regex.Matcher = re_compile(pattern)
+            break m
+        },
+    }
+}
+
+/// Compiles a PCRE pattern (lookaround/backreferences); static valid patterns only.
+pub fn re_pcre(pattern: str) -> regex.PcreMatcher {
+    match (try regex.compile_pcre(pattern)) {
+        .Ok(m) => m,
+        .Err(_) => loop {
+            let m: regex.PcreMatcher = re_pcre(pattern)
+            break m
+        },
+    }
+}
+
+pub fn re_matches(pattern: str, s: str) -> bool {
+    regex.is_match(re_compile(pattern), s)
+}
+
+pub fn re_span(pattern: str, s: str) -> Option<(u64, u64)> {
+    match regex.find(re_compile(pattern), s) {
+        .Some(sp) => .Some((sp.lo, sp.hi)),
+        .None => .None,
+    }
+}
+
+/// Replaces every match of `pattern` in `s` with the literal `repl`.
+pub fn re_replace(pattern: str, s: str, repl: str) -> str {
+    let re: regex.Matcher = re_compile(pattern)
+    let caps_list: Vec<regex.Captures> = re.captures_all(s)
+    let out: str = ""
+    let pos: u64 = 0u64
+    for caps in caps_list {
+        if caps.group(0) is .Some(span) {
+            out.push(s[pos..span.0])
+            out.push(repl)
+            pos = span.1
+        }
+    }
+    out.push(s[pos..s.len()])
+    out
+}
+
+pub fn re_split(pattern: str, s: str) -> Vec<str> {
+    let re: regex.Matcher = re_compile(pattern)
+    let caps_list: Vec<regex.Captures> = re.captures_all(s)
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    for caps in caps_list {
+        if caps.group(0) is .Some(span) {
+            out.push(s[pos..span.0].clone())
+            pos = span.1
+        }
+    }
+    out.push(s[pos..s.len()].clone())
+    out
+}
+
+/// `str::repeat` style padding.
+pub fn pad_left(s: str, width: u64, ch: str) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out: str = ""
+    let n: u64 = width - s.len()
+    for _ in 0..n {
+        out.push(ch)
+    }
+    out.push(s)
+    out
+}
+
+pub fn pad_right(s: str, width: u64, ch: str) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out: str = s.clone()
+    let n: u64 = width - s.len()
+    for _ in 0..n {
+        out.push(ch)
+    }
+    out
+}
+
 pub fn sanitize_filename(s: str, restricted: bool, is_id: bool) -> str {
     if restricted && is_id && s.len() == 0 {
         return ""
@@ -32,11 +123,6 @@ pub fn js_to_json(code: str) -> str {
     code.clone()
 }
 
-pub fn parse_codecs(codecs: str) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    out
-}
-
 pub fn match_str(expr: str, str_or_none: Option<str>) -> bool {
     let _ = str_or_none
     expr.len() > 0 && false
@@ -58,10 +144,112 @@ pub fn ordered_set(items: Vec<str>) -> Vec<str> {
     out
 }
 
+pub fn strftime_dt(dt: Dt, format: str) -> str {
+    let out: str = ""
+    let fb: [u8] = format
+    let i: u64 = 0u64
+    let wd: std.time.Weekday = std.time.weekday(std.time.Date {
+        year: dt.year.to_i32(),
+        month: std.time.Month(dt.month.to_u8()),
+        day: std.time.Day(dt.day.to_u8()),
+    })
+    while i < fb.len() {
+        let c: u8 = fb[i]
+        if c == '%' && i + 1u64 < fb.len() {
+            let d: u8 = fb[i + 1u64]
+            i += 2u64
+            if d == 'Y' {
+                let ys: str = std.text.show(dt.year)
+                let pad: u64 = if ys.len() < 4u64 { 4u64 - ys.len() } else { 0u64 }
+                for _ in 0..pad { out.push("0") }
+                out.push(ys)
+            } else if d == 'y' {
+                let y2: u64 = std.i64.rem_floor(dt.year, 100i64).to_u64()
+                out.push(pad2(y2))
+            } else if d == 'm' { out.push(pad2(dt.month)) }
+            else if d == 'd' { out.push(pad2(dt.day)) }
+            else if d == 'e' {
+                if dt.day < 10u64 { out.push(" ") }
+                out.push(std.text.show(dt.day))
+            } else if d == 'H' { out.push(pad2(dt.hour)) }
+            else if d == 'M' { out.push(pad2(dt.minute)) }
+            else if d == 'S' { out.push(pad2(dt.second)) }
+            else if d == 'f' {
+                let us: u64 = dt.microsecond
+                out.push(pad_left(std.text.show(us), 6u64, "0"))
+            } else if d == 'j' {
+                let doy: i64 = days_from_ymd(dt.year, dt.month, dt.day) - days_from_ymd(dt.year, 1u64, 1u64) + 1i64
+                out.push(pad_left(std.text.show(doy), 3u64, "0"))
+            } else if d == 's' {
+                out.push(std.text.show(dt.to_epoch()))
+            } else if d == 'a' {
+                let idx: u64 = match wd { .Mon => 0u64, .Tue => 1u64, .Wed => 2u64, .Thu => 3u64, .Fri => 4u64, .Sat => 5u64, .Sun => 6u64 }
+                let names: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+                out.push(names[idx])
+            } else if d == 'A' {
+                let idx: u64 = match wd { .Mon => 0u64, .Tue => 1u64, .Wed => 2u64, .Thu => 3u64, .Fri => 4u64, .Sat => 5u64, .Sun => 6u64 }
+                let names: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+                out.push(names[idx])
+            } else if d == 'b' {
+                let names: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+                out.push(names[dt.month - 1u64])
+            } else if d == 'B' {
+                let names: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+                out.push(names[dt.month - 1u64])
+            } else if d == 'I' {
+                let h12: u64 = dt.hour % 12u64
+                out.push(pad2(if h12 == 0u64 { 12u64 } else { h12 }))
+            } else if d == 'p' {
+                if dt.hour < 12u64 { out.push("AM") } else { out.push("PM") }
+            } else if d == 'z' { out.push("+0000") }
+            else if d == 'Z' { out.push("UTC") }
+            else if d == 'F' {
+                out.push("${std.text.show(dt.year)}-${pad2(dt.month)}-${pad2(dt.day)}")
+            } else if d == 'T' {
+                out.push("${pad2(dt.hour)}:${pad2(dt.minute)}:${pad2(dt.second)}")
+            } else if d == 'N' {
+                out.push(pad_left(std.text.show(dt.microsecond * 1000u64), 9u64, "0"))
+            } else if d == '%' { out.push("%") }
+            else {
+                out.push("%")
+                if d < 128u8 {
+                    std.text.push_byte(mut out, d)
+                } else {
+                    let dn: u64 = if d < 224u8 { 2u64 } else if d < 240u8 { 3u64 } else { 4u64 }
+                    out.push(format[i - 1u64..i - 1u64 + dn])
+                }
+            }
+        } else {
+            if c < 128u8 {
+                std.text.push_byte(mut out, c)
+                i += 1u64
+            } else {
+                let cn: u64 = if c < 224u8 { 2u64 } else if c < 240u8 { 3u64 } else { 4u64 }
+                out.push(format[i..i + cn])
+                i += cn
+            }
+        }
+    }
+    out
+}
+
 pub fn strftime_or_none(timestamp: Option<f64>, format: str) -> Option<str> {
-    let _ = timestamp
-    let _ = format
-    Option.None
+    let ts: f64 = match timestamp {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if ts.is_nan() || std.f64.is_infinite(ts) {
+        return Option.None
+    }
+    if ts < -62135596800.0 || ts > 253402300799.0 {
+        return Option.None
+    }
+    let floored: f64 = std.f64.floor(ts)
+    let secs: i64 = floored.to_i64()
+    let frac: f64 = ts - floored
+    let dt: Dt = Dt.from_epoch(secs)
+    dt.microsecond = std.f64.floor(frac * 1_000_000.0 + 0.5).to_u64()
+    Option.Some(strftime_dt(dt, format))
 }
 
 pub fn smuggle_url(url: str, data: str) -> str {

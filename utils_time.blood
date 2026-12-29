@@ -1,46 +1,965 @@
 namespace bdlp
 
-priv fn pad2(n: u64) -> str {
+/// Civil date-time with microsecond precision (UTC unless noted).
+@derive(Copy, Eq, Show)
+pub struct Dt {
+    pub year: i64,
+    pub month: u64,
+    pub day: u64,
+    pub hour: u64,
+    pub minute: u64,
+    pub second: u64,
+    pub microsecond: u64,
+}
+
+pub fn Dt.new(year: i64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> Dt {
+    Dt { year: year, month: month, day: day, hour: hour, minute: minute, second: second, microsecond: 0u64 }
+}
+
+pub fn pad2(n: u64) -> str {
     if n < 10u64 { "0${n}" } else { "${n}" }
 }
 
-pub fn unified_timestamp(timestamp: Option<f64>) -> Option<f64> {
-    timestamp
+pub fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_alpha_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+pub fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+pub fn days_in_month(year: i64, month: u64) -> u64 {
+    if month < 1u64 || month > 12u64 { return 0u64 }
+    std.time.days_in_month(year.to_i32(), std.time.Month(month.to_u8())).to_u64()
+}
+
+pub fn ymd_valid(year: i64, month: u64, day: u64) -> bool {
+    if year < 1i64 || year > 9999i64 { return false }
+    if month < 1u64 || month > 12u64 { return false }
+    let dim: u64 = days_in_month(year, month)
+    day >= 1u64 && day <= dim
+}
+
+pub fn days_from_ymd(year: i64, month: u64, day: u64) -> i64 {
+    let d: std.time.Date = std.time.Date {
+        year: year.to_i32(),
+        month: std.time.Month(month.to_u8()),
+        day: std.time.Day(day.to_u8()),
+    }
+    std.time.days_from_civil(d)
+}
+
+pub fn ymd_from_days(days: i64) -> (i64, u64, u64) {
+    let d: std.time.Date = std.time.civil_from_days(days)
+    (d.year.to_i64(), d.month.to_u64(), d.day.to_u64())
+}
+
+pub fn Dt.to_epoch(dt: Dt) -> i64 {
+    let days: i64 = days_from_ymd(dt.year, dt.month, dt.day)
+    days * 86400i64 + dt.hour.to_i64() * 3600i64 + dt.minute.to_i64() * 60i64 + dt.second.to_i64()
+}
+
+pub fn Dt.from_epoch(secs: i64) -> Dt {
+    let days: i64 = std.i64.div_floor(secs, 86400i64)
+    let rem: i64 = secs - days * 86400i64
+    let (y, mo, da): (i64, u64, u64) = ymd_from_days(days)
+    let h: u64 = (rem / 3600i64).to_u64()
+    let mi: u64 = ((rem % 3600i64) / 60i64).to_u64()
+    let s: u64 = (rem % 60i64).to_u64()
+    Dt { year: y, month: mo, day: da, hour: h, minute: mi, second: s, microsecond: 0u64 }
+}
+
+pub fn Dt.add_days(dt: Dt, n: i64) -> Dt {
+    let secs: i64 = dt.to_epoch() + n * 86400i64
+    let out: Dt = Dt.from_epoch(secs)
+    Dt { microsecond: dt.microsecond, ..out }
+}
+
+pub fn Dt.add_months(dt: Dt, months: i64) -> Dt {
+    let total: i64 = dt.year * 12i64 + dt.month.to_i64() - 1i64 + months
+    let y: i64 = std.i64.div_floor(total, 12i64)
+    let r: i64 = total - y * 12i64
+    let month: u64 = (r + 1i64).to_u64()
+    let last: u64 = days_in_month(y, month)
+    let day: u64 = if dt.day > last { last } else { dt.day }
+    Dt { year: y, month: month, day: day, ..dt }
+}
+
+pub fn datetime_round_dt(dt: Dt, precision: str) -> Dt {
+    if precision == "microsecond" { return dt }
+    let unit: i64 = if precision == "day" { 86400i64 }
+        else if precision == "hour" { 3600i64 }
+        else if precision == "minute" { 60i64 }
+        else if precision == "second" { 1i64 }
+        else { 86400i64 }
+    let unit_us: i64 = unit * 1_000_000i64
+    let secs: i64 = dt.to_epoch()
+    let total_us: i64 = secs * 1_000_000i64 + dt.microsecond.to_i64()
+    let rounded_us: i64 = std.i64.div_floor(total_us + unit_us / 2i64, unit_us) * unit_us
+    let new_secs: i64 = std.i64.div_floor(rounded_us, 1_000_000i64)
+    let rem_us: i64 = rounded_us - new_secs * 1_000_000i64
+    let out: Dt = Dt.from_epoch(new_secs)
+    Dt { microsecond: rem_us.to_u64(), ..out }
+}
+
+pub fn datetime_round(dt: Dt, precision: str) -> Dt {
+    datetime_round_dt(dt, precision)
+}
+
+priv const MONTH_FULL: [str; 12] = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+priv const MONTH_EN: [str; 12] = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+priv const MONTH_FR: [str; 12] = [
+    "janvier", "février", "mars", "avril", "mai", "juin",
+    "juillet", "août", "septembre", "octobre", "novembre", "décembre",
+]
+
+priv const MONTH_IS: [str; 12] = [
+    "janúar", "febrúar", "mars", "apríl", "maí", "júní",
+    "júlí", "ágúst", "september", "október", "nóvember", "desember",
+]
+
+priv const MONTH_PL: [str; 12] = [
+    "stycznia", "lutego", "marca", "kwietnia", "maja", "czerwca",
+    "lipca", "sierpnia", "września", "października", "listopada", "grudnia",
+]
+
+pub fn month_num_from_name(name: str) -> u64 {
+    for i in 0..12 {
+        let full: str = MONTH_FULL[i]
+        if std.text.eq_ignore_ascii_case(name, full) { return i + 1u64 }
+        let ab: str = full[0..3]
+        if std.text.eq_ignore_ascii_case(name, ab) { return i + 1u64 }
+    }
+    0u64
+}
+
+pub fn month_by_name_lang(name: Option<str>, lang: str) -> Option<u64> {
+    let n: str = match name {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let table: [str; 12] = if lang == "fr" { MONTH_FR }
+        else if lang == "is" { MONTH_IS }
+        else if lang == "pl" { MONTH_PL }
+        else { MONTH_EN }
+    for i in 0..12 {
+        if table[i] == n { return .Some(i + 1u64) }
+    }
+    Option.None
+}
+
+pub fn month_by_name(name: Option<str>) -> Option<u64> {
+    month_by_name_lang(name, "en")
+}
+
+pub fn month_by_abbreviation(abbrev: str) -> Option<u64> {
+    for i in 0..12 {
+        let ab: str = MONTH_EN[i][0..3]
+        if ab == abbrev { return .Some(i + 1u64) }
+    }
+    Option.None
+}
+
+priv fn read_digits(b: [u8], at: u64, max_n: u64, min_n: u64) -> Option<(u64, u64)> {
+    let i: u64 = at
+    let start: u64 = at
+    let end_limit: u64 = at + max_n
+    let lim: u64 = if end_limit < b.len() { end_limit } else { b.len() }
+    let v: u64 = 0u64
+    while i < lim && is_digit_byte(b[i]) {
+        v = v * 10u64 + (b[i] - '0').to_u64()
+        i += 1u64
+    }
+    if i - start < min_n { return Option.None }
+    Option.Some((v, i))
+}
+
+priv fn read_alpha(b: [u8], at: u64) -> Option<(str, u64)> {
+    let i: u64 = at
+    while i < b.len() && is_alpha_byte(b[i]) {
+        i += 1u64
+    }
+    if i == at { return Option.None }
+    let bytes: [u8] = b[at..i]
+    let s: str = std.text.from_utf8_slice(bytes) ?? ""
+    Option.Some((s, i))
+}
+
+/// Python `datetime.strptime` for the directives used by DATE_FORMATS.
+pub fn parse_with_format(input: str, fmt: str) -> Option<Dt> {
+    let ib: [u8] = input
+    let fb: [u8] = fmt
+    let i: u64 = 0u64
+    let f: u64 = 0u64
+    let year: i64 = 1900i64
+    let month: u64 = 1u64
+    let day: u64 = 1u64
+    let hour: u64 = 0u64
+    let minute: u64 = 0u64
+    let second: u64 = 0u64
+    let us: u64 = 0u64
+    let has_year: bool = false
+    while f < fb.len() {
+        let c: u8 = fb[f]
+        if c == '%' && f + 1u64 < fb.len() {
+            let d: u8 = fb[f + 1u64]
+            f += 2u64
+            if d == 'Y' {
+                let .Some(pair) = read_digits(ib, i, 4u64, 1u64) else { return Option.None }
+                year = pair.0.to_i64()
+                i = pair.1
+                has_year = true
+            } else if d == 'y' {
+                let .Some(pair) = read_digits(ib, i, 2u64, 2u64) else { return Option.None }
+                year = if pair.0 < 69u64 { 2000i64 + pair.0.to_i64() } else { 1900i64 + pair.0.to_i64() }
+                i = pair.1
+                has_year = true
+            } else if d == 'm' {
+                let .Some(pair) = read_digits(ib, i, 2u64, 1u64) else { return Option.None }
+                month = pair.0
+                i = pair.1
+            } else if d == 'd' {
+                let .Some(pair) = read_digits(ib, i, 2u64, 1u64) else { return Option.None }
+                day = pair.0
+                i = pair.1
+            } else if d == 'H' || d == 'I' {
+                let .Some(pair) = read_digits(ib, i, 2u64, 1u64) else { return Option.None }
+                hour = pair.0
+                i = pair.1
+            } else if d == 'M' {
+                let .Some(pair) = read_digits(ib, i, 2u64, 1u64) else { return Option.None }
+                minute = pair.0
+                i = pair.1
+            } else if d == 'S' {
+                let .Some(pair) = read_digits(ib, i, 2u64, 1u64) else { return Option.None }
+                second = pair.0
+                i = pair.1
+            } else if d == 'f' {
+                let .Some(pair) = read_digits(ib, i, 6u64, 1u64) else { return Option.None }
+                let digits: str = input[i..pair.1]
+                let val: u64 = pair.0
+                for _ in digits.len()..6u64 {
+                    val = val * 10u64
+                }
+                us = val
+                i = pair.1
+            } else if d == 'b' || d == 'B' {
+                let .Some(pair) = read_alpha(ib, i) else { return Option.None }
+                let mn: u64 = month_num_from_name(pair.0)
+                if mn == 0u64 { return Option.None }
+                month = mn
+                i = pair.1
+            } else {
+                return Option.None
+            }
+        } else if is_space_byte(c) {
+            while f < fb.len() && is_space_byte(fb[f]) {
+                f += 1u64
+            }
+            let start: u64 = i
+            while i < ib.len() && is_space_byte(ib[i]) {
+                i += 1u64
+            }
+            if i == start { return Option.None }
+        } else {
+            if i >= ib.len() { return Option.None }
+            let x: u8 = ib[i]
+            if std.text.ascii_lower(x) != std.text.ascii_lower(c) { return Option.None }
+            i += 1u64
+            f += 1u64
+        }
+    }
+    if i != ib.len() || !has_year { return Option.None }
+    if !ymd_valid(year, month, day) { return Option.None }
+    if hour > 23u64 || minute > 59u64 || second > 59u64 { return Option.None }
+    Option.Some(Dt { year: year, month: month, day: day, hour: hour, minute: minute, second: second, microsecond: us })
+}
+
+pub fn date_formats(day_first: bool) -> Vec<str> {
+    let out: Vec<str> = [
+        "%d %B %Y", "%d %b %Y", "%B %d %Y",
+        "%B %dst %Y", "%B %dnd %Y", "%B %drd %Y", "%B %dth %Y",
+        "%b %d %Y", "%b %dst %Y", "%b %dnd %Y", "%b %drd %Y", "%b %dth %Y",
+        "%b %dst %Y %I:%M", "%b %dnd %Y %I:%M", "%b %drd %Y %I:%M", "%b %dth %Y %I:%M",
+        "%Y %m %d", "%Y-%m-%d", "%Y.%m.%d.", "%Y/%m/%d",
+        "%Y/%m/%d %H:%M", "%Y/%m/%d %H:%M:%S",
+        "%Y%m%d%H%M", "%Y%m%d%H%M%S", "%Y%m%d",
+        "%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S:%f",
+        "%d.%m.%Y %H:%M", "%d.%m.%Y %H.%M",
+        "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%S.%f0Z",
+        "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M",
+        "%b %d %Y at %H:%M", "%b %d %Y at %H:%M:%S",
+        "%B %d %Y at %H:%M", "%B %d %Y at %H:%M:%S",
+        "%H:%M %d-%b-%Y",
+    ]
+    if day_first {
+        out.push("%d-%m-%Y")
+        out.push("%d.%m.%Y")
+        out.push("%d.%m.%y")
+        out.push("%d/%m/%Y")
+        out.push("%d/%m/%y")
+        out.push("%d/%m/%Y %H:%M:%S")
+        out.push("%d-%m-%Y %H:%M")
+        out.push("%H:%M %d/%m/%Y")
+    } else {
+        out.push("%m-%d-%Y")
+        out.push("%m.%d.%Y")
+        out.push("%m/%d/%Y")
+        out.push("%m/%d/%y")
+        out.push("%m/%d/%Y %H:%M:%S")
+    }
+    out
+}
+
+priv fn tz_name_offset(name: str) -> Option<i64> {
+    let u: str = std.text.ascii_lower_str(name)
+    if u == "ut" || u == "utc" || u == "gmt" || u == "z" { return .Some(0i64) }
+    if u == "ast" { return .Some(-240i64) }
+    if u == "adt" { return .Some(-180i64) }
+    if u == "est" { return .Some(-300i64) }
+    if u == "edt" { return .Some(-240i64) }
+    if u == "cst" { return .Some(-360i64) }
+    if u == "cdt" { return .Some(-300i64) }
+    if u == "mst" { return .Some(-420i64) }
+    if u == "mdt" { return .Some(-360i64) }
+    if u == "pst" { return .Some(-480i64) }
+    if u == "pdt" { return .Some(-420i64) }
+    Option.None
+}
+
+/// Trailing timezone name (`(?<=[\d\s])[A-Za-z]+$` or `(?<=\.)Z$`): returns (name, start).
+priv fn trailing_tz_name(s: str) -> Option<(str, u64)> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0u64 { return Option.None }
+    let j: u64 = n
+    while j > 0u64 && is_alpha_byte(b[j - 1u64]) {
+        j -= 1u64
+    }
+    if j == n { return Option.None }
+    if j > 0u64 {
+        let prev: u8 = b[j - 1u64]
+        if is_digit_byte(prev) || is_space_byte(prev) {
+            return Option.Some((s[j..n].clone(), j))
+        }
+        if prev == '.' && n - j == 1u64 && b[j] == 'Z' {
+            return Option.Some((s[j..n].clone(), j))
+        }
+    }
+    Option.None
+}
+
+priv fn tz_numeric_context(before: str) -> bool {
+    let cond1: bool = re_matches("(?:.|^)\\b[0-9]{4}$", before) || re_matches("\\b[0-9]{2}:[0-9]{2}$", before)
+    if cond1 { return true }
+    let blocked: bool = re_matches("(?:.|^)\\b[a-zA-Z]{3}$", before)
+        || re_matches("[a-zA-Z]{4}$", before)
+        || re_matches("..\\b[0-9][0-9]$", before)
+    !blocked
+}
+
+/// Returns (timezone offset in minutes or None, remaining date string).
+/// `default` None means NO_DEFAULT (keep None when no timezone found).
+pub fn extract_timezone(date_str: str, default: Option<i64>) -> (Option<i64>, str) {
+    let re: regex.Matcher = re_compile("^(.{8,}?)( ?)([+-])([0-9]{2}):?([0-9]{2})$")
+    if re.captures(date_str) is .Some(caps) {
+        let sp_span: (u64, u64) = caps.group(2) ?? (0u64, 0u64)
+        let sign_span: (u64, u64) = caps.group(3) ?? (0u64, 0u64)
+        let hh_span: (u64, u64) = caps.group(4) ?? (0u64, 0u64)
+        let mm_span: (u64, u64) = caps.group(5) ?? (0u64, 0u64)
+        let tz_start: u64 = if sp_span.1 > sp_span.0 { sp_span.0 } else { sign_span.0 }
+        let before: str = date_str[0..tz_start]
+        if tz_numeric_context(before) {
+            let sign: i64 = if date_str[sign_span.0..sign_span.0 + 1u64] == "+" { 1i64 } else { -1i64 }
+            let hh: i64 = std.num.parse_i64(date_str[hh_span.0..hh_span.1]) ?? 0i64
+            let mm: i64 = std.num.parse_i64(date_str[mm_span.0..mm_span.1]) ?? 0i64
+            let tz: i64 = sign * (hh * 60i64 + mm)
+            return (.Some(tz), date_str[0..tz_start].trim_end().clone())
+        }
+    }
+    if trailing_tz_name(date_str) is .Some(pair) {
+        let tz_start: u64 = pair.1
+        if tz_name_offset(pair.0) is .Some(tz) {
+            return (.Some(tz), date_str[0..tz_start].trim_end().clone())
+        }
+    }
+    match default {
+        .Some(d) => (.Some(d), date_str.clone()),
+        .None => (Option.None, date_str.clone()),
+    }
+}
+
+priv fn remove_tz_name(s: str) -> str {
+    if trailing_tz_name(s) is .Some(pair) {
+        s[0..pair.1].trim_end().clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn parse_iso8601_tz(date_str: str, timezone: Option<i64>) -> Option<f64> {
+    let s: str = re_replace("\\.[0-9]+", date_str, "")
+    let (tz_opt, rest): (Option<i64>, str) = extract_timezone(s, timezone)
+    let tz: i64 = match tz_opt {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let dt: Dt = match parse_with_format(rest, "%Y-%m-%dT%H:%M:%S") {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let epoch: i64 = dt.to_epoch() - tz * 60i64
+    Option.Some(epoch.to_f64())
+}
+
+pub fn parse_iso8601(date_str: str) -> Option<f64> {
+    parse_iso8601_tz(date_str, .Some(0i64))
+}
+
+/// email.utils.parsedate_tz for the RFC 822 / month-name forms yt-dlp relies on.
+pub fn email_parsedate_tz(s: str) -> Option<(i64, u64, u64, u64, u64, u64, i64)> {
+    let t: str = s.trim()
+    let re1: regex.Matcher = re_compile("^(?:[A-Za-z]{3},\\s*)?([A-Za-z]+)\\.?\\s+([0-9]{1,2})\\s+([0-9]{4})\\s+([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?(?:\\s+([A-Za-z]+|[+-][0-9]{4}))?$")
+    let re2: regex.Matcher = re_compile("^(?:[A-Za-z]{3},\\s*)?([0-9]{1,2})\\s+([A-Za-z]+)\\.?\\s+([0-9]{4})\\s+([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?(?:\\s+([A-Za-z]+|[+-][0-9]{4}))?$")
+    let mon: u64 = 0u64
+    let day: u64 = 0u64
+    let year: u64 = 0u64
+    let hour: u64 = 0u64
+    let minute: u64 = 0u64
+    let second: u64 = 0u64
+    let tz_str: str = ""
+    let matched: bool = false
+    if re1.captures(t) is .Some(caps) {
+        matched = true
+        let mname: str = caps.text(t, 1) ?? ""
+        mon = month_num_from_name(mname)
+        day = std.num.parse_u64(caps.text(t, 2) ?? "0") ?? 0u64
+        year = std.num.parse_u64(caps.text(t, 3) ?? "0") ?? 0u64
+        hour = std.num.parse_u64(caps.text(t, 4) ?? "0") ?? 0u64
+        minute = std.num.parse_u64(caps.text(t, 5) ?? "0") ?? 0u64
+        if caps.group(6) is .Some(_) {
+            second = std.num.parse_u64(caps.text(t, 6) ?? "0") ?? 0u64
+        }
+        if caps.group(7) is .Some(_) {
+            tz_str = caps.text(t, 7) ?? ""
+        }
+    } else if re2.captures(t) is .Some(caps) {
+        matched = true
+        day = std.num.parse_u64(caps.text(t, 1) ?? "0") ?? 0u64
+        let mname: str = caps.text(t, 2) ?? ""
+        mon = month_num_from_name(mname)
+        year = std.num.parse_u64(caps.text(t, 3) ?? "0") ?? 0u64
+        hour = std.num.parse_u64(caps.text(t, 4) ?? "0") ?? 0u64
+        minute = std.num.parse_u64(caps.text(t, 5) ?? "0") ?? 0u64
+        if caps.group(6) is .Some(_) {
+            second = std.num.parse_u64(caps.text(t, 6) ?? "0") ?? 0u64
+        }
+        if caps.group(7) is .Some(_) {
+            tz_str = caps.text(t, 7) ?? ""
+        }
+    }
+    if !matched || mon == 0u64 { return Option.None }
+    let y: i64 = year.to_i64()
+    if !ymd_valid(y, mon, day) { return Option.None }
+    if hour > 23u64 || minute > 59u64 || second > 60u64 { return Option.None }
+    let tz_secs: i64 = 0i64
+    if tz_str.len() > 0u64 {
+        let b: [u8] = tz_str
+        if b[0] == '+' || b[0] == '-' {
+            if tz_str.len() == 5u64 {
+                let hh: i64 = std.num.parse_i64(tz_str[1..3]) ?? 0i64
+                let mm: i64 = std.num.parse_i64(tz_str[3..5]) ?? 0i64
+                tz_secs = hh * 3600i64 + mm * 60i64
+                if b[0] == '-' { tz_secs = -tz_secs }
+            }
+        } else if tz_name_offset(tz_str) is .Some(mins) {
+            tz_secs = mins * 60i64
+        }
+    }
+    Option.Some((y, mon, day, hour, minute, second, tz_secs))
+}
+
+pub fn unified_strdate_df(date_str: str, day_first: bool) -> Option<str> {
+    let s0: str = date_str.replace(",", " ")
+    let s1: str = re_replace("(?i)\\s*(?:AM|PM)(?:\\s+[A-Z]+)?", s0, "")
+    let (_, s2): (Option<i64>, str) = extract_timezone(s1, Option.None)
+    let upload: Option<str> = Option.None
+    for fmt in date_formats(day_first) {
+        if parse_with_format(s2, fmt) is .Some(dt) {
+            upload = .Some("${dt.year}${pad2(dt.month)}${pad2(dt.day)}")
+        }
+    }
+    if upload is .Some(_) {
+        return upload
+    }
+    if email_parsedate_tz(s2) is .Some(tup) {
+        return .Some("${tup.0}${pad2(tup.1)}${pad2(tup.2)}")
+    }
+    Option.None
+}
+
+pub fn unified_strdate(date_str: str) -> Option<str> {
+    unified_strdate_df(date_str, true)
+}
+
+pub fn unified_timestamp_full(date_str: str, day_first: bool, tz_offset: i64) -> Option<f64> {
+    let s0: str = re_replace("(?i)[,|]|(mon|tues?|wed(nes)?|thu(rs)?|fri|sat(ur)?|sun)(day)?", date_str, "")
+    let s1: str = re_replace("\\s+", s0, " ").trim().clone()
+    let am_pm: str = ""
+    let re_ampm: regex.Matcher = re_compile("(?i)([0-9])\\s*(AM|PM)\\b")
+    let s2: str = s1.clone()
+    if re_ampm.captures(s1) is .Some(caps) {
+        let d_span: (u64, u64) = caps.group(1) ?? (0u64, 0u64)
+        let p_span: (u64, u64) = caps.group(2) ?? (0u64, 0u64)
+        let ap: str = caps.text(s1, 2) ?? ""
+        am_pm = std.text.ascii_lower_str(ap)
+        let out: str = ""
+        out.push(s1[0..d_span.1])
+        out.push(s1[p_span.1..s1.len()])
+        s2 = out
+    }
+    let (tz_opt, s3): (Option<i64>, str) = extract_timezone(s2, .Some(tz_offset * 60i64))
+    let tz: i64 = match tz_opt {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    let s4: str = remove_tz_name(s3)
+    // truncate nanoseconds to microseconds
+    let re_ns: regex.Matcher = re_compile("^([0-9]{4,}-[0-9]{1,2}-[0-9]{1,2}T[0-9]{1,2}:[0-9]{1,2}:[0-9]{1,2}\\.[0-9]{6})[0-9]+$")
+    if re_ns.captures(s4) is .Some(caps) {
+        s4 = caps.text(s4, 1) ?? s4
+    }
+    let found: Option<Dt> = Option.None
+    for fmt in date_formats(day_first) {
+        if parse_with_format(s4, fmt) is .Some(dt) {
+            found = .Some(dt)
+            break
+        }
+    }
+    if found is .Some(dt) {
+        let hour: u64 = dt.hour
+        let delta: i64 = 0i64
+        if am_pm == "pm" && hour != 12u64 { delta = 12i64 }
+        if am_pm == "am" && hour == 12u64 { delta = -12i64 }
+        let epoch: i64 = dt.to_epoch() + delta * 3600i64 - tz * 60i64
+        return Option.Some(epoch.to_f64())
+    }
+    if email_parsedate_tz(s4) is .Some(tup) {
+        let y: i64 = tup.0
+        let mo: u64 = tup.1
+        let da: u64 = tup.2
+        let hour: u64 = tup.3
+        let minute: u64 = tup.4
+        let second: u64 = tup.5
+        let days: i64 = days_from_ymd(y, mo, da)
+        let base: i64 = days * 86400i64 + hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + second.to_i64()
+        let delta: i64 = 0i64
+        if am_pm == "pm" && hour != 12u64 { delta = 12i64 }
+        if am_pm == "am" && hour == 12u64 { delta = -12i64 }
+        let epoch: i64 = base + delta * 3600i64 - tz * 60i64
+        return Option.Some(epoch.to_f64())
+    }
+    Option.None
+}
+
+pub fn unified_timestamp(date_str: str) -> Option<f64> {
+    unified_timestamp_full(date_str, true, 0i64)
+}
+
+pub fn unified_timestamp_df(date_str: str, day_first: bool) -> Option<f64> {
+    unified_timestamp_full(date_str, day_first, 0i64)
+}
+
+pub fn unified_timestamp_tz(date_str: str, day_first: bool, tz_offset: i64) -> Option<f64> {
+    unified_timestamp_full(date_str, day_first, tz_offset)
 }
 
 pub fn unified_timestamps(timestamps: Vec<Option<f64>>) -> Vec<Option<f64>> {
     timestamps.clone()
 }
 
-pub fn date_from_str(date_str: str) -> Option<(i64, i64, i64)> {
-    let _ = date_str
+pub fn datetime_from_str_prec(date_str: str, precision: str, format: str) -> Option<Dt> needs { std.sys.Clock } {
+    let auto_precision: bool = false
+    let prec: str = precision
+    if prec == "auto" {
+        auto_precision = true
+        prec = "microsecond"
+    }
+    let now_ns: i64 = std.time.wall_ns()
+    let now_secs: i64 = std.i64.div_floor(now_ns, 1_000_000_000i64)
+    let today: Dt = datetime_round_dt(Dt.from_epoch(now_secs), prec)
+    if date_str == "now" || date_str == "today" {
+        return Option.Some(today)
+    }
+    if date_str == "yesterday" {
+        return Option.Some(datetime_round_dt(today.add_days(-1i64), prec))
+    }
+    let re: regex.Matcher = re_compile("^(.+)([+-])([0-9]+)(microsecond|second|minute|hour|day|week|month|year)s?$")
+    if re.captures(date_str) is .Some(caps) {
+        let start: str = caps.text(date_str, 1) ?? ""
+        let sign: str = caps.text(date_str, 2) ?? "+"
+        let time_str: str = caps.text(date_str, 3) ?? "0"
+        let unit: str = caps.text(date_str, 4) ?? "day"
+        let time: i64 = std.num.parse_i64(time_str) ?? 0i64
+        if sign == "-" { time = -time }
+        let start_time: Dt = match datetime_from_str_prec(start, prec, format) {
+            .Some(v) => v,
+            .None => return Option.None,
+        }
+        let new_date: Dt = start_time
+        if unit == "month" || unit == "year" {
+            let months: i64 = if unit == "year" { time * 12i64 } else { time }
+            new_date = start_time.add_months(months)
+            unit = "day"
+        } else {
+            if unit == "week" {
+                unit = "day"
+                time = time * 7i64
+            }
+            if unit == "day" {
+                new_date = start_time.add_days(time)
+            } else if unit == "hour" {
+                new_date = start_time.add_days(0i64)
+                let secs: i64 = new_date.to_epoch() + time * 3600i64
+                let d: Dt = Dt.from_epoch(secs)
+                new_date = Dt { microsecond: start_time.microsecond, ..d }
+            } else if unit == "minute" {
+                let secs: i64 = start_time.to_epoch() + time * 60i64
+                let d: Dt = Dt.from_epoch(secs)
+                new_date = Dt { microsecond: start_time.microsecond, ..d }
+            } else if unit == "second" {
+                let secs: i64 = start_time.to_epoch() + time
+                let d: Dt = Dt.from_epoch(secs)
+                new_date = Dt { microsecond: start_time.microsecond, ..d }
+            } else if unit == "microsecond" {
+                new_date = start_time
+            }
+        }
+        if auto_precision {
+            return Option.Some(datetime_round_dt(new_date, unit))
+        }
+        return Option.Some(new_date)
+    }
+    let dt: Dt = match parse_with_format(date_str, format) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    Option.Some(datetime_round_dt(dt, prec))
+}
+
+pub fn datetime_from_str(date_str: str) -> Option<(i64, i64, i64, i64, i64, i64)> needs { std.sys.Clock } {
+    match datetime_from_str_prec(date_str, "auto", "%Y%m%d") {
+        .Some(dt) => .Some((dt.year, dt.month.to_i64(), dt.day.to_i64(), dt.hour.to_i64(), dt.minute.to_i64(), dt.second.to_i64())),
+        .None => Option.None,
+    }
+}
+
+pub fn date_from_str_strict(date_str: str, format: str, strict: bool) -> Option<(i64, i64, i64)> needs { std.sys.Clock } {
+    if strict {
+        let ok: bool = re_matches("^[0-9]{8}$", date_str)
+            || re_matches("^(now|today|yesterday)(-[0-9]+(day|week|month|year)s?)?$", date_str)
+        if !ok { return Option.None }
+    }
+    match datetime_from_str_prec(date_str, "microsecond", format) {
+        .Some(dt) => .Some((dt.year, dt.month.to_i64(), dt.day.to_i64())),
+        .None => Option.None,
+    }
+}
+
+pub fn date_from_str(date_str: str) -> Option<(i64, i64, i64)> needs { std.sys.Clock } {
+    date_from_str_strict(date_str, "%Y%m%d", false)
+}
+
+pub fn date_tuple_valid(t: (i64, i64, i64)) -> bool {
+    ymd_valid(t.0, t.1.to_u64(), t.2.to_u64())
+}
+
+@derive(Copy, Eq, Show)
+pub struct DateRange {
+    pub start: (i64, i64, i64),
+    pub end: (i64, i64, i64),
+}
+
+pub fn DateRange.new(start: Option<str>, end: Option<str>) -> Option<DateRange> needs { std.sys.Clock } {
+    let s: (i64, i64, i64) = match start {
+        .Some(v) => match date_from_str_strict(v, "%Y%m%d", true) {
+            .Some(d) => d,
+            .None => return Option.None,
+        },
+        .None => (1i64, 1i64, 1i64),
+    }
+    let e: (i64, i64, i64) = match end {
+        .Some(v) => match date_from_str_strict(v, "%Y%m%d", true) {
+            .Some(d) => d,
+            .None => return Option.None,
+        },
+        .None => (9999i64, 12i64, 31i64),
+    }
+    if s.0 > e.0 || (s.0 == e.0 && (s.1 > e.1 || (s.1 == e.1 && s.2 > e.2))) {
+        return Option.None
+    }
+    Option.Some(DateRange { start: s, end: e })
+}
+
+pub fn DateRange.day(day: str) -> Option<DateRange> needs { std.sys.Clock } {
+    DateRange.new(.Some(day.clone()), .Some(day.clone()))
+}
+
+pub fn DateRange.contains(r: DateRange, date_str: str) -> bool needs { std.sys.Clock } {
+    match date_from_str(date_str) {
+        .Some(d) => {
+            let after_start: bool = d.0 > r.start.0 || (d.0 == r.start.0 && (d.1 > r.start.1 || (d.1 == r.start.1 && d.2 >= r.start.2)))
+            let before_end: bool = d.0 < r.end.0 || (d.0 == r.end.0 && (d.1 < r.end.1 || (d.1 == r.end.1 && d.2 <= r.end.2)))
+            after_start && before_end
+        },
+        .None => false,
+    }
+}
+
+/// Seconds from epoch for a civil date-time (UTC), validated.
+pub fn epoch_from_civil(year: i64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> Option<i64> {
+    if !ymd_valid(year, month, day) { return Option.None }
+    if hour > 23u64 || minute > 59u64 || second > 60u64 { return Option.None }
+    let days: i64 = days_from_ymd(year, month, day)
+    Option.Some(days * 86400i64 + hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + second.to_i64())
+}
+
+pub fn parse_float_py(s: str) -> Option<f64> {
+    let t: str = s.trim()
+    if t.len() == 0u64 { return Option.None }
+    let norm: str = t.clone()
+    if norm.starts_with(".") { norm = "0$norm" }
+    if norm.starts_with("-.") { norm = "-0${norm[1..norm.len()]}" }
+    if norm.starts_with("+.") { norm = "0${norm[1..norm.len()]}" }
+    if norm.ends_with(".") { norm.push("0") }
+    match (try std.num.parse_f64(norm)) {
+        .Ok(v) => .Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn duration_seconds_form(s: str) -> Option<f64> {
+    let t: str = s.clone()
+    if t.ends_with("Z") {
+        t = t[0..t.len() - 1u64].clone()
+    }
+    if t.len() == 0u64 { return Option.None }
+    // no-ms parse first
+    if re_matches("^[0-9]+(?::[0-9]+){0,3}$", t) {
+        let parts: Vec<str> = t.split(":")
+        let n: u64 = parts.len()
+        let last: str = parts[n - 1u64]
+        let last_ok: bool = if n >= 2u64 { last.len() >= 1u64 && last.len() <= 2u64 } else { true }
+        if last_ok {
+            let days: f64 = 0.0
+            let hours: f64 = 0.0
+            let mins: f64 = 0.0
+            let secs: f64 = std.num.parse_f64(last) ?? 0.0
+            if n == 2u64 {
+                mins = std.num.parse_f64(parts[0]) ?? 0.0
+            } else if n == 3u64 {
+                hours = std.num.parse_f64(parts[0]) ?? 0.0
+                mins = std.num.parse_f64(parts[1]) ?? 0.0
+            } else if n == 4u64 {
+                days = std.num.parse_f64(parts[0]) ?? 0.0
+                hours = std.num.parse_f64(parts[1]) ?? 0.0
+                mins = std.num.parse_f64(parts[2]) ?? 0.0
+            }
+            return Option.Some(days * 86400.0 + hours * 3600.0 + mins * 60.0 + secs)
+        }
+    }
+    // with fraction separator '.' or ':' before digits
+    let b: [u8] = t
+    let sep_at: Option<u64> = Option.None
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '.' || c == ':' {
+            sep_at = .Some(i)
+        }
+    }
+    if sep_at is .Some(at) {
+        let prefix: str = t[0..at].clone()
+        let suffix: str = t[at + 1u64..t.len()].clone()
+        if suffix.len() > 0u64 && re_matches("^[0-9]+$", suffix) && re_matches("^[0-9]+(?::[0-9]+){0,2}$", prefix) {
+            let parts: Vec<str> = prefix.split(":")
+            let n: u64 = parts.len()
+            let last: str = parts[n - 1u64]
+            let last_ok: bool = if n >= 2u64 { last.len() >= 1u64 && last.len() <= 2u64 } else { true }
+            if last_ok {
+                let secs: f64 = std.num.parse_f64(last) ?? 0.0
+                let frac: f64 = parse_float_py("0.$suffix") ?? 0.0
+                let hours: f64 = 0.0
+                let mins: f64 = 0.0
+                if n == 2u64 {
+                    mins = std.num.parse_f64(parts[0]) ?? 0.0
+                } else if n == 3u64 {
+                    hours = std.num.parse_f64(parts[0]) ?? 0.0
+                    mins = std.num.parse_f64(parts[1]) ?? 0.0
+                }
+                return Option.Some(hours * 3600.0 + mins * 60.0 + secs + frac)
+            }
+        }
+    }
     Option.None
 }
 
-pub fn datetime_from_str(date_str: str) -> Option<(i64, i64, i64, i64, i64, i64)> {
-    let _ = date_str
+priv fn unit_token_value(unit_raw: str) -> Option<(str, f64)> {
+    let u: str = std.text.ascii_lower_str(unit_raw)
+    // returns (kind, multiplier); kind "y"/"mo"/"w" ignored by yt-dlp
+    if u == "y" || u == "year" || u == "years" { return Option.Some(("ignore", 0.0)) }
+    if u == "month" || u == "months" || u == "mon" { return Option.Some(("ignore", 0.0)) }
+    if u == "w" || u == "week" || u == "weeks" { return Option.Some(("ignore", 0.0)) }
+    if u == "d" || u == "day" || u == "days" { return Option.Some(("day", 86400.0)) }
+    if u == "h" || u == "hr" || u == "hrs" || u == "hour" || u == "hours" { return Option.Some(("hour", 3600.0)) }
+    if u == "m" || u == "min" || u == "mins" || u == "minute" || u == "minutes" { return Option.Some(("min", 60.0)) }
+    if u == "s" || u == "sec" || u == "secs" || u == "second" || u == "seconds" { return Option.Some(("sec", 1.0)) }
     Option.None
 }
 
-pub fn parse_iso8601(date_str: str) -> Option<f64> {
-    let _ = date_str
+priv fn duration_unit_form(s: str) -> Option<f64> {
+    let t: str = s.trim().clone()
+    if t.ends_with("Z") || t.ends_with("z") {
+        t = t[0..t.len() - 1u64].clone()
+    }
+    if t.len() == 0u64 { return Option.None }
+    // handle optional P/T prefixes
+    let iso_prefix: bool = false
+    let has_t: bool = false
+    if t.starts_with("PT") || t.starts_with("pt") || t.starts_with("Pt") || t.starts_with("pT") {
+        t = t[2..t.len()].clone()
+        iso_prefix = true
+        has_t = true
+    } else if t.starts_with("P") || t.starts_with("p") {
+        t = t[1..t.len()].clone()
+        iso_prefix = true
+    }
+    if !iso_prefix && (t.starts_with("T") || t.starts_with("t")) {
+        t = t[1..t.len()].clone()
+        has_t = true
+    }
+    // tokenize number + unit pairs, allowing commas and spaces between
+    let re: regex.Matcher = re_compile("([0-9]+(?:[.,][0-9]+)?)\\s*([a-zA-Z]+)\\.?")
+    let caps_list: Vec<regex.Captures> = re.captures_all(t)
+    if caps_list.len() == 0u64 { return Option.None }
+    let covered: Vec<(u64, u64)> = []
+    let total: f64 = 0.0
+    let t_pos: Option<u64> = {
+        let tb: [u8] = t
+        let found: Option<u64> = Option.None
+        for k in 0..tb.len() {
+            let c: u8 = tb[k]
+            if c == 'T' || c == 't' { found = .Some(k); break }
+        }
+        found
+    }
+    for caps in caps_list {
+        let sp: (u64, u64) = caps.group(0) ?? (0u64, 0u64)
+        let num_s: str = caps.text(t, 1) ?? "0"
+        let unit_raw: str = caps.text(t, 2) ?? ""
+        let num_norm: str = num_s.replace(",", ".")
+        let num: f64 = parse_float_py(num_norm) ?? 0.0
+        let unit_s: str = if iso_prefix && unit_raw.len() > 1u64 && (unit_raw.ends_with("T") || unit_raw.ends_with("t")) {
+            unit_raw[0..unit_raw.len() - 1u64].clone()
+        } else {
+            unit_raw.clone()
+        }
+        let u: str = std.text.ascii_lower_str(unit_s)
+        // ISO month/minutes distinction: single 'm' or 'month(s)' before T is months
+        let is_months: bool = iso_prefix && (u == "m" || u == "month" || u == "months" || u == "mon")
+            && (match t_pos { .Some(tp) => sp.0 < tp, .None => false })
+        if is_months {
+            // ignored
+        } else {
+            let .Some(info) = unit_token_value(unit_s) else { return Option.None }
+            if info.0 != "ignore" {
+                total = total + num * info.1
+            }
+        }
+        covered.push(sp)
+    }
+    // verify only separators/prefix markers between tokens
+    let pos: u64 = 0u64
+    let b: [u8] = t
+    for sp in covered {
+        while pos < sp.0 {
+            let c: u8 = b[pos]
+            if !(is_space_byte(c) || c == ',' || c == 'T' || c == 't' || c == 'P' || c == 'p') {
+                return Option.None
+            }
+            pos += 1u64
+        }
+        pos = sp.1
+    }
+    while pos < b.len() {
+        let c: u8 = b[pos]
+        if !(is_space_byte(c) || c == ',' || c == 'T' || c == 't' || c == 'P' || c == 'p') {
+            return Option.None
+        }
+        pos += 1u64
+    }
+    let _ = has_t
+    Option.Some(total)
+}
+
+pub fn parse_duration(s: Option<str>) -> Option<f64> {
+    let raw: str = match s {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let t: str = raw.trim().clone()
+    if t.len() == 0u64 { return Option.None }
+    if duration_seconds_form(t) is .Some(v) { return Option.Some(v) }
+    if duration_unit_form(t) is .Some(v) { return Option.Some(v) }
     Option.None
 }
 
-pub fn parse_duration(s: str) -> Option<f64> {
-    let _ = s
+pub fn parse_dfxp_time_expr(time_expr: Option<str>) -> Option<f64> {
+    let s: str = match time_expr {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if s.len() == 0u64 { return Option.None }
+    if re_matches("^[0-9]+(?:\\.[0-9]+)?s?$", s) {
+        let t: str = if s.ends_with("s") { s[0..s.len() - 1u64].clone() } else { s.clone() }
+        return parse_float_py(t)
+    }
+    let re: regex.Matcher = re_compile("^([0-9]+):([0-9]{2}):([0-9]{2}(?:(?:[.:])[0-9]+)?)$")
+    if re.captures(s) is .Some(caps) {
+        let h: f64 = std.num.parse_f64(caps.text(s, 1) ?? "0") ?? 0.0
+        let m: f64 = std.num.parse_f64(caps.text(s, 2) ?? "0") ?? 0.0
+        let sec_raw: str = caps.text(s, 3) ?? "0"
+        let sec_norm: str = sec_raw.replace(":", ".")
+        let sec: f64 = parse_float_py(sec_norm) ?? 0.0
+        return Option.Some(3600.0 * h + 60.0 * m + sec)
+    }
     Option.None
 }
 
-pub fn daterange(start: Option<(i64, i64, i64)>, end: Option<(i64, i64, i64)>) -> Vec<(i64, i64, i64)> {
-    let _ = start
-    let _ = end
-    let out: Vec<(i64, i64, i64)> = []
-    out
+/// yt-dlp `timeconvert`: RFC 2822 date string -> Unix timestamp.
+pub fn timeconvert(timestr: str) -> Option<f64> {
+    if email_parsedate_tz(timestr) is .Some(tup) {
+        let days: i64 = days_from_ymd(tup.0, tup.1, tup.2)
+        let base: i64 = days * 86400i64 + tup.3.to_i64() * 3600i64 + tup.4.to_i64() * 60i64 + tup.5.to_i64()
+        return Option.Some((base - tup.6).to_f64())
+    }
+    Option.None
 }
 
-/// yt-dlp `timeconvert`: seconds -> "M:SS" or "H:MM:SS".
-pub fn timeconvert(n: u64) -> str {
+/// Seconds -> "M:SS" or "H:MM:SS" (used by outtmpl/formatting helpers).
+pub fn timeconvert_seconds(n: u64) -> str {
     let hours: u64 = n / 3600u64
     let minutes: u64 = (n % 3600u64) / 60u64
     let seconds: u64 = n % 60u64
@@ -49,4 +968,11 @@ pub fn timeconvert(n: u64) -> str {
     } else {
         "${minutes}:${pad2(seconds)}"
     }
+}
+
+pub fn daterange(start: Option<(i64, i64, i64)>, end: Option<(i64, i64, i64)>) -> Vec<(i64, i64, i64)> {
+    let _ = start
+    let _ = end
+    let out: Vec<(i64, i64, i64)> = []
+    out
 }

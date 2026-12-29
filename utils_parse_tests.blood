@@ -1,6 +1,387 @@
 namespace bdlp
 
-test "unescape_html decodes basic entities" {
-    assert unescape_html("Tom &amp; Jerry") == "Tom & Jerry"
-    assert unescape_html("a &lt; b &#65;") == "a < b A"
+priv fn pt_f(got: Option<f64>, want: f64) {
+    match got {
+        .Some(v) => assert v == want,
+        .None => assert false,
+    }
+}
+
+priv fn pt_u(got: Option<u64>, want: u64) {
+    match got {
+        .Some(v) => assert v == want,
+        .None => assert false,
+    }
+}
+
+priv fn pt_s(got: Option<str>, want: str) {
+    match got {
+        .Some(v) => assert v == want,
+        .None => assert false,
+    }
+}
+
+priv fn pt_codecs_basic(r: CodecsResult, vcodec: str, acodec: str, hdr: Option<str>) {
+    assert !r.is_empty
+    assert r.vcodec == .Some(vcodec.clone())
+    assert r.acodec == .Some(acodec.clone())
+    assert r.include_dynamic_range
+    assert r.dynamic_range == hdr
+}
+
+priv fn pt_enc(data: [u8], enc: Option<str>, skip: u64) {
+    let got: (Option<str>, u64) = detect_file_encoding(data)
+    match enc {
+        .Some(e) => match got.0 { .Some(g) => assert g == e, .None => assert false },
+        .None => assert got.0.is_none(),
+    }
+    assert got.1 == skip
+}
+
+test "test_parse_filesize" {
+    assert parse_filesize(Option.None).is_none()
+    assert parse_filesize(.Some("")).is_none()
+    pt_f(parse_filesize(.Some("91 B")), 91.0)
+    assert parse_filesize(.Some("foobar")).is_none()
+    pt_f(parse_filesize(.Some("2 MiB")), 2097152.0)
+    pt_f(parse_filesize(.Some("5 GB")), 5000000000.0)
+    pt_f(parse_filesize(.Some("1.2Tb")), 1200000000000.0)
+    pt_f(parse_filesize(.Some("1.2tb")), 1200000000000.0)
+    pt_f(parse_filesize(.Some("1,24 KB")), 1240.0)
+    pt_f(parse_filesize(.Some("1,24 kb")), 1240.0)
+    pt_f(parse_filesize(.Some("8.5 megabytes")), 8500000.0)
+}
+
+test "test_parse_count" {
+    assert parse_count(Option.None).is_none()
+    assert parse_count(.Some("")).is_none()
+    pt_u(parse_count(.Some("0")), 0u64)
+    pt_u(parse_count(.Some("1000")), 1000u64)
+    pt_u(parse_count(.Some("1.000")), 1000u64)
+    pt_u(parse_count(.Some("1.1k")), 1100u64)
+    pt_u(parse_count(.Some("1.1 k")), 1100u64)
+    pt_u(parse_count(.Some("1,1 k")), 1100u64)
+    pt_u(parse_count(.Some("1.1kk")), 1100000u64)
+    pt_u(parse_count(.Some("1.1kk ")), 1100000u64)
+    pt_u(parse_count(.Some("1,1kk")), 1100000u64)
+    pt_u(parse_count(.Some("100 views")), 100u64)
+    pt_u(parse_count(.Some("1,100 views")), 1100u64)
+    pt_u(parse_count(.Some("1.1kk views")), 1100000u64)
+    pt_u(parse_count(.Some("10M views")), 10000000u64)
+    pt_u(parse_count(.Some("has 10M views")), 10000000u64)
+}
+
+test "test_parse_resolution" {
+    let e: Resolution = Resolution.empty()
+    assert parse_resolution_full(Option.None, false, false) == e
+    assert parse_resolution_full(.Some(""), false, false) == e
+    let r1: Resolution = parse_resolution_full(.Some(" 1920x1080"), false, false)
+    assert r1.width == .Some(1920u64) && r1.height == .Some(1080u64)
+    let r2: Resolution = parse_resolution_full(.Some("1920×1080 "), false, false)
+    assert r2.width == .Some(1920u64) && r2.height == .Some(1080u64)
+    let r3: Resolution = parse_resolution_full(.Some("1920 x 1080"), false, false)
+    assert r3.width == .Some(1920u64) && r3.height == .Some(1080u64)
+    let r4: Resolution = parse_resolution_full(.Some("720p"), false, false)
+    assert r4.height == .Some(720u64) && r4.width.is_none()
+    let r5: Resolution = parse_resolution_full(.Some("1080p60"), false, false)
+    assert r5.height == .Some(1080u64)
+    let r6: Resolution = parse_resolution_full(.Some("1080p120"), false, true)
+    assert r6.height == .Some(1080u64) && r6.fps == .Some(120u64)
+    let r7: Resolution = parse_resolution_full(.Some("4k"), false, false)
+    assert r7.height == .Some(2160u64)
+    let r8: Resolution = parse_resolution_full(.Some("4K60"), false, false)
+    assert r8.height == .Some(2160u64)
+    let r9: Resolution = parse_resolution_full(.Some("4K120"), false, true)
+    assert r9.height == .Some(2160u64) && r9.fps == .Some(120u64)
+    let r10: Resolution = parse_resolution_full(.Some("8K"), false, false)
+    assert r10.height == .Some(4320u64)
+    let r11: Resolution = parse_resolution_full(.Some("pre_1920x1080_post"), false, false)
+    assert r11.width == .Some(1920u64) && r11.height == .Some(1080u64)
+    assert parse_resolution_full(.Some("ep1x2"), false, false) == e
+    let r12: Resolution = parse_resolution_full(.Some("1920, 1080"), false, false)
+    assert r12.width == .Some(1920u64) && r12.height == .Some(1080u64)
+    let r13: Resolution = parse_resolution_full(.Some("1920w"), true, false)
+    assert r13.width == .Some(1920u64) && r13.height.is_none()
+}
+
+test "test_parse_bitrate" {
+    assert parse_bitrate(Option.None).is_none()
+    assert parse_bitrate(.Some("")).is_none()
+    pt_u(parse_bitrate(.Some("300kbps")), 300u64)
+    pt_u(parse_bitrate(.Some("1500kbps")), 1500u64)
+    pt_u(parse_bitrate(.Some("300 kbps")), 300u64)
+}
+
+test "test_version_tuple" {
+    assert version_tuple("1") == [1i64]
+    assert version_tuple("10.23.344") == [10i64, 23, 344]
+    assert version_tuple("10.1-6") == [10i64, 1, 6]
+    assert version_tuple_lenient("invalid", true) == [-1i64]
+    assert version_tuple_lenient("1.2.3", true) == [1i64, 2, 3]
+    assert version_tuple_lenient("12.34-something", true) == [12i64, 34, -1]
+}
+
+test "test_detect_exe_version" {
+    assert detect_exe_version("ffmpeg version 1.2.1\nbuilt on May 27 2013 08:37:26 with gcc 4.7 (Debian 4.7.3-4)\nconfiguration: --prefix=/usr --extra-") == "1.2.1"
+    assert detect_exe_version("ffmpeg version N-63176-g1fb4685\nbuilt on May 15 2014 22:09:06 with gcc 4.8.2 (GCC)") == "N-63176-g1fb4685"
+    assert detect_exe_version("X server found. dri2 connection failed!\nTrying to open render node...\nSuccess at /dev/dri/renderD128.\nffmpeg version 2.4.4 Copyright (c) 2000-2014 the FFmpeg ...") == "2.4.4"
+}
+
+test "test_age_restricted" {
+    assert !age_restricted(Option.None, .Some(10i64))
+    assert !age_restricted(.Some(1i64), Option.None)
+    assert !age_restricted(.Some(8i64), .Some(10i64))
+    assert age_restricted(.Some(18i64), .Some(14i64))
+    assert !age_restricted(.Some(18i64), .Some(18i64))
+}
+
+test "test_is_html" {
+    assert !is_html(b"\x49\x44\x43<html")
+    assert is_html(b"<!DOCTYPE foo>\xaaa")
+    assert is_html(b"\xef\xbb\xbf<!DOCTYPE foo>\xaaa")
+    assert is_html(b"\xff\xfe<\x00h\x00t\x00m\x00l\x00>\x00\xe4\x00")
+    assert is_html(b"\xfe\xff\x00<\x00h\x00t\x00m\x00l\x00>\x00\xe4")
+    assert is_html(b"\x00\x00\xFE\xFF\x00\x00\x00<\x00\x00\x00h\x00\x00\x00t\x00\x00\x00m\x00\x00\x00l\x00\x00\x00>\x00\x00\x00\xe4")
+    assert is_html(b"\xFF\xFE\x00\x00<\x00\x00\x00h\x00\x00\x00t\x00\x00\x00m\x00\x00\x00l\x00\x00\x00>\x00\x00\x00\xe4\x00\x00\x00")
+}
+
+test "test_parse_codecs" {
+    assert parse_codecs("").is_empty
+    let r1: CodecsResult = parse_codecs("avc1.77.30, mp4a.40.2")
+    pt_codecs_basic(r1, "avc1.77.30", "mp4a.40.2", Option.None)
+    let r2: CodecsResult = parse_codecs("mp4a.40.2")
+    pt_codecs_basic(r2, "none", "mp4a.40.2", Option.None)
+    let r3: CodecsResult = parse_codecs("mp4a.40.5,avc1.42001e")
+    pt_codecs_basic(r3, "avc1.42001e", "mp4a.40.5", Option.None)
+    let r4: CodecsResult = parse_codecs("avc3.640028")
+    pt_codecs_basic(r4, "avc3.640028", "none", Option.None)
+    let r5: CodecsResult = parse_codecs(", h264,,newcodec,aac")
+    pt_codecs_basic(r5, "h264", "aac", Option.None)
+    let r6: CodecsResult = parse_codecs("av01.0.05M.08")
+    pt_codecs_basic(r6, "av01.0.05M.08", "none", Option.None)
+    let r7: CodecsResult = parse_codecs("vp9.2")
+    pt_codecs_basic(r7, "vp9.2", "none", .Some("HDR10"))
+    let r8: CodecsResult = parse_codecs("vp09.02.50.10.01.09.18.09.00")
+    pt_codecs_basic(r8, "vp09.02.50.10.01.09.18.09.00", "none", .Some("HDR10"))
+    let r9: CodecsResult = parse_codecs("av01.0.12M.10.0.110.09.16.09.0")
+    pt_codecs_basic(r9, "av01.0.12M.10.0.110.09.16.09.0", "none", .Some("HDR10"))
+    let r10: CodecsResult = parse_codecs("dvhe")
+    pt_codecs_basic(r10, "dvhe", "none", .Some("DV"))
+    let r11: CodecsResult = parse_codecs("fLaC")
+    pt_codecs_basic(r11, "none", "flac", Option.None)
+    let r12: CodecsResult = parse_codecs("theora, vorbis")
+    pt_codecs_basic(r12, "theora", "vorbis", Option.None)
+    let r13: CodecsResult = parse_codecs("unknownvcodec, unknownacodec")
+    assert !r13.is_empty
+    assert r13.vcodec == .Some("unknownvcodec")
+    assert r13.acodec == .Some("unknownacodec")
+    assert r13.dynamic_range.is_none()
+    assert parse_codecs("unknown").is_empty
+}
+
+test "test_mimetype2ext" {
+    assert mimetype2ext(Option.None).is_none()
+    pt_s(mimetype2ext(.Some("video/x-flv")), "flv")
+    pt_s(mimetype2ext(.Some("application/x-mpegURL")), "m3u8")
+    pt_s(mimetype2ext(.Some("text/vtt")), "vtt")
+    pt_s(mimetype2ext(.Some("text/vtt;charset=utf-8")), "vtt")
+    pt_s(mimetype2ext(.Some("text/html; charset=utf-8")), "html")
+    pt_s(mimetype2ext(.Some("audio/x-wav")), "wav")
+    pt_s(mimetype2ext(.Some("audio/x-wav;codec=pcm")), "wav")
+}
+
+test "test_float_or_none" {
+    pt_f(float_or_none(.Some("42.42")), 42.42)
+    pt_f(float_or_none(.Some("42")), 42.0)
+    assert float_or_none(.Some("")).is_none()
+    assert float_or_none(Option.None).is_none()
+    assert float_or_none(.Some("abc")).is_none()
+    let mut_inf: f64 = 1.0
+    for _ in 0..1024 { mut_inf = mut_inf * 2.0 }
+    assert float_or_none_f64(mut_inf).is_none()
+}
+
+test "test_int_or_none" {
+    match int_or_none(.Some("42")) { .Some(v) => assert v == 42i64, .None => assert false }
+    assert int_or_none(.Some("")).is_none()
+    assert int_or_none(Option.None).is_none()
+    assert int_or_none(.Some("abc")).is_none()
+    assert int_or_none(Option.None).is_none()
+}
+
+test "test_str_to_int" {
+    match str_to_int(.Some("123,456")) { .Some(v) => assert v == 123456i64, .None => assert false }
+    match str_to_int(.Some("123.456")) { .Some(v) => assert v == 123456i64, .None => assert false }
+    match str_to_int(.Some("523")) { .Some(v) => assert v == 523i64, .None => assert false }
+    assert str_to_int(.Some("noninteger")).is_none()
+    assert str_to_int(Option.None).is_none()
+}
+
+test "test_strip_or_none" {
+    pt_s(strip_or_none(.Some(" abc")), "abc")
+    pt_s(strip_or_none(.Some("abc ")), "abc")
+    pt_s(strip_or_none(.Some(" abc ")), "abc")
+    pt_s(strip_or_none(.Some("\tabc\t")), "abc")
+    pt_s(strip_or_none(.Some("\n\tabc\n\t")), "abc")
+    pt_s(strip_or_none(.Some("abc")), "abc")
+    pt_s(strip_or_none(.Some("")), "")
+    assert strip_or_none(Option.None).is_none()
+}
+
+test "test_limit_length" {
+    assert limit_length(Option.None, 12i64).is_none()
+    pt_s(limit_length(.Some("foo"), 12i64), "foo")
+    let l1: str = limit_length(.Some("foo bar baz asd"), 12i64) ?? ""
+    assert l1.starts_with("foo bar")
+    assert l1.contains("...")
+    pt_s(limit_length(.Some("123456789"), 9i64), "123456789")
+    pt_s(limit_length(.Some("123456789"), 8i64), "12345...")
+    pt_s(limit_length(.Some("123456789"), 4i64), "1...")
+    let expected: Vec<str> = ["", "", ".", "..", "..."]
+    for i in 0..5u64 {
+        let length: i64 = i.to_i64() - 1i64
+        pt_s(limit_length(.Some("1234"), length), expected[i].clone())
+    }
+}
+
+test "test_unescape_html" {
+    assert unescape_html("%20;") == "%20;"
+    assert unescape_html("&#x2F;") == "/"
+    assert unescape_html("&#47;") == "/"
+    assert unescape_html("&eacute;") == "é"
+    assert unescape_html("&#2013266066;") == "&#2013266066;"
+    assert unescape_html("&a&quot;") == "&a\""
+    assert unescape_html("&period;&apos;") == ".'"
+}
+
+test "test_parse_age_limit" {
+    assert parse_age_limit(Option.None).is_none()
+    assert parse_age_limit_bool(false).is_none()
+    assert parse_age_limit(.Some("invalid")).is_none()
+    pt_u(parse_age_limit_int(0i64), 0u64)
+    pt_u(parse_age_limit_int(18i64), 18u64)
+    pt_u(parse_age_limit_int(21i64), 21u64)
+    assert parse_age_limit_int(22i64).is_none()
+    pt_u(parse_age_limit(.Some("18")), 18u64)
+    pt_u(parse_age_limit(.Some("18+")), 18u64)
+    pt_u(parse_age_limit(.Some("PG-13")), 13u64)
+    pt_u(parse_age_limit(.Some("TV-14")), 14u64)
+    pt_u(parse_age_limit(.Some("TV-MA")), 17u64)
+    pt_u(parse_age_limit(.Some("TV14")), 14u64)
+    pt_u(parse_age_limit(.Some("TV_G")), 0u64)
+}
+
+priv fn pt_json_err(dec: LenientJsonDecoder, source: str, doc: str, pos: u64, ctx: str) {
+    match LenientJsonDecoder.decode_ex(dec, source) {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.doc == doc
+            assert e.pos == pos
+            assert e.msg.ends_with(" in '$ctx'")
+        },
+    }
+}
+
+priv fn pt_json_ok(dec: LenientJsonDecoder, source: str, want: str) {
+    match LenientJsonDecoder.decode_ex(dec, source) {
+        .Ok(v) => assert json_compact(v) == want,
+        .Err(_) => assert false,
+    }
+}
+
+test "test_LenientJSONDecoder" {
+    pt_json_ok(LenientJsonDecoder.new(), "{\"a\": 1}", "{\"a\":1}")
+    pt_json_ok(LenientJsonDecoder.with_close(1u64), "{\"a\": 1", "{\"a\":1}")
+    pt_json_ok(LenientJsonDecoder.with_close(2u64), "[{\"a\": 1", "[{\"a\":1}]")
+    pt_json_ok(LenientJsonDecoder.with_ignore_extra(true), "  {} trailing", "{}")
+
+    pt_json_err(LenientJsonDecoder.with_close(1u64), "{bad", "{bad", 1u64, "{bad")
+    pt_json_err(LenientJsonDecoder.new(), "{bad: \"a long value\"}", "{bad: \"a long value\"}", 1u64, "{bad: \"a lo")
+    pt_json_err(LenientJsonDecoder.with_ignore_extra(true), " \n{bad", "{bad", 1u64, "{bad")
+    pt_json_err(LenientJsonDecoder.with_close(1u64), "[{\"a\": 1", "[{\"a\": 1}", 9u64, "[{\"a\": 1}")
+}
+
+test "test_format_bytes" {
+    assert format_bytes(0.0) == "0.00B"
+    assert format_bytes(1000.0) == "1000.00B"
+    let p: f64 = 1.0
+    let want: Vec<str> = ["1.00KiB", "1.00MiB", "1.00GiB", "1.00TiB", "1.00PiB", "1.00EiB", "1.00ZiB", "1.00YiB", "1024.00YiB"]
+    for i in 0..9u64 {
+        p = p * 1024.0
+        assert format_bytes(p) == want[i]
+    }
+}
+
+test "test_determine_file_encoding" {
+    pt_enc(b"", Option.None, 0u64)
+    pt_enc(b"--verbose -x --audio-format mkv\n", Option.None, 0u64)
+    pt_enc(b"\xef\xbb\xbf", .Some("utf-8"), 3u64)
+    pt_enc(b"\x00\x00\xfe\xff", .Some("utf-32-be"), 4u64)
+    pt_enc(b"\xff\xfe", .Some("utf-16-le"), 2u64)
+    pt_enc(b"\xff\xfe# coding: utf-8\n--verbose", .Some("utf-16-le"), 2u64)
+    pt_enc(b"# coding: utf-8\n--verbose", .Some("utf-8"), 0u64)
+    pt_enc(b"# coding: someencodinghere-12345\n--verbose", .Some("someencodinghere-12345"), 0u64)
+    pt_enc(b"#coding:utf-8\n--verbose", .Some("utf-8"), 0u64)
+    pt_enc(b"#  coding:   utf-8   \r\n--verbose", .Some("utf-8"), 0u64)
+    // UTF-32-BE encoded '# coding: utf-32-be': BOM 00 00 FE FF then big-endian code units
+    pt_enc(b"\x00\x00\xfe\xff\x00\x00\x00#\x00\x00\x00 \x00\x00\x00c\x00\x00\x00o\x00\x00\x00d\x00\x00\x00i\x00\x00\x00n\x00\x00\x00g\x00\x00\x00:\x00\x00\x00 \x00\x00\x00u\x00\x00\x00t\x00\x00\x00f\x00\x00\x00-\x00\x00\x003\x00\x00\x002\x00\x00\x00-\x00\x00\x00b\x00\x00\x00e", .Some("utf-32-be"), 4u64)
+    pt_enc(b"\xff\xfe#\x00 \x00c\x00o\x00d\x00i\x00n\x00g\x00:\x00 \x00u\x00t\x00f\x00-\x001\x006\x00-\x00l\x00e\x00", .Some("utf-16-le"), 2u64)
+}
+
+priv fn pt_ext(vcodecs: [Option<str>], acodecs: [Option<str>], vexts: [str], aexts: [str], prefs: [str], want: str) {
+    assert get_compatible_ext(vcodecs.to_vec(), acodecs.to_vec(), vexts.to_vec(), aexts.to_vec(), prefs.to_vec()) == want
+}
+
+test "test_get_compatible_ext" {
+    let n1: [Option<str>] = [Option.None]
+    let n2: [Option<str>] = [Option.None, Option.None]
+    let empty: [str] = []
+    pt_ext(n1, n2, ["mp4"], ["m4a", "m4a"], empty, "mkv")
+    pt_ext(n1, n1, ["flv"], ["flv"], empty, "flv")
+    pt_ext(n1, n1, ["mp4"], ["m4a"], empty, "mp4")
+    pt_ext(n1, n1, ["mp4"], ["webm"], empty, "mkv")
+    pt_ext(n1, n1, ["webm"], ["m4a"], empty, "mkv")
+    pt_ext(n1, n1, ["webm"], ["webm"], empty, "webm")
+    pt_ext(n1, n1, ["webm"], ["weba"], empty, "webm")
+    let h264: [Option<str>] = [.Some("h264")]
+    let mp4a: [Option<str>] = [.Some("mp4a")]
+    pt_ext(h264, mp4a, ["mov"], ["m4a"], empty, "mp4")
+    let av1full: [Option<str>] = [.Some("av01.0.12M.08")]
+    let opus: [Option<str>] = [.Some("opus")]
+    pt_ext(av1full, opus, ["mp4"], ["webm"], empty, "webm")
+    let vp9: [Option<str>] = [.Some("vp9")]
+    pt_ext(vp9, opus, ["webm"], ["webm"], ["flv", "mp4"], "mp4")
+    let av1: [Option<str>] = [.Some("av1")]
+    pt_ext(av1, mp4a, ["webm"], ["m4a"], ["webm", "mkv"], "mkv")
+}
+
+test "test_disposition_filename" {
+    assert disposition_filename(Option.None).is_none()
+    assert disposition_filename(.Some("attachment")).is_none()
+    pt_s(disposition_filename(.Some("attachment; filename=\"video.mp4\"")), "video.mp4")
+    pt_s(disposition_filename(.Some("attachment; FILENAME=\"video.mp4\"")), "video.mp4")
+    pt_s(disposition_filename(.Some("inline; filename=video.mp4")), "video.mp4")
+    pt_s(disposition_filename(.Some("attachment; filename=\" video.mp4 \"")), "video.mp4")
+    pt_s(disposition_filename(.Some("attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.mp4")), "résumé.mp4")
+    pt_s(disposition_filename(.Some("attachment; filename=fallback.mp4; filename*=UTF-8''actual.webm")), "actual.webm")
+    pt_s(disposition_filename(.Some("attachment; filename*=UTF-8''actual.webm; filename=fallback.mp4")), "actual.webm")
+}
+
+test "test_urlhandle_detect_ext" {
+    let h: HeaderView = HeaderView {
+        content_disposition: .Some("attachment; filename=fallback.mp4; filename*=UTF-8''actual.webm"),
+        content_type: .Some("video/mp4"),
+        x_amz_meta_name: Option.None,
+        x_amz_meta_file_type: Option.None,
+    }
+    pt_s(urlhandle_detect_ext(h, Option.None), "webm")
+}
+
+test "test_determine_ext" {
+    pt_s(determine_ext(.Some("http://example.com/foo/bar.mp4/?download"), .Some("unknown_video")), "mp4")
+    assert determine_ext(.Some("http://example.com/foo/bar/?download"), Option.None).is_none()
+    assert determine_ext(.Some("http://example.com/foo/bar.nonext/?download"), Option.None).is_none()
+    assert determine_ext(.Some("http://example.com/foo/bar/mp4?download"), Option.None).is_none()
+    pt_s(determine_ext(.Some("http://example.com/foo/bar.m3u8//?download"), .Some("unknown_video")), "m3u8")
+    assert determine_ext(.Some("foobar"), Option.None).is_none()
 }

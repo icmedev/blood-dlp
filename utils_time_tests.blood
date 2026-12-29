@@ -1,7 +1,267 @@
 namespace bdlp
 
-test "timeconvert formats minutes and hours" {
-    assert timeconvert(90u64) == "1:30"
-    assert timeconvert(3661u64) == "1:01:01"
-    assert timeconvert(5u64) == "0:05"
+priv fn tt_ts(got: Option<f64>, want: f64) {
+    match got {
+        .Some(v) => assert v == want,
+        .None => assert false,
+    }
+}
+
+priv fn tt_ts_none(got: Option<f64>) {
+    assert got.is_none()
+}
+
+priv fn tt_str(got: Option<str>, want: str) {
+    match got {
+        .Some(v) => assert v == want,
+        .None => assert false,
+    }
+}
+
+priv fn tt_dur(s: Option<str>, want: f64) {
+    match parse_duration(s) {
+        .Some(v) => assert v == want,
+        .None => assert false,
+    }
+}
+
+priv fn tt_dur_str(s: str, want: f64) {
+    tt_dur(.Some(s.clone()), want)
+}
+
+priv fn tt_dur_none(s: Option<str>) {
+    assert parse_duration(s).is_none()
+}
+
+@derive(Eq, Show)
+priv struct Dt6 {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+}
+
+priv fn tt_dt6(d: Option<Dt>) -> Option<Dt6> {
+    match d {
+        .Some(x) => .Some(Dt6 { year: x.year, month: x.month.to_i64(), day: x.day.to_i64(), hour: x.hour.to_i64(), minute: x.minute.to_i64(), second: x.second.to_i64() }),
+        .None => Option.None,
+    }
+}
+
+priv fn tt_unified(s: str, want: f64) {
+    tt_ts(unified_timestamp(s), want)
+}
+
+priv fn tt_unified_df(s: str, day_first: bool, want: f64) {
+    tt_ts(unified_timestamp_df(s, day_first), want)
+}
+
+priv fn tt_unified_tz(s: str, tz: i64, want: f64) {
+    tt_ts(unified_timestamp_tz(s, true, tz), want)
+}
+
+test "test_timeconvert" {
+    tt_ts_none(timeconvert(""))
+    tt_ts_none(timeconvert("bougrg"))
+}
+
+test "test_date_from_str" {
+    provide { std.sys.Clock.Live } {
+        assert date_from_str("yesterday") == date_from_str("now-1day")
+        assert date_from_str("now+7day") == date_from_str("now+1week")
+        assert date_from_str("now+14day") == date_from_str("now+2week")
+        assert date_from_str("20200229+365day") == date_from_str("20200229+1year")
+        assert date_from_str("20210131+28day") == date_from_str("20210131+1month")
+    }
+}
+
+test "test_datetime_from_str" {
+    provide { std.sys.Clock.Live } {
+        assert tt_dt6(datetime_from_str_prec("yesterday", "day", "%Y%m%d")) == tt_dt6(datetime_from_str_prec("now-1day", "auto", "%Y%m%d"))
+        assert tt_dt6(datetime_from_str_prec("now+7day", "day", "%Y%m%d")) == tt_dt6(datetime_from_str_prec("now+1week", "auto", "%Y%m%d"))
+        assert tt_dt6(datetime_from_str_prec("now+14day", "day", "%Y%m%d")) == tt_dt6(datetime_from_str_prec("now+2week", "auto", "%Y%m%d"))
+        assert tt_dt6(datetime_from_str_prec("20200229+365day", "day", "%Y%m%d")) == tt_dt6(datetime_from_str_prec("20200229+1year", "auto", "%Y%m%d"))
+        assert tt_dt6(datetime_from_str_prec("20210131+28day", "day", "%Y%m%d")) == tt_dt6(datetime_from_str_prec("20210131+1month", "auto", "%Y%m%d"))
+        assert tt_dt6(datetime_from_str_prec("20210131+59day", "day", "%Y%m%d")) == tt_dt6(datetime_from_str_prec("20210131+2month", "auto", "%Y%m%d"))
+        assert tt_dt6(datetime_from_str_prec("now+1day", "hour", "%Y%m%d")) == tt_dt6(datetime_from_str_prec("now+24hours", "auto", "%Y%m%d"))
+        assert tt_dt6(datetime_from_str_prec("now+23hours", "hour", "%Y%m%d")) == tt_dt6(datetime_from_str_prec("now+23hours", "auto", "%Y%m%d"))
+    }
+}
+
+test "test_datetime_round" {
+    assert datetime_round(Dt.new(1820i64, 5u64, 12u64, 1u64, 23u64, 45u64), "day") == Dt.new(1820i64, 5u64, 12u64, 0u64, 0u64, 0u64)
+    assert datetime_round(Dt.new(1969i64, 12u64, 31u64, 23u64, 34u64, 45u64), "hour") == Dt.new(1970i64, 1u64, 1u64, 0u64, 0u64, 0u64)
+    assert datetime_round(Dt.new(2024i64, 12u64, 25u64, 1u64, 23u64, 45u64), "minute") == Dt.new(2024i64, 12u64, 25u64, 1u64, 24u64, 0u64)
+    let d1: Dt = Dt { year: 2024i64, month: 12u64, day: 25u64, hour: 1u64, minute: 23u64, second: 45u64, microsecond: 123000u64 }
+    assert datetime_round(d1, "second") == Dt.new(2024i64, 12u64, 25u64, 1u64, 23u64, 45u64)
+    let d2: Dt = Dt { year: 2024i64, month: 12u64, day: 25u64, hour: 1u64, minute: 23u64, second: 45u64, microsecond: 678000u64 }
+    assert datetime_round(d2, "second") == Dt.new(2024i64, 12u64, 25u64, 1u64, 23u64, 46u64)
+}
+
+test "test_strftime_or_none" {
+    tt_str(strftime_or_none(.Some(-4722192000.0), "%Y%m%d"), "18200512")
+    tt_str(strftime_or_none(.Some(0.0), "%Y%m%d"), "19700101")
+    tt_str(strftime_or_none(.Some(1735084800.0), "%Y%m%d"), "20241225")
+    assert strftime_or_none(.Some(1735084800000.0), "%Y%m%d").is_none()
+}
+
+test "test_daterange" {
+    provide { std.sys.Clock.Live } {
+        let .Some(_20century) = DateRange.new(.Some("19000101"), .Some("20000101")) else { assert false; return }
+        assert !_20century.contains("17890714")
+        let .Some(_ac) = DateRange.new(.Some("00010101"), Option.None) else { assert false; return }
+        assert _ac.contains("19690721")
+        let .Some(_firstmilenium) = DateRange.new(Option.None, .Some("10000101")) else { assert false; return }
+        assert _firstmilenium.contains("07110427")
+    }
+}
+
+test "test_unified_dates" {
+    tt_str(unified_strdate("December 21, 2010"), "20101221")
+    tt_str(unified_strdate("8/7/2009"), "20090708")
+    tt_str(unified_strdate("Dec 14, 2012"), "20121214")
+    tt_str(unified_strdate("2012/10/11 01:56:38 +0000"), "20121011")
+    tt_str(unified_strdate("1968 12 10"), "19681210")
+    tt_str(unified_strdate("1968-12-10"), "19681210")
+    tt_str(unified_strdate("31-07-2022 20:00"), "20220731")
+    tt_str(unified_strdate("28/01/2014 21:00:00 +0100"), "20140128")
+    tt_str(unified_strdate_df("11/26/2014 11:30:00 AM PST", false), "20141126")
+    tt_str(unified_strdate_df("2/2/2015 6:47:40 PM", false), "20150202")
+    tt_str(unified_strdate("Feb 14th 2016 5:45PM"), "20160214")
+    tt_str(unified_strdate("25-09-2014"), "20140925")
+    tt_str(unified_strdate("27.02.2016 17:30"), "20160227")
+    assert unified_strdate("UNKNOWN DATE FORMAT").is_none()
+    tt_str(unified_strdate("Feb 7, 2016 at 6:35 pm"), "20160207")
+    tt_str(unified_strdate("July 15th, 2013"), "20130715")
+    tt_str(unified_strdate("September 1st, 2013"), "20130901")
+    tt_str(unified_strdate("Sep 2nd, 2013"), "20130902")
+    tt_str(unified_strdate("November 3rd, 2019"), "20191103")
+    tt_str(unified_strdate("October 23rd, 2005"), "20051023")
+}
+
+test "test_unified_timestamps" {
+    tt_unified("December 21, 2010", 1292889600.0)
+    tt_unified("8/7/2009", 1247011200.0)
+    tt_unified("Dec 14, 2012", 1355443200.0)
+    tt_unified("2012/10/11 01:56:38 +0000", 1349920598.0)
+    tt_unified("1968 12 10", -33436800.0)
+    tt_unified("1968-12-10", -33436800.0)
+    tt_unified("28/01/2014 21:00:00 +0100", 1390939200.0)
+    tt_unified_df("11/26/2014 11:30:00 AM PST", false, 1417030200.0)
+    tt_unified_df("2/2/2015 6:47:40 PM", false, 1422902860.0)
+    tt_unified("Feb 14th 2016 5:45PM", 1455471900.0)
+    tt_unified("25-09-2014", 1411603200.0)
+    tt_unified("27.02.2016 17:30", 1456594200.0)
+    tt_ts_none(unified_timestamp("UNKNOWN DATE FORMAT"))
+    tt_unified("May 16, 2016 11:15 PM", 1463440500.0)
+    tt_unified("Feb 7, 2016 at 6:35 pm", 1454870100.0)
+    tt_unified("2017-03-30T17:52:41Q", 1490896361.0)
+    tt_unified("Sep 11, 2013 | 5:49 AM", 1378878540.0)
+    tt_unified("December 15, 2017 at 7:49 am", 1513324140.0)
+    tt_unified("2018-03-14T08:32:43.1493874+00:00", 1521016363.0)
+    tt_unified("Sunday, 26 Nov 2006, 19:00", 1164567600.0)
+    tt_unified("wed, aug 16, 2008, 12:00pm", 1218888000.0)
+
+    let am_pm_list: Vec<(str, f64)> = [("AM", 1767219300.0), ("PM", 1767262500.0)]
+    for pair in am_pm_list {
+        let ap: str = pair.0
+        tt_unified("2026-01-01 12:15 $ap +0200", pair.1)
+        tt_unified("Jan 1, 2026 12:15 $ap +0200", pair.1)
+        tt_unified("Jan 1st 2026 12:15$ap +0200", pair.1)
+    }
+
+    tt_unified("December 31 1969 20:00:01 EDT", 1.0)
+    tt_unified("Wednesday 31 December 1969 18:01:26 MDT", 86.0)
+    tt_unified_df("12/31/1969 20:01:18 EDT", false, 78.0)
+
+    tt_unified_tz("2026-01-01 00:00:00", 0i64, 1767225600.0)
+    tt_unified_tz("2026-01-01 00:00:00", 8i64, 1767196800.0)
+    tt_unified_tz("2026-01-01 00:00:00 +0800", -5i64, 1767196800.0)
+    tt_unified_tz("2026-01-01T12:00:00Z", 2i64, 1767268800.0)
+    tt_unified_tz("2026.01.01.Z", 2i64, 1767225600.0)
+    tt_unified(" 2026-01-01 12:00PM pst ", 1767297600.0)
+    tt_unified("12:00 PM 01-Jan-2026 PST", 1767297600.0)
+    let tz_list: Vec<str> = ["AMT", "XYZ"]
+    for timezone in tz_list {
+        tt_unified_tz("2026-01-01 12:00 $timezone", 2i64, 1767261600.0)
+    }
+    tt_unified_tz("2026-01-01 1:00 PMT", 2i64, 1767222000.0)
+    tt_ts_none(unified_timestamp("2026-01-01 12:00 Z_"))
+}
+
+test "test_parse_duration" {
+    tt_dur_none(Option.None)
+    tt_dur_none(.Some("invalid"))
+    tt_dur_str("1", 1.0)
+    tt_dur_str("1337:12", 80232.0)
+    tt_dur_str("9:12:43", 33163.0)
+    tt_dur_str("12:00", 720.0)
+    tt_dur_str("00:01:01", 61.0)
+    tt_dur_none(.Some("x:y"))
+    tt_dur_str("3h11m53s", 11513.0)
+    tt_dur_str("3h 11m 53s", 11513.0)
+    tt_dur_str("3 hours 11 minutes 53 seconds", 11513.0)
+    tt_dur_str("3 hours 11 mins 53 secs", 11513.0)
+    tt_dur_str("3 hours, 11 minutes, 53 seconds", 11513.0)
+    tt_dur_str("3 hours, 11 mins, 53 secs", 11513.0)
+    tt_dur_str("62m45s", 3765.0)
+    tt_dur_str("6m59s", 419.0)
+    tt_dur_str("49s", 49.0)
+    tt_dur_str("0h0m0s", 0.0)
+    tt_dur_str("0m0s", 0.0)
+    tt_dur_str("0s", 0.0)
+    tt_dur_str("01:02:03.05", 3723.05)
+    tt_dur_str("T30M38S", 1838.0)
+    tt_dur_str("5 s", 5.0)
+    tt_dur_str("3 min", 180.0)
+    tt_dur_str("2.5 hours", 9000.0)
+    tt_dur_str("02:03:04", 7384.0)
+    tt_dur_str("01:02:03:04", 93784.0)
+    tt_dur_str("1 hour 3 minutes", 3780.0)
+    tt_dur_str("87 Min.", 5220.0)
+    tt_dur_str("PT1H0.040S", 3600.04)
+    tt_dur_str("PT00H03M30SZ", 210.0)
+    tt_dur_str("P0Y0M0DT0H4M20.880S", 260.88)
+    tt_dur_str("01:02:03:050", 3723.05)
+    tt_dur_str("103:050", 103.05)
+    tt_dur_str("1HR 3MIN", 3780.0)
+    tt_dur_str("2hrs 3mins", 7380.0)
+}
+
+test "test_parse_iso8601" {
+    tt_ts(parse_iso8601("2014-03-23T23:04:26+0100"), 1395612266.0)
+    tt_ts(parse_iso8601("2014-03-23T23:04:26-07:00"), 1395641066.0)
+    tt_ts(parse_iso8601_tz("2014-03-23T23:04:26", .Some(-420i64)), 1395641066.0)
+    assert parse_iso8601_tz("2014-03-23T23:04:26", Option.None).is_none()
+    tt_ts(parse_iso8601_tz("2014-03-23T23:04:26-07:00", .Some(-600i64)), 1395641066.0)
+    tt_ts(parse_iso8601("2014-03-23T22:04:26+0000"), 1395612266.0)
+    tt_ts(parse_iso8601("2014-03-23T22:04:26Z"), 1395612266.0)
+    tt_ts(parse_iso8601_tz("2014-03-23T22:04:26 UTC", .Some(-420i64)), 1395612266.0)
+    tt_ts(parse_iso8601_tz("2014-03-23T22:04:26Z", Option.None), 1395612266.0)
+    assert parse_iso8601("2014-03-23T22:04:26Z_").is_none()
+    tt_ts(parse_iso8601("2014-03-23T22:04:26.1234Z"), 1395612266.0)
+    tt_ts(parse_iso8601("2015-09-29T08:27:31.727"), 1443515251.0)
+    assert parse_iso8601("2015-09-29T08-27-31.727").is_none()
+}
+
+test "test_parse_dfxp_time_expr" {
+    assert parse_dfxp_time_expr(Option.None).is_none()
+    assert parse_dfxp_time_expr(.Some("")).is_none()
+    tt_ts(parse_dfxp_time_expr(.Some("0.1")), 0.1)
+    tt_ts(parse_dfxp_time_expr(.Some("0.1s")), 0.1)
+    tt_ts(parse_dfxp_time_expr(.Some("00:00:01")), 1.0)
+    tt_ts(parse_dfxp_time_expr(.Some("00:00:01.100")), 1.1)
+    tt_ts(parse_dfxp_time_expr(.Some("00:00:01:100")), 1.1)
+}
+
+test "test_month_by_name" {
+    assert month_by_name(Option.None).is_none()
+    assert month_by_name(.Some("December")) == .Some(12u64)
+    assert month_by_name_lang(.Some("December"), "en") == .Some(12u64)
+    assert month_by_name_lang(.Some("décembre"), "fr") == .Some(12u64)
+    assert month_by_name_lang(.Some("desember"), "is") == .Some(12u64)
+    assert month_by_name_lang(.Some("décembre"), "en").is_none()
+    assert month_by_name_lang(.Some("Unknown"), "unknown").is_none()
 }

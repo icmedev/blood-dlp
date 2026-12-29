@@ -1,57 +1,651 @@
 namespace bdlp
 
-pub fn urljoin(base: str, path: str) -> str {
-    let _ = base
-    path.clone()
+@derive(Eq, Show)
+pub struct UrlParts {
+    pub scheme: str,
+    pub netloc: str,
+    pub path: str,
+    pub params: str,
+    pub query: str,
+    pub fragment: str,
+}
+
+pub fn parse_url(raw: str) -> UrlParts {
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let pos: u64 = 0u64
+    let scheme: str = ""
+    // scheme: [A-Za-z][A-Za-z0-9+.-]*:
+    if n > 0u64 && is_alpha_byte(b[0]) {
+        let i: u64 = 1u64
+        while i < n {
+            let c: u8 = b[i]
+            if is_alpha_byte(c) || is_digit_byte(c) || c == '+' || c == '-' || c == '.' {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if i < n && b[i] == ':' {
+            scheme = std.text.ascii_lower_str(raw[0..i].clone())
+            pos = i + 1u64
+        }
+    }
+    let netloc: str = ""
+    if pos + 1u64 < n && b[pos] == '/' && b[pos + 1u64] == '/' {
+        pos += 2u64
+        let start: u64 = pos
+        while pos < n {
+            let c: u8 = b[pos]
+            if c == '/' || c == '?' || c == '#' { break }
+            pos += 1u64
+        }
+        netloc = raw[start..pos].clone()
+    }
+    let fragment: str = ""
+    // find '#' from pos
+    let hash_at: Option<u64> = Option.None
+    let i: u64 = pos
+    while i < n {
+        if b[i] == '#' { hash_at = .Some(i); break }
+        i += 1u64
+    }
+    let rest_end: u64 = match hash_at { .Some(h) => h, .None => n }
+    if hash_at is .Some(h) {
+        fragment = raw[h + 1u64..n].clone()
+    }
+    let query: str = ""
+    let q_at: Option<u64> = Option.None
+    let j: u64 = pos
+    while j < rest_end {
+        if b[j] == '?' { q_at = .Some(j); break }
+        j += 1u64
+    }
+    let path_end: u64 = match q_at { .Some(q) => q, .None => rest_end }
+    if q_at is .Some(q) {
+        query = raw[q + 1u64..rest_end].clone()
+    }
+    let path: str = raw[pos..path_end].clone()
+    let params: str = ""
+    // urlparse params split: only on last segment
+    let last_slash: u64 = 0u64
+    let has_slash: bool = false
+    let pb: [u8] = path
+    for k in 0..pb.len() {
+        if pb[k] == '/' { last_slash = k; has_slash = true }
+    }
+    let seg_start: u64 = if has_slash { last_slash + 1u64 } else { 0u64 }
+    let semi: Option<u64> = Option.None
+    for k in seg_start..pb.len() {
+        if pb[k] == ';' { semi = .Some(k); break }
+    }
+    if semi is .Some(s_at) {
+        params = path[s_at + 1u64..pb.len()].clone()
+        path = path[0..s_at].clone()
+    }
+    UrlParts { scheme: scheme, netloc: netloc, path: path, params: params, query: query, fragment: fragment }
+}
+
+pub fn urlunsplit_parts(scheme: str, netloc: str, path: str, params: str, query: str, fragment: str) -> str {
+    let out: str = ""
+    if scheme.len() > 0u64 {
+        out.push(scheme)
+        out.push(":")
+    }
+    if netloc.len() > 0u64 || scheme == "file" || path.starts_with("//") {
+        out.push("//")
+        out.push(netloc)
+    }
+    out.push(path)
+    if params.len() > 0u64 {
+        out.push(";")
+        out.push(params)
+    }
+    if query.len() > 0u64 {
+        out.push("?")
+        out.push(query)
+    }
+    if fragment.len() > 0u64 {
+        out.push("#")
+        out.push(fragment)
+    }
+    out
+}
+
+pub fn urlunsplit(p: UrlParts) -> str {
+    urlunsplit_parts(p.scheme, p.netloc, p.path, p.params, p.query, p.fragment)
+}
+
+priv fn byte_in_set(c: u8, set: [u8]) -> bool {
+    for i in 0..set.len() {
+        if set[i] == c { return true }
+    }
+    false
+}
+
+pub fn percent_encode(s: str, safe: str, space_plus: bool) -> str {
+    let b: [u8] = s
+    let sb: [u8] = safe
+    let out: str = ""
+    let hex: str = "0123456789ABCDEF"
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        let unreserved: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if unreserved {
+            std.text.push_byte(mut out, c & 127u8)
+        } else if space_plus && c == ' ' {
+            out.push("+")
+        } else if byte_in_set(c, sb) {
+            std.text.push_byte(mut out, c & 127u8)
+        } else {
+            let hi: u64 = (c >> 4u8).to_u64()
+            let lo: u64 = (c & 15u8).to_u64()
+            out.push("%")
+            out.push(hex[hi..hi + 1u64])
+            out.push(hex[lo..lo + 1u64])
+        }
+    }
+    out
+}
+
+pub fn url_percent_decode(s: str, plus_space: bool) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if plus_space && c == '+' {
+            out.push(' ')
+            i += 1u64
+            continue
+        }
+        if c == '%' && i + 2u64 < b.len() {
+            let h1: Option<u8> = url_hex(b[i + 1u64])
+            let h2: Option<u8> = url_hex(b[i + 2u64])
+            if h1 is .Some(v1) && h2 is .Some(v2) {
+                out.push(v1 * 16u8 + v2)
+                i += 3u64
+                continue
+            }
+        }
+        out.push(c)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn url_hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10u8) }
+    else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10u8) }
+    else { Option.None }
+}
+
+pub fn parse_qs_full(url: str, keep_blank: bool) -> Vec<(str, Vec<str>)> {
+    let p: UrlParts = parse_url(url)
+    let out: Vec<(str, Vec<str>)> = []
+    let q: str = p.query.clone()
+    let segs: Vec<str> = q.split("&")
+    for seg in segs {
+        if seg.len() == 0u64 { continue }
+        let eq: Option<u64> = try { .Some(seg.find("=")?) } catch { NotFound { .. } => Option.None }
+        let key_raw: str = ""
+        let val_raw: str = ""
+        if eq is .Some(e) {
+            key_raw = seg[0..e].clone()
+            val_raw = seg[e + 1u64..seg.len()].clone()
+        } else {
+            key_raw = seg.clone()
+            val_raw = ""
+        }
+        let key: str = url_percent_decode(key_raw, true)
+        let val: str = url_percent_decode(val_raw, true)
+        if !keep_blank && val.len() == 0u64 { continue }
+        let found: bool = false
+        for i in 0..out.len() {
+            if out[i].0 == key {
+                out[i].1.push(val.clone())
+                found = true
+                break
+            }
+        }
+        if !found {
+            out.push((key.clone(), [val].to_vec()))
+        }
+    }
+    out
+}
+
+pub fn parse_qs(url: str) -> Vec<(str, Vec<str>)> {
+    parse_qs_full(url, false)
+}
+
+pub fn quote_plus(s: str, safe: str) -> str {
+    percent_encode(s, safe, true)
+}
+
+pub fn urlencode_pairs(pairs: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = []
+    for pair in pairs {
+        let k: str = quote_plus(pair.0, "")
+        let v: str = quote_plus(pair.1, "")
+        parts.push("$k=$v")
+    }
+    std.text.join(parts, "&")
+}
+
+pub fn urlencode_postdata(data: Vec<(str, str)>) -> Vec<u8> {
+    let s: str = urlencode_pairs(data)
+    std.bytes.of_str(s)
 }
 
 pub fn url_basename(url: str) -> str {
-    url.clone()
+    let p: UrlParts = parse_url(url)
+    let path: str = p.path
+    let start: u64 = 0u64
+    let end: u64 = path.len()
+    let b: [u8] = path
+    while start < end && b[start] == '/' { start += 1u64 }
+    while end > start && b[end - 1u64] == '/' { end -= 1u64 }
+    let trimmed: str = path[start..end].clone()
+    if trimmed.len() == 0u64 { return "" }
+    let segs: Vec<str> = trimmed.split("/")
+    segs[segs.len() - 1u64].clone()
 }
 
 pub fn base_url(url: str) -> str {
-    url.clone()
+    let re: regex.Matcher = re_compile("https?://[^?#]+/")
+    match regex.find(re, url) {
+        .Some(sp) => url[sp.lo..sp.hi].clone(),
+        .None => "",
+    }
 }
 
-pub fn url_or_none(url: str) -> Option<str> {
-    if url.starts_with("http://") || url.starts_with("https://") {
-        .Some(url.clone())
+pub fn url_or_none(url: Option<str>) -> Option<str> {
+    let raw: str = match url {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if raw.len() == 0u64 { return Option.None }
+    let t: str = raw.trim().clone()
+    if re_matches("^(?:(?:https?|rtm(?:pt?[es]?|fp)|ftps?|wss?):)?//", t) {
+        Option.Some(t)
     } else {
         Option.None
     }
 }
 
-pub fn update_url_query(url: str, query: Vec<(str, str)>) -> str {
-    let _ = query
-    url.clone()
-}
-
 pub fn escape_rfc3986(s: str) -> str {
-    s.clone()
-}
-
-pub fn normalize_url(url: str) -> str {
-    url.clone()
+    percent_encode(s, "%/;:@&=+$,!~*'()?#[]", false)
 }
 
 pub fn remove_dot_segments(path: str) -> str {
-    path.clone()
+    if !path.contains("/.") && !path.starts_with(".") {
+        return path.clone()
+    }
+    let output: Vec<str> = []
+    let segments: Vec<str> = path.split("/")
+    for s in segments.clone() {
+        if s == "." {
+            continue
+        } else if s == ".." {
+            if output.len() > 0u64 {
+                let _ = output.pop() ?? ""
+                if output.len() == 0u64 {
+                    output.push("")
+                }
+            }
+        } else {
+            output.push(s.clone())
+        }
+    }
+    let last: str = segments[segments.len() - 1u64].clone()
+    if last == "." || last == ".." {
+        output.push("")
+    }
+    std.text.join(output, "/")
 }
 
-pub fn extract_basic_auth(url: str) -> (str, Option<str>) {
-    (url.clone(), Option.None)
+priv fn idna_encode_netloc(netloc: str) -> str {
+    if netloc.len() == 0u64 { return netloc.clone() }
+    // split userinfo
+    let at: Option<u64> = Option.None
+    let b: [u8] = netloc
+    for i in 0..b.len() {
+        if b[i] == '@' { at = .Some(i) }
+    }
+    let prefix: str = ""
+    let hostport: str = ""
+    if at is .Some(a) {
+        prefix = netloc[0..a + 1u64].clone()
+        hostport = netloc[a + 1u64..netloc.len()].clone()
+    } else {
+        prefix = ""
+        hostport = netloc.clone()
+    }
+    if hostport.starts_with("[") {
+        return "${prefix}${hostport}"
+    }
+    let hp: [u8] = hostport
+    let colon: Option<u64> = Option.None
+    for i in 0..hp.len() {
+        if hp[i] == ':' { colon = .Some(i) }
+    }
+    let host: str = ""
+    let port_part: str = ""
+    if colon is .Some(c) {
+        host = hostport[0..c].clone()
+        port_part = hostport[c..hostport.len()].clone()
+    } else {
+        host = hostport.clone()
+        port_part = ""
+    }
+    if host.len() == 0u64 { return "${prefix}${hostport}" }
+    let ascii_host: str = match (try std.url.domain_to_ascii(host)) {
+        .Ok(v) => v,
+        .Err(_) => host.clone(),
+    }
+    "${prefix}${ascii_host}${port_part}"
 }
 
-pub fn urlencode_postdata(data: Vec<(str, str)>) -> Vec<u8> {
-    let _ = data
-    let out: Vec<u8> = []
+pub fn normalize_url(url: str) -> str {
+    let p: UrlParts = parse_url(url)
+    let path: str = remove_dot_segments(p.path.clone())
+    if p.scheme == "file" && path.starts_with("//") && !p.path.starts_with("//") {
+        let stripped: str = path.clone()
+        while stripped.starts_with("/") {
+            stripped = stripped[1..stripped.len()].clone()
+        }
+        path = "/$stripped"
+    }
+    let netloc: str = idna_encode_netloc(p.netloc.clone())
+    let out: str = urlunsplit_parts(
+        p.scheme.clone(),
+        netloc,
+        escape_rfc3986(path),
+        escape_rfc3986(p.params.clone()),
+        escape_rfc3986(p.query.clone()),
+        escape_rfc3986(p.fragment.clone()),
+    )
     out
 }
 
-pub fn multipart_encode(fields: Vec<(str, str)>, files: Vec<(str, str, Vec<u8>)>, boundary: Option<str>) -> (Vec<u8>, str) {
-    let _ = fields
-    let _ = files
-    let _ = boundary
-    let out: Vec<u8> = []
-    (out, "")
+pub fn extract_basic_auth(url: str) -> (str, Option<str>) {
+    let p: UrlParts = parse_url(url)
+    let netloc: str = p.netloc.clone()
+    let nb: [u8] = netloc
+    let at: Option<u64> = Option.None
+    for i in 0..nb.len() {
+        if nb[i] == '@' { at = .Some(i) }
+    }
+    if at is .None {
+        return (url.clone(), Option.None)
+    }
+    let a: u64 = match at { .Some(v) => v, .None => 0u64 }
+    let userinfo: str = netloc[0..a].clone()
+    let hostport: str = netloc[a + 1u64..netloc.len()].clone()
+    let ub: [u8] = userinfo
+    let colon: Option<u64> = Option.None
+    for i in 0..ub.len() {
+        if ub[i] == ':' { colon = .Some(i); break }
+    }
+    let username: str = ""
+    let password: str = ""
+    if colon is .Some(c) {
+        username = userinfo[0..c].clone()
+        password = userinfo[c + 1u64..userinfo.len()].clone()
+    } else {
+        username = userinfo.clone()
+        password = ""
+    }
+    let payload: str = "${username}:${password}"
+    let b64: str = std.enc.base64_str(std.bytes.of_str(payload).view_of(), .Standard)
+    let auth: str = "Basic $b64"
+    let new_url: str = urlunsplit_parts(p.scheme, hostport, p.path, p.params, p.query, p.fragment)
+    (new_url, .Some(auth))
+}
+
+priv fn merge_url_path(base_path: str, ref_path: str) -> str {
+    if base_path.len() == 0u64 {
+        return "/$ref_path"
+    }
+    let b: [u8] = base_path
+    let slash: Option<u64> = Option.None
+    for i in 0..b.len() {
+        if b[i] == '/' { slash = .Some(i) }
+    }
+    match slash {
+        .Some(s) => "${base_path[0..s + 1u64]}${ref_path}",
+        .None => "/$ref_path",
+    }
+}
+
+pub fn urljoin(base: Option<str>, path: Option<str>) -> Option<str> {
+    let path_s: str = match path {
+        .Some(v) => v.clone(),
+        .None => return Option.None,
+    }
+    if path_s.len() == 0u64 { return Option.None }
+    if re_matches("^(?:[a-zA-Z][a-zA-Z0-9+-.]*:)?//", path_s) {
+        return Option.Some(path_s)
+    }
+    if re_matches("^[a-zA-Z][a-zA-Z0-9+-.]*:", path_s) {
+        return Option.Some(path_s)
+    }
+    let base_s: str = match base {
+        .Some(v) => v.clone(),
+        .None => return Option.None,
+    }
+    if !re_matches("^(?:https?:)?//", base_s) {
+        return Option.None
+    }
+    let bp: UrlParts = parse_url(base_s)
+    let pp: UrlParts = parse_url(path_s)
+    let new_path_raw: str = if pp.path.starts_with("/") {
+        pp.path.clone()
+    } else {
+        merge_url_path(bp.path.clone(), pp.path.clone())
+    }
+    let new_path: str = remove_dot_segments(new_path_raw)
+    let query: str = if path_s.contains("?") { pp.query.clone() } else { bp.query.clone() }
+    let fragment: str = pp.fragment.clone()
+    Option.Some(urlunsplit_parts(bp.scheme, bp.netloc, new_path, pp.params, query, fragment))
+}
+
+pub fn urljoin_bytes(base: [u8], path: [u8]) -> Option<str> {
+    let b: str = std.text.from_utf8_lossy(base)
+    let p: str = std.text.from_utf8_lossy(path)
+    urljoin(.Some(b), .Some(p))
+}
+
+pub fn urljoin_base_bytes(base: [u8], path: str) -> Option<str> {
+    let b: str = std.text.from_utf8_lossy(base)
+    urljoin(.Some(b), .Some(path.clone()))
+}
+
+pub fn urljoin_path_bytes(base: str, path: [u8]) -> Option<str> {
+    let p: str = std.text.from_utf8_lossy(path)
+    urljoin(.Some(base.clone()), .Some(p))
+}
+
+pub fn update_url_query_full(url: str, query: Vec<(str, Vec<str>)>, safe: str) -> Result<str, str> {
+    if query.len() == 0u64 && safe.len() > 0u64 {
+        return Result.Err("safe requires query_update")
+    }
+    if query.len() == 0u64 {
+        return Result.Ok(url.clone())
+    }
+    let p: UrlParts = parse_url(url)
+    let existing: Vec<(str, Vec<str>)> = parse_qs_full(url, false)
+    let merged: Vec<(str, Vec<str>)> = existing.clone()
+    for pair in query {
+        let found: bool = false
+        for i in 0..merged.len() {
+            if merged[i].0 == pair.0 {
+                merged[i].1 = pair.1.clone()
+                found = true
+                break
+            }
+        }
+        if !found {
+            merged.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    let parts: Vec<str> = []
+    for pair in merged {
+        for v in pair.1 {
+            let k: str = quote_plus(pair.0, safe)
+            let val: str = quote_plus(v, safe)
+            parts.push("$k=$val")
+        }
+    }
+    let new_query: str = std.text.join(parts, "&")
+    Result.Ok(urlunsplit_parts(p.scheme, p.netloc, p.path, p.params, new_query, p.fragment))
+}
+
+pub fn update_url_query(url: str, query: Vec<(str, str)>) -> str {
+    let q: Vec<(str, Vec<str>)> = []
+    for pair in query {
+        q.push((pair.0.clone(), [pair.1.clone()].to_vec()))
+    }
+    match update_url_query_full(url, q, "") {
+        .Ok(v) => v,
+        .Err(_) => url.clone(),
+    }
+}
+
+pub fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > hay.len() { return false }
+    let last: u64 = hay.len() - needle.len()
+    for i in 0..=last {
+        let ok: bool = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+pub fn multipart_encode(data: Vec<(Vec<u8>, Vec<u8>)>, boundary: Option<str>) -> Result<(Vec<u8>, str), str> {
+    let b: str = match boundary {
+        .Some(v) => v,
+        .None => "---------------blooddlp00000001",
+    }
+    let content_type: str = "multipart/form-data; boundary=$b"
+    let bbytes: Vec<u8> = std.bytes.of_str(b.clone())
+    let out = std.bytes.Bytes.new()
+    for pair in data {
+        let k: Vec<u8> = pair.0
+        let v: Vec<u8> = pair.1
+        let content = std.bytes.Bytes.new()
+        content.push_bytes(b"Content-Disposition: form-data; name=\"")
+        content.push_bytes(k.view_of())
+        content.push_bytes(b"\"\r\n\r\n")
+        content.push_bytes(v.view_of())
+        content.push_bytes(b"\r\n")
+        if bytes_contains(content.view_of(), bbytes.view_of()) {
+            return Result.Err("Boundary overlaps with data")
+        }
+        out.push_bytes(b"--")
+        out.push_bytes(bbytes.view_of())
+        out.push_bytes(b"\r\n")
+        out.push_bytes(content.view_of())
+    }
+    out.push_bytes(b"--")
+    out.push_bytes(bbytes.view_of())
+    out.push_bytes(b"--\r\n")
+    Result.Ok((out.into_vec(), content_type))
+}
+
+pub fn iri_to_uri_schemes(iri: str, allowed: Vec<str>) -> Result<str, str> {
+    let p: UrlParts = parse_url(iri)
+    if !allowed.contains(p.scheme.clone()) {
+        return Result.Err("\"${p.scheme}\" is not in allowed_schemes".clone())
+    }
+    if p.netloc.contains("[") {
+        return Result.Err("IPv6 URIs are not, yet, supported.")
+    }
+    let netloc: str = p.netloc.clone()
+    let nb: [u8] = netloc
+    let at: Option<u64> = Option.None
+    for i in 0..nb.len() {
+        if nb[i] == '@' { at = .Some(i) }
+    }
+    let userinfo: str = ""
+    let hostport: str = netloc.clone()
+    if at is .Some(a) {
+        userinfo = netloc[0..a].clone()
+        hostport = netloc[a + 1u64..netloc.len()].clone()
+    }
+    let net_location: str = ""
+    if userinfo.len() > 0u64 {
+        let ub: [u8] = userinfo
+        let colon: Option<u64> = Option.None
+        for i in 0..ub.len() {
+            if ub[i] == ':' { colon = .Some(i); break }
+        }
+        let user_safe: str = "!$%&'()*+,~"
+        if colon is .Some(c) {
+            let username: str = userinfo[0..c].clone()
+            let password: str = userinfo[c + 1u64..userinfo.len()].clone()
+            net_location.push(percent_encode(username, user_safe, false))
+            net_location.push(":")
+            net_location.push(percent_encode(password, user_safe, false))
+        } else {
+            net_location.push(percent_encode(userinfo, user_safe, false))
+        }
+        net_location.push("@")
+    }
+    let hp: [u8] = hostport
+    let hcolon: Option<u64> = Option.None
+    for i in 0..hp.len() {
+        if hp[i] == ':' { hcolon = .Some(i) }
+    }
+    let host: str = ""
+    let port_part: str = ""
+    if hcolon is .Some(c) {
+        host = hostport[0..c].clone()
+        port_part = hostport[c + 1u64..hostport.len()].clone()
+    } else {
+        host = hostport.clone()
+        port_part = ""
+    }
+    if host.len() > 0u64 {
+        let ascii_host: str = match (try std.url.domain_to_ascii(host)) {
+            .Ok(v) => v,
+            .Err(_) => return Result.Err("invalid host"),
+        }
+        net_location.push(ascii_host)
+    }
+    if port_part.len() > 0u64 && port_part != "80" {
+        net_location.push(":")
+        net_location.push(port_part)
+    }
+    let path: str = percent_encode(p.path.clone(), "!$%&'()*+,/:;=@|~", true)
+    let params: str = percent_encode(p.params.clone(), "!$%&'()*+,/:;=@|~", true)
+    let query: str = percent_encode(p.query.clone(), "!$%&'()*+,/:;=?@{|}~", true)
+    let fragment: str = percent_encode(p.fragment.clone(), "!#$%&'()*+,/:;=?@{|}~", true)
+    Result.Ok(urlunsplit_parts(p.scheme, net_location, path, params, query, fragment))
+}
+
+pub fn iri_to_uri(iri: str) -> Result<str, str> {
+    iri_to_uri_schemes(iri, ["http", "https"])
+}
+
+pub fn clean_podcast_url(url: str) -> str {
+    let pat: str = "(?:(?:(?:chtbl\\.com/track|media\\.blubrry\\.com|play\\.podtrac\\.com|chrt\\.fm/track|mgln\\.ai/e)(?:/[^/.]+)?|(?:dts|www)\\.podtrac\\.com/(?:pts/)?redirect\\.[0-9a-z]{3,4}|flex\\.acast\\.com|pd(?:cn\\.co|st\\.fm)/e|[0-9]\\.gum\\.fm|pscrb\\.fm/rss/p)/)"
+    let s: str = re_replace(pat, url, "")
+    let re2: regex.Matcher = re_compile("^[A-Za-z0-9_]+://([A-Za-z0-9_]+://)")
+    if re2.captures(s) is .Some(caps) {
+        let sp: (u64, u64) = caps.group(0) ?? (0u64, 0u64)
+        let g1: (u64, u64) = caps.group(1) ?? (0u64, 0u64)
+        let out: str = ""
+        out.push(s[g1.0..g1.1])
+        out.push(s[sp.1..s.len()])
+        return out
+    }
+    s
 }

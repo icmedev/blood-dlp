@@ -1,0 +1,220 @@
+namespace bdlp
+
+/// Ordered JSON value: object member order, duplicate keys and exact number text are preserved.
+pub enum Json {
+    Null,
+    Bool { v: bool },
+    Num { text: str, is_int: bool },
+    Str { v: str },
+    List { items: Vec<Json> },
+    Object { keys: Vec<str>, values: Vec<Json> },
+}
+
+pub fn Json.null() -> Json {
+    Json.Null
+}
+
+pub fn Json.bool(v: bool) -> Json {
+    Json.Bool { v: v }
+}
+
+pub fn Json.int(v: i64) -> Json {
+    Json.Num { text: std.text.show(v), is_int: true }
+}
+
+pub fn Json.num(text: str) -> Json {
+    Json.Num { text: text.clone(), is_int: false }
+}
+
+pub fn Json.str(v: str) -> Json {
+    Json.Str { v: v.clone() }
+}
+
+pub fn Json.list(items: Vec<Json>) -> Json {
+    Json.List { items: items.clone() }
+}
+
+pub fn Json.as_str(value: Json) -> Option<str> {
+    match value.clone() {
+        Json.Str { v } => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn Json.as_bool(value: Json) -> Option<bool> {
+    match value {
+        Json.Bool { v } => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn Json.as_i64(value: Json) -> Option<i64> {
+    match value {
+        Json.Num { text, is_int } => if is_int { .Some(std.num.parse_i64(text) ?? 0i64) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn Json.as_f64(value: Json) -> Option<f64> {
+    match value {
+        Json.Num { text, .. } => .Some(std.num.parse_f64(text) ?? 0.0),
+        _ => .None,
+    }
+}
+
+pub fn Json.as_list(value: Json) -> Option<Vec<Json>> {
+    match value.clone() {
+        Json.List { items } => .Some(items),
+        _ => .None,
+    }
+}
+
+pub fn Json.as_object(value: Json) -> Option<Info> {
+    match value {
+        Json.Object { keys, values } => {
+            let info: Info = Info.new()
+            for i in 0..keys.len() {
+                info.set(keys[i].clone(), values[i].clone())
+            }
+            .Some(info)
+        },
+        _ => .None,
+    }
+}
+
+/// Python-dict-shaped object: unique keys in first-insertion order, last value wins.
+pub struct Info {
+    priv keys: Vec<str>,
+    priv values: Vec<Json>,
+}
+
+pub fn Info.new() -> Info {
+    Info { keys: [], values: [] }
+}
+
+pub fn Info.len(info: Info) -> u64 {
+    info.keys.len()
+}
+
+pub fn Info.is_empty(info: Info) -> bool {
+    info.keys.len() == 0
+}
+
+pub fn Info.contains(info: Info, key: str) -> bool {
+    info.find_index(key).is_some()
+}
+
+priv fn Info.find_index(info: Info, key: str) -> Option<u64> {
+    for i in 0..info.keys.len() {
+        if info.keys[i] == key {
+            return .Some(i)
+        }
+    }
+    Option.None
+}
+
+/// Sets `key`; an existing key keeps its position and gets the new value.
+pub fn Info.set(mut info: Info, key: str, value: Json) {
+    match info.find_index(key) {
+        .Some(i) => {
+            info.values[i] = value.clone()
+        },
+        .None => {
+            info.keys.push(key.clone())
+            info.values.push(value.clone())
+        },
+    }
+}
+
+pub fn Info.get_view(info: Info, key: str) -> Option<view Json> {
+    match info.find_index(key) {
+        .Some(i) => info.values.get_view(i),
+        .None => .None,
+    }
+}
+
+pub fn Info.get(info: Info, key: str) -> Option<Json> {
+    match info.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+pub fn Info.remove(mut info: Info, key: str) -> Option<Json> {
+    match info.find_index(key) {
+        .Some(i) => {
+            let _removed_key: str = info.keys.remove(i) ?? ""
+            let removed_value: Json = std.Vec.replace(mut info.values, i, Json.Null) ?? Json.Null
+            .Some(removed_value)
+        },
+        .None => .None,
+    }
+}
+
+pub fn Info.keys(info: Info) -> Vec<str> {
+    info.keys.clone()
+}
+
+pub fn Info.entries(info: Info) -> Vec<(str, Json)> {
+    let out: Vec<(str, Json)> = []
+    for i in 0..info.keys.len() {
+        out.push((info.keys[i].clone(), info.values[i].clone()))
+    }
+    out
+}
+
+pub fn Info.to_json(info: Info) -> Json {
+    Json.Object { keys: info.keys.clone(), values: info.values.clone() }
+}
+
+pub fn Info.dump_json(info: Info) -> str {
+    dumps_py(info.to_json(), true, Option.None)
+}
+
+/// Escapes a string the way Python's `json.dumps` does (stub: handles common escapes).
+pub fn dumps_str(s: str, ensure_ascii: bool) -> str {
+    let _ = ensure_ascii
+    let out: str = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"$out\""
+}
+
+/// Python-compatible `json.dumps` rendering (stub; harness seam completes float/ascii/indent parity).
+pub fn dumps_py(v: Json, ensure_ascii: bool, indent: Option<u64>) -> str {
+    match v.clone() {
+        Json.Null => "null",
+        Json.Bool { v } => if v { "true" } else { "false" },
+        Json.Num { text, .. } => text,
+        Json.Str { v } => dumps_str(v, ensure_ascii),
+        Json.List { items } => {
+            let parts: Vec<str> = []
+            for item in move items {
+                parts.push(dumps_py(item, ensure_ascii, indent))
+            }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        Json.Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() {
+                let k: str = dumps_str(keys[i], ensure_ascii)
+                let val: str = dumps_py(values[i].clone(), ensure_ascii, indent)
+                parts.push("$k: $val")
+            }
+            "{${std.text.join(parts, ", ")}}"
+        },
+    }
+}
+
+pub fn parse_json(text: str, lenient: bool) -> Json fails { DlpError } {
+    if text.len() == 0 || lenient {
+        fail DlpError.make(.Json, "jsonx.parse_json is not implemented yet")
+    }
+    fail DlpError.make(.Json, "jsonx.parse_json is not implemented yet")
+}
+
+pub fn sanitize_info(info: Info) -> Info {
+    info.clone()
+}
+
+pub fn py_float_repr(v: f64) -> str {
+    std.text.show(v)
+}

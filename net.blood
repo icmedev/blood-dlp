@@ -1,0 +1,65 @@
+namespace bdlp
+
+/// Request description passed to the `HttpClient` service.
+pub struct HttpRequest {
+    pub url: str,
+    pub method: str = "GET",
+    pub headers: Vec<(str, str)> = [],
+    pub body: Option<Vec<u8>> = .None,
+    pub timeout_ms: u64 = 20_000,
+    pub max_bytes: u64 = 33_554_432,
+}
+
+pub fn HttpRequest.get(url: str) -> HttpRequest {
+    HttpRequest { url: url.clone() }
+}
+
+pub fn HttpRequest.with_header(req: HttpRequest, name: str, value: str) -> HttpRequest {
+    let out: HttpRequest = req.clone()
+    out.headers.push((name.clone(), value.clone()))
+    out
+}
+
+/// Buffered HTTP response; `url` is the requested URL, `final_url` after redirects.
+pub struct HttpResponse {
+    pub status: u16 = 0,
+    pub headers: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+    pub url: str = "",
+    pub final_url: str = "",
+}
+
+pub fn HttpResponse.header(resp: HttpResponse, name: str) -> Option<str> {
+    for h in resp.headers {
+        if h.0.eq_ignore_ascii_case(name) {
+            return .Some(h.1.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn HttpResponse.text(resp: HttpResponse) -> str fails { DlpError } {
+    std.text.from_utf8(resp.body.clone()) ?? ""
+}
+
+/// Shareable HTTP client service over pkg/http (cookies, decompression, redirects, retries).
+pub shareable service HttpClient {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError };
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError };
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError };
+}
+
+/// Live layer (stub; net seam wires pkg/http + cookies + brotli here).
+pub layer HttpClient.Live: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        fail DlpError.make(.Download, "net.HttpClient.Live.fetch is not implemented yet")
+    }
+
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        fail DlpError.make(.Download, "net.HttpClient.Live.fetch_text is not implemented yet")
+    }
+
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        fail DlpError.make(.Download, "net.HttpClient.Live.fetch_json is not implemented yet")
+    }
+}

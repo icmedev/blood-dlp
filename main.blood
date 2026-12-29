@@ -1,0 +1,59 @@
+namespace bdlp
+
+priv fn print_out(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${line}\n") ?? ()
+}
+
+priv fn print_err(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn usage_error(msg: str) -> u8 needs { std.sys.Stdio } {
+    print_err("Usage: blood-dlp [OPTIONS] URL [URL...]")
+    print_err("")
+    print_err("blood-dlp: error: $msg")
+    2u8
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() == 0 {
+        return usage_error("You must provide at least one URL.")
+    }
+    for a in args {
+        if a == "--" {
+            break
+        }
+        if a == "--version" {
+            print_out(version_line())
+            return 0
+        }
+        if a == "--help" || a == "-h" {
+            print_out(help_text())
+            return 0
+        }
+    }
+    let parsed: Result<ParseOutcome, DlpError> = try parse_args(args.view_of())
+    match parsed {
+        .Ok(outcome) => {
+            if outcome.early_exit is .Some(code) {
+                return code
+            }
+            if outcome.urls.len() == 0 {
+                return usage_error("You must provide at least one URL.")
+            }
+            print_err("ERROR: blood-dlp is a work in progress; extraction and downloading are not implemented yet")
+            1u8
+        },
+        .Err(err) => {
+            print_err("ERROR: $err")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        let args: Vec<str> = std.os.args()
+        run_cli(args)
+    }
+}

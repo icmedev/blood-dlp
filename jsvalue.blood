@@ -1,0 +1,121 @@
+namespace bdlp
+
+/// JavaScript value model for jsinterp (numbers are f64; objects keep key order).
+pub enum JsValue {
+    Undefined,
+    Null,
+    Bool { v: bool },
+    Number { v: f64 },
+    Str { v: str },
+    List { items: Vec<JsValue> },
+    Object { keys: Vec<str>, values: Vec<JsValue> },
+    Function { id: u64 },
+    Regex { pattern: str, flags: str },
+}
+
+pub fn JsValue.undefined() -> JsValue {
+    JsValue.Undefined
+}
+
+pub fn JsValue.null() -> JsValue {
+    JsValue.Null
+}
+
+pub fn JsValue.bool(v: bool) -> JsValue {
+    JsValue.Bool { v: v }
+}
+
+pub fn JsValue.number(v: f64) -> JsValue {
+    JsValue.Number { v: v }
+}
+
+pub fn JsValue.str(v: str) -> JsValue {
+    JsValue.Str { v: v.clone() }
+}
+
+/// JS `Number.prototype.toString()` (stub; jsinterp seam completes ECMAScript formatting).
+pub fn js_number_to_string(v: f64) -> str {
+    std.text.show(v)
+}
+
+/// ECMAScript `ToInt32` (wrapping conversion).
+pub fn int_to_int32(v: i64) -> i32 {
+    v.to_i32()
+}
+
+pub fn js_truthy(v: JsValue) -> bool {
+    match v {
+        JsValue.Undefined => false,
+        JsValue.Null => false,
+        JsValue.Bool { v } => v,
+        JsValue.Number { v } => v != 0.0 && v == v,
+        JsValue.Str { v } => v.len() > 0,
+        JsValue.List { .. } => true,
+        JsValue.Object { .. } => true,
+        JsValue.Function { .. } => true,
+        JsValue.Regex { .. } => true,
+    }
+}
+
+pub fn js_typeof(v: JsValue) -> str {
+    match v {
+        JsValue.Undefined => "undefined",
+        JsValue.Null => "object",
+        JsValue.Bool { .. } => "boolean",
+        JsValue.Number { .. } => "number",
+        JsValue.Str { .. } => "string",
+        JsValue.List { .. } => "object",
+        JsValue.Object { .. } => "object",
+        JsValue.Function { .. } => "function",
+        JsValue.Regex { .. } => "object",
+    }
+}
+
+pub fn js_to_string(v: JsValue) -> str {
+    match v.clone() {
+        JsValue.Undefined => "undefined",
+        JsValue.Null => "null",
+        JsValue.Bool { v } => if v { "true" } else { "false" },
+        JsValue.Number { v } => js_number_to_string(v),
+        JsValue.Str { v } => v,
+        JsValue.List { items } => {
+            let parts: Vec<str> = []
+            for item in move items {
+                parts.push(js_to_string(item))
+            }
+            std.text.join(parts, ",")
+        },
+        JsValue.Object { .. } => "[object Object]",
+        JsValue.Function { .. } => "function () { [native code] }",
+        JsValue.Regex { pattern, flags } => "/$pattern/$flags",
+    }
+}
+
+pub fn js_to_number(v: JsValue) -> f64 {
+    match v {
+        JsValue.Undefined => 0.0,
+        JsValue.Null => 0.0,
+        JsValue.Bool { v } => if v { 1.0 } else { 0.0 },
+        JsValue.Number { v } => v,
+        JsValue.Str { v } => std.num.parse_f64(v.trim()) ?? 0.0,
+        JsValue.List { .. } => 0.0,
+        JsValue.Object { .. } => 0.0,
+        JsValue.Function { .. } => 0.0,
+        JsValue.Regex { .. } => 0.0,
+    }
+}
+
+pub fn js_strict_eq(a: JsValue, b: JsValue) -> bool {
+    match (a, b) {
+        (JsValue.Undefined, JsValue.Undefined) => true,
+        (JsValue.Null, JsValue.Null) => true,
+        (JsValue.Bool { v: x }, JsValue.Bool { v: y }) => x == y,
+        (JsValue.Number { v: x }, JsValue.Number { v: y }) => x == y,
+        (JsValue.Str { v: x }, JsValue.Str { v: y }) => x == y,
+        _ => false,
+    }
+}
+
+pub fn js_eq(a: JsValue, b: JsValue) -> bool {
+    js_strict_eq(a, b)
+}

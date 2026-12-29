@@ -1,0 +1,47 @@
+namespace bdlp
+
+/// Default CPU budget as a percentage of logical CPUs (owner requirement: stay bounded).
+pub const DEFAULT_MAX_CPU_PERCENT: u64 = 50
+/// Default RAM budget in MiB.
+pub const DEFAULT_MAX_RAM_MB: u64 = 512
+/// Default per-request response cap in bytes (32 MiB).
+pub const MAX_RESPONSE_BYTES_DEFAULT: u64 = 33_554_432
+
+/// CPU/RAM governor configured from `--max-cpu-percent` / `--max-ram-mb` (env fallbacks).
+@derive(Copy)
+pub struct Limits {
+    pub max_cpu_percent: u64 = 50,
+    pub max_ram_mb: u64 = 512,
+    pub logical_cpus: u64 = 4,
+}
+
+pub fn Limits.new(max_cpu_percent: u64, max_ram_mb: u64) -> Limits {
+    Limits { max_cpu_percent: max_cpu_percent, max_ram_mb: max_ram_mb }
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {}
+}
+
+/// Worker width: clamp(logical_cpus * max_cpu_percent / 100, 1, 64).
+pub fn Limits.workers(limits: Limits) -> u64 {
+    let cpus: u64 = limits.logical_cpus
+    let raw: u64 = cpus * limits.max_cpu_percent / 100u64
+    if raw < 1u64 {
+        1u64
+    } else if raw > 64u64 {
+        64u64
+    } else {
+        raw
+    }
+}
+
+/// Per-request buffered body cap: min(32 MiB, max_ram_mb / 4).
+pub fn Limits.max_response_bytes(limits: Limits) -> u64 {
+    let cap: u64 = (limits.max_ram_mb / 4u64) * 1_048_576u64
+    if cap < MAX_RESPONSE_BYTES_DEFAULT {
+        cap
+    } else {
+        MAX_RESPONSE_BYTES_DEFAULT
+    }
+}

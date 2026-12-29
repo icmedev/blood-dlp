@@ -1,0 +1,231 @@
+namespace bdlp
+
+/// Result of an extractor: a single video info, a playlist, or a URL transparent entry.
+pub enum IeResult {
+    Single { info: Info },
+    Playlist { entries: Vec<IeResult>, info: Info },
+    UrlTransparent { url: str, ie_key: Option<str>, info: Info },
+}
+
+/// Base extractor: shared HTTP/HTML/JSON extraction helpers and result builders.
+/// Public method names drop yt-dlp's leading underscore (`_search_regex` -> `search_regex`).
+pub struct InfoExtractor {
+    pub ie_key: str = "",
+    pub name: str = "",
+    pub ydl: Option<YoutubeDL> = .None,
+}
+
+pub fn InfoExtractor.new(ie_key: str, name: str) -> InfoExtractor {
+    InfoExtractor { ie_key: ie_key.clone(), name: name.clone() }
+}
+
+pub fn InfoExtractor.extract(ie: InfoExtractor, url: str) -> Info fails { DlpError } {
+    fail DlpError.make(.UnsupportedUrl, "extractor ${ie.ie_key} is not implemented yet")
+}
+
+pub fn InfoExtractor.suitable(ie: InfoExtractor, url: str) -> bool {
+    let _ = url
+    false
+}
+
+pub fn InfoExtractor.match_valid_url(ie: InfoExtractor, url: str) -> Option<str> {
+    let _ = url
+    Option.None
+}
+
+pub fn InfoExtractor.match_id(ie: InfoExtractor, url: str) -> str {
+    let _ = url
+    ""
+}
+
+pub fn InfoExtractor.search_regex(ie: InfoExtractor, pattern: str, string: str, name: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
+    let _ = pattern
+    let _ = string
+    if fatal {
+        fail DlpError.make(.Extractor, "Unable to extract $name")
+    }
+    default.clone()
+}
+
+pub fn InfoExtractor.html_search_regex(ie: InfoExtractor, pattern: str, html_text: str, name: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
+    ie.search_regex(pattern, html_text, name, default, fatal)?
+}
+
+pub fn InfoExtractor.search_json(ie: InfoExtractor, text: str, var: str, default: Option<Json>, fatal: bool) -> Json fails { DlpError } {
+    let _ = text
+    match default {
+        .Some(v) => v.clone(),
+        .None => {
+            if fatal {
+                fail DlpError.make(.Extractor, "Unable to extract $var")
+            }
+            Json.Null
+        },
+    }
+}
+
+pub fn InfoExtractor.og_search_property(ie: InfoExtractor, prop: str, html_text: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
+    let _ = prop
+    let _ = html_text
+    if fatal {
+        fail DlpError.make(.Extractor, "Unable to extract OpenGraph $prop")
+    }
+    default.clone()
+}
+
+pub fn InfoExtractor.og_search_title(ie: InfoExtractor, html_text: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
+    ie.og_search_property("title", html_text, default, fatal)?
+}
+
+pub fn InfoExtractor.og_search_description(ie: InfoExtractor, html_text: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
+    ie.og_search_property("description", html_text, default, fatal)?
+}
+
+pub fn InfoExtractor.og_search_thumbnail(ie: InfoExtractor, html_text: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
+    ie.og_search_property("image", html_text, default, fatal)?
+}
+
+pub fn InfoExtractor.og_search_video_url(ie: InfoExtractor, html_text: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
+    ie.og_search_property("video:url", html_text, default, fatal)?
+}
+
+pub fn InfoExtractor.html_search_meta(ie: InfoExtractor, query: str, html_text: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
+    let _ = query
+    let _ = html_text
+    if fatal {
+        fail DlpError.make(.Extractor, "Unable to extract $query")
+    }
+    default.clone()
+}
+
+pub fn InfoExtractor.html_extract_title(ie: InfoExtractor, html_text: str) -> Option<str> {
+    let _ = html_text
+    Option.None
+}
+
+pub fn InfoExtractor.yield_json_ld(ie: InfoExtractor, html_text: str, video_id: str) -> Vec<Json> {
+    let _ = html_text
+    let _ = video_id
+    let out: Vec<Json> = []
+    out
+}
+
+pub fn InfoExtractor.search_json_ld(ie: InfoExtractor, html_text: str, video_id: str) -> Json {
+    let _ = html_text
+    let _ = video_id
+    let info: Info = Info.new()
+    info.to_json()
+}
+
+pub fn InfoExtractor.search_nextjs_data(ie: InfoExtractor, html_text: str, video_id: str) -> Json fails { DlpError } {
+    fail DlpError.make(.Extractor, "InfoExtractor.search_nextjs_data is not implemented yet")
+}
+
+pub fn InfoExtractor.search_nextjs_v13_data(ie: InfoExtractor, html_text: str, video_id: str) -> Json fails { DlpError } {
+    fail DlpError.make(.Extractor, "InfoExtractor.search_nextjs_v13_data is not implemented yet")
+}
+
+pub fn InfoExtractor.search_nuxt_json(ie: InfoExtractor, html_text: str, video_id: str) -> Json fails { DlpError } {
+    fail DlpError.make(.Extractor, "InfoExtractor.search_nuxt_json is not implemented yet")
+}
+
+pub fn InfoExtractor.hidden_inputs(ie: InfoExtractor, html_text: str) -> Vec<(str, str)> {
+    let _ = html_text
+    let out: Vec<(str, str)> = []
+    out
+}
+
+pub fn InfoExtractor.download_webpage(ie: InfoExtractor, url: str, video_id: str, note: str) -> str needs { HttpClient } fails { DlpError } {
+    let _ = video_id
+    let _ = note
+    let req: HttpRequest = HttpRequest.get(url)
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    resp.text()?
+}
+
+pub fn InfoExtractor.download_webpage_handle(ie: InfoExtractor, url: str, video_id: str, note: str) -> (str, HttpResponse) needs { HttpClient } fails { DlpError } {
+    let _ = video_id
+    let _ = note
+    let req: HttpRequest = HttpRequest.get(url)
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    let text: str = resp.text()?
+    (text, resp)
+}
+
+pub fn InfoExtractor.download_json(ie: InfoExtractor, url: str, video_id: str, note: str, transform_source: Option<str>) -> Json needs { HttpClient } fails { DlpError } {
+    let _ = video_id
+    let _ = note
+    let _ = transform_source
+    let req: HttpRequest = HttpRequest.get(url)
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    let text: str = resp.text()?
+    parse_json(text, true)?
+}
+
+pub fn InfoExtractor.parse_json(ie: InfoExtractor, json_string: str) -> Json fails { DlpError } {
+    if json_string.len() == 0 {
+        fail DlpError.make(.Extractor, "Invalid JSON")
+    }
+    fail DlpError.make(.Extractor, "InfoExtractor.parse_json is not implemented yet")
+}
+
+pub fn InfoExtractor.parse_xml(ie: InfoExtractor, xml_string: str, name: str, fatal: bool) -> Option<Json> {
+    let _ = xml_string
+    let _ = name
+    let _ = fatal
+    Option.None
+}
+
+pub fn InfoExtractor.url_result(ie: InfoExtractor, url: str, ie_key: Option<str>, video_id: str, video_title: str) -> IeResult {
+    let _ = video_id
+    let _ = video_title
+    IeResult.UrlTransparent { url: url.clone(), ie_key: ie_key.clone(), info: Info.new() }
+}
+
+pub fn InfoExtractor.playlist_result(ie: InfoExtractor, entries: Vec<IeResult>, playlist_id: str, playlist_title: str) -> IeResult {
+    let info: Info = Info.new()
+    info.set("id", Json.str(playlist_id))
+    info.set("title", Json.str(playlist_title))
+    IeResult.Playlist { entries: entries.clone(), info: info }
+}
+
+pub fn InfoExtractor.sort_formats(ie: InfoExtractor, formats: Vec<Info>) -> Vec<Info> {
+    formats.clone()
+}
+
+pub fn InfoExtractor.check_formats(ie: InfoExtractor, formats: Vec<Info>) -> Vec<Info> {
+    formats.clone()
+}
+
+pub fn InfoExtractor.remove_duplicate_formats(ie: InfoExtractor, formats: Vec<Info>) -> Vec<Info> {
+    formats.clone()
+}
+
+pub fn InfoExtractor.raise_geo_restricted(ie: InfoExtractor, msg: str) fails { DlpError } {
+    fail DlpError.make(.Geo, msg)
+}
+
+pub fn InfoExtractor.raise_login_required(ie: InfoExtractor, msg: str) fails { DlpError } {
+    fail DlpError.make(.Login, msg)
+}
+
+pub fn InfoExtractor.raise_no_formats(ie: InfoExtractor, info: Info, msg: str) fails { DlpError } {
+    let _ = info
+    fail DlpError.make(.NoFormats, msg)
+}
+
+pub fn InfoExtractor.raise_unsupported_url(ie: InfoExtractor, msg: str) fails { DlpError } {
+    fail DlpError.make(.UnsupportedUrl, msg)
+}
+
+pub fn InfoExtractor.to_screen(ie: InfoExtractor, msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${msg}\n") ?? ()
+}
+
+pub fn InfoExtractor.report_warning(ie: InfoExtractor, msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("WARNING: $msg")
+}
+
+pub fn InfoExtractor.report_error(ie: InfoExtractor, msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ERROR: $msg")
+}

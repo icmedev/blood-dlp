@@ -33,14 +33,131 @@ pub fn JsValue.str(v: str) -> JsValue {
     JsValue.Str { v: v.clone() }
 }
 
-/// JS `Number.prototype.toString()` (stub; jsinterp seam completes ECMAScript formatting).
-pub fn js_number_to_string(v: f64) -> str {
-    std.text.show(v)
+pub fn JsValue.is_nullish(v: JsValue) -> bool {
+    match v {
+        JsValue.Undefined => true,
+        JsValue.Null => true,
+        _ => false,
+    }
 }
 
 /// ECMAScript `ToInt32` (wrapping conversion).
 pub fn int_to_int32(v: i64) -> i32 {
-    v.to_i32()
+    (v.to_u64() & 0xFFFFFFFFu64).to_i32()
+}
+
+priv fn f64_ulp(x: f64) -> f64 {
+    let a = std.f64.abs(x)
+    if a == 0.0 {
+        return std.f64.MIN_POSITIVE
+    }
+    if std.f64.is_nan(a) {
+        return a
+    }
+    if std.f64.is_infinite(a) {
+        return a
+    }
+    let nxt = std.f64.from_bits(a.to_bits() + 1u64)
+    nxt - a
+}
+
+/// JS `Number.prototype.toString()` base 10.
+pub fn js_number_to_string(v: f64) -> str {
+    js_number_to_string_radix(v, Option.None)
+}
+
+/// Port of yt_dlp `js_number_to_string(val, radix)` (ECMAScript 9.8.1).
+pub fn js_number_to_string_radix(val: f64, radix_in: Option<u64>) -> str {
+    let radix: i64 = match radix_in {
+        .Some(r) => r.to_i64(),
+        .None => 10,
+    }
+    if std.f64.is_nan(val) {
+        return "NaN"
+    }
+    if val == 0.0 {
+        return "0"
+    }
+    if std.f64.is_infinite(val) {
+        return if val < 0.0 { "-Infinity" } else { "Infinity" }
+    }
+    let rf: f64 = radix.to_f64()
+    let sign = val < 0.0
+    let v = std.f64.abs(val)
+    let int_part = std.f64.trunc(v)
+    let frac = v - int_part
+    let integer = int_part
+    let ulp_half = f64_ulp(v) / 2.0
+    let delta: f64 = if ulp_half > std.f64.MIN_POSITIVE { ulp_half } else { std.f64.MIN_POSITIVE }
+    let frac_digits: Vec<i64> = []
+    if frac >= delta {
+        frac_digits.push(-2)
+    }
+    while frac >= delta {
+        delta = delta * rf
+        let scaled = frac * rf
+        let digit_f = std.f64.trunc(scaled)
+        frac = scaled - digit_f
+        let digit = digit_f.to_i64()
+        frac_digits.push(digit)
+        let needs_rounding = frac > 0.5 || (frac == 0.5 && (digit & 1) != 0)
+        if needs_rounding && frac + delta > 1.0 {
+            let idx = frac_digits.len()
+            let bumped = false
+            while idx > 1 {
+                idx -= 1
+                if frac_digits[idx] + 1 < radix {
+                    frac_digits[idx] += 1
+                    bumped = true
+                    break
+                }
+                let _dropped: i64 = frac_digits.pop() ?? 0i64
+            }
+            if !bumped {
+                integer = integer + 1.0
+            }
+            break
+        }
+    }
+    let int_digits: Vec<i64> = []
+    let cur = integer
+    while true {
+        let q = std.f64.floor(cur / rf)
+        let d = cur - q * rf
+        int_digits.push(std.f64.trunc(d).to_i64())
+        cur = q
+        if cur <= 0.0 {
+            break
+        }
+    }
+    let alphabet = "0123456789abcdefghijklmnopqrstuvwxyz.-"
+    let out: str = ""
+    if sign {
+        out.push("-")
+    }
+    let i = int_digits.len()
+    while i > 0 {
+        i -= 1
+        let d = int_digits[i]
+        let b = alphabet.byte(d.to_u64())
+        if b < 128 {
+            out.push_ascii(b)
+        }
+    }
+    for d in frac_digits {
+        if d < 0 {
+            let b = alphabet.byte((38i64 + d).to_u64())
+            if b < 128 {
+                out.push_ascii(b)
+            }
+        } else {
+            let b = alphabet.byte(d.to_u64())
+            if b < 128 {
+                out.push_ascii(b)
+            }
+        }
+    }
+    out
 }
 
 pub fn js_truthy(v: JsValue) -> bool {
@@ -52,6 +169,21 @@ pub fn js_truthy(v: JsValue) -> bool {
         JsValue.Str { v } => v.len() > 0,
         JsValue.List { .. } => true,
         JsValue.Object { .. } => true,
+        JsValue.Function { .. } => true,
+        JsValue.Regex { .. } => true,
+    }
+}
+
+/// Python truthiness as used by yt_dlp's JS operators (`JS_Undefined` is truthy).
+pub fn py_truthy(v: JsValue) -> bool {
+    match v {
+        JsValue.Undefined => true,
+        JsValue.Null => false,
+        JsValue.Bool { v } => v,
+        JsValue.Number { v } => v != 0.0,
+        JsValue.Str { v } => v.len() > 0,
+        JsValue.List { items } => items.len() > 0,
+        JsValue.Object { keys, .. } => keys.len() > 0,
         JsValue.Function { .. } => true,
         JsValue.Regex { .. } => true,
     }
@@ -93,15 +225,67 @@ pub fn js_to_string(v: JsValue) -> str {
 
 pub fn js_to_number(v: JsValue) -> f64 {
     match v {
-        JsValue.Undefined => 0.0,
+        JsValue.Undefined => std.f64.NAN,
         JsValue.Null => 0.0,
         JsValue.Bool { v } => if v { 1.0 } else { 0.0 },
         JsValue.Number { v } => v,
-        JsValue.Str { v } => std.num.parse_f64(v.trim()) ?? 0.0,
-        JsValue.List { .. } => 0.0,
-        JsValue.Object { .. } => 0.0,
-        JsValue.Function { .. } => 0.0,
-        JsValue.Regex { .. } => 0.0,
+        JsValue.Str { v } => std.num.parse_f64(v.trim()) ?? std.f64.NAN,
+        JsValue.List { .. } => std.f64.NAN,
+        JsValue.Object { .. } => std.f64.NAN,
+        JsValue.Function { .. } => std.f64.NAN,
+        JsValue.Regex { .. } => std.f64.NAN,
+    }
+}
+
+pub fn js_list_eq(a: Vec<JsValue>, b: Vec<JsValue>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !py_eq(a[i].clone(), b[i].clone()) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn js_object_eq(k1: Vec<str>, v1: Vec<JsValue>, k2: Vec<str>, v2: Vec<JsValue>) -> bool {
+    if k1.len() != k2.len() {
+        return false
+    }
+    for i in 0..k1.len() {
+        let found = false
+        for j in 0..k2.len() {
+            if k1[i] == k2[j] {
+                if !py_eq(v1[i].clone(), v2[j].clone()) {
+                    return false
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+/// Python `==` semantics on JS values (used by yt_dlp's loose equality and switch).
+pub fn py_eq(a: JsValue, b: JsValue) -> bool {
+    match (a, b) {
+        (JsValue.Undefined, JsValue.Undefined) => true,
+        (JsValue.Null, JsValue.Null) => true,
+        (JsValue.Bool { v: x }, JsValue.Bool { v: y }) => x == y,
+        (JsValue.Bool { v: x }, JsValue.Number { v: y }) => { let xn: f64 = if x { 1.0 } else { 0.0 }; xn == y },
+        (JsValue.Number { v: x }, JsValue.Bool { v: y }) => { let yn: f64 = if y { 1.0 } else { 0.0 }; x == yn },
+        (JsValue.Number { v: x }, JsValue.Number { v: y }) => x == y,
+        (JsValue.Str { v: x }, JsValue.Str { v: y }) => x == y,
+        (JsValue.List { items: x }, JsValue.List { items: y }) => js_list_eq(x, y),
+        (JsValue.Object { keys: k1, values: v1 }, JsValue.Object { keys: k2, values: v2 }) => js_object_eq(k1, v1, k2, v2),
+        (JsValue.Function { id: x }, JsValue.Function { id: y }) => x == y,
+        (JsValue.Regex { pattern: p1, flags: f1 }, JsValue.Regex { pattern: p2, flags: f2 }) => p1 == p2 && f1 == f2,
+        _ => false,
     }
 }
 
@@ -112,10 +296,99 @@ pub fn js_strict_eq(a: JsValue, b: JsValue) -> bool {
         (JsValue.Bool { v: x }, JsValue.Bool { v: y }) => x == y,
         (JsValue.Number { v: x }, JsValue.Number { v: y }) => x == y,
         (JsValue.Str { v: x }, JsValue.Str { v: y }) => x == y,
+        (JsValue.List { items: x }, JsValue.List { items: y }) => js_list_eq(x, y),
+        (JsValue.Object { keys: k1, values: v1 }, JsValue.Object { keys: k2, values: v2 }) => js_object_eq(k1, v1, k2, v2),
+        (JsValue.Function { id: x }, JsValue.Function { id: y }) => x == y,
+        (JsValue.Regex { pattern: p1, flags: f1 }, JsValue.Regex { pattern: p2, flags: f2 }) => p1 == p2 && f1 == f2,
         _ => false,
     }
 }
 
 pub fn js_eq(a: JsValue, b: JsValue) -> bool {
-    js_strict_eq(a, b)
+    if a.is_nullish() && b.is_nullish() {
+        return true
+    }
+    py_eq(a, b)
+}
+
+pub fn js_object_get(v: JsValue, key: str) -> Option<JsValue> {
+    match v {
+        JsValue.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn js_object_contains(v: JsValue, key: str) -> bool {
+    match v {
+        JsValue.Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn js_object_entries(v: JsValue) -> Vec<(str, JsValue)> {
+    let out: Vec<(str, JsValue)> = []
+    match v {
+        JsValue.Object { keys, values } => {
+            for i in 0..keys.len() {
+                out.push((keys[i].clone(), values[i].clone()))
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+pub fn js_object_from_entries(entries: Vec<(str, JsValue)>) -> JsValue {
+    let keys: Vec<str> = []
+    let values: Vec<JsValue> = []
+    for e in entries {
+        let found = false
+        for i in 0..keys.len() {
+            if keys[i] == e.0 {
+                values[i] = e.1.clone()
+                found = true
+                break
+            }
+        }
+        if !found {
+            keys.push(e.0.clone())
+            values.push(e.1.clone())
+        }
+    }
+    JsValue.Object { keys: keys, values: values }
+}
+
+pub fn js_object_put(v: JsValue, key: str, val: JsValue) -> JsValue {
+    match v.clone() {
+        JsValue.Object { keys, values } => {
+            let found = false
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    values[i] = val.clone()
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                keys.push(key.clone())
+                values.push(val.clone())
+            }
+            JsValue.Object { keys: keys, values: values }
+        },
+        _ => v,
+    }
 }

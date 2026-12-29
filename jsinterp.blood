@@ -1,48 +1,3342 @@
 namespace bdlp
 
+pub enum JsError {
+    Break,
+    Continue,
+    Throw { value: JsValue },
+    Runtime { msg: str },
+}
+
 pub struct JsFunction {
     pub name: str = "",
     pub params: Vec<str> = [],
     pub body: str = "",
     pub is_arrow: bool = false,
+    pub id: u64 = 0,
+    pub local_scope: u64 = 0,
 }
 
-/// Stub JavaScript interpreter state; the jsinterp seam implements the full evaluator.
+pub fn JsFunction.repr(f: JsFunction) -> str {
+    "F<${f.name}>"
+}
+
+/// Port of yt_dlp.jsinterp.JSInterpreter.
 pub struct JSInterpreter {
     pub code: str = "",
     pub functions: Vec<JsFunction> = [],
     pub globals: Vec<(str, JsValue)> = [],
     pub objects: Vec<JsValue> = [],
+    priv scope_parents: Vec<Option<u64>> = [],
+    priv var_scopes: Vec<u64> = [],
+    priv var_keys: Vec<str> = [],
+    priv var_values: Vec<JsValue> = [],
+    priv named_counter: u64 = 0,
+    priv undefined_varnames: Vec<str> = [],
+    priv fn_cache: Vec<(str, u64)> = [],
+    priv extracted_objects: Vec<(str, Vec<(str, JsValue)>)> = [],
+    priv root_scope: u64 = 0,
 }
 
 pub fn JSInterpreter.new(code: str) -> JSInterpreter {
-    JSInterpreter { code: code.clone() }
+    let interp = JSInterpreter { code: code.clone() }
+    interp.scope_parents.push(Option.None)
+    interp.root_scope = 0
+    interp
 }
 
-pub fn JSInterpreter.interpret_statement(interp: JSInterpreter, stmt: str) -> JsValue fails { DlpError } {
-    fail DlpError.make(.Extractor, "jsinterp.interpret_statement is not implemented yet")
+priv fn js_error_message(e: JsError) -> str {
+    match e {
+        JsError.Break => "Invalid break",
+        JsError.Continue => "Invalid continue",
+        JsError.Throw { value } => "Uncaught exception ${js_to_string(value)}",
+        JsError.Runtime { msg } => msg.clone(),
+    }
 }
 
-pub fn JSInterpreter.interpret_expression(interp: JSInterpreter, expr: str) -> JsValue fails { DlpError } {
-    fail DlpError.make(.Extractor, "jsinterp.interpret_expression is not implemented yet")
+priv fn concat2(a: str, b: str) -> str {
+    let out: str = a.clone()
+    out.push(b.clone())
+    out
 }
 
-pub fn JSInterpreter.extract_object(interp: JSInterpreter, name: str) -> Vec<(str, JsValue)> fails { DlpError } {
-    fail DlpError.make(.Extractor, "jsinterp.extract_object is not implemented yet")
+priv fn concat3(a: str, b: str, c: str) -> str {
+    let out: str = a.clone()
+    out.push(b.clone())
+    out.push(c.clone())
+    out
 }
 
-pub fn JSInterpreter.extract_function(interp: JSInterpreter, name: str) -> JsFunction fails { DlpError } {
-    fail DlpError.make(.Extractor, "jsinterp.extract_function is not implemented yet")
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
 }
 
-pub fn JSInterpreter.call_function(interp: JSInterpreter, name: str, args: Vec<JsValue>) -> JsValue fails { DlpError } {
-    fail DlpError.make(.Extractor, "jsinterp.call_function is not implemented yet")
+priv fn jsi_is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
 }
 
-pub fn JSInterpreter.build_function(interp: JSInterpreter, code: str) -> JsFunction fails { DlpError } {
-    fail DlpError.make(.Extractor, "jsinterp.build_function is not implemented yet")
+priv fn is_name_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8
+}
+
+priv fn is_name_char(b: u8) -> bool {
+    is_name_start(b) || jsi_is_digit_byte(b)
+}
+
+priv fn is_func_name_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 36u8 || jsi_is_digit_byte(b)
+}
+
+priv fn is_op_char(b: u8) -> bool {
+    match b {
+        43u8 | 45u8 | 42u8 | 47u8 | 37u8 | 38u8 | 124u8 | 94u8 | 61u8 | 60u8 | 62u8 | 33u8 | 44u8 | 59u8 | 123u8 | 125u8 | 58u8 | 91u8 => true,
+        _ => false,
+    }
+}
+
+priv fn is_quote_byte(b: u8) -> bool {
+    b == 39u8 || b == 34u8 || b == 47u8
+}
+
+priv fn skip_ws(s: str, from: u64) -> u64 {
+    let p = from
+    while p < s.len() && is_ws_byte(s.byte(p)) {
+        p += 1
+    }
+    p
+}
+
+priv fn match_name_end(s: str, pos: u64) -> Option<u64> {
+    if pos >= s.len() || !is_name_start(s.byte(pos)) {
+        return Option.None
+    }
+    let p = pos + 1
+    while p < s.len() && is_name_char(s.byte(p)) {
+        p += 1
+    }
+    Option.Some(p)
+}
+
+priv fn find_sub(s: str, needle: str, from: u64) -> Option<u64> {
+    if from >= s.len() {
+        return Option.None
+    }
+    if needle.len() == 0 {
+        return Option.Some(from)
+    }
+    let idx: u64 = std.text.find_from(s, needle, from) catch { std.NotFound { .. } => return Option.None }
+    Option.Some(idx)
+}
+
+priv fn truncate_mid(s: str, left: u64, right: u64) -> str {
+    if s.len() <= left + right + 3 {
+        return s.clone()
+    }
+    let out: str = s[0..left].clone()
+    out.push("...")
+    out.push(s[s.len() - right..s.len()].clone())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Scope storage
+// ---------------------------------------------------------------------------
+
+priv fn new_scope(mut interp: JSInterpreter, parent: Option<u64>) -> u64 {
+    let id = interp.scope_parents.len()
+    interp.scope_parents.push(parent)
+    id
+}
+
+priv fn scope_find_var(interp: JSInterpreter, scope: u64, key: str) -> Option<(u64, u64)> {
+    let cur: Option<u64> = Option.Some(scope)
+    while true {
+        match cur {
+            .Some(sid) => {
+                for i in 0..interp.var_keys.len() {
+                    if interp.var_scopes[i] == sid && interp.var_keys[i] == key {
+                        return Option.Some((sid, i))
+                    }
+                }
+                cur = interp.scope_parents[sid]
+            },
+            .None => return Option.None,
+        }
+    }
+    Option.None
+}
+
+priv fn scope_get_local(interp: JSInterpreter, scope: u64, key: str) -> Option<JsValue> {
+    for i in 0..interp.var_keys.len() {
+        if interp.var_scopes[i] == scope && interp.var_keys[i] == key {
+            return Option.Some(interp.var_values[i].clone())
+        }
+    }
+    Option.None
+}
+
+priv fn scope_set_local(mut interp: JSInterpreter, scope: u64, key: str, val: JsValue) {
+    for i in 0..interp.var_keys.len() {
+        if interp.var_scopes[i] == scope && interp.var_keys[i] == key {
+            let _old: JsValue = std.Vec.replace(mut interp.var_values, i, val.clone()) ?? JsValue.Undefined
+            return
+        }
+    }
+    interp.var_scopes.push(scope)
+    interp.var_keys.push(key.clone())
+    interp.var_values.push(val.clone())
+}
+
+priv fn scope_get(interp: JSInterpreter, scope: u64, key: str) -> Option<JsValue> {
+    match scope_find_var(interp, scope, key) {
+        .Some(pair) => Option.Some(interp.var_values[pair.1].clone()),
+        .None => Option.None,
+    }
+}
+
+priv fn scope_set(mut interp: JSInterpreter, scope: u64, key: str, val: JsValue) {
+    match scope_find_var(interp, scope, key) {
+        .Some(pair) => {
+            let _old: JsValue = std.Vec.replace(mut interp.var_values, pair.1, val.clone()) ?? JsValue.Undefined
+        },
+        .None => scope_set_local(mut interp, scope, key, val),
+    }
+}
+
+priv fn named_object(mut interp: JSInterpreter, scope: u64, obj: JsValue) -> str {
+    interp.named_counter += 1
+    let name = "__yt_dlp_jsinterp_obj${interp.named_counter}"
+    scope_set(mut interp, scope, name.clone(), obj)
+    name
+}
+
+// ---------------------------------------------------------------------------
+// Token scanning helpers (ports of the yt_dlp regex helpers)
+// ---------------------------------------------------------------------------
+
+/// Port of `JSInterpreter._separate`.
+priv fn js_separate(expr: str, delim: str, max_split: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if expr.len() == 0 || delim.len() == 0 {
+        return out
+    }
+    let paren: u64 = 0
+    let brace: u64 = 0
+    let bracket: u64 = 0
+    let start: u64 = 0
+    let splits: u64 = 0
+    let pos: u64 = 0
+    let delim_len: u64 = delim.len() - 1
+    let in_quote: u8 = 0
+    let escaping = false
+    let after_op: i32 = 0
+    let in_regex_char_group = false
+    for idx in 0..expr.len() {
+        let ch = expr.byte(idx)
+        if in_quote == 0 && (ch == 40u8 || ch == 123u8 || ch == 91u8) {
+            if ch == 40u8 {
+                paren += 1
+            } else if ch == 123u8 {
+                brace += 1
+            } else {
+                bracket += 1
+            }
+        } else if in_quote == 0 && (ch == 41u8 || ch == 125u8 || ch == 93u8) {
+            if ch == 41u8 {
+                if paren > 0 {
+                    paren -= 1
+                }
+            } else if ch == 125u8 {
+                if brace > 0 {
+                    brace -= 1
+                }
+            } else {
+                if bracket > 0 {
+                    bracket -= 1
+                }
+            }
+        } else if !escaping {
+            if is_quote_byte(ch) && (in_quote == ch || in_quote == 0) {
+                if in_quote != 0 || after_op != -1 || ch != 47u8 {
+                    if in_quote != 0 && !in_regex_char_group {
+                        in_quote = 0
+                    } else {
+                        in_quote = ch
+                    }
+                }
+            } else if in_quote == 47u8 && (ch == 91u8 || ch == 93u8) {
+                in_regex_char_group = ch == 91u8
+            }
+        }
+        escaping = !escaping && in_quote != 0 && ch == 92u8
+        let in_unary_op = in_quote == 0 && !in_regex_char_group && after_op > 0 && (ch == 45u8 || ch == 43u8)
+        if in_quote == 0 && is_op_char(ch) {
+            after_op = ch.to_i32()
+        } else if is_ws_byte(ch) {
+            // after_op keeps its previous value (char.isspace() and after_op)
+        } else {
+            after_op = -1
+        }
+        let delim_ch = delim.byte(pos)
+        if ch != delim_ch || paren > 0 || brace > 0 || bracket > 0 || in_quote != 0 || in_unary_op {
+            pos = 0
+            continue
+        } else if pos != delim_len {
+            pos += 1
+            continue
+        }
+        out.push(expr[start..idx - delim_len].clone())
+        start = idx + 1
+        pos = 0
+        splits += 1
+        if max_split > 0 && splits >= max_split {
+            break
+        }
+    }
+    out.push(expr[start..expr.len()].clone())
+    out
+}
+
+priv fn matching_paren(open: u8) -> u8 {
+    if open == 40u8 {
+        41u8
+    } else if open == 123u8 {
+        125u8
+    } else if open == 91u8 {
+        93u8
+    } else {
+        0u8
+    }
+}
+
+/// Port of `JSInterpreter._separate_at_paren`.
+priv fn separate_at_paren(expr: str, delim_in: Option<str>) -> Option<(str, str)> {
+    let d: str = match delim_in {
+        .Some(x) => x.clone(),
+        .None => {
+            if expr.len() == 0 {
+                return Option.None
+            }
+            let close = matching_paren(expr.byte(0))
+            if close == 0u8 {
+                return Option.None
+            }
+            let s: str = ""
+            if close < 128 {
+                s.push_ascii(close)
+            }
+            s
+        },
+    }
+    let parts = js_separate(expr, d, 1)
+    if parts.len() < 2 {
+        return Option.None
+    }
+    let first = parts[0].clone()
+    let second = parts[1].clone()
+    let inner: str = if first.len() >= 1 {
+        first[1..first.len()].clone().trim().clone()
+    } else {
+        ""
+    }
+    Option.Some((inner, second.trim().clone()))
+}
+
+priv fn split_argnames(args: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if args.len() == 0 {
+        out.push("")
+        return out
+    }
+    let parts = args.split(",")
+    for p in parts {
+        out.push(p.trim().clone())
+    }
+    out
+}
+
+priv fn jsi_strip_quotes(s: str) -> str {
+    if s.len() >= 2 {
+        let a = s.byte(0)
+        let b = s.byte(s.len() - 1)
+        if (a == 34u8 || a == 39u8) && a == b {
+            return s[1..s.len() - 1].clone()
+        }
+    }
+    s.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Function code extraction
+// ---------------------------------------------------------------------------
+
+priv fn register_function(mut interp: JSInterpreter, f: JsFunction) -> JsFunction {
+    let id = interp.functions.len()
+    let f2 = JsFunction { id: id, ..f.clone() }
+    interp.functions.push(f2.clone())
+    f2
+}
+
+priv fn find_anon_function(code: str) -> Option<(u64, u64, str)> {
+    let from = 0u64
+    while true {
+        let pos = match find_sub(code, "function(", from) {
+            .Some(p) => p,
+            .None => return Option.None,
+        }
+        from = pos + 1
+        let args_start = pos + 9
+        let close = match find_sub(code, ")", args_start) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let args = code[args_start..close].clone()
+        let p = skip_ws(code, close + 1)
+        if p < code.len() && code.byte(p) == 123u8 {
+            return Option.Some((pos, p, args))
+        }
+    }
+    Option.None
+}
+
+priv fn build_fn_from_code(mut interp: JSInterpreter, argnames: Vec<str>, code: str, parent: Option<u64>) -> JsFunction fails { JsError } {
+    let local_scope = new_scope(mut interp, parent)
+    let body = code.clone()
+    let changed = true
+    while changed {
+        changed = false
+        match find_anon_function(body.clone()) {
+            .Some(found) => {
+                let start = found.0
+                let brace = found.1
+                let args_str = found.2
+                let after_brace = body[brace..body.len()].clone()
+                match separate_at_paren(after_brace, Option.None) {
+                    .Some(pair) => {
+                        let inner = pair.0
+                        let remaining = pair.1
+                        let nested_args = split_argnames(args_str.clone())
+                        let nested = build_fn_from_code(mut interp, nested_args, inner, Option.Some(local_scope))?
+                        let nested_reg = register_function(mut interp, nested)
+                        let nm = named_object(mut interp, local_scope, JsValue.Function { id: nested_reg.id })
+                        body = concat3(body[0..start].clone(), nm, remaining)
+                        changed = true
+                    },
+                    .None => fail JsError.Runtime { msg: "No terminating paren" },
+                }
+            },
+            .None => (),
+        }
+    }
+    JsFunction { name: "", params: argnames.clone(), body: body, is_arrow: false, id: 0, local_scope: local_scope }
+}
+
+priv fn parse_fn_suffix(code: str, after_function: u64) -> Option<(Vec<str>, str)> {
+    let n = code.len()
+    let p = skip_ws(code.clone(), after_function)
+    if p >= n || code.byte(p) != 40u8 {
+        return Option.None
+    }
+    p += 1
+    let astart = p
+    while p < n && code.byte(p) != 41u8 {
+        p += 1
+    }
+    if p >= n {
+        return Option.None
+    }
+    let args_str = code[astart..p].clone()
+    p += 1
+    p = skip_ws(code.clone(), p)
+    if p >= n || code.byte(p) != 123u8 {
+        return Option.None
+    }
+    let brace_str = code[p..n].clone()
+    match separate_at_paren(brace_str, Option.None) {
+        .Some(pair) => Option.Some((split_argnames(args_str), pair.0)),
+        .None => Option.None,
+    }
+}
+
+priv fn find_function_def(code: str, funcname: str) -> Option<(Vec<str>, str)> {
+    let n = code.len()
+    let pos = 0u64
+    while pos < n {
+        // pattern 1: function\s+NAME
+        if std.text.matches_at(code, pos, "function") {
+            let p = pos + 8
+            if p < n && is_ws_byte(code.byte(p)) {
+                while p < n && is_ws_byte(code.byte(p)) {
+                    p += 1
+                }
+                if std.text.matches_at(code, p, funcname) {
+                    let q = p + funcname.len()
+                    match parse_fn_suffix(code, q) {
+                        .Some(res) => return Option.Some(res),
+                        .None => (),
+                    }
+                }
+            }
+        }
+        // pattern 2: [{;,]\s*NAME\s*=\s*function
+        let c = code.byte(pos)
+        if c == 123u8 || c == 59u8 || c == 44u8 {
+            let p = skip_ws(code, pos + 1)
+            if std.text.matches_at(code, p, funcname) {
+                let q = p + funcname.len()
+                let r = skip_ws(code, q)
+                if r < n && code.byte(r) == 61u8 {
+                    r = skip_ws(code, r + 1)
+                    if std.text.matches_at(code, r, "function") {
+                        match parse_fn_suffix(code, r + 8) {
+                            .Some(res) => return Option.Some(res),
+                            .None => (),
+                        }
+                    }
+                }
+            }
+        }
+        // pattern 3: (?:var|const|let)\s+NAME\s*=\s*function
+        let kw_len = 0u64
+        if std.text.matches_at(code, pos, "var") {
+            kw_len = 3
+        } else if std.text.matches_at(code, pos, "const") {
+            kw_len = 5
+        } else if std.text.matches_at(code, pos, "let") {
+            kw_len = 3
+        }
+        if kw_len > 0 {
+            let p = pos + kw_len
+            if p < n && is_ws_byte(code.byte(p)) {
+                while p < n && is_ws_byte(code.byte(p)) {
+                    p += 1
+                }
+                if std.text.matches_at(code, p, funcname) {
+                    let q = p + funcname.len()
+                    let r = skip_ws(code, q)
+                    if r < n && code.byte(r) == 61u8 {
+                        r = skip_ws(code, r + 1)
+                        if std.text.matches_at(code, r, "function") {
+                            match parse_fn_suffix(code, r + 8) {
+                                .Some(res) => return Option.Some(res),
+                                .None => (),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += 1
+    }
+    Option.None
+}
+
+priv fn extract_fn(mut interp: JSInterpreter, funcname: str, globals_in: Vec<Vec<(str, JsValue)>>) -> JsFunction fails { JsError } {
+    let code = interp.code.clone()
+    match find_function_def(code, funcname.clone()) {
+        .Some(def) => {
+            let argnames = def.0
+            let body = def.1
+            let parent: Option<u64> = Option.None
+            let gi = globals_in.len()
+            let k = gi
+            while k > 0 {
+                k -= 1
+                let sid = new_scope(mut interp, parent)
+                let entries: Vec<(str, JsValue)> = globals_in[k].clone()
+                for e in entries {
+                    scope_set_local(mut interp, sid, e.0.clone(), e.1.clone())
+                }
+                parent = Option.Some(sid)
+            }
+            let f = build_fn_from_code(mut interp, argnames, body, parent)?
+            let f2 = register_function(mut interp, f)
+            let f3 = JsFunction { name: funcname.clone(), ..f2 }
+            f3
+        },
+        .None => fail JsError.Runtime { msg: "Could not find JS function \"${funcname}\"" },
+    }
+}
+
+priv fn extract_obj(mut interp: JSInterpreter, objname: str, parent: Option<u64>) -> Vec<(str, JsValue)> fails { JsError } {
+    let code = interp.code.clone()
+    let from = 0u64
+    while true {
+        let pos = match find_sub(code, objname, from) {
+            .Some(p) => p,
+            .None => break,
+        }
+        from = pos + 1
+        if pos > 0 {
+            let prev = code.byte(pos - 1)
+            if is_name_char(prev) || prev == 46u8 {
+                continue
+            }
+        }
+        let p = skip_ws(code, pos + objname.len())
+        if p >= code.len() || code.byte(p) != 61u8 {
+            continue
+        }
+        p += 1
+        p = skip_ws(code, p)
+        if p >= code.len() || code.byte(p) != 123u8 {
+            continue
+        }
+        p += 1
+        let entries: Vec<(str, JsValue)> = []
+        let ok = true
+        let close_pos = 0u64
+        while true {
+            p = skip_ws(code, p)
+            if p >= code.len() {
+                ok = false
+                break
+            }
+            if code.byte(p) == 125u8 {
+                close_pos = p
+                break
+            }
+            let key: str = ""
+            let b = code.byte(p)
+            if b == 34u8 || b == 39u8 {
+                let q = p + 1
+                while q < code.len() && code.byte(q) != b {
+                    q += 1
+                }
+                if q >= code.len() {
+                    ok = false
+                    break
+                }
+                key = code[p + 1..q].clone()
+                p = q + 1
+            } else {
+                let ks = p
+                while p < code.len() && is_func_name_char(code.byte(p)) {
+                    p += 1
+                }
+                if p == ks {
+                    ok = false
+                    break
+                }
+                key = code[ks..p].clone()
+            }
+            p = skip_ws(code, p)
+            if p >= code.len() || code.byte(p) != 58u8 {
+                ok = false
+                break
+            }
+            p += 1
+            p = skip_ws(code, p)
+            if !std.text.matches_at(code, p, "function") {
+                ok = false
+                break
+            }
+            p += 8
+            p = skip_ws(code, p)
+            if p >= code.len() || code.byte(p) != 40u8 {
+                ok = false
+                break
+            }
+            p += 1
+            let astart = p
+            while p < code.len() && code.byte(p) != 41u8 {
+                p += 1
+            }
+            if p >= code.len() {
+                ok = false
+                break
+            }
+            let args_str = code[astart..p].clone()
+            p += 1
+            p = skip_ws(code, p)
+            if p >= code.len() || code.byte(p) != 123u8 {
+                ok = false
+                break
+            }
+            p += 1
+            let bstart = p
+            while p < code.len() && code.byte(p) != 125u8 {
+                p += 1
+            }
+            if p >= code.len() {
+                ok = false
+                break
+            }
+            let body = code[bstart..p].clone()
+            p += 1
+            if body.len() > 0 {
+                let argnames = split_argnames(args_str)
+                let f = build_fn_from_code(mut interp, argnames, body, parent)?
+                let f2 = register_function(mut interp, f)
+                entries.push((jsi_strip_quotes(key.clone()), JsValue.Function { id: f2.id }))
+            }
+            p = skip_ws(code, p)
+            if p < code.len() && code.byte(p) == 44u8 {
+                p += 1
+                continue
+            }
+        }
+        if !ok {
+            continue
+        }
+        let q = skip_ws(code, close_pos + 1)
+        if q < code.len() && code.byte(q) == 59u8 {
+            return entries
+        }
+    }
+    fail JsError.Runtime { msg: "Could not find object ${objname}" }
+}
+
+// ---------------------------------------------------------------------------
+// Public wrappers around internal failing helpers
+// ---------------------------------------------------------------------------
+
+pub fn JSInterpreter.extract_function(mut interp: JSInterpreter, name: str) -> JsFunction fails { DlpError } {
+    let empty: Vec<Vec<(str, JsValue)>> = []
+    let res: Result<JsFunction, JsError> = try {
+        let f = extract_fn(mut interp, name.clone(), empty)?
+        .Ok(f)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(f) => f,
+        .Err(e) => fail DlpError.make(.Extractor, js_error_message(e)),
+    }
+}
+
+pub fn JSInterpreter.extract_function_with_globals(mut interp: JSInterpreter, name: str, globals: Vec<Vec<(str, JsValue)>>) -> JsFunction fails { DlpError } {
+    let res: Result<JsFunction, JsError> = try {
+        let f = extract_fn(mut interp, name.clone(), globals)?
+        .Ok(f)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(f) => f,
+        .Err(e) => fail DlpError.make(.Extractor, js_error_message(e)),
+    }
+}
+
+pub fn JSInterpreter.extract_object(mut interp: JSInterpreter, name: str) -> Vec<(str, JsValue)> fails { DlpError } {
+    let res: Result<Vec<(str, JsValue)>, JsError> = try {
+        let v = extract_obj(mut interp, name.clone(), Option.None)?
+        .Ok(v)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail DlpError.make(.Extractor, js_error_message(e)),
+    }
+}
+
+pub fn JSInterpreter.build_function(mut interp: JSInterpreter, code: str) -> JsFunction fails { DlpError } {
+    let res: Result<JsFunction, JsError> = try {
+        let argnames: Vec<str> = []
+        let body = code.clone()
+        let trimmed = code.trim()
+        if trimmed.starts_with("function") {
+            let p = skip_ws(code.clone(), 8)
+            if p < code.len() && code.byte(p) == 40u8 {
+                p += 1
+                let astart = p
+                while p < code.len() && code.byte(p) != 41u8 {
+                    p += 1
+                }
+                if p < code.len() {
+                    let args_str = code[astart..p].clone()
+                    for a in split_argnames(args_str) {
+                        argnames.push(a.clone())
+                    }
+                    p += 1
+                    p = skip_ws(code.clone(), p)
+                    if p < code.len() && code.byte(p) == 123u8 {
+                        match separate_at_paren(code[p..code.len()].clone(), Option.None) {
+                            .Some(pair) => { body = pair.0 },
+                            .None => fail JsError.Runtime { msg: "No terminating paren" },
+                        }
+                    }
+                }
+            }
+        }
+        let f = build_fn_from_code(mut interp, argnames, body, Option.None)?
+        let f2 = register_function(mut interp, f)
+        .Ok(f2)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(f) => f,
+        .Err(e) => fail DlpError.make(.Extractor, js_error_message(e)),
+    }
+}
+
+pub fn JSInterpreter.call_extracted(mut interp: JSInterpreter, f: JsFunction, args: Vec<JsValue>) -> JsValue fails { DlpError } {
+    let res: Result<JsValue, JsError> = try {
+        let r = call_fn_id(mut interp, f.id, args, [], 100)?
+        .Ok(r)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail DlpError.make(.Extractor, js_error_message(e)),
+    }
+}
+
+pub fn JSInterpreter.call_value(mut interp: JSInterpreter, f: JsValue, args: Vec<JsValue>) -> JsValue fails { DlpError } {
+    let res: Result<JsValue, JsError> = try {
+        let r = call_fn_value(mut interp, f, args, [], 100)?
+        .Ok(r)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail DlpError.make(.Extractor, js_error_message(e)),
+    }
+}
+
+pub fn JSInterpreter.call_function(mut interp: JSInterpreter, name: str, args: Vec<JsValue>) -> JsValue fails { DlpError } {
+    let f = interp.extract_function(name.clone())?
+    let r = interp.call_extracted(f, args)?
+    r
+}
+
+pub fn JSInterpreter.undefined_varnames(interp: JSInterpreter) -> Vec<str> {
+    interp.undefined_varnames.clone()
 }
 
 pub fn JSInterpreter.separate(interp: JSInterpreter, code: str) -> (str, str) {
-    (code.clone(), "")
+    let _ = interp
+    match separate_at_paren(code, Option.None) {
+        .Some(pair) => pair,
+        .None => (code.clone(), ""),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calling functions
+// ---------------------------------------------------------------------------
+
+priv fn call_fn_id(mut interp: JSInterpreter, id: u64, args: Vec<JsValue>, kwargs: Vec<(str, JsValue)>, allow_recursion: i64) -> JsValue fails { JsError } {
+    let f: JsFunction = match interp.functions.get_cloned(id) {
+        .Some(x) => x,
+        .None => fail JsError.Runtime { msg: "Unknown function id ${id}" },
+    }
+    let local_scope = f.local_scope
+    for i in 0..f.params.len() {
+        let val: JsValue = if i < args.len() {
+            args[i].clone()
+        } else {
+            JsValue.Null
+        }
+        scope_set_local(mut interp, local_scope, f.params[i].clone(), val)
+    }
+    for kw in kwargs {
+        scope_set_local(mut interp, local_scope, kw.0.clone(), kw.1.clone())
+    }
+    let body = f.body.replace("\n", " ")
+    let res = interpret_stmt_full(mut interp, body, local_scope, allow_recursion - 1, false)?
+    if res.1 {
+        return res.0
+    }
+    JsValue.Null
+}
+
+priv fn call_fn_value(mut interp: JSInterpreter, f: JsValue, args: Vec<JsValue>, kwargs: Vec<(str, JsValue)>, allow_recursion: i64) -> JsValue fails { JsError } {
+    match f {
+        JsValue.Function { id } => call_fn_id(mut interp, id, args, kwargs, allow_recursion)?,
+        _ => fail JsError.Runtime { msg: "not a function" },
+    }
+}
+
+priv fn try_stmt(mut interp: JSInterpreter, stmt: str, scope: u64, allow_recursion: i64) -> Result<(JsValue, bool), JsError> {
+    try {
+        let r = interpret_stmt_full(mut interp, stmt, scope, allow_recursion, false)?
+        .Ok(r)
+    } catch { e => .Err(e) }
+}
+
+priv fn get_or_extract_fn(mut interp: JSInterpreter, fname: str) -> u64 fails { JsError } {
+    for i in 0..interp.fn_cache.len() {
+        if interp.fn_cache[i].0 == fname {
+            return interp.fn_cache[i].1
+        }
+    }
+    let empty: Vec<Vec<(str, JsValue)>> = []
+    let f = extract_fn(mut interp, fname.clone(), empty)?
+    interp.fn_cache.push((fname.clone(), f.id))
+    f.id
+}
+
+// ---------------------------------------------------------------------------
+// Indexing and operators
+// ---------------------------------------------------------------------------
+
+priv fn obj_length(obj: JsValue) -> Option<u64> {
+    match obj {
+        JsValue.Str { v } => Option.Some(v.len()),
+        JsValue.List { items } => Option.Some(items.len()),
+        JsValue.Object { keys, .. } => Option.Some(keys.len()),
+        _ => Option.None,
+    }
+}
+
+priv fn js_to_i64_trunc(v: JsValue) -> i64 {
+    match v {
+        JsValue.Number { v: x } => {
+            if std.f64.is_nan(x) {
+                0
+            } else {
+                std.f64.trunc(x).to_i64()
+            }
+        },
+        JsValue.Bool { v: b } => if b { 1 } else { 0 },
+        JsValue.Str { v: s } => std.num.parse_i64(s.trim()) ?? 0i64,
+        _ => 0,
+    }
+}
+
+priv fn js_index_key(idx: JsValue) -> str {
+    match idx {
+        JsValue.Str { v } => v.clone(),
+        JsValue.Number { v } => js_number_to_string(v),
+        JsValue.Bool { v } => if v { "True" } else { "False" },
+        JsValue.Null => "None",
+        JsValue.Undefined => "undefined",
+        _ => js_to_string(idx),
+    }
+}
+
+priv fn js_index(obj: JsValue, idx: JsValue, allow_undefined: bool) -> JsValue fails { JsError } {
+    // `idx == 'length'`
+    let is_length = false
+    match idx.clone() {
+        JsValue.Str { v } => {
+            if v == "length" {
+                is_length = true
+            }
+        },
+        _ => (),
+    }
+    if is_length {
+        match obj_length(obj.clone()) {
+            .Some(n) => return JsValue.Number { v: n.to_f64() },
+            .None => {
+                if allow_undefined {
+                    return JsValue.Undefined
+                }
+                fail JsError.Runtime { msg: "Cannot get length" }
+            },
+        }
+    }
+    match obj.clone() {
+        JsValue.List { items } => {
+            let i: i64 = -1
+            match idx.clone() {
+                JsValue.Number { v } => {
+                    if !std.f64.is_nan(v) {
+                        i = std.f64.trunc(v).to_i64()
+                    }
+                },
+                JsValue.Str { v } => {
+                    i = std.num.parse_i64(v.trim()) ?? -1i64
+                },
+                JsValue.Bool { v: b } => i = if b { 1 } else { 0 },
+                _ => i = -1,
+            }
+            if i < 0 {
+                i += items.len().to_i64()
+            }
+            if i < 0 || i >= items.len().to_i64() {
+                if allow_undefined {
+                    return JsValue.Undefined
+                }
+                fail JsError.Runtime { msg: "Cannot get index ${js_to_string(idx)}" }
+            }
+            items[i.to_u64()].clone()
+        },
+        JsValue.Object { .. } => {
+            let key = js_index_key(idx.clone())
+            match js_object_get(obj.clone(), key) {
+                .Some(v) => v,
+                .None => {
+                    if allow_undefined {
+                        JsValue.Undefined
+                    } else {
+                        fail JsError.Runtime { msg: "Cannot get index ${js_to_string(idx)}" }
+                    }
+                },
+            }
+        },
+        _ => {
+            if allow_undefined {
+                JsValue.Undefined
+            } else {
+                fail JsError.Runtime { msg: "Cannot get index ${js_to_string(idx)}" }
+            }
+        },
+    }
+}
+
+priv fn js_index_set(obj: JsValue, idx: i64, val: JsValue) -> JsValue fails { JsError } {
+    match obj.clone() {
+        JsValue.List { items } => {
+            let i = idx
+            if i < 0 {
+                i += items.len().to_i64()
+            }
+            if i < 0 || i >= items.len().to_i64() {
+                fail JsError.Runtime { msg: "List index out of range" }
+            }
+            let _old: JsValue = std.Vec.replace(mut items, i.to_u64(), val.clone()) ?? JsValue.Undefined
+            JsValue.List { items: items }
+        },
+        JsValue.Object { .. } => {
+            let key = js_number_to_string(idx.to_f64())
+            js_object_put(obj.clone(), key, val)
+        },
+        _ => fail JsError.Runtime { msg: "Cannot set index" },
+    }
+}
+
+priv fn is_undefined_val(v: JsValue) -> bool {
+    match v {
+        JsValue.Undefined => true,
+        _ => false,
+    }
+}
+
+priv fn is_str_val(v: JsValue) -> bool {
+    match v {
+        JsValue.Str { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_list_val(v: JsValue) -> bool {
+    match v {
+        JsValue.List { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_number_val(v: JsValue) -> bool {
+    match v {
+        JsValue.Number { .. } => true,
+        _ => false,
+    }
+}
+
+/// Python `a or 0` coerced to a float.
+priv fn num_or_zero(v: JsValue) -> f64 {
+    if !py_truthy(v.clone()) {
+        return 0.0
+    }
+    match v {
+        JsValue.Number { v: x } => x,
+        JsValue.Bool { v: b } => if b { 1.0 } else { 0.0 },
+        JsValue.Str { v: s } => std.num.parse_f64(s.trim()) ?? std.f64.NAN,
+        JsValue.Null => 0.0,
+        _ => std.f64.NAN,
+    }
+}
+
+priv fn js_zeroise(v: JsValue) -> i64 {
+    match v {
+        JsValue.Null => 0,
+        JsValue.Undefined => 0,
+        JsValue.Number { v: x } => {
+            if std.f64.is_nan(x) {
+                0
+            } else {
+                std.f64.trunc(x).to_i64()
+            }
+        },
+        JsValue.Bool { v: b } => if b { 1 } else { 0 },
+        JsValue.Str { v: s } => {
+            let f: f64 = std.num.parse_f64(s.trim()) ?? std.f64.NAN
+            if std.f64.is_nan(f) {
+                0
+            } else {
+                std.f64.trunc(f).to_i64()
+            }
+        },
+        _ => 0,
+    }
+}
+
+priv fn shift_left32(a: i64, b: i64) -> i64 fails { JsError } {
+    if b < 0 {
+        fail JsError.Runtime { msg: "negative shift count" }
+    }
+    if b >= 32 {
+        return 0
+    }
+    let ua: u64 = a.to_u64() & 0xFFFFFFFFu64
+    let res: u64 = (ua << b.to_u64()) & 0xFFFFFFFFu64
+    res.to_i64()
+}
+
+priv fn shift_right32(a: i64, b: i64) -> i64 fails { JsError } {
+    if b < 0 {
+        fail JsError.Runtime { msg: "negative shift count" }
+    }
+    if b >= 32 {
+        return if a < 0 { -1 } else { 0 }
+    }
+    a >> b
+}
+
+priv fn js_compare_str(v: JsValue) -> str {
+    if !py_truthy(v.clone()) {
+        return "0"
+    }
+    match v {
+        JsValue.Str { v: s } => s.clone(),
+        JsValue.Number { v: x } => js_number_to_string(x),
+        JsValue.Bool { v: b } => if b { "True" } else { "False" },
+        _ => js_to_string(v),
+    }
+}
+
+priv fn js_compare_op(op: str, a: JsValue, b: JsValue) -> bool {
+    if is_undefined_val(a.clone()) || is_undefined_val(b.clone()) {
+        return false
+    }
+    if is_str_val(a.clone()) || is_str_val(b.clone()) {
+        let sa = js_compare_str(a.clone())
+        let sb = js_compare_str(b.clone())
+        return match op {
+            "<" => sa < sb,
+            "<=" => sa <= sb,
+            ">" => sa > sb,
+            ">=" => sa >= sb,
+            _ => false,
+        }
+    }
+    let na: f64 = if py_truthy(a.clone()) { js_to_number(a) } else { 0.0 }
+    let nb: f64 = if py_truthy(b.clone()) { js_to_number(b) } else { 0.0 }
+    match op {
+        "<" => na < nb,
+        "<=" => na <= nb,
+        ">" => na > nb,
+        ">=" => na >= nb,
+        _ => false,
+    }
+}
+
+priv fn floor_mod(a: f64, b: f64) -> f64 {
+    a - b * std.f64.floor(a / b)
+}
+
+priv fn js_operator(mut interp: JSInterpreter, op: str, left_val: JsValue, right_expr: str, expr: str, scope: u64, allow_recursion: i64) -> JsValue fails { JsError } {
+    let rexpr = right_expr.clone()
+    if op == "||" || op == "&&" {
+        let t = js_truthy(left_val.clone())
+        let is_and = op == "&&"
+        if is_and != t {
+            return left_val.clone()
+        }
+    } else if op == "??" {
+        if !left_val.is_nullish() {
+            return left_val.clone()
+        }
+    } else if op == "?" {
+        let parts = js_separate(rexpr.clone(), ":", 1)
+        if parts.len() < 2 {
+            fail JsError.Runtime { msg: "Failed ternary in: ${truncate_mid(expr, 50, 50)}" }
+        }
+        let chosen = if js_truthy(left_val.clone()) {
+            parts[0].clone()
+        } else {
+            parts[1].clone()
+        }
+        let rv = interpret_expr(mut interp, chosen, scope, allow_recursion)?
+        return rv
+    }
+    let right_val = interpret_expr(mut interp, rexpr, scope, allow_recursion)?
+    if op == "" || op == "?" || op == "??" || op == "||" || op == "&&" {
+        return right_val
+    }
+    if op == "+" && (is_str_val(left_val.clone()) || is_str_val(right_val.clone())) {
+        let out: str = js_to_string(left_val.clone())
+        out.push(js_to_string(right_val.clone()))
+        return JsValue.Str { v: out }
+    }
+    if op == "|" || op == "^" || op == "&" || op == "<<" || op == ">>" {
+        let a32: i64 = int_to_int32(js_zeroise(left_val.clone())).to_i64()
+        let b32: i64 = int_to_int32(js_zeroise(right_val.clone())).to_i64()
+        let r: i32 = match op {
+            "|" => (a32 | b32).to_i32(),
+            "^" => (a32 ^ b32).to_i32(),
+            "&" => (a32 & b32).to_i32(),
+            "<<" => int_to_int32(shift_left32(a32, b32)?),
+            ">>" => int_to_int32(shift_right32(a32, b32)?),
+            _ => 0i32,
+        }
+        return JsValue.Number { v: r.to_i64().to_f64() }
+    }
+    if op == "===" {
+        return JsValue.Bool { v: js_strict_eq(left_val.clone(), right_val.clone()) }
+    }
+    if op == "!==" {
+        return JsValue.Bool { v: !js_strict_eq(left_val.clone(), right_val.clone()) }
+    }
+    if op == "==" {
+        return JsValue.Bool { v: js_eq(left_val.clone(), right_val.clone()) }
+    }
+    if op == "!=" {
+        return JsValue.Bool { v: !js_eq(left_val.clone(), right_val.clone()) }
+    }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        return JsValue.Bool { v: js_compare_op(op.clone(), left_val.clone(), right_val.clone()) }
+    }
+    if op == "+" || op == "-" || op == "*" {
+        if is_undefined_val(left_val.clone()) || is_undefined_val(right_val.clone()) {
+            return JsValue.Number { v: std.f64.NAN }
+        }
+        let a = num_or_zero(left_val.clone())
+        let b = num_or_zero(right_val.clone())
+        let r: f64 = if op == "+" {
+            a + b
+        } else if op == "-" {
+            a - b
+        } else {
+            a * b
+        }
+        return JsValue.Number { v: r }
+    }
+    if op == "/" {
+        if is_undefined_val(left_val.clone()) || is_undefined_val(right_val.clone()) {
+            return JsValue.Number { v: std.f64.NAN }
+        }
+        if !py_truthy(left_val.clone()) && !py_truthy(right_val.clone()) {
+            return JsValue.Number { v: std.f64.NAN }
+        }
+        if py_truthy(right_val.clone()) {
+            let a = num_or_zero(left_val.clone())
+            let b = num_or_zero(right_val.clone())
+            return JsValue.Number { v: a / b }
+        }
+        return JsValue.Number { v: std.f64.INFINITY }
+    }
+    if op == "%" {
+        if is_undefined_val(left_val.clone()) || is_undefined_val(right_val.clone()) {
+            return JsValue.Number { v: std.f64.NAN }
+        }
+        if !py_truthy(right_val.clone()) {
+            return JsValue.Number { v: std.f64.NAN }
+        }
+        let a = num_or_zero(left_val.clone())
+        let b = num_or_zero(right_val.clone())
+        return JsValue.Number { v: floor_mod(a, b) }
+    }
+    if op == "**" {
+        if !py_truthy(right_val.clone()) {
+            return JsValue.Number { v: 1.0 }
+        }
+        if is_undefined_val(left_val.clone()) || is_undefined_val(right_val.clone()) {
+            return JsValue.Number { v: std.f64.NAN }
+        }
+        let a = num_or_zero(left_val.clone())
+        let b = num_or_zero(right_val.clone())
+        return JsValue.Number { v: std.f64.pow(a, b) }
+    }
+    fail JsError.Runtime { msg: "Unsupported operator ${op} in: ${truncate_mid(expr, 50, 50)}" }
+}
+
+// ---------------------------------------------------------------------------
+// Expression parsing helpers
+// ---------------------------------------------------------------------------
+
+priv fn jsi_parse_i64_opt(s: str) -> Option<i64> {
+    let v: i64 = std.num.parse_i64(s.clone()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return Option.None,
+    }
+    Option.Some(v)
+}
+
+priv fn match_stmt_prefix(stmt: str) -> (u8, u64) {
+    if std.text.matches_at(stmt.clone(), 0, "var") && stmt.len() > 3 && is_ws_byte(stmt.byte(3)) {
+        return (1u8, 4u64)
+    }
+    if std.text.matches_at(stmt.clone(), 0, "const") && stmt.len() > 5 && is_ws_byte(stmt.byte(5)) {
+        return (1u8, 6u64)
+    }
+    if std.text.matches_at(stmt.clone(), 0, "let") && stmt.len() > 3 && is_ws_byte(stmt.byte(3)) {
+        return (1u8, 4u64)
+    }
+    if std.text.matches_at(stmt.clone(), 0, "return") {
+        if stmt.len() == 6 {
+            return (2u8, 6u64)
+        }
+        let ch = stmt.byte(6)
+        if is_ws_byte(ch) {
+            let p = 6u64
+            while p < stmt.len() && is_ws_byte(stmt.byte(p)) {
+                p += 1
+            }
+            return (2u8, p)
+        }
+        if ch == 34u8 || ch == 39u8 {
+            return (2u8, 6u64)
+        }
+    }
+    if std.text.matches_at(stmt.clone(), 0, "throw") && stmt.len() > 5 && is_ws_byte(stmt.byte(5)) {
+        let p = 5u64
+        while p < stmt.len() && is_ws_byte(stmt.byte(p)) {
+            p += 1
+        }
+        return (3u8, p)
+    }
+    (0u8, 0u64)
+}
+
+priv fn match_control(expr: str) -> (u8, u64) {
+    if std.text.matches_at(expr.clone(), 0, "try") {
+        let p = skip_ws(expr.clone(), 3)
+        if p < expr.len() && expr.byte(p) == 123u8 {
+            return (1u8, p + 1)
+        }
+    }
+    if std.text.matches_at(expr.clone(), 0, "if") {
+        let p = skip_ws(expr.clone(), 2)
+        if p < expr.len() && expr.byte(p) == 40u8 {
+            return (2u8, p + 1)
+        }
+    }
+    if std.text.matches_at(expr.clone(), 0, "switch") {
+        let p = skip_ws(expr.clone(), 6)
+        if p < expr.len() && expr.byte(p) == 40u8 {
+            return (3u8, p + 1)
+        }
+    }
+    if std.text.matches_at(expr.clone(), 0, "for") {
+        let p = skip_ws(expr.clone(), 3)
+        if p < expr.len() && expr.byte(p) == 40u8 {
+            return (4u8, p + 1)
+        }
+    }
+    (0u8, 0u64)
+}
+
+priv fn match_catch(expr: str) -> Option<(Option<str>, u64)> {
+    if !std.text.matches_at(expr.clone(), 0, "catch") {
+        return Option.None
+    }
+    let p = skip_ws(expr.clone(), 5)
+    if p >= expr.len() {
+        return Option.None
+    }
+    if expr.byte(p) == 40u8 {
+        let q = skip_ws(expr.clone(), p + 1)
+        let nend = match match_name_end(expr.clone(), q) {
+            .Some(e) => e,
+            .None => return Option.None,
+        }
+        let name = expr[q..nend].clone()
+        let r = skip_ws(expr.clone(), nend)
+        if r >= expr.len() || expr.byte(r) != 41u8 {
+            return Option.None
+        }
+        let s = r + 1
+        if s >= expr.len() || expr.byte(s) != 123u8 {
+            return Option.None
+        }
+        return Option.Some((Option.Some(name), s + 1))
+    }
+    if expr.byte(p) == 123u8 {
+        return Option.Some((Option.None, p + 1))
+    }
+    Option.None
+}
+
+priv fn parse_assignment(expr: str) -> Option<(str, Option<str>, str, str)> {
+    let end = match match_name_end(expr.clone(), 0) {
+        .Some(e) => e,
+        .None => return Option.None,
+    }
+    let out_name = expr[0..end].clone()
+    let p = end
+    let idx: Option<str> = Option.None
+    if p < expr.len() && expr.byte(p) == 91u8 {
+        let depth: i64 = 0
+        let q = p
+        let found = false
+        while q < expr.len() {
+            let ch = expr.byte(q)
+            if ch == 91u8 {
+                depth += 1
+            } else if ch == 93u8 {
+                depth -= 1
+                if depth == 0 {
+                    found = true
+                    q += 1
+                    break
+                }
+            }
+            q += 1
+        }
+        if !found {
+            return Option.None
+        }
+        idx = Option.Some(expr[p + 1..q - 1].clone())
+        p = q
+    }
+    p = skip_ws(expr.clone(), p)
+    let ops = ["??", "||", "&&", ">>", "<<", "**", "?", "|", "^", "&", "+", "-", "*", "%", "/"]
+    let op = ""
+    let found_op = false
+    for cand in ops {
+        if std.text.matches_at(expr, p, cand) {
+            let after = p + cand.len()
+            if after < expr.len() && expr.byte(after) == 61u8 && !(after + 1 < expr.len() && expr.byte(after + 1) == 61u8) {
+                op = cand.clone()
+                p = after + 1
+                found_op = true
+                break
+            }
+        }
+    }
+    if !found_op {
+        if p < expr.len() && expr.byte(p) == 61u8 && !(p + 1 < expr.len() && expr.byte(p + 1) == 61u8) {
+            p += 1
+            op = ""
+        } else {
+            return Option.None
+        }
+    }
+    Option.Some((out_name, idx, op, expr[p..expr.len()].clone()))
+}
+
+priv fn rewrite_incdec(mut interp: JSInterpreter, expr: str, scope: u64) -> str fails { JsError } {
+    let out: str = ""
+    let i = 0u64
+    let last = 0u64
+    while i < expr.len() {
+        let ch = expr.byte(i)
+        let pre = false
+        let sign_plus = false
+        let var_name = ""
+        let mend = i
+        let matched = false
+        if (ch == 43u8 || ch == 45u8) && i + 1 < expr.len() && expr.byte(i + 1) == ch {
+            match match_name_end(expr, i + 2) {
+                .Some(ne) => {
+                    pre = true
+                    sign_plus = ch == 43u8
+                    var_name = expr[i + 2..ne].clone()
+                    mend = ne
+                    matched = true
+                },
+                .None => (),
+            }
+        }
+        if !matched {
+            match match_name_end(expr, i) {
+                .Some(ne) => {
+                    if ne + 1 < expr.len() {
+                        let c1 = expr.byte(ne)
+                        let c2 = expr.byte(ne + 1)
+                        if (c1 == 43u8 || c1 == 45u8) && c2 == c1 {
+                            pre = false
+                            sign_plus = c1 == 43u8
+                            var_name = expr[i..ne].clone()
+                            mend = ne + 2
+                            matched = true
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        if matched {
+            let cur: JsValue = match scope_get(interp, scope, var_name.clone()) {
+                .Some(v) => v,
+                .None => fail JsError.Runtime { msg: "undefined variable ${var_name}" },
+            }
+            let cur_num: f64 = match cur.clone() {
+                JsValue.Number { v } => v,
+                JsValue.Bool { v: b } => if b { 1.0 } else { 0.0 },
+                _ => fail JsError.Runtime { msg: "cannot increment ${var_name}" },
+            }
+            let delta: f64 = if sign_plus { 1.0 } else { -1.0 }
+            let newv = JsValue.Number { v: cur_num + delta }
+            scope_set(mut interp, scope, var_name.clone(), newv.clone())
+            let ret = if pre { newv } else { cur }
+            let nm = named_object(mut interp, scope, ret)
+            out.push(expr[last..i].clone())
+            out.push(nm)
+            last = mend
+            i = mend
+            continue
+        }
+        i += 1
+    }
+    out.push(expr[last..expr.len()].clone())
+    out
+}
+
+priv fn parse_return_name(expr: str) -> Option<str> {
+    let end = match match_name_end(expr.clone(), 0) {
+        .Some(e) => e,
+        .None => return Option.None,
+    }
+    if end != expr.len() {
+        return Option.None
+    }
+    if expr.starts_with("if") || expr.starts_with("return") || expr.starts_with("true") || expr.starts_with("false") || expr.starts_with("null") || expr.starts_with("undefined") || expr.starts_with("NaN") {
+        return Option.None
+    }
+    Option.Some(expr.clone())
+}
+
+priv struct AttrMatch {
+    var_name: str,
+    nullish: bool,
+    member_lit: Option<str>,
+    member_expr: Option<str>,
+    end: u64,
+}
+
+priv fn scan_member(expr: str, from: u64) -> str {
+    if from >= expr.len() {
+        return ""
+    }
+    let p = from
+    while p < expr.len() && expr.byte(p) != 40u8 {
+        p += 1
+    }
+    expr[from..p].clone()
+}
+
+priv fn match_nested_brackets(expr: str, pos: u64) -> Option<(str, u64)> {
+    let start = pos
+    let p = pos
+    let c1 = 0u64
+    while p < expr.len() {
+        let b = expr.byte(p)
+        if b == 91u8 || b == 93u8 {
+            break
+        }
+        c1 += 1
+        p += 1
+    }
+    if c1 == 0 {
+        return Option.None
+    }
+    if p < expr.len() && expr.byte(p) == 93u8 {
+        return Option.Some((expr[start..p].clone(), p + 1))
+    }
+    if p < expr.len() && expr.byte(p) == 91u8 {
+        p += 1
+        let c2 = 0u64
+        while p < expr.len() {
+            let b = expr.byte(p)
+            if b == 91u8 || b == 93u8 {
+                break
+            }
+            c2 += 1
+            p += 1
+        }
+        if c2 == 0 {
+            return Option.None
+        }
+        if p < expr.len() && expr.byte(p) == 93u8 {
+            p += 1
+            if p < expr.len() && expr.byte(p) == 93u8 {
+                return Option.Some((expr[start..p].clone(), p + 1))
+            }
+            return Option.None
+        }
+        if p < expr.len() && expr.byte(p) == 91u8 {
+            p += 1
+            let c3 = 0u64
+            while p < expr.len() && expr.byte(p) != 93u8 {
+                c3 += 1
+                p += 1
+            }
+            if c3 == 0 {
+                return Option.None
+            }
+            if p < expr.len() && expr.byte(p) == 93u8 {
+                p += 1
+                if p < expr.len() && expr.byte(p) == 93u8 {
+                    p += 1
+                    if p < expr.len() && expr.byte(p) == 93u8 {
+                        return Option.Some((expr[start..p].clone(), p + 1))
+                    }
+                }
+            }
+            return Option.None
+        }
+        return Option.None
+    }
+    Option.None
+}
+
+priv fn parse_attribute(expr: str) -> Option<AttrMatch> {
+    let end = match match_name_end(expr.clone(), 0) {
+        .Some(e) => e,
+        .None => return Option.None,
+    }
+    let var_name = expr[0..end].clone()
+    if end >= expr.len() {
+        return Option.None
+    }
+    let c = expr.byte(end)
+    if c == 46u8 {
+        let member = scan_member(expr.clone(), end + 1)
+        if member.len() == 0 {
+            return Option.None
+        }
+        let mend = end + 1 + member.len()
+        return Option.Some(AttrMatch { var_name: var_name, nullish: false, member_lit: Option.Some(member), member_expr: Option.None, end: mend })
+    }
+    if c == 63u8 {
+        if end + 1 >= expr.len() || expr.byte(end + 1) != 46u8 {
+            return Option.None
+        }
+        let member = scan_member(expr.clone(), end + 2)
+        if member.len() == 0 {
+            return Option.None
+        }
+        let mend = end + 2 + member.len()
+        return Option.Some(AttrMatch { var_name: var_name, nullish: true, member_lit: Option.Some(member), member_expr: Option.None, end: mend })
+    }
+    if c == 91u8 {
+        match match_nested_brackets(expr.clone(), end + 1) {
+            .Some(pair) => {
+                let inner = pair.0
+                let after = skip_ws(expr.clone(), pair.1)
+                return Option.Some(AttrMatch { var_name: var_name, nullish: false, member_lit: Option.None, member_expr: Option.Some(inner), end: after })
+            },
+            .None => return Option.None,
+        }
+    }
+    Option.None
+}
+
+priv fn parse_indexing(expr: str) -> Option<(str, str)> {
+    let end = match match_name_end(expr.clone(), 0) {
+        .Some(e) => e,
+        .None => return Option.None,
+    }
+    if end >= expr.len() || expr.byte(end) != 91u8 || expr.byte(expr.len() - 1) != 93u8 {
+        return Option.None
+    }
+    let idx = expr[end + 1..expr.len() - 1].clone()
+    if idx.len() == 0 {
+        return Option.None
+    }
+    Option.Some((expr[0..end].clone(), idx))
+}
+
+priv fn parse_function_call(expr: str) -> Option<(str, str)> {
+    let end = match match_name_end(expr.clone(), 0) {
+        .Some(e) => e,
+        .None => return Option.None,
+    }
+    if end >= expr.len() || expr.byte(end) != 40u8 || expr.byte(expr.len() - 1) != 41u8 {
+        return Option.None
+    }
+    let args = expr[end + 1..expr.len() - 1].clone()
+    Option.Some((expr[0..end].clone(), args))
+}
+
+// ---------------------------------------------------------------------------
+// Literal parsing
+// ---------------------------------------------------------------------------
+
+priv fn parse_js_string_literal(lit: str) -> Option<JsValue> {
+    if lit.len() < 2 {
+        return Option.None
+    }
+    let q = lit.byte(0)
+    if q != 34u8 && q != 39u8 {
+        return Option.None
+    }
+    if lit.byte(lit.len() - 1) != q {
+        return Option.None
+    }
+    let buf: Vec<u8> = []
+    let i = 1u64
+    let end = lit.len() - 1
+    while i < end {
+        let ch = lit.byte(i)
+        if ch == 92u8 {
+            i += 1
+            if i >= end {
+                return Option.None
+            }
+            let e = lit.byte(i)
+            if e == 110u8 {
+                buf.push(10u8)
+            } else if e == 114u8 {
+                buf.push(13u8)
+            } else if e == 116u8 {
+                buf.push(9u8)
+            } else if e == 98u8 {
+                buf.push(8u8)
+            } else if e == 102u8 {
+                buf.push(12u8)
+            } else if e == 117u8 {
+                if i + 4 >= end + 1 {
+                    return Option.None
+                }
+                let cp: u32 = 0
+                for k in 0..4u64 {
+                    let hb = lit.byte(i + 1 + k)
+                    let hv: u32 = jsi_hex_val(hb) ?? 999u32
+                    if hv == 999u32 {
+                        return Option.None
+                    }
+                    cp = cp * 16u32 + hv
+                }
+                push_utf8_scalar(mut buf, cp)
+                i += 4
+            } else {
+                buf.push(e)
+            }
+            i += 1
+        } else {
+            buf.push(ch)
+            i += 1
+        }
+    }
+    let s: str = std.text.from_utf8(buf) catch { std.Malformed { .. } => return Option.None }
+    Option.Some(JsValue.Str { v: s })
+}
+
+priv fn jsi_hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        return Option.Some((b - 48u8).to_u32())
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return Option.Some((b - 97u8 + 10u8).to_u32())
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return Option.Some((b - 65u8 + 10u8).to_u32())
+    }
+    Option.None
+}
+
+priv fn push_utf8_scalar(mut buf: Vec<u8>, cp: u32) {
+    if cp < 128u32 {
+        buf.push(cp.to_u8())
+    } else if cp < 2048u32 {
+        buf.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        buf.push((0x80u32 | (cp & 63u32)).to_u8())
+    } else if cp < 65536u32 {
+        buf.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        buf.push((0x80u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        buf.push((0x80u32 | (cp & 63u32)).to_u8())
+    } else {
+        buf.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        buf.push((0x80u32 | ((cp >> 12u32) & 63u32)).to_u8())
+        buf.push((0x80u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        buf.push((0x80u32 | (cp & 63u32)).to_u8())
+    }
+}
+
+priv fn is_number_literal(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let i = 0u64
+    if s.byte(0) == 45u8 {
+        i = 1
+        if i >= s.len() {
+            return false
+        }
+    }
+    let digits = 0u64
+    while i < s.len() && jsi_is_digit_byte(s.byte(i)) {
+        i += 1
+        digits += 1
+    }
+    if digits == 0 {
+        return false
+    }
+    if i < s.len() && s.byte(i) == 46u8 {
+        i += 1
+        let fdigits = 0u64
+        while i < s.len() && jsi_is_digit_byte(s.byte(i)) {
+            i += 1
+            fdigits += 1
+        }
+        if fdigits == 0 {
+            return false
+        }
+    }
+    if i < s.len() && (s.byte(i) == 101u8 || s.byte(i) == 69u8) {
+        i += 1
+        if i < s.len() && (s.byte(i) == 43u8 || s.byte(i) == 45u8) {
+            i += 1
+        }
+        let ed = 0u64
+        while i < s.len() && jsi_is_digit_byte(s.byte(i)) {
+            i += 1
+            ed += 1
+        }
+        if ed == 0 {
+            return false
+        }
+    }
+    i == s.len()
+}
+
+priv fn parse_js_literal(s_in: str) -> Option<JsValue> {
+    let s = s_in.trim()
+    if s.len() == 0 {
+        return Option.None
+    }
+    if s == "true" {
+        return Option.Some(JsValue.Bool { v: true })
+    }
+    if s == "false" {
+        return Option.Some(JsValue.Bool { v: false })
+    }
+    if s == "null" {
+        return Option.Some(JsValue.Null)
+    }
+    let c0 = s.byte(0)
+    if c0 == 34u8 || c0 == 39u8 {
+        return parse_js_string_literal(s.clone())
+    }
+    if is_number_literal(s.clone()) {
+        let v: f64 = std.num.parse_f64(s.clone()) catch { std.Malformed { .. } => return Option.None }
+        return Option.Some(JsValue.Number { v: v })
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Date parsing (local unified_timestamp subset for `new Date(...)`)
+// ---------------------------------------------------------------------------
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < s.len() {
+        while i < s.len() && is_ws_byte(s.byte(i)) {
+            i += 1
+        }
+        if i >= s.len() {
+            break
+        }
+        let start = i
+        while i < s.len() && !is_ws_byte(s.byte(i)) {
+            i += 1
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+priv fn month_number(name: str) -> Option<i64> {
+    let n = std.text.ascii_lower_str(name.clone())
+    match n {
+        "january" | "jan" => Option.Some(1),
+        "february" | "feb" => Option.Some(2),
+        "march" | "mar" => Option.Some(3),
+        "april" | "apr" => Option.Some(4),
+        "may" => Option.Some(5),
+        "june" | "jun" => Option.Some(6),
+        "july" | "jul" => Option.Some(7),
+        "august" | "aug" => Option.Some(8),
+        "september" | "sep" | "sept" => Option.Some(9),
+        "october" | "oct" => Option.Some(10),
+        "november" | "nov" => Option.Some(11),
+        "december" | "dec" => Option.Some(12),
+        _ => Option.None,
+    }
+}
+
+priv fn tz_offset_secs(tz: str) -> Option<i64> {
+    let t = std.text.ascii_upper_str(tz.clone())
+    match t {
+        "UTC" | "GMT" | "Z" => Option.Some(0),
+        "MDT" => Option.Some(-6 * 3600),
+        "MST" => Option.Some(-7 * 3600),
+        "CDT" => Option.Some(-5 * 3600),
+        "CST" => Option.Some(-6 * 3600),
+        "PDT" => Option.Some(-7 * 3600),
+        "PST" => Option.Some(-8 * 3600),
+        "EDT" => Option.Some(-4 * 3600),
+        "EST" => Option.Some(-5 * 3600),
+        _ => {
+            // +HHMM / -HHMM
+            if t.len() == 5 && (t.byte(0) == 43u8 || t.byte(0) == 45u8) {
+                let hh: i64 = std.num.parse_i64(t[1..3].clone()) ?? -999
+                let mm: i64 = std.num.parse_i64(t[3..5].clone()) ?? -999
+                if hh >= 0 && mm >= 0 {
+                    let sign: i64 = if t.byte(0) == 43u8 { 1 } else { -1 }
+                    return Option.Some(sign * (hh * 3600 + mm * 60))
+                }
+            }
+            Option.None
+        },
+    }
+}
+
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn parse_time_hms(tok: str) -> Option<(i64, i64, i64)> {
+    let parts = tok.split(":")
+    if parts.len() < 2 {
+        return Option.None
+    }
+    let hh: i64 = std.num.parse_i64(parts[0].clone()) ?? -1
+    let mm: i64 = std.num.parse_i64(parts[1].clone()) ?? -1
+    let ss: i64 = 0
+    if parts.len() >= 3 {
+        ss = std.num.parse_i64(parts[2].clone()) ?? -1
+    }
+    if hh < 0 || mm < 0 || ss < 0 {
+        return Option.None
+    }
+    Option.Some((hh, mm, ss))
+}
+
+priv fn unified_timestamp_js(s_in: str) -> Option<f64> {
+    let s = s_in.trim()
+    let toks = split_ws(s.clone())
+    if toks.len() < 3 {
+        return Option.None
+    }
+    let day: i64 = -1
+    let mon: i64 = -1
+    let year: i64 = -1
+    let time_tok: str = ""
+    let tz_tok: str = ""
+    if toks[0].contains("/") {
+        let dp = toks[0].split("/")
+        if dp.len() != 3 {
+            return Option.None
+        }
+        mon = std.num.parse_i64(dp[0].clone()) ?? -1
+        day = std.num.parse_i64(dp[1].clone()) ?? -1
+        year = std.num.parse_i64(dp[2].clone()) ?? -1
+        if toks.len() < 3 {
+            return Option.None
+        }
+        time_tok = toks[1].clone()
+        tz_tok = toks[2].clone()
+    } else {
+        // optional weekday then D Month YYYY HH:MM:SS TZ
+        let first_num: Option<i64> = jsi_parse_i64_opt(toks[0].clone())
+        match first_num {
+            .Some(dv) => {
+                if toks.len() < 5 {
+                    return Option.None
+                }
+                day = dv
+                mon = match month_number(toks[1].clone()) {
+                    .Some(m) => m,
+                    .None => return Option.None,
+                }
+                year = std.num.parse_i64(toks[2].clone()) ?? -1
+                time_tok = toks[3].clone()
+                tz_tok = toks[4].clone()
+            },
+            .None => {
+                if toks.len() < 6 {
+                    return Option.None
+                }
+                day = std.num.parse_i64(toks[1].clone()) ?? -1
+                mon = match month_number(toks[2].clone()) {
+                    .Some(m) => m,
+                    .None => return Option.None,
+                }
+                year = std.num.parse_i64(toks[3].clone()) ?? -1
+                time_tok = toks[4].clone()
+                tz_tok = toks[5].clone()
+            },
+        }
+    }
+    if day < 1 || mon < 1 || mon > 12 || year < 1 {
+        return Option.None
+    }
+    let (hh, mm, ss) = match parse_time_hms(time_tok) {
+        .Some(x) => x,
+        .None => return Option.None,
+    }
+    let tz = match tz_offset_secs(tz_tok) {
+        .Some(x) => x,
+        .None => return Option.None,
+    }
+    let days = days_from_civil(year, mon, day)
+    let secs = days * 86400 + hh * 3600 + mm * 60 + ss - tz
+    Option.Some(secs.to_f64())
+}
+
+// ---------------------------------------------------------------------------
+// Method calls / member dispatch
+// ---------------------------------------------------------------------------
+
+priv fn member_is(member: JsValue, name: str) -> bool {
+    match member {
+        JsValue.Str { v } => v == name,
+        _ => false,
+    }
+}
+
+priv fn write_back(mut interp: JSInterpreter, scope: u64, variable: str, obj: JsValue) {
+    match scope_find_var(interp, scope, variable.clone()) {
+        .Some(pair) => {
+            let _old: JsValue = std.Vec.replace(mut interp.var_values, pair.1, obj.clone()) ?? JsValue.Undefined
+        },
+        .None => {
+            for i in 0..interp.extracted_objects.len() {
+                if interp.extracted_objects[i].0 == variable {
+                    let entries = js_object_entries(obj.clone())
+                    let _old = std.Vec.replace(mut interp.extracted_objects, i, (variable.clone(), entries)) ?? (variable.clone(), [])
+                    return
+                }
+            }
+        },
+    }
+}
+
+priv fn resolve_obj(mut interp: JSInterpreter, scope: u64, variable: str, nullish: bool) -> (u8, JsValue) fails { JsError } {
+    match scope_get(interp, scope, variable.clone()) {
+        .Some(v) => return (0u8, v),
+        .None => (),
+    }
+    if variable == "String" {
+        return (1u8, JsValue.Undefined)
+    }
+    if variable == "Math" {
+        return (2u8, JsValue.Undefined)
+    }
+    if variable == "Array" {
+        return (3u8, JsValue.Undefined)
+    }
+    for i in 0..interp.extracted_objects.len() {
+        if interp.extracted_objects[i].0 == variable {
+            let entries = interp.extracted_objects[i].1.clone()
+            return (0u8, js_object_from_entries(entries))
+        }
+    }
+    let res: Result<Vec<(str, JsValue)>, JsError> = try {
+        let v = extract_obj(mut interp, variable.clone(), Option.Some(scope))?
+        .Ok(v)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(entries) => {
+            interp.extracted_objects.push((variable.clone(), entries.clone()))
+            (0u8, js_object_from_entries(entries))
+        },
+        .Err(e) => {
+            if nullish {
+                (0u8, JsValue.Undefined)
+            } else {
+                fail e
+            }
+        },
+    }
+}
+
+priv fn split_str_py(s: str, sep: str) -> Vec<JsValue> {
+    let out: Vec<JsValue> = []
+    if s.len() == 0 {
+        out.push(JsValue.Str { v: "" })
+        return out
+    }
+    let start = 0u64
+    let from = 0u64
+    while from <= s.len() {
+        match find_sub(s, sep, from) {
+            .Some(pos) => {
+                out.push(JsValue.Str { v: s[start..pos].clone() })
+                start = pos + sep.len()
+                from = start
+            },
+            .None => break,
+        }
+    }
+    out.push(JsValue.Str { v: s[start..s.len()].clone() })
+    out
+}
+
+priv fn chars_to_list(s: str) -> Vec<JsValue> {
+    let out: Vec<JsValue> = []
+    let at = 0u64
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        out.push(JsValue.Str { v: std.text.from_scalar(d.c) })
+        at += d.len
+    }
+    out
+}
+
+priv fn slice_bounds(len: u64, args: Vec<JsValue>) -> (u64, u64) {
+    let l: i64 = len.to_i64()
+    let start: i64 = 0
+    let stop: i64 = l
+    if args.len() >= 1 {
+        start = js_to_i64_trunc(args[0].clone())
+    }
+    if args.len() >= 2 {
+        stop = js_to_i64_trunc(args[1].clone())
+    }
+    if start < 0 {
+        start += l
+    }
+    if stop < 0 {
+        stop += l
+    }
+    if start < 0 {
+        start = 0
+    }
+    if stop < 0 {
+        stop = 0
+    }
+    if start > l {
+        start = l
+    }
+    if stop > l {
+        stop = l
+    }
+    if stop < start {
+        stop = start
+    }
+    (start.to_u64(), stop.to_u64())
+}
+
+priv fn eval_method(mut interp: JSInterpreter, scope: u64, variable: str, member_in: JsValue, kind_in: u8, obj_in: JsValue, argvals_in: Vec<JsValue>, allow_recursion: i64) -> JsValue fails { JsError } {
+    let member = member_in.clone()
+    let argvals = argvals_in.clone()
+    if variable == "console" && member_is(member.clone(), "debug") {
+        return JsValue.Null
+    }
+    let kind = kind_in
+    let obj = obj_in.clone()
+    let argvals2 = argvals
+    let member2 = member.clone()
+    if kind != 0 {
+        let mstr = js_to_string(member2.clone())
+        if mstr.starts_with("prototype.") {
+            let rest = mstr[10..mstr.len()].clone()
+            let new_member = rest.clone()
+            let func_proto = ""
+            match find_sub(rest.clone(), ".", 0) {
+                .Some(dot) => {
+                    new_member = rest[0..dot].clone()
+                    func_proto = rest[dot + 1..rest.len()].clone()
+                },
+                .None => (),
+            }
+            if argvals2.len() == 0 {
+                fail JsError.Runtime { msg: "${new_member} takes one or more arguments" }
+            }
+            let first = argvals2[0].clone()
+            let ok_type = if kind == 1u8 {
+                is_str_val(first.clone())
+            } else if kind == 2u8 {
+                is_number_val(first.clone())
+            } else if kind == 3u8 {
+                is_list_val(first.clone())
+            } else {
+                false
+            }
+            if !ok_type {
+                fail JsError.Runtime { msg: "${new_member} needs binding to type" }
+            }
+            if func_proto == "call" {
+                obj = argvals2[0].clone()
+                kind = 0
+                let rest_args: Vec<JsValue> = []
+                if argvals2.len() > 1 {
+                    for i in 1..argvals2.len() {
+                        rest_args.push(argvals2[i].clone())
+                    }
+                }
+                argvals2 = rest_args
+                member2 = JsValue.Str { v: new_member }
+            } else if func_proto == "apply" {
+                if argvals2.len() != 2 {
+                    fail JsError.Runtime { msg: "${new_member} takes two arguments" }
+                }
+                obj = argvals2[0].clone()
+                kind = 0
+                match argvals2[1].clone() {
+                    JsValue.List { items } => {
+                        let rest_args: Vec<JsValue> = []
+                        for i in 0..items.len() {
+                            rest_args.push(items[i].clone())
+                        }
+                        argvals2 = rest_args
+                    },
+                    _ => fail JsError.Runtime { msg: "${new_member} second argument needs to be a list" },
+                }
+                member2 = JsValue.Str { v: new_member }
+            } else {
+                fail JsError.Runtime { msg: "Unsupported Function method ${func_proto}" }
+            }
+        }
+    }
+    if kind == 1u8 {
+        if member_is(member2.clone(), "fromCharCode") {
+            if argvals2.len() == 0 {
+                fail JsError.Runtime { msg: "fromCharCode takes one or more arguments" }
+            }
+            let out: str = ""
+            for a in argvals2 {
+                let cp: i64 = js_to_i64_trunc(a)
+                let cp32: u32 = 0
+                if cp < 0 {
+                    cp32 = 0
+                } else {
+                    cp32 = cp.to_u32()
+                }
+                out.push(std.text.from_scalar(cp32))
+            }
+            return JsValue.Str { v: out }
+        }
+        fail JsError.Runtime { msg: "Unsupported String method ${js_to_string(member2)}" }
+    }
+    if kind == 2u8 {
+        if member_is(member2.clone(), "pow") {
+            if argvals2.len() != 2 {
+                fail JsError.Runtime { msg: "pow takes two arguments" }
+            }
+            let x = js_to_number(argvals2[0].clone())
+            let y = js_to_number(argvals2[1].clone())
+            return JsValue.Number { v: std.f64.pow(x, y) }
+        }
+        fail JsError.Runtime { msg: "Unsupported Math method ${js_to_string(member2)}" }
+    }
+    let mname = js_to_string(member2.clone())
+    if mname == "split" {
+        if argvals2.len() == 0 {
+            fail JsError.Runtime { msg: "split takes one or more arguments" }
+        }
+        if argvals2.len() != 1 {
+            fail JsError.Runtime { msg: "split with limit argument is not implemented" }
+        }
+        let sep = argvals2[0].clone()
+        if !py_truthy(sep.clone()) {
+            match obj.clone() {
+                JsValue.Str { v } => return JsValue.List { items: chars_to_list(v) },
+                JsValue.List { items } => return JsValue.List { items: items.clone() },
+                _ => fail JsError.Runtime { msg: "split must be applied on a string" },
+            }
+        }
+        match obj.clone() {
+            JsValue.Str { v } => {
+                let sep_s = js_to_string(sep.clone())
+                return JsValue.List { items: split_str_py(v, sep_s) }
+            },
+            _ => fail JsError.Runtime { msg: "split must be applied on a string" },
+        }
+    }
+    if mname == "join" {
+        if !is_list_val(obj.clone()) {
+            fail JsError.Runtime { msg: "join must be applied on a list" }
+        }
+        if argvals2.len() != 1 {
+            fail JsError.Runtime { msg: "join takes exactly one argument" }
+        }
+        let sep = js_to_string(argvals2[0].clone())
+        match obj.clone() {
+            JsValue.List { items } => {
+                let parts: Vec<str> = []
+                for i in 0..items.len() {
+                    parts.push(js_to_string(items[i].clone()))
+                }
+                return JsValue.Str { v: std.text.join(parts, sep) }
+            },
+            _ => fail JsError.Runtime { msg: "join must be applied on a list" },
+        }
+    }
+    if mname == "reverse" {
+        if argvals2.len() != 0 {
+            fail JsError.Runtime { msg: "reverse does not take any arguments" }
+        }
+        match obj.clone() {
+            JsValue.List { items } => {
+                let rev: Vec<JsValue> = []
+                let i = items.len()
+                while i > 0 {
+                    i -= 1
+                    rev.push(items[i].clone())
+                }
+                let newobj = JsValue.List { items: rev }
+                write_back(mut interp, scope, variable.clone(), newobj.clone())
+                return newobj
+            },
+            _ => fail JsError.Runtime { msg: "reverse must be applied on a list" },
+        }
+    }
+    if mname == "slice" {
+        if !(is_list_val(obj.clone()) || is_str_val(obj.clone())) {
+            fail JsError.Runtime { msg: "slice must be applied on a list or string" }
+        }
+        if argvals2.len() > 2 {
+            fail JsError.Runtime { msg: "slice takes between 0 and 2 arguments" }
+        }
+        match obj.clone() {
+            JsValue.List { items } => {
+                let bounds = slice_bounds(items.len(), argvals2.clone())
+                let out: Vec<JsValue> = []
+                for i in bounds.0..bounds.1 {
+                    out.push(items[i].clone())
+                }
+                return JsValue.List { items: out }
+            },
+            JsValue.Str { v } => {
+                let bounds = slice_bounds(v.len(), argvals2.clone())
+                return JsValue.Str { v: v[bounds.0..bounds.1].clone() }
+            },
+            _ => fail JsError.Runtime { msg: "slice must be applied on a list or string" },
+        }
+    }
+    if mname == "splice" {
+        if !is_list_val(obj.clone()) {
+            fail JsError.Runtime { msg: "splice must be applied on a list" }
+        }
+        if argvals2.len() == 0 {
+            fail JsError.Runtime { msg: "splice takes one or more arguments" }
+        }
+        match obj.clone() {
+            JsValue.List { items } => {
+                let index: i64 = js_to_i64_trunc(argvals2[0].clone())
+                let how_many: i64 = if argvals2.len() >= 2 {
+                    js_to_i64_trunc(argvals2[1].clone())
+                } else {
+                    items.len().to_i64()
+                }
+                if index < 0 {
+                    index += items.len().to_i64()
+                }
+                let add_items: Vec<JsValue> = []
+                if argvals2.len() > 2 {
+                    for i in 2..argvals2.len() {
+                        add_items.push(argvals2[i].clone())
+                    }
+                }
+                let res: Vec<JsValue> = []
+                let remaining = how_many
+                while remaining > 0 && index >= 0 && index < items.len().to_i64() {
+                    let popped: JsValue = items.remove(index.to_u64()) ?? JsValue.Undefined
+                    res.push(popped)
+                    remaining -= 1
+                }
+                for i in 0..add_items.len() {
+                    let pos: i64 = index + i.to_i64()
+                    if pos < 0 {
+                        pos = 0
+                    }
+                    if pos > items.len().to_i64() {
+                        pos = items.len().to_i64()
+                    }
+                    let _r = items.insert(pos.to_u64(), add_items[i].clone()) catch { std.NotFound { .. } => break }
+                }
+                let newobj = JsValue.List { items: items }
+                write_back(mut interp, scope, variable.clone(), newobj.clone())
+                return JsValue.List { items: res }
+            },
+            _ => fail JsError.Runtime { msg: "splice must be applied on a list" },
+        }
+    }
+    if mname == "unshift" {
+        if !is_list_val(obj.clone()) {
+            fail JsError.Runtime { msg: "unshift must be applied on a list" }
+        }
+        if argvals2.len() == 0 {
+            fail JsError.Runtime { msg: "unshift takes one or more arguments" }
+        }
+        match obj.clone() {
+            JsValue.List { items } => {
+                let i = argvals2.len()
+                while i > 0 {
+                    i -= 1
+                    let _r = items.insert(0u64, argvals2[i].clone()) catch { std.NotFound { .. } => break }
+                }
+                let newobj = JsValue.List { items: items }
+                write_back(mut interp, scope, variable.clone(), newobj.clone())
+                return newobj
+            },
+            _ => fail JsError.Runtime { msg: "unshift must be applied on a list" },
+        }
+    }
+    if mname == "pop" {
+        if !is_list_val(obj.clone()) {
+            fail JsError.Runtime { msg: "pop must be applied on a list" }
+        }
+        if argvals2.len() != 0 {
+            fail JsError.Runtime { msg: "pop does not take any arguments" }
+        }
+        match obj.clone() {
+            JsValue.List { items } => {
+                let popped: JsValue = items.pop() ?? JsValue.Null
+                let newobj = JsValue.List { items: items }
+                write_back(mut interp, scope, variable.clone(), newobj.clone())
+                return popped
+            },
+            _ => fail JsError.Runtime { msg: "pop must be applied on a list" },
+        }
+    }
+    if mname == "push" {
+        if argvals2.len() == 0 {
+            fail JsError.Runtime { msg: "push takes one or more arguments" }
+        }
+        match obj.clone() {
+            JsValue.List { items } => {
+                for i in 0..argvals2.len() {
+                    items.push(argvals2[i].clone())
+                }
+                let newobj = JsValue.List { items: items }
+                write_back(mut interp, scope, variable.clone(), newobj.clone())
+                return newobj
+            },
+            _ => fail JsError.Runtime { msg: "push must be applied on a list" },
+        }
+    }
+    if mname == "forEach" {
+        if argvals2.len() == 0 {
+            fail JsError.Runtime { msg: "forEach takes one or more arguments" }
+        }
+        if argvals2.len() > 2 {
+            fail JsError.Runtime { msg: "forEach takes at-most 2 arguments" }
+        }
+        let fval = argvals2[0].clone()
+        let this_val: JsValue = if argvals2.len() >= 2 {
+            argvals2[1].clone()
+        } else {
+            JsValue.Str { v: "" }
+        }
+        let results: Vec<JsValue> = []
+        match obj.clone() {
+            JsValue.List { items } => {
+                for idx in 0..items.len() {
+                    let args: Vec<JsValue> = [items[idx].clone(), JsValue.Number { v: idx.to_f64() }, obj.clone()].to_vec()
+                    let kwargs: Vec<(str, JsValue)> = [("this", this_val.clone())].to_vec()
+                    let r = call_fn_value(mut interp, fval, args, kwargs, allow_recursion)?
+                    results.push(r)
+                }
+            },
+            JsValue.Str { v } => {
+                let at = 0u64
+                let idx = 0u64
+                while at < v.len() {
+                    let d = std.text.decode_char(v, at)
+                    let ch = JsValue.Str { v: std.text.from_scalar(d.c) }
+                    let args: Vec<JsValue> = [ch, JsValue.Number { v: idx.to_f64() }, obj.clone()].to_vec()
+                    let kwargs: Vec<(str, JsValue)> = [("this", this_val.clone())].to_vec()
+                    let r = call_fn_value(mut interp, fval, args, kwargs, allow_recursion)?
+                    results.push(r)
+                    at += d.len
+                    idx += 1
+                }
+            },
+            _ => fail JsError.Runtime { msg: "forEach must be applied on a list or string" },
+        }
+        return JsValue.List { items: results }
+    }
+    if mname == "indexOf" {
+        if argvals2.len() == 0 {
+            fail JsError.Runtime { msg: "indexOf takes one or more arguments" }
+        }
+        if argvals2.len() > 2 {
+            fail JsError.Runtime { msg: "indexOf takes at-most 2 arguments" }
+        }
+        let target = argvals2[0].clone()
+        let start: i64 = if argvals2.len() >= 2 {
+            js_to_i64_trunc(argvals2[1].clone())
+        } else {
+            0
+        }
+        match obj.clone() {
+            JsValue.List { items } => {
+                let i = start
+                if i < 0 {
+                    i += items.len().to_i64()
+                }
+                while i < items.len().to_i64() {
+                    if i >= 0 && py_eq(items[i.to_u64()].clone(), target) {
+                        return JsValue.Number { v: i.to_f64() }
+                    }
+                    i += 1
+                }
+                return JsValue.Number { v: -1.0 }
+            },
+            JsValue.Str { v } => {
+                let sub = js_to_string(target.clone())
+                let s0 = start
+                if s0 < 0 {
+                    s0 += v.len().to_i64()
+                }
+                let st = std.num.max(s0, 0i64).to_u64()
+                if st > v.len() {
+                    return JsValue.Number { v: -1.0 }
+                }
+                match find_sub(v.clone(), sub, st) {
+                    .Some(pos) => return JsValue.Number { v: pos.to_f64() },
+                    .None => return JsValue.Number { v: -1.0 },
+                }
+            },
+            _ => fail JsError.Runtime { msg: "indexOf must be applied on a list or string" },
+        }
+    }
+    if mname == "charCodeAt" {
+        if !is_str_val(obj.clone()) {
+            fail JsError.Runtime { msg: "charCodeAt must be applied on a string" }
+        }
+        if argvals2.len() != 1 {
+            fail JsError.Runtime { msg: "charCodeAt takes exactly one argument" }
+        }
+        let idx: i64 = match argvals2[0].clone() {
+            JsValue.Number { v } => std.f64.trunc(v).to_i64(),
+            JsValue.Bool { v: b } => if b { 1 } else { 0 },
+            _ => 0,
+        }
+        let s = js_to_string(obj.clone())
+        if idx < 0 || idx.to_u64() >= s.len() {
+            return JsValue.Null
+        }
+        let d = std.text.decode_char(s, idx.to_u64())
+        return JsValue.Number { v: d.c.to_u64().to_f64() }
+    }
+    // Fallback: obj[member](argvals)
+    match obj.clone() {
+        JsValue.Object { .. } => {
+            let key = js_to_string(member2.clone())
+            match js_object_get(obj.clone(), key) {
+                .Some(fval) => return call_fn_value(mut interp, fval, argvals2.clone(), [], allow_recursion)?,
+                .None => fail JsError.Runtime { msg: "Unsupported method ${js_to_string(member2)}" },
+            }
+        },
+        JsValue.List { items } => {
+            let idx = js_to_i64_trunc(member2.clone())
+            if idx < 0 || idx.to_u64() >= items.len() {
+                fail JsError.Runtime { msg: "Unsupported method ${js_to_string(member2)}" }
+            }
+            let fval = items[idx.to_u64()].clone()
+            return call_fn_value(mut interp, fval, argvals2.clone(), [], allow_recursion)?
+        },
+        _ => fail JsError.Runtime { msg: "Unsupported method ${js_to_string(member2)}" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statement / expression interpretation
+// ---------------------------------------------------------------------------
+
+priv fn interpret_expr(mut interp: JSInterpreter, expr: str, scope: u64, allow_recursion: i64) -> JsValue fails { JsError } {
+    let r = interpret_stmt_full(mut interp, expr, scope, allow_recursion, false)?
+    if r.1 {
+        fail JsError.Runtime { msg: "Cannot return from an expression in: ${truncate_mid(expr, 50, 50)}" }
+    }
+    r.0
+}
+
+priv fn interpret_stmt_full(mut interp: JSInterpreter, stmt_in: str, scope: u64, allow_recursion_in: i64, is_var_decl_in: bool) -> (JsValue, bool) fails { JsError } {
+    if allow_recursion_in < 0 {
+        fail JsError.Runtime { msg: "Recursion limit reached" }
+    }
+    let allow_recursion = allow_recursion_in - 1
+    let is_var_decl = is_var_decl_in
+    let should_return = false
+    let subs = js_separate(stmt_in.clone(), ";", 0)
+    let stmt = ""
+    if subs.len() == 0 {
+        stmt = ""
+    } else {
+        stmt = subs[subs.len() - 1].trim().clone()
+        for i in 0..subs.len() - 1 {
+            let sub = subs[i].clone()
+            let r = interpret_stmt_full(mut interp, sub, scope, allow_recursion, false)?
+            if r.1 {
+                return (r.0, true)
+            }
+        }
+    }
+    let expr = stmt.clone()
+    let pref = match_stmt_prefix(stmt.clone())
+    if pref.0 != 0 {
+        expr = stmt[pref.1..stmt.len()].clone().trim().clone()
+        if pref.0 == 3 {
+            let tv = interpret_expr(mut interp, expr.clone(), scope, allow_recursion)?
+            fail JsError.Throw { value: tv }
+        }
+        if pref.0 == 1 {
+            is_var_decl = true
+            should_return = false
+        } else {
+            should_return = true
+        }
+    }
+    if expr.len() == 0 {
+        return (JsValue.Null, should_return)
+    }
+    // Quote / regex literal
+    let first = expr.byte(0)
+    if first == 34u8 || first == 39u8 || first == 47u8 {
+        let qstr: str = ""
+        qstr.push_byte(first)
+        let parts = js_separate(expr.clone(), qstr, 1)
+        let inner_raw = if parts.len() > 0 {
+            parts[0].clone()
+        } else {
+            ""
+        }
+        let outer = if parts.len() > 1 {
+            parts[1].clone()
+        } else {
+            ""
+        }
+        let inner_val: JsValue = JsValue.Null
+        if first == 47u8 {
+            let rf = regex_flags(outer.clone())
+            outer = rf.1
+            let inner_str = concat2(concat2(inner_raw.clone(), "/"), std.text.show(rf.0))
+            inner_val = JsValue.Str { v: inner_str }
+        } else {
+            let lit = concat2(inner_raw.clone(), qstr.clone())
+            match parse_js_string_literal(lit) {
+                .Some(v) => inner_val = v,
+                .None => fail JsError.Runtime { msg: "Failed to parse string in: ${truncate_mid(expr, 50, 50)}" },
+            }
+        }
+        if outer.len() == 0 {
+            return (inner_val, should_return)
+        }
+        let nm = named_object(mut interp, scope, inner_val)
+        expr = concat2(nm, outer)
+    }
+    // new Date(...)
+    if expr.starts_with("new ") {
+        let obj = expr[4..expr.len()].clone()
+        if obj.starts_with("Date(") {
+            let after_paren = obj[4..obj.len()].clone()
+            match separate_at_paren(after_paren, Option.None) {
+                .Some(pair) => {
+                    let left = pair.0
+                    let right = pair.1
+                    let lv = interpret_expr(mut interp, left.clone(), scope, allow_recursion)?
+                    match unified_timestamp_js(js_to_string(lv)) {
+                        .Some(date) => {
+                            let ms = (date * 1000.0).to_i64()
+                            let nm = named_object(mut interp, scope, JsValue.Number { v: ms.to_f64() })
+                            expr = concat2(nm, right)
+                        },
+                        .None => fail JsError.Runtime { msg: "Failed to parse date ${left}" },
+                    }
+                },
+                .None => fail JsError.Runtime { msg: "No terminating paren" },
+            }
+        } else {
+            fail JsError.Runtime { msg: "Unsupported object ${obj}" }
+        }
+    }
+    // void
+    if expr.starts_with("void ") {
+        let _v = interpret_expr(mut interp, expr[5..expr.len()].clone(), scope, allow_recursion)?
+        return (JsValue.Null, should_return)
+    }
+    // Object literal / block
+    if expr.byte(0) == 123u8 {
+        match separate_at_paren(expr.clone(), Option.None) {
+            .Some(pair) => {
+                let inner = pair.0
+                let outer = pair.1
+                let subs2 = js_separate(inner.clone(), ",", 0)
+                let all_two = true
+                let pairs: Vec<(str, str)> = []
+                if subs2.len() > 0 {
+                    for sub in subs2 {
+                        let trimmed = sub.trim().clone()
+                        let parts = js_separate(trimmed, ":", 1)
+                        if parts.len() != 2 {
+                            all_two = false
+                            break
+                        }
+                        pairs.push((parts[0].clone(), parts[1].clone()))
+                    }
+                }
+                if all_two {
+                    let entries: Vec<(str, JsValue)> = []
+                    for pair in pairs {
+                        let key_raw = pair.0.clone()
+                        let val = interpret_expr(mut interp, pair.1.clone(), scope, allow_recursion)?
+                        let key_str: str = if key_raw.len() > 0 && is_name_start(key_raw.byte(0)) {
+                            key_raw.clone()
+                        } else {
+                            let kv = interpret_expr(mut interp, key_raw.clone(), scope, allow_recursion)?
+                            js_to_string(kv)
+                        }
+                        entries.push((key_str, val))
+                    }
+                    return (js_object_from_entries(entries), should_return)
+                }
+                let r = interpret_stmt_full(mut interp, inner, scope, allow_recursion, false)?
+                if outer.len() == 0 || r.1 {
+                    return (r.0, r.1 || should_return)
+                }
+                let nm = named_object(mut interp, scope, r.0)
+                expr = concat2(nm, outer)
+            },
+            .None => fail JsError.Runtime { msg: "No terminating paren" },
+        }
+    }
+    // Parenthesised expression
+    if expr.byte(0) == 40u8 {
+        match separate_at_paren(expr.clone(), Option.None) {
+            .Some(pair) => {
+                let inner = pair.0
+                let outer = pair.1
+                let r = interpret_stmt_full(mut interp, inner, scope, allow_recursion, false)?
+                if outer.len() == 0 || r.1 {
+                    return (r.0, r.1 || should_return)
+                }
+                let nm = named_object(mut interp, scope, r.0)
+                expr = concat2(nm, outer)
+            },
+            .None => fail JsError.Runtime { msg: "No terminating paren" },
+        }
+    }
+    // Array literal
+    if expr.byte(0) == 91u8 {
+        match separate_at_paren(expr.clone(), Option.None) {
+            .Some(pair) => {
+                let inner = pair.0
+                let outer = pair.1
+                let items: Vec<JsValue> = []
+                let parts = js_separate(inner, ",", 0)
+                for part in parts {
+                    let v = interpret_expr(mut interp, part, scope, allow_recursion)?
+                    items.push(v)
+                }
+                let nm = named_object(mut interp, scope, JsValue.List { items: items })
+                expr = concat2(nm, outer)
+            },
+            .None => fail JsError.Runtime { msg: "No terminating paren" },
+        }
+    }
+    // Control statements
+    let ctrl = match_control(expr.clone())
+    let ctrl_kind = ctrl.0
+    let ctrl_end = ctrl.1
+    if ctrl_kind == 2u8 {
+        let after = expr[ctrl_end - 1..expr.len()].clone()
+        match separate_at_paren(after, Option.None) {
+            .Some(pair) => {
+                let cndn_expr = pair.0
+                let rest1 = pair.1
+                let rest_l = rest1.trim_start().clone()
+                match separate_at_paren(rest_l, Option.None) {
+                    .Some(p2) => {
+                        let if_expr = p2.0
+                        let rest = p2.1
+                        let else_expr_opt: Option<str> = Option.None
+                        if std.text.matches_at(rest.clone(), 0, "else") {
+                            let p = skip_ws(rest.clone(), 4)
+                            if p < rest.len() && rest.byte(p) == 123u8 {
+                                match separate_at_paren(rest[p..rest.len()].clone(), Option.None) {
+                                    .Some(p3) => {
+                                        else_expr_opt = Option.Some(p3.0)
+                                        rest = p3.1
+                                    },
+                                    .None => fail JsError.Runtime { msg: "No terminating paren" },
+                                }
+                            }
+                        }
+                        let cndn_val = interpret_expr(mut interp, cndn_expr, scope, allow_recursion)?
+                        let chosen: str = if js_truthy(cndn_val) {
+                            if_expr
+                        } else {
+                            match else_expr_opt {
+                                .Some(s) => s,
+                                .None => "",
+                            }
+                        }
+                        let r = interpret_stmt_full(mut interp, chosen, scope, allow_recursion, false)?
+                        if r.1 {
+                            return (r.0, true)
+                        }
+                        expr = rest
+                    },
+                    .None => fail JsError.Runtime { msg: "No terminating paren" },
+                }
+            },
+            .None => fail JsError.Runtime { msg: "No terminating paren" },
+        }
+    } else if ctrl_kind == 1u8 {
+        let after = expr[ctrl_end - 1..expr.len()].clone()
+        match separate_at_paren(after, Option.None) {
+            .Some(pair) => {
+                let try_expr = pair.0
+                let rest = pair.1
+                let outcome = try_stmt(mut interp, try_expr, scope, allow_recursion)
+                let err: Option<JsError> = Option.None
+                match outcome {
+                    .Ok(r) => {
+                        if r.1 {
+                            return (r.0, true)
+                        }
+                    },
+                    .Err(e) => {
+                        err = Option.Some(e)
+                    },
+                }
+                let pending_val = JsValue.Null
+                let pending_abort = false
+                match match_catch(rest.clone()) {
+                    .Some(cm) => {
+                        let errname_opt = cm.0
+                        let cend = cm.1
+                        match separate_at_paren(rest[cend - 1..rest.len()].clone(), Option.None) {
+                            .Some(p2) => {
+                                let sub_expr = p2.0
+                                rest = p2.1
+                                match err.clone() {
+                                    .Some(e) => {
+                                        let catch_scope = new_scope(mut interp, Option.Some(scope))
+                                        match errname_opt {
+                                            .Some(nm) => {
+                                                let payload: JsValue = match e.clone() {
+                                                    JsError.Throw { value } => value,
+                                                    JsError.Runtime { msg } => JsValue.Str { v: msg },
+                                                    JsError.Break => JsValue.Str { v: "Invalid break" },
+                                                    JsError.Continue => JsValue.Str { v: "Invalid continue" },
+                                                }
+                                                scope_set_local(mut interp, catch_scope, nm, payload)
+                                            },
+                                            .None => (),
+                                        }
+                                        err = Option.None
+                                        let cr = interpret_stmt_full(mut interp, sub_expr, catch_scope, allow_recursion, false)?
+                                        pending_val = cr.0
+                                        pending_abort = cr.1
+                                    },
+                                    .None => (),
+                                }
+                            },
+                            .None => fail JsError.Runtime { msg: "No terminating paren" },
+                        }
+                    },
+                    .None => (),
+                }
+                if std.text.matches_at(rest.clone(), 0, "finally") {
+                    let p = skip_ws(rest.clone(), 7)
+                    if p < rest.len() && rest.byte(p) == 123u8 {
+                        match separate_at_paren(rest[p..rest.len()].clone(), Option.None) {
+                            .Some(p3) => {
+                                let fr = interpret_stmt_full(mut interp, p3.0, scope, allow_recursion, false)?
+                                rest = p3.1
+                                if fr.1 {
+                                    return (fr.0, true)
+                                }
+                            },
+                            .None => fail JsError.Runtime { msg: "No terminating paren" },
+                        }
+                    }
+                }
+                if pending_abort {
+                    return (pending_val, true)
+                }
+                match err {
+                    .Some(e) => fail e,
+                    .None => (),
+                }
+                expr = rest
+            },
+            .None => fail JsError.Runtime { msg: "No terminating paren" },
+        }
+    } else if ctrl_kind == 4u8 {
+        let after = expr[ctrl_end - 1..expr.len()].clone()
+        match separate_at_paren(after, Option.None) {
+            .Some(pair) => {
+                let constructor = pair.0
+                let remaining = pair.1
+                let body = ""
+                let rest = ""
+                if remaining.starts_with("{") {
+                    match separate_at_paren(remaining.clone(), Option.None) {
+                        .Some(p2) => {
+                            body = p2.0
+                            rest = p2.1
+                        },
+                        .None => fail JsError.Runtime { msg: "No terminating paren" },
+                    }
+                } else {
+                    if std.text.matches_at(remaining.clone(), 0, "switch") {
+                        let p = skip_ws(remaining.clone(), 6)
+                        if p < remaining.len() && remaining.byte(p) == 40u8 {
+                            let after_p = remaining[p..remaining.len()].clone()
+                            match separate_at_paren(after_p, Option.None) {
+                                .Some(p2) => {
+                                    let switch_val = p2.0
+                                    let rem2 = p2.1
+                                    match separate_at_paren(rem2, Option.Some("}")) {
+                                        .Some(p3) => {
+                                            body = "switch($switch_val){${p3.0}}"
+                                            rest = p3.1
+                                        },
+                                        .None => fail JsError.Runtime { msg: "No terminating paren" },
+                                    }
+                                },
+                                .None => fail JsError.Runtime { msg: "No terminating paren" },
+                            }
+                        } else {
+                            body = remaining.clone()
+                            rest = ""
+                        }
+                    } else {
+                        body = remaining.clone()
+                        rest = ""
+                    }
+                }
+                let cparts = js_separate(constructor, ";", 0)
+                let start_expr = if cparts.len() > 0 {
+                    cparts[0].clone()
+                } else {
+                    ""
+                }
+                let cndn_expr = if cparts.len() > 1 {
+                    cparts[1].clone()
+                } else {
+                    ""
+                }
+                let incr_expr = if cparts.len() > 2 {
+                    cparts[2].clone()
+                } else {
+                    ""
+                }
+                let _ = interpret_expr(mut interp, start_expr, scope, allow_recursion)?
+                while true {
+                    let cv = interpret_expr(mut interp, cndn_expr, scope, allow_recursion)?
+                    if !js_truthy(cv) {
+                        break
+                    }
+                    let body_res = try_stmt(mut interp, body.clone(), scope, allow_recursion)
+                    match body_res {
+                        .Ok(r) => {
+                            if r.1 {
+                                return (r.0, true)
+                            }
+                        },
+                        .Err(e) => match e {
+                            JsError.Break => break,
+                            JsError.Continue => (),
+                            _ => fail e,
+                        },
+                    }
+                    let _ = interpret_expr(mut interp, incr_expr, scope, allow_recursion)?
+                }
+                expr = rest
+            },
+            .None => fail JsError.Runtime { msg: "No terminating paren" },
+        }
+    } else if ctrl_kind == 3u8 {
+        let after = expr[ctrl_end - 1..expr.len()].clone()
+        match separate_at_paren(after, Option.None) {
+            .Some(pair) => {
+                let switch_expr = pair.0
+                let remaining = pair.1
+                let sw_val = interpret_expr(mut interp, switch_expr, scope, allow_recursion)?
+                match separate_at_paren(remaining, Option.Some("}")) {
+                    .Some(p2) => {
+                        let body = p2.0
+                        let rest = p2.1
+                        let replaced = body.replace("default:", "case default:")
+                        let raw_items = replaced.split("case ")
+                        let items: Vec<str> = []
+                        if raw_items.len() > 1 {
+                            for i in 1..raw_items.len() {
+                                items.push(raw_items[i].clone())
+                            }
+                        }
+                        let default_pass = 0u8
+                        while default_pass < 2 {
+                            let is_default = default_pass == 1
+                            let matched = false
+                            for item in items.clone() {
+                                let parts = js_separate(item.clone(), ":", 1)
+                                if parts.len() < 2 {
+                                    continue
+                                }
+                                let case = parts[0].trim().clone()
+                                let stmt_s = parts[1].trim().clone()
+                                if is_default {
+                                    if case == "default" {
+                                        matched = true
+                                    }
+                                } else if !matched {
+                                    if case != "default" {
+                                        let cv = interpret_expr(mut interp, case.clone(), scope, allow_recursion)?
+                                        if py_eq(sw_val, cv) {
+                                            matched = true
+                                        }
+                                    }
+                                }
+                                if !matched {
+                                    continue
+                                }
+                                let res = try_stmt(mut interp, stmt_s, scope, allow_recursion)
+                                match res {
+                                    .Ok(r) => {
+                                        if r.1 {
+                                            return (r.0, true)
+                                        }
+                                    },
+                                    .Err(e) => match e {
+                                        JsError.Break => break,
+                                        _ => fail e,
+                                    },
+                                }
+                            }
+                            if matched {
+                                break
+                            }
+                            default_pass += 1
+                        }
+                        expr = rest
+                    },
+                    .None => fail JsError.Runtime { msg: "No terminating paren" },
+                }
+            },
+            .None => fail JsError.Runtime { msg: "No terminating paren" },
+        }
+    }
+    if ctrl_kind != 0 {
+        let r = interpret_stmt_full(mut interp, expr, scope, allow_recursion, false)?
+        return (r.0, r.1 || should_return)
+    }
+    // Comma separated statements
+    let subs2 = js_separate(expr.clone(), ",", 0)
+    if subs2.len() > 1 {
+        let ret_val = JsValue.Null
+        for sub in subs2 {
+            let r = interpret_stmt_full(mut interp, sub, scope, allow_recursion, is_var_decl)?
+            if r.1 {
+                return (r.0, true)
+            }
+            ret_val = r.0
+        }
+        return (ret_val, false)
+    }
+    // Assignment
+    match parse_assignment(expr.clone()) {
+        .Some(assign) => {
+            let out_name = assign.0
+            let idx_opt = assign.1
+            let op = assign.2
+            let rest = assign.3
+            let left_val: JsValue = scope_get(interp, scope, out_name.clone()) ?? JsValue.Null
+            match idx_opt {
+                .None => {
+                    let eval_result = js_operator(mut interp, op, left_val, rest, expr.clone(), scope, allow_recursion)?
+                    if is_var_decl {
+                        scope_set_local(mut interp, scope, out_name.clone(), eval_result.clone())
+                    } else {
+                        scope_set(mut interp, scope, out_name.clone(), eval_result.clone())
+                    }
+                    return (eval_result, should_return)
+                },
+                .Some(idx_expr) => {
+                    if left_val.is_nullish() {
+                        fail JsError.Runtime { msg: "Cannot index undefined variable ${out_name}" }
+                    }
+                    let idx_val = interpret_expr(mut interp, idx_expr, scope, allow_recursion)?
+                    let idx_i: i64 = match idx_val.clone() {
+                        JsValue.Number { v } => std.f64.trunc(v).to_i64(),
+                        _ => fail JsError.Runtime { msg: "List index must be integer" },
+                    }
+                    let cur = js_index(left_val.clone(), JsValue.Number { v: idx_i.to_f64() }, false)?
+                    let new_val = js_operator(mut interp, op, cur, rest, expr.clone(), scope, allow_recursion)?
+                    let updated = js_index_set(left_val.clone(), idx_i, new_val.clone())?
+                    scope_set(mut interp, scope, out_name.clone(), updated)
+                    return (new_val, should_return)
+                },
+            }
+        },
+        .None => (),
+    }
+    // Increment / decrement rewrite
+    let rewritten = rewrite_incdec(mut interp, expr.clone(), scope)?
+    expr = rewritten
+    if expr.len() == 0 {
+        return (JsValue.Null, should_return)
+    }
+    // Literals and keywords
+    if is_all_digits(expr.clone()) {
+        let n: f64 = std.num.parse_f64(expr.clone()) ?? 0.0
+        return (JsValue.Number { v: n }, should_return)
+    }
+    if expr == "break" {
+        fail JsError.Break
+    }
+    if expr == "continue" {
+        fail JsError.Continue
+    }
+    if expr == "undefined" {
+        return (JsValue.Undefined, should_return)
+    }
+    if expr == "NaN" {
+        return (JsValue.Number { v: std.f64.NAN }, should_return)
+    }
+    // Final regex `m`
+    let ret_name_opt = parse_return_name(expr.clone())
+    let attr_opt: Option<AttrMatch> = if ret_name_opt.is_none() {
+        parse_attribute(expr.clone())
+    } else {
+        Option.None
+    }
+    let idx_opt2: Option<(str, str)> = if ret_name_opt.is_none() && attr_opt.is_none() {
+        parse_indexing(expr.clone())
+    } else {
+        Option.None
+    }
+    let func_opt: Option<(str, str)> = if ret_name_opt.is_none() && attr_opt.is_none() && idx_opt2.is_none() {
+        parse_function_call(expr.clone())
+    } else {
+        Option.None
+    }
+    match ret_name_opt {
+        .Some(var_name) => {
+            if is_var_decl {
+                let ret: JsValue = scope_get_local(interp, scope, var_name.clone()) ?? JsValue.Undefined
+                scope_set_local(mut interp, scope, var_name.clone(), ret.clone())
+                return (ret, should_return)
+            }
+            match scope_get(interp, scope, var_name.clone()) {
+                .Some(v) => return (v, should_return),
+                .None => {
+                    add_undefined_varname(mut interp, var_name.clone())
+                    return (JsValue.Undefined, should_return)
+                },
+            }
+        },
+        .None => (),
+    }
+    match parse_js_literal(expr.clone()) {
+        .Some(v) => return (v, should_return),
+        .None => (),
+    }
+    match idx_opt2 {
+        .Some(ix) => {
+            let val: JsValue = match scope_get(interp, scope, ix.0.clone()) {
+                .Some(v) => v,
+                .None => fail JsError.Runtime { msg: "undefined variable ${ix.0}" },
+            }
+            let idx_val = interpret_expr(mut interp, ix.1.clone(), scope, allow_recursion)?
+            let r = js_index(val, idx_val, false)?
+            return (r, should_return)
+        },
+        .None => (),
+    }
+    // Operator loop
+    let ops = ["?", "??", "||", "&&", "|", "^", "&", "===", "!==", "==", "!=", "<=", ">=", "<", ">", ">>", "<<", "+", "-", "*", "%", "/", "**"]
+    for op in ops {
+        let separated = js_separate(expr.clone(), op.clone(), 0)
+        if separated.len() == 0 {
+            continue
+        }
+        let sep2 = separated.clone()
+        let right_expr = sep2.pop() ?? ""
+        let keep_going = true
+        while keep_going {
+            let is_single = op.len() == 1 && (op == "?" || op == "<" || op == ">" || op == "*" || op == "-")
+            if is_single && sep2.len() > 1 && sep2[sep2.len() - 1].trim().len() == 0 {
+                let _p = sep2.pop() ?? ""
+                right_expr = concat2(op, right_expr.clone())
+                if op != "-" {
+                    let popped = sep2.pop() ?? ""
+                    right_expr = concat3(popped, op, right_expr.clone())
+                }
+            } else if !(sep2.len() > 0 && op == "?" && right_expr.starts_with(".")) {
+                keep_going = false
+            } else {
+                right_expr = concat2(op, right_expr.clone())
+                if op != "-" {
+                    let popped = sep2.pop() ?? ""
+                    right_expr = concat3(popped, op, right_expr.clone())
+                }
+            }
+        }
+        if sep2.len() == 0 {
+            continue
+        }
+        let left_expr = std.text.join(sep2.clone(), op.clone())
+        let left_val = interpret_expr(mut interp, left_expr, scope, allow_recursion)?
+        let r = js_operator(mut interp, op.clone(), left_val, right_expr, expr.clone(), scope, allow_recursion)?
+        return (r, should_return)
+    }
+    // Attribute access / method call
+    match attr_opt {
+        .Some(am) => {
+            let var_name = am.var_name
+            let nullish = am.nullish
+            let member_val: JsValue = match am.member_lit {
+                .Some(m) => JsValue.Str { v: m },
+                .None => match am.member_expr {
+                    .Some(me) => interpret_expr(mut interp, me, scope, allow_recursion)?,
+                    .None => fail JsError.Runtime { msg: "bad attribute" },
+                },
+            }
+            let end_pos = am.end
+            let arg_rest = expr[end_pos..expr.len()].clone()
+            let arg_str_opt: Option<str> = Option.None
+            let remaining = arg_rest.clone()
+            if arg_rest.starts_with("(") {
+                match separate_at_paren(arg_rest, Option.None) {
+                    .Some(p) => {
+                        arg_str_opt = Option.Some(p.0)
+                        remaining = p.1
+                    },
+                    .None => fail JsError.Runtime { msg: "No terminating paren" },
+                }
+            }
+            let resolved = resolve_obj(mut interp, scope, var_name.clone(), nullish)?
+            let kind = resolved.0
+            let obj = resolved.1
+            if nullish && kind == 0u8 && is_undefined_val(obj.clone()) {
+                return (JsValue.Undefined, should_return)
+            }
+            match arg_str_opt {
+                .None => {
+                    if kind != 0u8 {
+                        if nullish {
+                            return (JsValue.Undefined, should_return)
+                        }
+                        fail JsError.Runtime { msg: "Cannot get index on builtin" }
+                    }
+                    let r = js_index(obj, member_val, nullish)?
+                    return (r, should_return)
+                },
+                .Some(arg_str) => {
+                    let argvals: Vec<JsValue> = []
+                    let arg_parts = js_separate(arg_str, ",", 0)
+                    for part in arg_parts {
+                        let v = interpret_expr(mut interp, part, scope, allow_recursion)?
+                        argvals.push(v)
+                    }
+                    let eval_result = eval_method(mut interp, scope, var_name.clone(), member_val, kind, obj, argvals, allow_recursion)?
+                    if remaining.len() > 0 {
+                        let nm = named_object(mut interp, scope, eval_result)
+                        let r2 = interpret_stmt_full(mut interp, concat2(nm, remaining), scope, allow_recursion, false)?
+                        return (r2.0, should_return || r2.1)
+                    }
+                    return (eval_result, should_return)
+                },
+            }
+        },
+        .None => (),
+    }
+    // Function call
+    match func_opt {
+        .Some(fm) => {
+            let fname = fm.0
+            let args_str = fm.1
+            let argvals: Vec<JsValue> = []
+            let parts = js_separate(args_str, ",", 0)
+            for part in parts {
+                let v = interpret_expr(mut interp, part, scope, allow_recursion)?
+                argvals.push(v)
+            }
+            match scope_get(interp, scope, fname.clone()) {
+                .Some(fval) => {
+                    let r = call_fn_value(mut interp, fval, argvals, [], allow_recursion)?
+                    return (r, should_return)
+                },
+                .None => {
+                    let fid = get_or_extract_fn(mut interp, fname.clone())?
+                    let r = call_fn_id(mut interp, fid, argvals, [], allow_recursion)?
+                    return (r, should_return)
+                },
+            }
+        },
+        .None => (),
+    }
+    let detail: str = if expr != stmt { truncate_mid(expr, 20, 20) } else { "" }
+    fail JsError.Runtime { msg: "Unsupported JS expression ${detail} in: ${truncate_mid(stmt, 50, 50)}" }
+}
+
+priv fn add_undefined_varname(mut interp: JSInterpreter, name: str) {
+    for i in 0..interp.undefined_varnames.len() {
+        if interp.undefined_varnames[i] == name {
+            return
+        }
+    }
+    interp.undefined_varnames.push(name.clone())
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        if !jsi_is_digit_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn regex_flags(expr: str) -> (u64, str) {
+    if expr.len() == 0 {
+        return (0u64, "")
+    }
+    let flags = 0u64
+    let idx = 0u64
+    let broke = false
+    while idx < expr.len() {
+        let ch = expr.byte(idx)
+        let bit = 0u64
+        if ch == 100u8 {
+            bit = 1024
+        } else if ch == 103u8 {
+            bit = 2048
+        } else if ch == 105u8 {
+            bit = 2
+        } else if ch == 109u8 {
+            bit = 8
+        } else if ch == 115u8 {
+            bit = 16
+        } else if ch == 117u8 {
+            bit = 32
+        } else if ch == 121u8 {
+            bit = 4096
+        }
+        if bit == 0u64 {
+            broke = true
+            break
+        }
+        flags |= bit
+        idx += 1
+    }
+    if !broke {
+        return (flags, "")
+    }
+    (flags, expr[idx + 1..expr.len()].clone())
+}
+
+// ---------------------------------------------------------------------------
+// Public statement / expression entry points
+// ---------------------------------------------------------------------------
+
+pub fn JSInterpreter.interpret_statement(mut interp: JSInterpreter, stmt: str) -> JsValue fails { DlpError } {
+    let root = interp.root_scope
+    let res: Result<(JsValue, bool), JsError> = try {
+        let r = interpret_stmt_full(mut interp, stmt.clone(), root, 100, false)?
+        .Ok(r)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(r) => r.0,
+        .Err(e) => fail DlpError.make(.Extractor, js_error_message(e)),
+    }
+}
+
+pub fn JSInterpreter.interpret_expression(mut interp: JSInterpreter, expr: str) -> JsValue fails { DlpError } {
+    let root = interp.root_scope
+    let res: Result<JsValue, JsError> = try {
+        let v = interpret_expr(mut interp, expr.clone(), root, 100)?
+        .Ok(v)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail DlpError.make(.Extractor, js_error_message(e)),
+    }
 }

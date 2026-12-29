@@ -1,10 +1,1153 @@
 namespace bdlp
 
-/// Port of yt-dlp `utils/jslib/devalue.py` (stub).
-pub fn parse(text: str) -> Vec<Json> fails { DlpError } {
-    fail DlpError.make(.Json, "devalue.parse is not implemented yet")
+/// Reviver function kinds for devalue's `revivers` map.
+@derive(Copy, Eq)
+pub enum ReviverKind {
+    Identity,
+    JsonLoads,
 }
 
+/// One node of a devalue-parsed graph; references are node ids so cycles and
+/// shared identity are preserved.
+pub enum DeNode {
+    Null,
+    Undefined,
+    Bool { v: bool },
+    Int { v: i64 },
+    Float { v: f64 },
+    Str { v: str },
+    Bytes { data: Vec<u8> },
+    List { items: Vec<u64> },
+    Object { keys: Vec<str>, values: Vec<u64> },
+    Date { epoch: i64, iso: str },
+    Regex { pattern: str },
+}
+
+pub struct DeGraph {
+    pub nodes: Vec<DeNode>,
+    pub root: u64,
+}
+
+pub fn DeGraph.node(g: DeGraph, id: u64) -> Option<DeNode> {
+    g.nodes.get_cloned(id)
+}
+
+pub fn DeGraph.len(g: DeGraph) -> u64 {
+    g.nodes.len()
+}
+
+priv enum DvTask {
+    Slot { target: u64, index: u64, source: i64 },
+    Revive { target: u64, index: u64, source_idx: i64, kind: ReviverKind },
+}
+
+priv fn dv_new_node(mut g: DeGraph, node: DeNode) -> u64 {
+    let id = g.nodes.len()
+    g.nodes.push(node.clone())
+    id
+}
+
+priv fn dv_node_get_slot(g: DeGraph, target: u64, index: u64) -> Option<u64> {
+    match g.nodes.get_cloned(target) {
+        .Some(node) => match node {
+            DeNode.List { items } => items.get_cloned(index),
+            DeNode.Object { values, .. } => values.get_cloned(index),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn dv_node_set_slot(mut g: DeGraph, target: u64, index: u64, val: u64) {
+    let cur: DeNode = match g.nodes.get_cloned(target) {
+        .Some(n) => n,
+        .None => return,
+    }
+    match cur {
+        DeNode.List { items } => {
+            items[index] = val
+            let _old: DeNode = std.Vec.replace(mut g.nodes, target, DeNode.List { items: items }) ?? DeNode.Null
+        },
+        DeNode.Object { keys, values } => {
+            values[index] = val
+            let _old: DeNode = std.Vec.replace(mut g.nodes, target, DeNode.Object { keys: keys, values: values }) ?? DeNode.Null
+        },
+        _ => (),
+    }
+}
+
+priv fn dv_parse_i64_opt(s: str) -> Option<i64> {
+    let v: i64 = std.num.parse_i64(s.clone()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return Option.None,
+    }
+    Option.Some(v)
+}
+
+priv fn dv_parse_f64_opt(s: str) -> Option<f64> {
+    let v: f64 = std.num.parse_f64(s.clone()) catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    Option.Some(v)
+}
+
+priv fn dv_json_index_i64(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { text, is_int } => {
+            if !is_int {
+                return Option.None
+            }
+            dv_parse_i64_opt(text)
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn dv_b64_decode(s: str) -> Option<Vec<u8>> {
+    let bytes = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = std.enc.base64_decode_vec(bytes.view_of(), std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => return Option.None,
+    }
+    Option.Some(out)
+}
+
+priv fn dv_read_le(data: Vec<u8>, off: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n {
+        v |= data[off + i].to_u64() << (8u64 * i)
+    }
+    v
+}
+
+priv fn dv_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn dv_iso_to_epoch(iso: str) -> Option<i64> {
+    let s = iso.trim()
+    if s.len() < 10 {
+        return Option.None
+    }
+    let date_part = s[0..10].clone()
+    let dp = date_part.split("-")
+    if dp.len() != 3 {
+        return Option.None
+    }
+    let y: i64 = dv_parse_i64_opt(dp[0].clone()) ?? 0
+    let m: i64 = dv_parse_i64_opt(dp[1].clone()) ?? 0
+    let d: i64 = dv_parse_i64_opt(dp[2].clone()) ?? 0
+    if m < 1 || m > 12 || d < 1 {
+        return Option.None
+    }
+    let hh: i64 = 0
+    let mm: i64 = 0
+    let ss: i64 = 0
+    if s.len() > 11 {
+        let time_part = s[11..s.len()].clone()
+        if time_part.ends_with("Z") || time_part.ends_with("z") {
+            time_part = time_part[0..time_part.len() - 1].clone()
+        }
+        let tp = time_part.split(":")
+        if tp.len() >= 2 {
+            hh = dv_parse_i64_opt(tp[0].clone()) ?? -1
+            mm = dv_parse_i64_opt(tp[1].clone()) ?? -1
+            if tp.len() >= 3 {
+                let sec_part = tp[2].clone()
+                let dot: u64 = std.text.find(sec_part.clone(), ".") catch { std.NotFound { .. } => 0u64 }
+                if dot > 0u64 || sec_part.starts_with(".") {
+                    sec_part = sec_part[0..dot].clone()
+                }
+                ss = dv_parse_i64_opt(sec_part) ?? -1
+            }
+            if hh < 0 || mm < 0 || ss < 0 {
+                return Option.None
+            }
+        }
+    }
+    let days = dv_days_from_civil(y, m, d)
+    Option.Some(days * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+priv fn dv_json_to_node(mut g: DeGraph, v: Json) -> u64 fails { DlpError } {
+    match v.clone() {
+        Json.Null => dv_new_node(mut g, DeNode.Null),
+        Json.Bool { v: bv } => dv_new_node(mut g, DeNode.Bool { v: bv }),
+        Json.Num { text, is_int } => {
+            if is_int {
+                let n: i64 = match dv_parse_i64_opt(text) {
+                    .Some(x) => x,
+                    .None => fail DlpError.make(.Json, "invalid integer input"),
+                }
+                dv_new_node(mut g, DeNode.Int { v: n })
+            } else {
+                let f: f64 = match dv_parse_f64_opt(text) {
+                    .Some(x) => x,
+                    .None => fail DlpError.make(.Json, "invalid number input"),
+                }
+                dv_new_node(mut g, DeNode.Float { v: f })
+            }
+        },
+        Json.Str { v: sv } => dv_new_node(mut g, DeNode.Str { v: sv }),
+        Json.List { items } => {
+            let ids: Vec<u64> = []
+            for it in items {
+                ids.push(dv_json_to_node(mut g, it)?)
+            }
+            dv_new_node(mut g, DeNode.List { items: ids })
+        },
+        Json.Object { keys, values } => {
+            let ids: Vec<u64> = []
+            for val in values {
+                ids.push(dv_json_to_node(mut g, val)?)
+            }
+            dv_new_node(mut g, DeNode.Object { keys: keys.clone(), values: ids })
+        },
+    }
+}
+
+priv fn dv_decode_item(mut g: DeGraph, data: Vec<u8>, off: u64, type_name: str) -> u64 fails { DlpError } {
+    if type_name == "Int8Array" {
+        let raw = data[off].to_i64()
+        let v = if raw >= 128 { raw - 256 } else { raw }
+        return dv_new_node(mut g, DeNode.Int { v: v })
+    }
+    if type_name == "Uint8Array" || type_name == "Uint8ClampedArray" {
+        return dv_new_node(mut g, DeNode.Int { v: data[off].to_i64() })
+    }
+    if type_name == "Int16Array" {
+        let u = dv_read_le(data, off, 2)
+        let v = if u >= 32768u64 { u.to_i64() - 65536 } else { u.to_i64() }
+        return dv_new_node(mut g, DeNode.Int { v: v })
+    }
+    if type_name == "Uint16Array" {
+        let u = dv_read_le(data, off, 2)
+        return dv_new_node(mut g, DeNode.Int { v: u.to_i64() })
+    }
+    if type_name == "Float16Array" {
+        let u = dv_read_le(data, off, 2).to_u16()
+        let fv = std.f16.to_f64(std.f16.from_bits(u))
+        return dv_new_node(mut g, DeNode.Float { v: fv })
+    }
+    if type_name == "Int32Array" {
+        let u = dv_read_le(data, off, 4)
+        let v = if u >= 2147483648u64 { u.to_i64() - 4294967296i64 } else { u.to_i64() }
+        return dv_new_node(mut g, DeNode.Int { v: v })
+    }
+    if type_name == "Uint32Array" {
+        let u = dv_read_le(data, off, 4)
+        return dv_new_node(mut g, DeNode.Int { v: u.to_i64() })
+    }
+    if type_name == "Float32Array" {
+        let u = dv_read_le(data, off, 4).to_u32()
+        let fv = std.f32.to_f64(std.f32.from_bits(u))
+        return dv_new_node(mut g, DeNode.Float { v: fv })
+    }
+    if type_name == "Float64Array" {
+        let u = dv_read_le(data, off, 8)
+        let fv = std.f64.from_bits(u)
+        return dv_new_node(mut g, DeNode.Float { v: fv })
+    }
+    if type_name == "BigInt64Array" || type_name == "BigUint64Array" {
+        let u = dv_read_le(data, off, 8)
+        return dv_new_node(mut g, DeNode.Int { v: u.to_i64() })
+    }
+    fail DlpError.make(.Json, "unsupported typed array ${type_name}")
+}
+
+priv fn dv_itemsize(type_name: str) -> Option<u64> {
+    match type_name {
+        "Int8Array" | "Uint8Array" | "Uint8ClampedArray" => Option.Some(1u64),
+        "Int16Array" | "Uint16Array" | "Float16Array" => Option.Some(2u64),
+        "Int32Array" | "Uint32Array" | "Float32Array" => Option.Some(4u64),
+        "Float64Array" | "BigInt64Array" | "BigUint64Array" => Option.Some(8u64),
+        _ => Option.None,
+    }
+}
+
+priv fn dv_is_typed_name(type_name: str) -> bool {
+    match dv_itemsize(type_name.clone()) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn dv_apply_reviver(mut g: DeGraph, cur_id: u64, kind: ReviverKind, source_idx: i64) -> u64 fails { DlpError } {
+    match kind {
+        ReviverKind.Identity => cur_id,
+        ReviverKind.JsonLoads => {
+            match g.nodes.get_cloned(cur_id) {
+                .Some(node) => match node {
+                    DeNode.Str { v: sv } => {
+                        let parsed = dv_json_parse_text(sv.clone())?
+                        dv_json_to_node(mut g, parsed)?
+                    },
+                    _ => fail DlpError.make(.Json, "failed to parse ${source_idx} as reviver input"),
+                },
+                .None => fail DlpError.make(.Json, "failed to parse reviver input"),
+            }
+        },
+    }
+}
+
+priv fn dv_process_typed(mut g: DeGraph, type_name: str, vals: Vec<Json>, source: i64, parsed_items: Vec<Json>, mut resolved: Vec<Option<u64>>) -> u64 fails { DlpError } {
+    if vals.len() < 2 {
+        fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Missing ArrayBuffer reference")
+    }
+    let data: Vec<u8> = []
+    match vals[1].clone() {
+        Json.Str { v: b64 } => {
+            match dv_b64_decode(b64.clone()) {
+                .Some(d) => { for i in 0..d.len() { data.push(d[i]) } },
+                .None => fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: invalid base64"),
+            }
+        },
+        Json.Num { .. } => {
+            let bi_opt = dv_json_index_i64(vals[1].clone())
+            let bi: i64 = match bi_opt {
+                .Some(x) => x,
+                .None => fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Invalid ArrayBuffer index"),
+            }
+            if bi < 0 || bi >= parsed_items.len().to_i64() {
+                fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Invalid ArrayBuffer index: ${bi}")
+            }
+            let bidx = bi.to_u64()
+            let have = false
+            match resolved[bidx].clone() {
+                .Some(nid) => {
+                    match g.nodes.get_cloned(nid) {
+                        .Some(node) => match node {
+                            DeNode.Bytes { data: d } => {
+                                for i in 0..d.len() {
+                                    data.push(d[i])
+                                }
+                                have = true
+                            },
+                            _ => fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Invalid ArrayBuffer reference: ${bi}"),
+                        },
+                        .None => fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Invalid ArrayBuffer reference: ${bi}"),
+                    }
+                },
+                .None => (),
+            }
+            if !have {
+                match parsed_items[bidx].clone() {
+                    Json.List { items: bufitems } => {
+                        if bufitems.len() < 2 {
+                            fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Invalid ArrayBuffer reference: ${bi}")
+                        }
+                        let ok_buf = false
+                        match bufitems[0].clone() {
+                            Json.Str { v: bn } => {
+                                if bn == "ArrayBuffer" {
+                                    ok_buf = true
+                                }
+                            },
+                            _ => (),
+                        }
+                        if !ok_buf {
+                            fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Invalid ArrayBuffer reference: ${bi}")
+                        }
+                        match bufitems[1].clone() {
+                            Json.Str { v: b64 } => {
+                                match dv_b64_decode(b64.clone()) {
+                                    .Some(d) => {
+                                        for i in 0..d.len() {
+                                            data.push(d[i])
+                                        }
+                                        let nid = dv_new_node(mut g, DeNode.Bytes { data: d.clone() })
+                                        let _old = std.Vec.replace(mut resolved, bidx, Option.Some(nid)) ?? Option.None
+                                    },
+                                    .None => fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: invalid base64"),
+                                }
+                            },
+                            _ => fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Invalid ArrayBuffer reference: ${bi}"),
+                        }
+                    },
+                    _ => fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Invalid ArrayBuffer reference: ${bi}"),
+                }
+            }
+        },
+        _ => fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Invalid ArrayBuffer reference"),
+    }
+    let offset: i64 = 0
+    if vals.len() > 2 {
+        match dv_json_index_i64(vals[2].clone()) {
+            .Some(x) => offset = x,
+            .None => fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Invalid byte offset"),
+        }
+    }
+    if offset < 0 {
+        fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Invalid byte offset: ${offset}")
+    }
+    let length_opt: Option<i64> = Option.None
+    if vals.len() > 3 {
+        match dv_json_index_i64(vals[3].clone()) {
+            .Some(x) => length_opt = Option.Some(x),
+            .None => fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Invalid length"),
+        }
+    }
+    let dlen = data.len().to_i64()
+    let off = offset.to_u64()
+    if type_name == "DataView" {
+        let end: i64 = match length_opt {
+            .Some(l) => {
+                if l < 0 {
+                    fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Invalid length")
+                }
+                offset + l
+            },
+            .None => dlen,
+        }
+        if offset > dlen || end > dlen {
+            fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: View exceeds ArrayBuffer length")
+        }
+        let out: Vec<u8> = []
+        for i in offset.to_u64()..end.to_u64() {
+            out.push(data[i])
+        }
+        return dv_new_node(mut g, DeNode.Bytes { data: out })
+    }
+    let itemsize: u64 = match dv_itemsize(type_name.clone()) {
+        .Some(x) => x,
+        .None => fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: unknown typed array"),
+    }
+    if off % itemsize != 0u64 {
+        fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Byte offset ${offset} is not aligned to ${itemsize}-byte elements")
+    }
+    if offset > dlen {
+        fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: View exceeds ArrayBuffer length")
+    }
+    let count: i64 = 0
+    match length_opt {
+        .Some(l) => {
+            if l < 0 {
+                fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Invalid length")
+            }
+            let end = offset + l * itemsize.to_i64()
+            if end > dlen {
+                fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: View exceeds ArrayBuffer length")
+            }
+            count = l
+        },
+        .None => {
+            let view_len = dlen - offset
+            if view_len % itemsize.to_i64() != 0i64 {
+                fail DlpError.make(.Json, "Invalid ${type_name} at ${source}: Byte length is not a multiple of ${itemsize}")
+            }
+            count = view_len / itemsize.to_i64()
+        },
+    }
+    let item_ids: Vec<u64> = []
+    for k in 0..count {
+        let at = off + k.to_u64() * itemsize
+        let nid = dv_decode_item(mut g, data.clone(), at, type_name)?
+        item_ids.push(nid)
+    }
+    dv_new_node(mut g, DeNode.List { items: item_ids })
+}
+
+priv fn dv_process_value(mut g: DeGraph, value: Json, source: i64, target: u64, index: u64, parsed_items: Vec<Json>, mut tasks: Vec<DvTask>, revivers: Vec<(str, ReviverKind)>, mut resolved: Vec<Option<u64>>) -> Option<u64> fails { DlpError } {
+    match value.clone() {
+        Json.Null => Option.Some(dv_new_node(mut g, DeNode.Null)),
+        Json.Bool { v: bv } => Option.Some(dv_new_node(mut g, DeNode.Bool { v: bv })),
+        Json.Num { text, is_int } => {
+            if is_int {
+                let n: i64 = match dv_parse_i64_opt(text) {
+                    .Some(x) => x,
+                    .None => fail DlpError.make(.Json, "invalid integer input"),
+                }
+                Option.Some(dv_new_node(mut g, DeNode.Int { v: n }))
+            } else {
+                let f: f64 = match dv_parse_f64_opt(text) {
+                    .Some(x) => x,
+                    .None => fail DlpError.make(.Json, "invalid number input"),
+                }
+                Option.Some(dv_new_node(mut g, DeNode.Float { v: f }))
+            }
+        },
+        Json.Str { v: sv } => Option.Some(dv_new_node(mut g, DeNode.Str { v: sv })),
+        Json.Object { keys, values } => {
+            let slots: Vec<u64> = []
+            for i in 0..keys.len() {
+                let null_id = dv_new_node(mut g, DeNode.Null)
+                slots.push(null_id)
+            }
+            let obj_id = dv_new_node(mut g, DeNode.Object { keys: keys.clone(), values: slots })
+            for i in 0..values.len() {
+                let src_opt = dv_json_index_i64(values[i].clone())
+                let src: i64 = match src_opt {
+                    .Some(x) => x,
+                    .None => fail DlpError.make(.Json, "invalid source index"),
+                }
+                tasks.push(DvTask.Slot { target: obj_id, index: i, source: src })
+            }
+            Option.Some(obj_id)
+        },
+        Json.List { items: vals } => {
+            let is_typed_tag = false
+            let type_name = ""
+            if vals.len() > 0 {
+                match vals[0].clone() {
+                    Json.Str { v: tn } => {
+                        is_typed_tag = true
+                        type_name = tn
+                    },
+                    _ => (),
+                }
+            }
+            if is_typed_tag {
+                // revivers take priority over built-in types
+                for r in revivers.clone() {
+                    if r.0 == type_name {
+                        if vals.len() < 2 {
+                            fail DlpError.make(.Json, "invalid reviver reference")
+                        }
+                        let src1_opt = dv_json_index_i64(vals[1].clone())
+                        let src1: i64 = match src1_opt {
+                            .Some(x) => x,
+                            .None => fail DlpError.make(.Json, "invalid reviver reference"),
+                        }
+                        if src1 == source {
+                            fail DlpError.make(.Json, "'${type_name}' cannot point to itself (index: ${source})")
+                        }
+                        tasks.push(DvTask.Revive { target: target, index: index, source_idx: src1, kind: r.1 })
+                        tasks.push(DvTask.Slot { target: target, index: index, source: src1 })
+                        return Option.None
+                    }
+                }
+                if type_name == "Date" {
+                    if vals.len() < 2 {
+                        fail DlpError.make(.Json, "invalid date: missing value")
+                    }
+                    match vals[1].clone() {
+                        Json.Str { v: iso } => {
+                            match dv_iso_to_epoch(iso.clone()) {
+                                .Some(ep) => return Option.Some(dv_new_node(mut g, DeNode.Date { epoch: ep, iso: iso })),
+                                .None => fail DlpError.make(.Json, "invalid date: ${iso}"),
+                            }
+                        },
+                        _ => fail DlpError.make(.Json, "invalid date: not a string"),
+                    }
+                }
+                if type_name == "Set" {
+                    let count = vals.len() - 1
+                    let slots: Vec<u64> = []
+                    for i in 0..count {
+                        slots.push(dv_new_node(mut g, DeNode.Null))
+                    }
+                    let list_id = dv_new_node(mut g, DeNode.List { items: slots })
+                    for offset in 0..count {
+                        let src_opt = dv_json_index_i64(vals[offset + 1].clone())
+                        let src: i64 = match src_opt {
+                            .Some(x) => x,
+                            .None => fail DlpError.make(.Json, "invalid source index"),
+                        }
+                        tasks.push(DvTask.Slot { target: list_id, index: offset, source: src })
+                    }
+                    return Option.Some(list_id)
+                }
+                if type_name == "Map" {
+                    let rest = vals.len() - 1
+                    if rest % 2 != 0 {
+                        fail DlpError.make(.Json, "invalid Map entries")
+                    }
+                    let pairs = rest / 2
+                    let map_items: Vec<u64> = []
+                    for p in 0..pairs {
+                        let key_opt = dv_json_index_i64(vals[1 + 2 * p].clone())
+                        let key_src: i64 = match key_opt {
+                            .Some(x) => x,
+                            .None => fail DlpError.make(.Json, "invalid source index"),
+                        }
+                        let val_opt = dv_json_index_i64(vals[2 + 2 * p].clone())
+                        let val_src: i64 = match val_opt {
+                            .Some(x) => x,
+                            .None => fail DlpError.make(.Json, "invalid source index"),
+                        }
+                        let pair_slots: Vec<u64> = []
+                        pair_slots.push(dv_new_node(mut g, DeNode.Null))
+                        pair_slots.push(dv_new_node(mut g, DeNode.Null))
+                        let pair_id = dv_new_node(mut g, DeNode.List { items: pair_slots })
+                        tasks.push(DvTask.Slot { target: pair_id, index: 0u64, source: key_src })
+                        tasks.push(DvTask.Slot { target: pair_id, index: 1u64, source: val_src })
+                        map_items.push(pair_id)
+                    }
+                    let map_id = dv_new_node(mut g, DeNode.List { items: map_items })
+                    return Option.Some(map_id)
+                }
+                if type_name == "RegExp" {
+                    if vals.len() < 2 {
+                        fail DlpError.make(.Json, "invalid RegExp")
+                    }
+                    match vals[1].clone() {
+                        Json.Str { v: pat } => return Option.Some(dv_new_node(mut g, DeNode.Regex { pattern: pat })),
+                        _ => fail DlpError.make(.Json, "invalid RegExp pattern"),
+                    }
+                }
+                if type_name == "Object" {
+                    if vals.len() < 2 {
+                        fail DlpError.make(.Json, "invalid Object value")
+                    }
+                    let nid = dv_json_to_node(mut g, vals[1].clone())?
+                    return Option.Some(nid)
+                }
+                if type_name == "BigInt" {
+                    if vals.len() < 2 {
+                        fail DlpError.make(.Json, "invalid BigInt")
+                    }
+                    match vals[1].clone() {
+                        Json.Str { v: bs } => {
+                            let n: i64 = match dv_parse_i64_opt(bs) {
+                                .Some(x) => x,
+                                .None => fail DlpError.make(.Json, "invalid BigInt"),
+                            }
+                            return Option.Some(dv_new_node(mut g, DeNode.Int { v: n }))
+                        },
+                        _ => fail DlpError.make(.Json, "invalid BigInt"),
+                    }
+                }
+                if type_name == "null" {
+                    let rest = vals.len() - 1
+                    if rest % 2 != 0 {
+                        fail DlpError.make(.Json, "invalid null-prototype object")
+                    }
+                    let pairs = rest / 2
+                    let keys: Vec<str> = []
+                    let srcs: Vec<i64> = []
+                    for p in 0..pairs {
+                        match vals[1 + 2 * p].clone() {
+                            Json.Str { v: k } => keys.push(k),
+                            _ => fail DlpError.make(.Json, "invalid object key"),
+                        }
+                        match dv_json_index_i64(vals[2 + 2 * p].clone()) {
+                            .Some(x) => srcs.push(x),
+                            .None => fail DlpError.make(.Json, "invalid source index"),
+                        }
+                    }
+                    let slots: Vec<u64> = []
+                    for i in 0..keys.len() {
+                        slots.push(dv_new_node(mut g, DeNode.Null))
+                    }
+                    let obj_id = dv_new_node(mut g, DeNode.Object { keys: keys, values: slots })
+                    for i in 0..srcs.len() {
+                        tasks.push(DvTask.Slot { target: obj_id, index: i, source: srcs[i] })
+                    }
+                    return Option.Some(obj_id)
+                }
+                if type_name == "ArrayBuffer" {
+                    if vals.len() < 2 {
+                        fail DlpError.make(.Json, "Invalid ArrayBuffer at ${source}: missing data")
+                    }
+                    match vals[1].clone() {
+                        Json.Str { v: b64 } => {
+                            match dv_b64_decode(b64) {
+                                .Some(d) => return Option.Some(dv_new_node(mut g, DeNode.Bytes { data: d })),
+                                .None => fail DlpError.make(.Json, "Invalid ArrayBuffer at ${source}: invalid base64"),
+                            }
+                        },
+                        _ => fail DlpError.make(.Json, "Invalid ArrayBuffer at ${source}: Invalid ArrayBuffer encoding"),
+                    }
+                }
+                if dv_is_typed_name(type_name.clone()) || type_name == "DataView" {
+                    let nid = dv_process_typed(mut g, type_name.clone(), vals.clone(), source, parsed_items.clone(), mut resolved)?
+                    return Option.Some(nid)
+                }
+                fail DlpError.make(.Json, "Invalid type at ${source}: '${type_name}'")
+            }
+            // plain array
+            let slots: Vec<u64> = []
+            for i in 0..vals.len() {
+                slots.push(dv_new_node(mut g, DeNode.Null))
+            }
+            let list_id = dv_new_node(mut g, DeNode.List { items: slots })
+            for offset in 0..vals.len() {
+                let src_opt = dv_json_index_i64(vals[offset].clone())
+                let src: i64 = match src_opt {
+                    .Some(x) => x,
+                    .None => fail DlpError.make(.Json, "invalid source index"),
+                }
+                tasks.push(DvTask.Slot { target: list_id, index: offset, source: src })
+            }
+            Option.Some(list_id)
+        },
+    }
+}
+
+/// Port of `devalue.parse(parsed, revivers=...)` over an ordered JSON value.
+pub fn parse_value(parsed: Json, revivers: Vec<(str, ReviverKind)>) -> DeGraph fails { DlpError } {
+    let g = DeGraph { nodes: [], root: 0 }
+    let null_id = dv_new_node(mut g, DeNode.Null)
+    let nan_id = dv_new_node(mut g, DeNode.Float { v: std.f64.NAN })
+    let inf_id = dv_new_node(mut g, DeNode.Float { v: std.f64.INFINITY })
+    let ninf_id = dv_new_node(mut g, DeNode.Float { v: std.f64.NEG_INFINITY })
+    let nzero_id = dv_new_node(mut g, DeNode.Float { v: -0.0 })
+    let items: Vec<Json> = []
+    match parsed.clone() {
+        Json.Num { text, is_int } => {
+            if !is_int {
+                fail DlpError.make(.Json, "expected int or list as input")
+            }
+            let v_opt = dv_parse_i64_opt(text)
+            let v: i64 = match v_opt {
+                .Some(x) => x,
+                .None => fail DlpError.make(.Json, "invalid integer input"),
+            }
+            if v == -2 {
+                fail DlpError.make(.Json, "invalid integer input")
+            }
+            if v == -1 {
+                return DeGraph { nodes: g.nodes.clone(), root: null_id }
+            }
+            if v == -3 {
+                return DeGraph { nodes: g.nodes.clone(), root: nan_id }
+            }
+            if v == -4 {
+                return DeGraph { nodes: g.nodes.clone(), root: inf_id }
+            }
+            if v == -5 {
+                return DeGraph { nodes: g.nodes.clone(), root: ninf_id }
+            }
+            if v == -6 {
+                return DeGraph { nodes: g.nodes.clone(), root: nzero_id }
+            }
+            fail DlpError.make(.Json, "invalid integer input")
+        },
+        Json.List { items: xs } => {
+            if xs.len() == 0 {
+                fail DlpError.make(.Json, "expected a non-empty list as input")
+            }
+            for it in xs {
+                items.push(it.clone())
+            }
+        },
+        _ => fail DlpError.make(.Json, "expected int or list as input"),
+    }
+    let n = items.len()
+    let resolved: Vec<Option<u64>> = []
+    for i in 0..n {
+        resolved.push(Option.None)
+    }
+    let tasks: Vec<DvTask> = []
+    let holder_slots: Vec<u64> = []
+    holder_slots.push(null_id)
+    let holder = dv_new_node(mut g, DeNode.List { items: holder_slots })
+    tasks.push(DvTask.Slot { target: holder, index: 0u64, source: 0i64 })
+    while tasks.len() > 0 {
+        let task: DvTask = tasks.pop() ?? break
+        match task {
+            DvTask.Revive { target, index, source_idx, kind } => {
+                let cur_id: u64 = match dv_node_get_slot(g.clone(), target, index) {
+                    .Some(x) => x,
+                    .None => null_id,
+                }
+                let new_id = dv_apply_reviver(mut g, cur_id, kind, source_idx)?
+                dv_node_set_slot(mut g, target, index, new_id)
+            },
+            DvTask.Slot { target, index, source } => {
+                let handled = false
+                if source == -1 || source == -2 {
+                    dv_node_set_slot(mut g, target, index, null_id)
+                    handled = true
+                } else if source == -3 {
+                    dv_node_set_slot(mut g, target, index, nan_id)
+                    handled = true
+                } else if source == -4 {
+                    dv_node_set_slot(mut g, target, index, inf_id)
+                    handled = true
+                } else if source == -5 {
+                    dv_node_set_slot(mut g, target, index, ninf_id)
+                    handled = true
+                } else if source == -6 {
+                    dv_node_set_slot(mut g, target, index, nzero_id)
+                    handled = true
+                } else if source >= 0 && source < n.to_i64() {
+                    match resolved[source.to_u64()].clone() {
+                        .Some(rid) => {
+                            dv_node_set_slot(mut g, target, index, rid)
+                            handled = true
+                        },
+                        .None => (),
+                    }
+                }
+                if handled {
+                    continue
+                }
+                if source < 0 {
+                    fail DlpError.make(.Json, "invalid index: ${source}")
+                }
+                if source >= n.to_i64() {
+                    fail DlpError.make(.Json, "list index out of range")
+                }
+                let value = items[source.to_u64()].clone()
+                let res = dv_process_value(mut g, value, source, target, index, items.clone(), mut tasks, revivers, mut resolved)?
+                match res {
+                    .Some(rid) => {
+                        let _old = std.Vec.replace(mut resolved, source.to_u64(), Option.Some(rid)) ?? Option.None
+                        dv_node_set_slot(mut g, target, index, rid)
+                    },
+                    .None => (),
+                }
+            },
+        }
+    }
+    let root_id: u64 = match dv_node_get_slot(g.clone(), holder, 0u64) {
+        .Some(x) => x,
+        .None => null_id,
+    }
+    DeGraph { nodes: g.nodes.clone(), root: root_id }
+}
+
+priv fn dv_float_text(v: f64) -> str {
+    if std.f64.is_nan(v) {
+        return "nan"
+    }
+    if std.f64.is_infinite(v) {
+        return if v < 0.0 { "-inf" } else { "inf" }
+    }
+    std.text.show(v)
+}
+
+/// Renders a node graph as a Json tree (non-cyclic values; Bytes as a list of byte ints).
+pub fn graph_to_json(g: DeGraph, id: u64) -> Json {
+    match g.node(id) {
+        .Some(node) => match node {
+            DeNode.Null => Json.Null,
+            DeNode.Undefined => Json.Null,
+            DeNode.Bool { v: bv } => Json.Bool { v: bv },
+            DeNode.Int { v: iv } => Json.Num { text: std.text.show(iv), is_int: true },
+            DeNode.Float { v: fv } => Json.Num { text: dv_float_text(fv), is_int: false },
+            DeNode.Str { v: sv } => Json.Str { v: sv },
+            DeNode.Bytes { data } => {
+                let xs: Vec<Json> = []
+                for i in 0..data.len() {
+                    xs.push(Json.int(data[i].to_i64()))
+                }
+                Json.List { items: xs }
+            },
+            DeNode.List { items } => {
+                let xs: Vec<Json> = []
+                for i in 0..items.len() {
+                    xs.push(graph_to_json(g, items[i]))
+                }
+                Json.List { items: xs }
+            },
+            DeNode.Object { keys, values } => {
+                let xs: Vec<Json> = []
+                for i in 0..values.len() {
+                    xs.push(graph_to_json(g, values[i]))
+                }
+                Json.Object { keys: keys.clone(), values: xs }
+            },
+            DeNode.Date { epoch, iso } => Json.Str { v: iso },
+            DeNode.Regex { pattern } => Json.Str { v: pattern },
+        },
+        .None => Json.Null,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal JSON parser (local helper; jsonx.parse_json is the canonical version)
+// ---------------------------------------------------------------------------
+
+priv struct DvJsonReader {
+    s: str,
+    pos: u64,
+}
+
+priv fn dv_reader_skip_ws(mut r: DvJsonReader) {
+    while r.pos < r.s.len() {
+        let b = r.s.byte(r.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            r.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn dv_reader_parse_value(mut r: DvJsonReader) -> Json fails { DlpError } {
+    dv_reader_skip_ws(mut r)
+    if r.pos >= r.s.len() {
+        fail DlpError.make(.Json, "invalid JSON: unexpected end")
+    }
+    let b = r.s.byte(r.pos)
+    if b == 123u8 {
+        return dv_reader_parse_object(mut r)?
+    }
+    if b == 91u8 {
+        return dv_reader_parse_array(mut r)?
+    }
+    if b == 34u8 {
+        return dv_reader_parse_string(mut r)?
+    }
+    if b == 116u8 {
+        if std.text.matches_at(r.s.clone(), r.pos, "true") {
+            r.pos += 4
+            return Json.Bool { v: true }
+        }
+        fail DlpError.make(.Json, "invalid JSON literal")
+    }
+    if b == 102u8 {
+        if std.text.matches_at(r.s.clone(), r.pos, "false") {
+            r.pos += 5
+            return Json.Bool { v: false }
+        }
+        fail DlpError.make(.Json, "invalid JSON literal")
+    }
+    if b == 110u8 {
+        if std.text.matches_at(r.s.clone(), r.pos, "null") {
+            r.pos += 4
+            return Json.Null
+        }
+        fail DlpError.make(.Json, "invalid JSON literal")
+    }
+    if b == 45u8 || (b >= 48u8 && b <= 57u8) {
+        return dv_reader_parse_number(mut r)?
+    }
+    fail DlpError.make(.Json, "invalid JSON value")
+}
+
+priv fn dv_reader_parse_string(mut r: DvJsonReader) -> Json fails { DlpError } {
+    if r.pos >= r.s.len() || r.s.byte(r.pos) != 34u8 {
+        fail DlpError.make(.Json, "invalid JSON string")
+    }
+    r.pos += 1
+    let buf: Vec<u8> = []
+    while r.pos < r.s.len() {
+        let b = r.s.byte(r.pos)
+        if b == 34u8 {
+            r.pos += 1
+            let sv: str = std.text.from_utf8(buf) catch { std.Malformed { .. } => fail DlpError.make(.Json, "invalid UTF-8 in string") }
+            return Json.Str { v: sv }
+        }
+        if b == 92u8 {
+            r.pos += 1
+            if r.pos >= r.s.len() {
+                fail DlpError.make(.Json, "invalid JSON escape")
+            }
+            let e = r.s.byte(r.pos)
+            if e == 110u8 {
+                buf.push(10u8)
+            } else if e == 114u8 {
+                buf.push(13u8)
+            } else if e == 116u8 {
+                buf.push(9u8)
+            } else if e == 98u8 {
+                buf.push(8u8)
+            } else if e == 102u8 {
+                buf.push(12u8)
+            } else if e == 117u8 {
+                if r.pos + 4 >= r.s.len() {
+                    fail DlpError.make(.Json, "invalid JSON unicode escape")
+                }
+                let cp: u32 = 0
+                for k in 0..4u64 {
+                    let hb = r.s.byte(r.pos + 1 + k)
+                    let hv: u32 = dv_hex_val(hb) ?? 999u32
+                    if hv == 999u32 {
+                        fail DlpError.make(.Json, "invalid JSON unicode escape")
+                    }
+                    cp = cp * 16u32 + hv
+                }
+                dv_push_utf8(mut buf, cp)
+                r.pos += 4
+            } else {
+                buf.push(e)
+            }
+            r.pos += 1
+        } else {
+            buf.push(b)
+            r.pos += 1
+        }
+    }
+    fail DlpError.make(.Json, "unterminated JSON string")
+}
+
+priv fn dv_hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        return Option.Some((b - 48u8).to_u32())
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return Option.Some((b - 97u8 + 10u8).to_u32())
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return Option.Some((b - 65u8 + 10u8).to_u32())
+    }
+    Option.None
+}
+
+priv fn dv_push_utf8(mut buf: Vec<u8>, cp: u32) {
+    if cp < 128u32 {
+        buf.push(cp.to_u8())
+    } else if cp < 2048u32 {
+        buf.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        buf.push((0x80u32 | (cp & 63u32)).to_u8())
+    } else if cp < 65536u32 {
+        buf.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        buf.push((0x80u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        buf.push((0x80u32 | (cp & 63u32)).to_u8())
+    } else {
+        buf.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        buf.push((0x80u32 | ((cp >> 12u32) & 63u32)).to_u8())
+        buf.push((0x80u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        buf.push((0x80u32 | (cp & 63u32)).to_u8())
+    }
+}
+
+priv fn dv_reader_parse_number(mut r: DvJsonReader) -> Json fails { DlpError } {
+    let start = r.pos
+    if r.pos < r.s.len() && r.s.byte(r.pos) == 45u8 {
+        r.pos += 1
+    }
+    let digits = 0u64
+    while r.pos < r.s.len() && r.s.byte(r.pos) >= 48u8 && r.s.byte(r.pos) <= 57u8 {
+        r.pos += 1
+        digits += 1
+    }
+    if digits == 0 {
+        fail DlpError.make(.Json, "invalid JSON number")
+    }
+    let is_int = true
+    if r.pos < r.s.len() && r.s.byte(r.pos) == 46u8 {
+        is_int = false
+        r.pos += 1
+        while r.pos < r.s.len() && r.s.byte(r.pos) >= 48u8 && r.s.byte(r.pos) <= 57u8 {
+            r.pos += 1
+        }
+    }
+    if r.pos < r.s.len() && (r.s.byte(r.pos) == 101u8 || r.s.byte(r.pos) == 69u8) {
+        is_int = false
+        r.pos += 1
+        if r.pos < r.s.len() && (r.s.byte(r.pos) == 43u8 || r.s.byte(r.pos) == 45u8) {
+            r.pos += 1
+        }
+        let ed = 0u64
+        while r.pos < r.s.len() && r.s.byte(r.pos) >= 48u8 && r.s.byte(r.pos) <= 57u8 {
+            r.pos += 1
+            ed += 1
+        }
+        if ed == 0 {
+            fail DlpError.make(.Json, "invalid JSON number")
+        }
+    }
+    let text = r.s[start..r.pos].clone()
+    Json.Num { text: text, is_int: is_int }
+}
+
+priv fn dv_reader_parse_array(mut r: DvJsonReader) -> Json fails { DlpError } {
+    r.pos += 1
+    dv_reader_skip_ws(mut r)
+    let items: Vec<Json> = []
+    if r.pos < r.s.len() && r.s.byte(r.pos) == 93u8 {
+        r.pos += 1
+        return Json.List { items: items }
+    }
+    while true {
+        let v = dv_reader_parse_value(mut r)?
+        items.push(v)
+        dv_reader_skip_ws(mut r)
+        if r.pos >= r.s.len() {
+            fail DlpError.make(.Json, "unterminated JSON array")
+        }
+        let b = r.s.byte(r.pos)
+        if b == 44u8 {
+            r.pos += 1
+            continue
+        }
+        if b == 93u8 {
+            r.pos += 1
+            break
+        }
+        fail DlpError.make(.Json, "invalid JSON array")
+    }
+    Json.List { items: items }
+}
+
+priv fn dv_reader_parse_object(mut r: DvJsonReader) -> Json fails { DlpError } {
+    r.pos += 1
+    dv_reader_skip_ws(mut r)
+    let keys: Vec<str> = []
+    let values: Vec<Json> = []
+    if r.pos < r.s.len() && r.s.byte(r.pos) == 125u8 {
+        r.pos += 1
+        return Json.Object { keys: keys, values: values }
+    }
+    while true {
+        dv_reader_skip_ws(mut r)
+        let kv = dv_reader_parse_string(mut r)?
+        let key: str = match kv {
+            Json.Str { v } => v,
+            _ => fail DlpError.make(.Json, "invalid JSON object key"),
+        }
+        dv_reader_skip_ws(mut r)
+        if r.pos >= r.s.len() || r.s.byte(r.pos) != 58u8 {
+            fail DlpError.make(.Json, "invalid JSON object")
+        }
+        r.pos += 1
+        let val = dv_reader_parse_value(mut r)?
+        keys.push(key)
+        values.push(val)
+        dv_reader_skip_ws(mut r)
+        if r.pos >= r.s.len() {
+            fail DlpError.make(.Json, "unterminated JSON object")
+        }
+        let b = r.s.byte(r.pos)
+        if b == 44u8 {
+            r.pos += 1
+            continue
+        }
+        if b == 125u8 {
+            r.pos += 1
+            break
+        }
+        fail DlpError.make(.Json, "invalid JSON object")
+    }
+    Json.Object { keys: keys, values: values }
+}
+
+priv fn dv_json_parse_text(text: str) -> Json fails { DlpError } {
+    let r = DvJsonReader { s: text.clone(), pos: 0 }
+    let v = dv_reader_parse_value(mut r)?
+    dv_reader_skip_ws(mut r)
+    if r.pos != r.s.len() {
+        fail DlpError.make(.Json, "invalid JSON: trailing data")
+    }
+    v
+}
+
+/// Skeleton entry point: parses JSON `text` holding a devalue payload and returns
+/// the resolved root as a single-element list.
+pub fn parse(text: str) -> Vec<Json> fails { DlpError } {
+    let v = parse_with_revivers(text, [])?
+    v
+}
+
+/// Reviver strings are `"name"` (identity) or `"name=json"` (JSON.parse).
 pub fn parse_with_revivers(text: str, revivers: Vec<str>) -> Vec<Json> fails { DlpError } {
-    fail DlpError.make(.Json, "devalue.parse_with_revivers is not implemented yet")
+    let parsed = dv_json_parse_text(text.clone())?
+    let rv: Vec<(str, ReviverKind)> = []
+    for r in revivers {
+        let eq: u64 = std.text.find(r.clone(), "=") catch { std.NotFound { .. } => 999999u64 }
+        if eq == 999999u64 {
+            rv.push((r.clone(), ReviverKind.Identity))
+        } else {
+            let name = r[0..eq].clone()
+            let kind_str = r[eq + 1..r.len()].clone()
+            if kind_str == "json" {
+                rv.push((name, ReviverKind.JsonLoads))
+            } else {
+                rv.push((name, ReviverKind.Identity))
+            }
+        }
+    }
+    let g = parse_value(parsed, rv)?
+    let root_json = graph_to_json(g.clone(), g.root)
+    let out: Vec<Json> = []
+    out.push(root_json)
+    out
 }

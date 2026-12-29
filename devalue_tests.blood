@@ -1,9 +1,467 @@
 namespace bdlp
 
-test "devalue parse stub fails with a domain error" {
-    let ok: bool = try {
-        let _ = parse("[1]")?
-        true
-    } catch { DlpError { .. } => false }
-    assert !ok
+priv fn dj_int(v: i64) -> Json {
+    Json.int(v)
+}
+
+priv fn dj_str(v: str) -> Json {
+    Json.str(v.clone())
+}
+
+priv fn dj_bool(v: bool) -> Json {
+    Json.bool(v)
+}
+
+priv fn dj_null() -> Json {
+    Json.Null
+}
+
+priv fn dj_list(items: Vec<Json>) -> Json {
+    Json.List { items: items.clone() }
+}
+
+priv fn dj_arr(items: [Json]) -> Json {
+    Json.List { items: items.to_vec() }
+}
+
+priv fn dj_obj(pairs: Vec<(str, Json)>) -> Json {
+    let keys: Vec<str> = []
+    let values: Vec<Json> = []
+    for p in pairs {
+        keys.push(p.0.clone())
+        values.push(p.1.clone())
+    }
+    Json.Object { keys: keys, values: values }
+}
+
+priv fn dj_float(text: str) -> Json {
+    Json.Num { text: text.clone(), is_int: false }
+}
+
+priv fn dj_parse_f64(text: str) -> Option<f64> {
+    let v: f64 = std.num.parse_f64(text.clone()) catch { std.Malformed { .. } => return Option.None }
+    Option.Some(v)
+}
+
+priv fn jval_eq(a: Json, b: Json) -> bool {
+    match (a.clone(), b.clone()) {
+        (Json.Null, Json.Null) => true,
+        (Json.Bool { v: x }, Json.Bool { v: y }) => x == y,
+        (Json.Num { text: ta, .. }, Json.Num { text: tb, .. }) => {
+            if ta == tb {
+                true
+            } else {
+                match (dj_parse_f64(ta), dj_parse_f64(tb)) {
+                    (.Some(x), .Some(y)) => x == y,
+                    _ => false,
+                }
+            }
+        },
+        (Json.Str { v: x }, Json.Str { v: y }) => x == y,
+        (Json.List { items: xs }, Json.List { items: ys }) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0..xs.len() {
+                if !jval_eq(xs[i].clone(), ys[i].clone()) {
+                    return false
+                }
+            }
+            true
+        },
+        (Json.Object { keys: k1, values: v1 }, Json.Object { keys: k2, values: v2 }) => {
+            if k1.len() != k2.len() {
+                return false
+            }
+            for i in 0..k1.len() {
+                let found = false
+                for j in 0..k2.len() {
+                    if k1[i] == k2[j] {
+                        if !jval_eq(v1[i].clone(), v2[j].clone()) {
+                            return false
+                        }
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn dv_check_eq(unparsed: Json, expected: Json) fails { DlpError } {
+    let g = parse_value(unparsed, [])?
+    let got = graph_to_json(g.clone(), g.root)
+    assert jval_eq(got, expected)
+}
+
+priv fn dv_root_node(g: DeGraph) -> DeNode {
+    match g.node(g.root) {
+        .Some(n) => n,
+        .None => DeNode.Null,
+    }
+}
+
+priv fn dv_node_is_bytes(g: DeGraph, id: u64, expected: Vec<u8>) -> bool {
+    match g.node(id) {
+        .Some(n) => match n {
+            DeNode.Bytes { data } => {
+                if data.len() != expected.len() {
+                    return false
+                }
+                for i in 0..data.len() {
+                    if data[i] != expected[i] {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn dv_expect_invalid(unparsed: Json, pattern: str) {
+    let res: Result<DeGraph, DlpError> = try {
+        let g = parse_value(unparsed.clone(), [])?
+        .Ok(g)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.msg.contains(pattern.clone()),
+    }
+}
+
+test "test_devalue_parse_equals" {
+    // int
+    dv_check_eq(dj_arr([dj_int(-42)]), dj_int(-42))?
+    // str
+    dv_check_eq(dj_arr([dj_str("woo!!!")]), dj_str("woo!!!"))?
+    // Number
+    dv_check_eq(dj_arr([dj_arr([dj_str("Object"), dj_int(42)])]), dj_int(42))?
+    // String
+    dv_check_eq(dj_arr([dj_arr([dj_str("Object"), dj_str("yar")])]), dj_str("yar"))?
+    // Infinity
+    let g_inf = parse_value(dj_int(-4), [])?
+    match dv_root_node(g_inf) {
+        DeNode.Float { v } => {
+            assert std.f64.is_infinite(v)
+            assert v > 0.0
+        },
+        _ => assert false,
+    }
+    // negative Infinity
+    let g_ninf = parse_value(dj_int(-5), [])?
+    match dv_root_node(g_ninf) {
+        DeNode.Float { v } => {
+            assert std.f64.is_infinite(v)
+            assert v < 0.0
+        },
+        _ => assert false,
+    }
+    // negative zero
+    let g_nz = parse_value(dj_int(-6), [])?
+    match dv_root_node(g_nz) {
+        DeNode.Float { v } => {
+            assert v == 0.0
+            assert std.f64.copysign(1.0, v) < 0.0
+        },
+        _ => assert false,
+    }
+    // RegExp
+    let g_re = parse_value(dj_arr([dj_arr([dj_str("RegExp"), dj_str("regexp"), dj_str("gim")])]), [])?
+    match dv_root_node(g_re) {
+        DeNode.Regex { pattern } => assert pattern == "regexp",
+        _ => assert false,
+    }
+    // Date
+    let g_date = parse_value(dj_arr([dj_arr([dj_str("Date"), dj_str("2001-09-09T01:46:40.000Z")])]), [])?
+    match dv_root_node(g_date) {
+        DeNode.Date { epoch, iso } => {
+            assert epoch == 1000000000i64
+            assert iso == "2001-09-09T01:46:40.000Z"
+        },
+        _ => assert false,
+    }
+    // Array
+    dv_check_eq(dj_arr([dj_arr([dj_int(1), dj_int(2), dj_int(3)]), dj_str("a"), dj_str("b"), dj_str("c")]), dj_arr([dj_str("a"), dj_str("b"), dj_str("c")]))?
+    // Array (empty)
+    dv_check_eq(dj_arr([dj_arr([])]), dj_arr([]))?
+    // Array (sparse)
+    dv_check_eq(dj_arr([dj_arr([dj_int(-2), dj_int(1), dj_int(-2)]), dj_str("b")]), dj_arr([dj_null(), dj_str("b"), dj_null()]))?
+    // Object
+    dv_check_eq(dj_arr([dj_obj([("foo", dj_int(1)), ("x-y", dj_int(2))].to_vec()), dj_str("bar"), dj_str("z")]), dj_obj([("foo", dj_str("bar")), ("x-y", dj_str("z"))].to_vec()))?
+    // Set
+    dv_check_eq(dj_arr([dj_arr([dj_str("Set"), dj_int(1), dj_int(2), dj_int(3)]), dj_int(1), dj_int(2), dj_int(3)]), dj_arr([dj_int(1), dj_int(2), dj_int(3)]))?
+    // Map
+    dv_check_eq(dj_arr([dj_arr([dj_str("Map"), dj_int(1), dj_int(2)]), dj_str("a"), dj_str("b")]), dj_arr([dj_arr([dj_str("a"), dj_str("b")])]))?
+    // BigInt
+    dv_check_eq(dj_arr([dj_arr([dj_str("BigInt"), dj_str("1")])]), dj_int(1))?
+    // Uint8Array
+    dv_check_eq(dj_arr([dj_arr([dj_str("Uint8Array"), dj_str("AQID")])]), dj_arr([dj_int(1), dj_int(2), dj_int(3)]))?
+    // Uint8Array with ArrayBuffer reference
+    dv_check_eq(dj_arr([dj_arr([dj_str("Uint8Array"), dj_int(1)]), dj_arr([dj_str("ArrayBuffer"), dj_str("AQID")])]), dj_arr([dj_int(1), dj_int(2), dj_int(3)]))?
+    // Uint8Array with byte offset and element length
+    dv_check_eq(dj_arr([dj_arr([dj_str("Uint8Array"), dj_int(1), dj_int(1), dj_int(2)]), dj_arr([dj_str("ArrayBuffer"), dj_str("AQIDBAU=")])]), dj_arr([dj_int(2), dj_int(3)]))?
+    // Uint16Array with byte offset and element length
+    dv_check_eq(dj_arr([dj_arr([dj_str("Uint16Array"), dj_int(1), dj_int(2), dj_int(2)]), dj_arr([dj_str("ArrayBuffer"), dj_str("AQACAAMABAA=")])]), dj_arr([dj_int(2), dj_int(3)]))?
+    // DataView with byte offset and byte length
+    let g_dv1 = parse_value(dj_arr([dj_arr([dj_str("DataView"), dj_int(1), dj_int(1), dj_int(2)]), dj_arr([dj_str("ArrayBuffer"), dj_str("AQIDBAU=")])]), [])?
+    let expected_b1: Vec<u8> = []
+    expected_b1.push(2u8)
+    expected_b1.push(3u8)
+    assert dv_node_is_bytes(g_dv1.clone(), g_dv1.root, expected_b1)
+    // DataView with byte offset
+    let g_dv2 = parse_value(dj_arr([dj_arr([dj_str("DataView"), dj_int(1), dj_int(2)]), dj_arr([dj_str("ArrayBuffer"), dj_str("AQIDBAU=")])]), [])?
+    let expected_b2: Vec<u8> = []
+    expected_b2.push(3u8)
+    expected_b2.push(4u8)
+    expected_b2.push(5u8)
+    assert dv_node_is_bytes(g_dv2.clone(), g_dv2.root, expected_b2)
+    // Float16Array
+    dv_check_eq(dj_arr([dj_arr([dj_str("Float16Array"), dj_str("AMAAPg==")])]), dj_arr([dj_float("-2.0"), dj_float("1.5")]))?
+    // Uint32Array
+    dv_check_eq(dj_arr([dj_arr([dj_str("Uint32Array"), dj_str("OTAAAE5hvAA=")])]), dj_arr([dj_int(12345), dj_int(12345678)]))?
+    // BigInt64Array
+    dv_check_eq(dj_arr([dj_arr([dj_str("BigInt64Array"), dj_str("//////////8CAAAAAAAAAA==")])]), dj_arr([dj_int(-1), dj_int(2)]))?
+    // BigUint64Array
+    dv_check_eq(dj_arr([dj_arr([dj_str("BigUint64Array"), dj_str("AQAAAAAAAAACAAAAAAAAAA==")])]), dj_arr([dj_int(1), dj_int(2)]))?
+    // ArrayBuffer
+    let g_ab = parse_value(dj_arr([dj_arr([dj_str("ArrayBuffer"), dj_str("AQID")])]), [])?
+    let expected_ab: Vec<u8> = []
+    expected_ab.push(1u8)
+    expected_ab.push(2u8)
+    expected_ab.push(3u8)
+    assert dv_node_is_bytes(g_ab.clone(), g_ab.root, expected_ab)
+    // str (repetition)
+    dv_check_eq(dj_arr([dj_arr([dj_int(1), dj_int(1)]), dj_str("a string")]), dj_arr([dj_str("a string"), dj_str("a string")]))?
+    // None (repetition)
+    dv_check_eq(dj_arr([dj_arr([dj_int(1), dj_int(1)]), dj_null()]), dj_arr([dj_null(), dj_null()]))?
+    // dict (repetition)
+    dv_check_eq(dj_arr([dj_arr([dj_int(1), dj_int(1)]), dj_obj([])]), dj_arr([dj_obj([]), dj_obj([])]))?
+    // Object without prototype
+    dv_check_eq(dj_arr([dj_arr([dj_str("null")])]), dj_obj([]))?
+    // cross-realm POJO
+    dv_check_eq(dj_arr([dj_obj([])]), dj_obj([]))?
+}
+
+test "test_devalue_parse_is" {
+    // bool
+    let g_bool = parse_value(dj_arr([dj_bool(true)]), [])?
+    match dv_root_node(g_bool) {
+        DeNode.Bool { v } => assert v,
+        _ => assert false,
+    }
+    // Boolean
+    let g_bool2 = parse_value(dj_arr([dj_arr([dj_str("Object"), dj_bool(false)])]), [])?
+    match dv_root_node(g_bool2) {
+        DeNode.Bool { v } => assert !v,
+        _ => assert false,
+    }
+    // undefined
+    let g_undef = parse_value(dj_int(-1), [])?
+    match dv_root_node(g_undef) {
+        DeNode.Null => (),
+        _ => assert false,
+    }
+    // null
+    let g_null = parse_value(dj_arr([dj_null()]), [])?
+    match dv_root_node(g_null) {
+        DeNode.Null => (),
+        _ => assert false,
+    }
+    // NaN
+    let g_nan = parse_value(dj_int(-3), [])?
+    match dv_root_node(g_nan) {
+        DeNode.Float { v } => assert std.f64.is_nan(v),
+        _ => assert false,
+    }
+}
+
+test "test_devalue_parse_invalid" {
+    dv_expect_invalid(dj_str(""), "expected int or list as input")
+    dv_expect_invalid(dj_int(-2), "invalid integer input")
+    dv_expect_invalid(dj_str("hello"), "expected int or list as input")
+    dv_expect_invalid(dj_int(42), "invalid integer input")
+    dv_expect_invalid(dj_bool(true), "expected int or list as input")
+    dv_expect_invalid(dj_null(), "expected int or list as input")
+    dv_expect_invalid(dj_obj([]), "expected int or list as input")
+    dv_expect_invalid(dj_arr([]), "expected a non-empty list as input")
+    dv_expect_invalid(dj_arr([
+        dj_arr([dj_int(1), dj_int(2), dj_int(3), dj_int(4), dj_int(5), dj_int(6), dj_int(7), dj_int(-7)]),
+        dj_int(1), dj_int(2), dj_int(3), dj_int(4), dj_int(5), dj_int(6), dj_int(7),
+    ]), "invalid index: -7")
+}
+
+test "test_devalue_parse_cyclical" {
+    // Map (cyclical)
+    let g_map = parse_value(dj_arr([dj_arr([dj_str("Map"), dj_int(1), dj_int(0)]), dj_str("self")]), [])?
+    let map_id = g_map.root
+    let pair_id: u64 = match g_map.node(map_id) {
+        .Some(n) => match n {
+            DeNode.List { items } => items[0],
+            _ => 999999u64,
+        },
+        .None => 999999u64,
+    }
+    assert pair_id != 999999u64
+    match g_map.node(pair_id) {
+        .Some(n) => match n {
+            DeNode.List { items } => {
+                assert items.len() == 2
+                assert items[1] == map_id
+                match g_map.node(items[0]) {
+                    .Some(kn) => match kn {
+                        DeNode.Str { v } => assert v == "self",
+                        _ => assert false,
+                    },
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+
+    // Set (cyclical)
+    let g_set = parse_value(dj_arr([dj_arr([dj_str("Set"), dj_int(0), dj_int(1)]), dj_int(42)]), [])?
+    match g_set.node(g_set.root) {
+        .Some(n) => match n {
+            DeNode.List { items } => {
+                assert items.len() == 2
+                assert items[0] == g_set.root
+                match g_set.node(items[1]) {
+                    .Some(in1) => match in1 {
+                        DeNode.Int { v } => assert v == 42,
+                        _ => assert false,
+                    },
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+
+    // Array (cyclical)
+    let g_arr = parse_value(dj_arr([dj_arr([dj_int(0)])]), [])?
+    match g_arr.node(g_arr.root) {
+        .Some(n) => match n {
+            DeNode.List { items } => {
+                assert items.len() == 1
+                assert items[0] == g_arr.root
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+
+    // Object (cyclical)
+    let g_obj = parse_value(dj_arr([dj_obj([("self", dj_int(0))].to_vec())]), [])?
+    match g_obj.node(g_obj.root) {
+        .Some(n) => match n {
+            DeNode.Object { keys, values } => {
+                assert keys.len() == 1 && keys[0] == "self"
+                assert values[0] == g_obj.root
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+
+    // Object with null prototype (cyclical)
+    let g_np = parse_value(dj_arr([dj_arr([dj_str("null"), dj_str("self"), dj_int(0)])]), [])?
+    match g_np.node(g_np.root) {
+        .Some(n) => match n {
+            DeNode.Object { keys, values } => {
+                assert keys.len() == 1 && keys[0] == "self"
+                assert values[0] == g_np.root
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+
+    // Objects (cyclical)
+    let g_objs = parse_value(dj_arr([
+        dj_arr([dj_int(1), dj_int(2)]),
+        dj_obj([("second", dj_int(2))].to_vec()),
+        dj_obj([("first", dj_int(1))].to_vec()),
+    ]), [])?
+    let a_id: u64 = match g_objs.node(g_objs.root) {
+        .Some(n) => match n {
+            DeNode.List { items } => items[0],
+            _ => 999999u64,
+        },
+        .None => 999999u64,
+    }
+    let b_id: u64 = match g_objs.node(g_objs.root) {
+        .Some(n) => match n {
+            DeNode.List { items } => items[1],
+            _ => 999999u64,
+        },
+        .None => 999999u64,
+    }
+    assert a_id != 999999u64 && b_id != 999999u64
+    match g_objs.node(a_id) {
+        .Some(n) => match n {
+            DeNode.Object { keys, values } => {
+                assert keys.len() == 1 && keys[0] == "second"
+                assert values[0] == b_id
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    match g_objs.node(b_id) {
+        .Some(n) => match n {
+            DeNode.Object { keys, values } => {
+                assert keys.len() == 1 && keys[0] == "first"
+                assert values[0] == a_id
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "test_devalue_parse_revivers" {
+    // revivers (indirect)
+    let rv1: Vec<(str, ReviverKind)> = []
+    rv1.push(("indirect", ReviverKind.Identity))
+    let g1 = parse_value(dj_arr([
+        dj_arr([dj_str("indirect"), dj_int(1)]),
+        dj_obj([("a", dj_int(2))].to_vec()),
+        dj_str("b"),
+    ]), rv1)?
+    let got1 = graph_to_json(g1.clone(), g1.root)
+    assert jval_eq(got1, dj_obj([("a", dj_str("b"))].to_vec()))
+
+    // revivers (parse)
+    let rv2: Vec<(str, ReviverKind)> = []
+    rv2.push(("parse", ReviverKind.JsonLoads))
+    let g2 = parse_value(dj_arr([
+        dj_arr([dj_str("parse"), dj_int(1)]),
+        dj_str("{\"a\":0}"),
+    ]), rv2)?
+    let got2 = graph_to_json(g2.clone(), g2.root)
+    assert jval_eq(got2, dj_obj([("a", dj_int(0))].to_vec()))
+
+    // revivers (duplicate EmptyRef)
+    let rv3: Vec<(str, ReviverKind)> = []
+    rv3.push(("EmptyRef", ReviverKind.JsonLoads))
+    let g3 = parse_value(dj_arr([
+        dj_obj([("a", dj_int(1)), ("b", dj_int(3))].to_vec()),
+        dj_arr([dj_str("EmptyRef"), dj_int(2)]),
+        dj_str("false"),
+        dj_arr([dj_str("EmptyRef"), dj_int(2)]),
+    ]), rv3)?
+    let got3 = graph_to_json(g3.clone(), g3.root)
+    assert jval_eq(got3, dj_obj([("a", dj_bool(false)), ("b", dj_bool(false))].to_vec()))
 }

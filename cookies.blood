@@ -1,5 +1,9 @@
 namespace bdlp
 
+// Port of yt-dlp `yt_dlp/cookies.py` (LenientSimpleCookie, YoutubeDLCookieJar,
+// Chrome Linux/Mac/Windows cookie decryptors, Safari binarycookies parser,
+// pbkdf2_sha1, Linux desktop-environment detection).
+
 pub struct Cookie {
     pub name: str,
     pub value: str,
@@ -9,20 +13,303 @@ pub struct Cookie {
     pub http_only: bool = false,
     pub expires: Option<u64> = .None,
     pub session: bool = false,
+    pub port: Option<u64> = .None,
+    pub domain_specified: bool = false,
+    pub domain_initial_dot: bool = false,
+    pub discard: bool = false,
 }
 
-/// Lenient `http.cookies.SimpleCookie` equivalent (stub).
+@derive(Eq, Show)
+pub enum CookieAttributeValue {
+    Flag,
+    Value { v: str },
+}
+
+@derive(Eq, Show)
+pub struct CookieMorsel {
+    pub key: str,
+    pub value: str,
+    pub attributes: Vec<(str, CookieAttributeValue)> = [],
+}
+
+/// Lenient `http.cookies.SimpleCookie` equivalent.
 pub struct LenientSimpleCookie {
     pub raw: str,
+    pub morsels: Vec<CookieMorsel> = [],
 }
 
+priv const LENIENT_COOKIE_PATTERN: str = r#"[ ]*(?P<key>[^ =;]+)([ ]*=[ ]*((?P<val>"(?:[^\\"]|\\.)*"|\w{3}, [\w\d -]{9,11} [\d:]{8} GMT|[A-Za-z0-9_!#$%&'*+.:^_`|~(),/<=>?@\[\]{}-]*)|(?P<bad>(?:\\;|[^;])*?)))?[ ]*([ ]+|;|$)"#
+
 pub fn LenientSimpleCookie.parse(raw: str) -> LenientSimpleCookie {
-    LenientSimpleCookie { raw: raw.clone() }
+    let out: LenientSimpleCookie = LenientSimpleCookie { raw: raw.clone(), morsels: [] }
+    let compiled = try regex.Matcher.compile(LENIENT_COOKIE_PATTERN, regex.CompileOptions { unicode: false })
+    let matcher: regex.Matcher = match compiled {
+        .Ok(m) => m,
+        .Err(_) => return out,
+    }
+    let key_idx: u64 = matcher.capture_index("key") ?? 0
+    let val_idx: u64 = matcher.capture_index("val") ?? 0
+    let bad_idx: u64 = matcher.capture_index("bad") ?? 0
+
+    let current_idx: Option<u64> = Option.None
+    let caps_list: Vec<regex.Captures> = matcher.captures_all(raw)
+    for caps in caps_list {
+        let bad_span = caps.group(bad_idx)
+        let has_bad: bool = false
+        if bad_span is .Some(sp) {
+            if sp.1 > sp.0 {
+                has_bad = true
+            }
+        }
+        if has_bad {
+            current_idx = Option.None
+            continue
+        }
+        let raw_key: str = match caps.group(key_idx) {
+            .Some(sp) => raw[sp.0..sp.1].clone(),
+            .None => {
+                current_idx = Option.None
+                continue
+            },
+        }
+        let raw_val: Option<str> = match caps.group(val_idx) {
+            .Some(sp) => .Some(raw[sp.0..sp.1].clone()),
+            .None => Option.None,
+        }
+        if !is_legal_key(raw_key) {
+            current_idx = Option.None
+            continue
+        }
+        let key: str = raw_key.clone()
+        let is_attribute: bool = false
+        if key.starts_with("$") {
+            key = key[1..].clone()
+            is_attribute = true
+        }
+        let lower_key: str = std.text.ascii_lower_str(key)
+
+        if is_reserved_attribute(lower_key) {
+            if current_idx is .None {
+                continue
+            }
+            let idx: u64 = match current_idx {
+                .Some(i) => i,
+                .None => continue,
+            }
+            let attr_value: CookieAttributeValue = match raw_val {
+                .None => {
+                    if is_flag_attribute(lower_key) {
+                        CookieAttributeValue.Flag
+                    } else {
+                        current_idx = Option.None
+                        continue
+                    }
+                },
+                .Some(v) => {
+                    let decoded: str = decode_cookie_value(v)
+                    if has_control_char(decoded) {
+                        let morsel_key: str = out.morsels[idx].key.clone()
+                        remove_morsel_by_key(mut out.morsels, morsel_key)
+                        current_idx = Option.None
+                        continue
+                    }
+                    CookieAttributeValue.Value { v: decoded }
+                },
+            }
+            set_morsel_attribute(mut out.morsels, idx, lower_key, attr_value)
+        } else if is_attribute {
+            current_idx = Option.None
+        } else if raw_val is .Some(v) {
+            let real_value: str = decode_cookie_value(v)
+            if has_control_char(real_value) {
+                current_idx = Option.None
+                continue
+            }
+            match find_morsel_index(out.morsels, key) {
+                .Some(i) => {
+                    out.morsels[i].value = real_value
+                    current_idx = .Some(i)
+                },
+                .None => {
+                    out.morsels.push(CookieMorsel { key: key, value: real_value })
+                    current_idx = .Some(out.morsels.len() - 1)
+                },
+            }
+        } else {
+            current_idx = Option.None
+        }
+    }
+    out
 }
 
 pub fn LenientSimpleCookie.items(cookie: LenientSimpleCookie) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
+    for m in cookie.morsels {
+        out.push((m.key.clone(), m.value.clone()))
+    }
     out
+}
+
+pub fn LenientSimpleCookie.keys(cookie: LenientSimpleCookie) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in cookie.morsels {
+        out.push(m.key.clone())
+    }
+    out
+}
+
+pub fn LenientSimpleCookie.len(cookie: LenientSimpleCookie) -> u64 {
+    cookie.morsels.len()
+}
+
+pub fn LenientSimpleCookie.get_morsel(cookie: LenientSimpleCookie, key: str) -> Option<CookieMorsel> {
+    for m in cookie.morsels {
+        if m.key == key {
+            return .Some(m.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn CookieMorsel.attribute(morsel: CookieMorsel, key: str) -> Option<CookieAttributeValue> {
+    for (k, v) in morsel.attributes {
+        if k == key {
+            return .Some(v.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn is_reserved_attribute(lower_key: str) -> bool {
+    match lower_key {
+        "expires" | "path" | "comment" | "domain" | "max-age" | "secure" | "httponly" | "version" | "samesite" => true,
+        _ => false,
+    }
+}
+
+priv fn is_flag_attribute(lower_key: str) -> bool {
+    lower_key == "secure" || lower_key == "httponly"
+}
+
+priv fn is_legal_key(key: str) -> bool {
+    if key.len() == 0 {
+        return false
+    }
+    for i in 0..key.len() {
+        let b: u8 = key.byte(i)
+        let ok: bool = (b >= 0x61 && b <= 0x7A)
+            || (b >= 0x41 && b <= 0x5A)
+            || (b >= 0x30 && b <= 0x39)
+            || b == 0x5F
+            || b == 0x21 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26 || b == 0x27
+            || b == 0x2A || b == 0x2B || b == 0x2D || b == 0x2E || b == 0x3A || b == 0x5E
+            || b == 0x60 || b == 0x7C || b == 0x7E
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b <= 0x1F || b == 0x7F {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_morsel_index(morsels: Vec<CookieMorsel>, key: str) -> Option<u64> {
+    for i in 0..morsels.len() {
+        if morsels[i].key == key {
+            return .Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn remove_morsel_by_key(mut morsels: Vec<CookieMorsel>, key: str) {
+    match find_morsel_index(morsels, key) {
+        .Some(i) => {
+            let _ = morsels.remove(i) ?? CookieMorsel { key: "", value: "" }
+        },
+        .None => {},
+    }
+}
+
+priv fn set_morsel_attribute(mut morsels: Vec<CookieMorsel>, idx: u64, key: str, value: CookieAttributeValue) {
+    let attrs: Vec<(str, CookieAttributeValue)> = morsels[idx].attributes.clone()
+    for i in 0..attrs.len() {
+        if attrs[i].0 == key {
+            let updated: Vec<(str, CookieAttributeValue)> = attrs.clone()
+            updated[i] = (key.clone(), value.clone())
+            morsels[idx].attributes = updated
+            return
+        }
+    }
+    morsels[idx].attributes.push((key.clone(), value.clone()))
+}
+
+/// Port of `http.cookies._unquote`: strips surrounding quotes and decodes `\ooo` / `\x` escapes.
+priv fn decode_cookie_value(raw: str) -> str {
+    if raw.len() < 2 || !raw.starts_with("\"") || !raw.ends_with("\"") {
+        return raw.clone()
+    }
+    let inner: str = raw[1..raw.len() - 1].clone()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < inner.len() {
+        let b: u8 = inner.byte(i)
+        if b == 0x5C && i + 1 < inner.len() {
+            let c1: u8 = inner.byte(i + 1)
+            if c1 >= 0x30 && c1 <= 0x33 && i + 3 < inner.len() {
+                let c2: u8 = inner.byte(i + 2)
+                let c3: u8 = inner.byte(i + 3)
+                if c2 >= 0x30 && c2 <= 0x37 && c3 >= 0x30 && c3 <= 0x37 {
+                    let cp: u32 = (c1 - 0x30).to_u32() * 64u32 + (c2 - 0x30).to_u32() * 8u32 + (c3 - 0x30).to_u32()
+                    if cp < 128u32 {
+                        out.push_byte(cp.to_u8())
+                    } else {
+                        out.push_str(std.text.from_scalar(cp))
+                    }
+                    i += 4
+                    continue
+                }
+            }
+            let next_len: u64 = cookie_utf8_len(c1)
+            let k: u64 = 0
+            while k < next_len && i + 1 + k < inner.len() {
+                out.push_byte(inner.byte(i + 1 + k))
+                k += 1
+            }
+            i += 1 + k
+            continue
+        }
+        let n: u64 = cookie_utf8_len(b)
+        let k: u64 = 0
+        while k < n && i + k < inner.len() {
+            out.push_byte(inner.byte(i + k))
+            k += 1
+        }
+        i += k
+    }
+    out.to_str() ?? inner
+}
+
+priv fn cookie_utf8_len(first: u8) -> u64 {
+    if first < 0x80 {
+        1
+    } else if first >= 0xC0 && first < 0xE0 {
+        2
+    } else if first >= 0xE0 && first < 0xF0 {
+        3
+    } else if first >= 0xF0 {
+        4
+    } else {
+        1
+    }
 }
 
 /// CPython-cookiejar-compatible cookie jar (Netscape file load/save, `#HttpOnly_`, matching).
@@ -35,59 +322,530 @@ pub fn YoutubeDLCookieJar.new() -> YoutubeDLCookieJar {
     YoutubeDLCookieJar {}
 }
 
+pub fn YoutubeDLCookieJar.with_filename(filename: str) -> YoutubeDLCookieJar {
+    YoutubeDLCookieJar { filename: .Some(filename.clone()) }
+}
+
 pub fn YoutubeDLCookieJar.load(mut jar: YoutubeDLCookieJar, filename: str) needs { std.sys.Fs } fails { std.sys.IoError, DlpError } {
     jar.filename = .Some(filename.clone())
+    jar.load_default()?
+}
+
+pub fn YoutubeDLCookieJar.load_default(mut jar: YoutubeDLCookieJar) needs { std.sys.Fs } fails { std.sys.IoError, DlpError } {
+    let jar_path: str = match jar.filename {
+        .Some(f) => f.clone(),
+        .None => {
+            fail DlpError.make(.Io, "cookies file name not set")
+        },
+    }
+    let raw_bytes: Vec<u8> = std.sys.Fs.read(jar_path)?
+    let text_res = try std.bytes.to_str(raw_bytes)
+    let content: str = match text_res {
+        .Ok(s) => s,
+        .Err(_) => {
+            fail DlpError.make(.Io, "cookie file is not valid UTF-8")
+        },
+    }
+    let lines: Vec<str> = content.lines()
+    if lines.len() == 0 {
+        fail DlpError.make(.Io, "cookie file does not look like a Netscape format cookies file")
+    }
+    let first_lower: str = std.text.ascii_lower_str(lines[0])
+    if !first_lower.contains("# netscape http cookie file") && !first_lower.contains("# http cookie file") {
+        fail DlpError.make(.Io, "cookie file does not look like a Netscape format cookies file")
+    }
+    for li in 1..lines.len() {
+        let line: str = lines[li].clone()
+        let http_only: bool = false
+        if line.starts_with("#HttpOnly_") {
+            http_only = true
+            line = line[10..].clone()
+        }
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("#") || trimmed.starts_with("$") {
+            continue
+        }
+        let fields: Vec<str> = line.split("\t")
+        if fields.len() != 7 {
+            if looks_like_json(trimmed) {
+                fail DlpError.make(.Io, "Cookies file must be Netscape formatted, not JSON")
+            }
+            continue
+        }
+        let expires_str: str = fields[4].clone()
+        if expires_str.len() > 0 && !is_valid_expires(expires_str) {
+            if looks_like_json(trimmed) {
+                fail DlpError.make(.Io, "Cookies file must be Netscape formatted, not JSON")
+            }
+            continue
+        }
+        let domain: str = fields[0].clone()
+        let domain_specified: bool = fields[1] == "TRUE"
+        let path: str = fields[2].clone()
+        let secure: bool = fields[3] == "TRUE"
+        let name: str = fields[5].clone()
+        let value: str = fields[6].clone()
+        if name.len() == 0 {
+            name = value.clone()
+            value = ""
+        }
+        let expires: Option<u64> = Option.None
+        let discard: bool = false
+        if expires_str == "" || expires_str == "0" {
+            expires = Option.None
+            discard = true
+        } else {
+            let parsed: f64 = std.num.parse_f64(expires_str) ?? 0.0
+            let secs: u64 = parsed.to_u64()
+            if secs == 0 {
+                expires = Option.None
+                discard = true
+            } else {
+                expires = .Some(secs)
+            }
+        }
+        let initial_dot: bool = domain.starts_with(".")
+        jar.cookies.push(Cookie {
+            name: name,
+            value: value,
+            domain: domain,
+            path: path,
+            secure: secure,
+            http_only: http_only,
+            expires: expires,
+            session: discard,
+            port: Option.None,
+            domain_specified: domain_specified,
+            domain_initial_dot: initial_dot,
+            discard: discard,
+        })
+    }
+}
+
+priv fn looks_like_json(trimmed: str) -> bool {
+    if trimmed.len() == 0 {
+        return false
+    }
+    let b: u8 = trimmed.byte(0)
+    b == 0x5B || b == 0x7B || b == 0x22
+}
+
+priv fn is_valid_expires(s: str) -> bool {
+    let seen_dot: bool = false
+    let digits_before: u64 = 0
+    let digits_after: u64 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 0x30 && b <= 0x39 {
+            if seen_dot {
+                digits_after += 1
+            } else {
+                digits_before += 1
+            }
+        } else if b == 0x2E && !seen_dot {
+            seen_dot = true
+        } else {
+            return false
+        }
+    }
+    if digits_before == 0 {
+        return false
+    }
+    if seen_dot && digits_after == 0 {
+        return false
+    }
+    true
 }
 
 pub fn YoutubeDLCookieJar.save(jar: YoutubeDLCookieJar, filename: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let _ = filename
+    let out: str = "# Netscape HTTP Cookie File\n# This file is generated by yt-dlp.  Do not edit.\n\n"
+    for c in jar.cookies {
+        let include: str = if c.domain.starts_with(".") { "TRUE" } else { "FALSE" }
+        let secure: str = if c.secure { "TRUE" } else { "FALSE" }
+        let expires: str = match c.expires {
+            .Some(e) => std.text.show(e),
+            .None => "0",
+        }
+        out.push("${c.domain}\t$include\t${c.path}\t$secure\t$expires\t${c.name}\t${c.value}\n")
+    }
+    std.sys.write_text(filename, out)?
 }
 
-pub fn YoutubeDLCookieJar.get_cookie_header(jar: YoutubeDLCookieJar, url: str) -> Option<str> {
-    let _ = url
-    Option.None
+pub fn YoutubeDLCookieJar.save_default(jar: YoutubeDLCookieJar) needs { std.sys.Fs } fails { std.sys.IoError, DlpError } {
+    let jar_path: str = match jar.filename {
+        .Some(f) => f.clone(),
+        .None => {
+            fail DlpError.make(.Io, "cookies file name not set")
+        },
+    }
+    jar.save(jar_path)?
 }
 
-pub fn YoutubeDLCookieJar.get_cookies_for_url(jar: YoutubeDLCookieJar, url: str) -> Vec<Cookie> {
-    let _ = url
+pub fn YoutubeDLCookieJar.get_cookie_header(jar: YoutubeDLCookieJar, url: str) -> Option<str> needs { std.sys.Clock } {
+    let now: u64 = current_time_secs()
+    let matching: Vec<Cookie> = jar.matching_cookies(url, now)
+    if matching.len() == 0 {
+        return Option.None
+    }
+    let sorted: Vec<Cookie> = sort_cookies_by_path_len_desc(matching)
+    let header: str = ""
+    for i in 0..sorted.len() {
+        if i > 0 {
+            header.push("; ")
+        }
+        header.push("${sorted[i].name}=${sorted[i].value}")
+    }
+    .Some(header)
+}
+
+pub fn YoutubeDLCookieJar.get_cookies_for_url(jar: YoutubeDLCookieJar, url: str) -> Vec<Cookie> needs { std.sys.Clock } {
+    let now: u64 = current_time_secs()
+    jar.matching_cookies(url, now)
+}
+
+priv fn current_time_secs() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    (ns / 1_000_000_000i64).to_u64()
+}
+
+priv fn YoutubeDLCookieJar.matching_cookies(jar: YoutubeDLCookieJar, url: str, now: u64) -> Vec<Cookie> {
+    let parts: (str, str, str) = split_url(url)
+    let scheme: str = parts.0
+    let host: str = parts.1
+    let req_path: str = parts.2
     let out: Vec<Cookie> = []
+    for c in jar.cookies {
+        if cookie_matches(c, scheme, host, req_path, now) {
+            out.push(c.clone())
+        }
+    }
     out
+}
+
+priv fn cookie_matches(c: Cookie, scheme: str, host: str, req_path: str, now: u64) -> bool {
+    if c.secure && scheme != "https" && scheme != "wss" {
+        return false
+    }
+    match c.expires {
+        .Some(e) => {
+            if e <= now {
+                return false
+            }
+        },
+        .None => {},
+    }
+    let erhn: str = if host.contains(".") { host.clone() } else { "$host.local" }
+    if !c.domain_specified && std.text.ascii_lower_str(c.domain) != erhn {
+        return false
+    }
+    let domain_lower: str = std.text.ascii_lower_str(c.domain)
+    if domain_lower.len() == 0 {
+        return false
+    }
+    let dotdomain: str = if domain_lower.starts_with(".") { domain_lower } else { ".$domain_lower" }
+    let dotted_host: str = ".$erhn"
+    if !dotted_host.ends_with(dotdomain) {
+        return false
+    }
+    if req_path == c.path {
+        return true
+    }
+    if req_path.starts_with(c.path) && (c.path.ends_with("/") || (c.path.len() < req_path.len() && req_path.byte(c.path.len()) == 0x2F)) {
+        return true
+    }
+    false
+}
+
+priv fn sort_cookies_by_path_len_desc(items: Vec<Cookie>) -> Vec<Cookie> {
+    let out: Vec<Cookie> = items.clone()
+    let i: u64 = 1
+    while i < out.len() {
+        let cur: Cookie = out[i].clone()
+        let j: u64 = i
+        while j > 0 && out[j - 1].path.len() < cur.path.len() {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+        i += 1
+    }
+    out
+}
+
+priv fn split_url(url: str) -> (str, str, str) {
+    let scheme: str = "http"
+    let rest_start: u64 = 0
+    let sep: u64 = std.bytes.find(std.bytes.of_str(url), 0, url.len(), "://")
+    if sep < url.len() {
+        scheme = url[0..sep].clone()
+        rest_start = sep + 3
+    }
+    let host_end: u64 = rest_start
+    while host_end < url.len() {
+        let b: u8 = url.byte(host_end)
+        if b == 0x2F || b == 0x3F || b == 0x23 {
+            break
+        }
+        host_end += 1
+    }
+    let authority: str = url[rest_start..host_end].clone()
+    let hostport: str = authority.clone()
+    let at: u64 = std.bytes.find(std.bytes.of_str(authority), 0, authority.len(), "@")
+    if at < authority.len() {
+        hostport = authority[at + 1..].clone()
+    }
+    let host: str = hostport.clone()
+    let colon: u64 = std.bytes.find(std.bytes.of_str(hostport), 0, hostport.len(), ":")
+    if colon < hostport.len() {
+        host = hostport[0..colon].clone()
+    }
+    host = std.text.ascii_lower_str(host)
+    let path: str = "/"
+    if host_end < url.len() && url.byte(host_end) == 0x2F {
+        let path_end: u64 = host_end
+        while path_end < url.len() {
+            let b: u8 = url.byte(path_end)
+            if b == 0x3F || b == 0x23 {
+                break
+            }
+            path_end += 1
+        }
+        if path_end > host_end {
+            path = url[host_end..path_end].clone()
+        }
+    }
+    (scheme, host, path)
 }
 
 pub fn pbkdf2_sha1(password: str, salt: Vec<u8>, iterations: u32, key_len: u64) -> Vec<u8> fails { DlpError } {
-    let out: Vec<u8> = []
-    out
+    let res = try std.crypto.pbkdf2_hmac_sha1(std.bytes.of_str(password), salt, iterations, key_len)
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            fail DlpError.make(.Download, "pbkdf2_hmac_sha1 failed")
+        },
+    }
+}
+
+priv fn derive_key_bytes(password: Vec<u8>, iterations: u32) -> Vec<u8> {
+    let res = try std.crypto.pbkdf2_hmac_sha1(password, std.bytes.of_str("saltysalt"), iterations, 16)
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            let out: Vec<u8> = []
+            out
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChromeDecryptorKind {
+    Linux,
+    Mac,
+    Windows,
 }
 
 pub struct ChromeCookieDecryptor {
     pub key: Vec<u8> = [],
     pub meta_version: Option<u64> = .None,
+    pub kind: ChromeDecryptorKind = .Linux,
+    pub v10_key: Option<Vec<u8>> = .None,
+    pub v11_key: Option<Vec<u8>> = .None,
+    pub empty_key: Vec<u8> = [],
 }
 
 pub fn ChromeCookieDecryptor.linux_derive_key(password: str) -> Vec<u8> {
-    let out: Vec<u8> = []
-    out
+    derive_key_bytes(std.bytes.of_str(password), 1)
 }
 
 pub fn ChromeCookieDecryptor.mac_derive_key(password: str, iterations: u32) -> Vec<u8> {
-    let out: Vec<u8> = []
-    out
+    derive_key_bytes(std.bytes.of_str(password), iterations)
 }
 
+/// Linux decryptor; `key` is the keyring password bytes used to derive the v11 key
+/// (pass an empty Vec to model the empty-password fallback used by the tests).
 pub fn ChromeCookieDecryptor.linux(key: Vec<u8>, meta_version: Option<u64>) -> ChromeCookieDecryptor {
-    ChromeCookieDecryptor { key: key.clone(), meta_version: meta_version }
+    ChromeCookieDecryptor {
+        key: key.clone(),
+        meta_version: meta_version,
+        kind: .Linux,
+        v10_key: .Some(derive_key_bytes(std.bytes.of_str("peanuts"), 1)),
+        v11_key: .Some(derive_key_bytes(key, 1)),
+        empty_key: derive_key_bytes(Vec.new<u8>(), 1),
+    }
 }
 
+pub fn ChromeCookieDecryptor.linux_with_password(password: Option<Vec<u8>>, meta_version: Option<u64>) -> ChromeCookieDecryptor {
+    match password {
+        .Some(pw) => ChromeCookieDecryptor.linux(pw, meta_version),
+        .None => {
+            ChromeCookieDecryptor {
+                key: [],
+                meta_version: meta_version,
+                kind: .Linux,
+                v10_key: .Some(derive_key_bytes(std.bytes.of_str("peanuts"), 1)),
+                v11_key: Option.None,
+                empty_key: derive_key_bytes(Vec.new<u8>(), 1),
+            }
+        },
+    }
+}
+
+/// Mac decryptor from the keyring password bytes (PBKDF2-SHA1, 1003 iterations).
+pub fn ChromeCookieDecryptor.mac_with_password(password: Option<Vec<u8>>, meta_version: Option<u64>) -> ChromeCookieDecryptor {
+    match password {
+        .Some(pw) => {
+            let derived: Vec<u8> = derive_key_bytes(pw, 1003)
+            ChromeCookieDecryptor {
+                key: derived.clone(),
+                meta_version: meta_version,
+                kind: .Mac,
+                v10_key: .Some(derived),
+                v11_key: Option.None,
+                empty_key: [],
+            }
+        },
+        .None => {
+            ChromeCookieDecryptor {
+                key: [],
+                meta_version: meta_version,
+                kind: .Mac,
+                v10_key: Option.None,
+                v11_key: Option.None,
+                empty_key: [],
+            }
+        },
+    }
+}
+
+/// Mac decryptor using an already-derived v10 key.
 pub fn ChromeCookieDecryptor.mac(key: Vec<u8>, meta_version: Option<u64>) -> ChromeCookieDecryptor {
-    ChromeCookieDecryptor { key: key.clone(), meta_version: meta_version }
+    ChromeCookieDecryptor {
+        key: key.clone(),
+        meta_version: meta_version,
+        kind: .Mac,
+        v10_key: if key.len() > 0 { .Some(key.clone()) } else { Option.None },
+        v11_key: Option.None,
+        empty_key: [],
+    }
 }
 
+/// Windows decryptor using the DPAPI-decrypted v10 key directly.
 pub fn ChromeCookieDecryptor.windows(key: Vec<u8>, meta_version: Option<u64>) -> ChromeCookieDecryptor {
-    ChromeCookieDecryptor { key: key.clone(), meta_version: meta_version }
+    ChromeCookieDecryptor {
+        key: key.clone(),
+        meta_version: meta_version,
+        kind: .Windows,
+        v10_key: if key.len() > 0 { .Some(key.clone()) } else { Option.None },
+        v11_key: Option.None,
+        empty_key: [],
+    }
 }
 
 pub fn ChromeCookieDecryptor.decrypt(dec: ChromeCookieDecryptor, value: Vec<u8>) -> Option<str> {
-    let _ = value
+    if value.len() < 3 {
+        return Option.None
+    }
+    let version_res = try std.bytes.to_str(value[0..3].to_vec())
+    let version: str = match version_res {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    let ciphertext: Vec<u8> = value[3..].to_vec()
+    let hash_prefix: bool = (dec.meta_version ?? 0) >= 24
+    match dec.kind {
+        .Linux => {
+            if version == "v10" {
+                let keys: Vec<Vec<u8>> = []
+                match dec.v10_key {
+                    .Some(k) => keys.push(k.clone()),
+                    .None => {},
+                }
+                keys.push(dec.empty_key.clone())
+                decrypt_aes_cbc_multi(ciphertext, keys, hash_prefix)
+            } else if version == "v11" {
+                match dec.v11_key {
+                    .Some(k) => {
+                        let keys: Vec<Vec<u8>> = [k.clone(), dec.empty_key.clone()]
+                        decrypt_aes_cbc_multi(ciphertext, keys, hash_prefix)
+                    },
+                    .None => Option.None,
+                }
+            } else {
+                Option.None
+            }
+        },
+        .Mac => {
+            if version == "v10" {
+                match dec.v10_key {
+                    .Some(k) => {
+                        let keys: Vec<Vec<u8>> = [k.clone()]
+                        decrypt_aes_cbc_multi(ciphertext, keys, hash_prefix)
+                    },
+                    .None => Option.None,
+                }
+            } else {
+                let text_res = try std.bytes.to_str(value)
+                match text_res {
+                    .Ok(s) => .Some(s),
+                    .Err(_) => Option.None,
+                }
+            }
+        },
+        .Windows => {
+            if version == "v10" {
+                match dec.v10_key {
+                    .Some(k) => {
+                        if ciphertext.len() < 12 + 16 {
+                            return Option.None
+                        }
+                        let nonce: Vec<u8> = ciphertext[0..12].to_vec()
+                        let ct_end: u64 = ciphertext.len() - 16
+                        let ct: Vec<u8> = ciphertext[12..ct_end].to_vec()
+                        let tag: Vec<u8> = ciphertext[ct_end..ciphertext.len()].to_vec()
+                        match aes_gcm_decrypt_and_verify(ct, k, tag, nonce) {
+                            .Some(plain) => {
+                                let body: Vec<u8> = if hash_prefix {
+                                    if plain.len() > 32 { plain[32..plain.len()].to_vec() } else { [] }
+                                } else {
+                                    plain
+                                }
+                                let body_res = try std.bytes.to_str(body)
+                                match body_res {
+                                    .Ok(s) => .Some(s),
+                                    .Err(_) => Option.None,
+                                }
+                            },
+                            .None => Option.None,
+                        }
+                    },
+                    .None => Option.None,
+                }
+            } else {
+                Option.None
+            }
+        },
+    }
+}
+
+priv fn decrypt_aes_cbc_multi(ciphertext: Vec<u8>, keys: Vec<Vec<u8>>, hash_prefix: bool) -> Option<str> {
+    let iv: Vec<u8> = []
+    for _ in 0..16 {
+        iv.push(0x20)
+    }
+    for key in keys {
+        let plaintext: Vec<u8> = unpad_pkcs7(aes_cbc_decrypt(ciphertext, key, iv))
+        let body: Vec<u8> = if hash_prefix {
+            if plaintext.len() > 32 { plaintext[32..plaintext.len()].to_vec() } else { [] }
+        } else {
+            plaintext
+        }
+        let text_res = try std.bytes.to_str(body)
+        match text_res {
+            .Ok(s) => return .Some(s),
+            .Err(_) => {},
+        }
+    }
     Option.None
 }
 
@@ -95,8 +853,274 @@ pub fn get_desktop_environment() -> str {
     "linux"
 }
 
+@derive(Copy, Eq, Show)
+pub enum LinuxDesktopEnvironment {
+    Other,
+    Cinnamon,
+    Deepin,
+    Gnome,
+    Kde3,
+    Kde4,
+    Kde5,
+    Kde6,
+    Pantheon,
+    Ukui,
+    Unity,
+    Xfce,
+    Lxqt,
+}
+
+priv fn env_get(env: Vec<(str, str)>, key: str) -> Option<str> {
+    for (k, v) in env {
+        if k == key {
+            return .Some(v.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn get_linux_desktop_environment(env: Vec<(str, str)>) -> LinuxDesktopEnvironment {
+    let xdg_current_desktop: Option<str> = env_get(env, "XDG_CURRENT_DESKTOP")
+    let desktop_session: str = env_get(env, "DESKTOP_SESSION") ?? ""
+    if xdg_current_desktop is .Some(xdg) {
+        let parts: Vec<str> = xdg.split(":")
+        for raw_part in parts {
+            let part: str = raw_part.trim()
+            match part {
+                "Unity" => {
+                    if desktop_session.contains("gnome-fallback") {
+                        return .Gnome
+                    } else {
+                        return .Unity
+                    }
+                },
+                "Deepin" => return .Deepin,
+                "GNOME" => return .Gnome,
+                "X-Cinnamon" => return .Cinnamon,
+                "KDE" => {
+                    let kde_version: Option<str> = env_get(env, "KDE_SESSION_VERSION")
+                    match kde_version {
+                        .Some(v) => {
+                            if v == "5" {
+                                return .Kde5
+                            } else if v == "6" {
+                                return .Kde6
+                            } else {
+                                return .Kde4
+                            }
+                        },
+                        .None => return .Kde4,
+                    }
+                },
+                "Pantheon" => return .Pantheon,
+                "XFCE" => return .Xfce,
+                "UKUI" => return .Ukui,
+                "LXQt" => return .Lxqt,
+                _ => {},
+            }
+        }
+    }
+    if desktop_session == "deepin" {
+        return .Deepin
+    } else if desktop_session == "mate" || desktop_session == "gnome" {
+        return .Gnome
+    } else if desktop_session == "kde4" || desktop_session == "kde-plasma" {
+        return .Kde4
+    } else if desktop_session == "kde" {
+        if env_get(env, "KDE_SESSION_VERSION").is_some() {
+            return .Kde4
+        } else {
+            return .Kde3
+        }
+    } else if desktop_session.contains("xfce") || desktop_session == "xubuntu" {
+        return .Xfce
+    } else if desktop_session == "ukui" {
+        return .Ukui
+    }
+    if env_get(env, "GNOME_DESKTOP_SESSION_ID").is_some() {
+        return .Gnome
+    } else if env_get(env, "KDE_FULL_SESSION").is_some() {
+        if env_get(env, "KDE_SESSION_VERSION").is_some() {
+            return .Kde4
+        } else {
+            return .Kde3
+        }
+    }
+    .Other
+}
+
 pub fn safari_cookie_parse(raw: Vec<u8>) -> Vec<Cookie> {
-    let _ = raw
     let out: Vec<Cookie> = []
+    if raw.len() < 12 {
+        return out
+    }
+    if raw[0] != 0x63 || raw[1] != 0x6F || raw[2] != 0x6F || raw[3] != 0x6B {
+        return out
+    }
+    let number_of_pages: u64 = read_u32_be(raw, 4).to_u64()
+    if number_of_pages > 1024 {
+        return out
+    }
+    let header_len: u64 = 8 + number_of_pages * 4
+    if header_len > raw.len() {
+        return out
+    }
+    let page_sizes: Vec<u64> = []
+    for i in 0..number_of_pages {
+        page_sizes.push(read_u32_be(raw, 8 + i * 4).to_u64())
+    }
+    let offset: u64 = header_len
+    for page_size in page_sizes {
+        if offset + page_size > raw.len() {
+            return out
+        }
+        let page: Vec<u8> = raw[offset..offset + page_size].to_vec()
+        parse_safari_page(page, mut out)
+        offset += page_size
+    }
     out
+}
+
+priv fn parse_safari_page(page: Vec<u8>, mut out: Vec<Cookie>) {
+    if page.len() < 8 {
+        return
+    }
+    if page[0] != 0 || page[1] != 0 || page[2] != 1 || page[3] != 0 {
+        return
+    }
+    let number_of_cookies: u64 = read_u32_le(page, 4).to_u64()
+    if number_of_cookies > 65536 {
+        return
+    }
+    let offsets_end: u64 = 8 + number_of_cookies * 4
+    if offsets_end > page.len() {
+        return
+    }
+    let record_offsets: Vec<u64> = []
+    for i in 0..number_of_cookies {
+        record_offsets.push(read_u32_le(page, 8 + i * 4).to_u64())
+    }
+    if number_of_cookies == 0 {
+        return
+    }
+    for ro in record_offsets {
+        if ro >= page.len() {
+            continue
+        }
+        let record: Vec<u8> = page[ro..page.len()].to_vec()
+        match parse_safari_record(record) {
+            .Some(c) => out.push(c),
+            .None => {},
+        }
+    }
+}
+
+priv fn parse_safari_record(record: Vec<u8>) -> Option<Cookie> {
+    if record.len() < 56 {
+        return Option.None
+    }
+    let flags: u64 = read_u32_le(record, 8).to_u64()
+    let is_secure: bool = (flags & 0x0001) != 0
+    let domain_offset: u64 = read_u32_le(record, 16).to_u64()
+    let name_offset: u64 = read_u32_le(record, 20).to_u64()
+    let path_offset: u64 = read_u32_le(record, 24).to_u64()
+    let value_offset: u64 = read_u32_le(record, 28).to_u64()
+    let exp_bits: u64 = read_u64_le(record, 40)
+    let exp_secs: u64 = f64_bits_to_u64_trunc(exp_bits)
+    let expiration_date: u64 = 978_307_200u64 + exp_secs
+    let domain: str = read_cstring_at(record, domain_offset)?
+    let name: str = read_cstring_at(record, name_offset)?
+    let path: str = read_cstring_at(record, path_offset)?
+    let value: str = read_cstring_at(record, value_offset)?
+    let initial_dot: bool = domain.starts_with(".")
+    let domain_specified: bool = domain.len() > 0
+    .Some(Cookie {
+        name: name,
+        value: value,
+        domain: domain,
+        path: path,
+        secure: is_secure,
+        http_only: false,
+        expires: .Some(expiration_date),
+        session: false,
+        port: Option.None,
+        domain_specified: domain_specified,
+        domain_initial_dot: initial_dot,
+        discard: false,
+    })
+}
+
+priv fn read_cstring_at(record: Vec<u8>, offset: u64) -> Option<str> {
+    if offset >= record.len() {
+        return Option.None
+    }
+    let end: u64 = offset
+    while end < record.len() && record[end] != 0 {
+        end += 1
+    }
+    if end >= record.len() {
+        return Option.None
+    }
+    let text_res = try std.bytes.to_str(record[offset..end].to_vec())
+    match text_res {
+        .Ok(s) => .Some(s),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn read_u32_be(data: Vec<u8>, offset: u64) -> u32 {
+    if offset + 4 > data.len() {
+        return 0
+    }
+    let b0: u32 = data[offset].to_u32()
+    let b1: u32 = data[offset + 1].to_u32()
+    let b2: u32 = data[offset + 2].to_u32()
+    let b3: u32 = data[offset + 3].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+priv fn read_u32_le(data: Vec<u8>, offset: u64) -> u32 {
+    if offset + 4 > data.len() {
+        return 0
+    }
+    let b0: u32 = data[offset].to_u32()
+    let b1: u32 = data[offset + 1].to_u32()
+    let b2: u32 = data[offset + 2].to_u32()
+    let b3: u32 = data[offset + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn read_u64_le(data: Vec<u8>, offset: u64) -> u64 {
+    if offset + 8 > data.len() {
+        return 0
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v = v | (data[offset + i].to_u64() << (i * 8))
+        i += 1
+    }
+    v
+}
+
+/// Convert a non-negative IEEE-754 double (raw bits) to u64, truncating toward zero.
+priv fn f64_bits_to_u64_trunc(bits: u64) -> u64 {
+    let exp: u64 = (bits >> 52) & 0x7FF
+    let frac: u64 = bits & 0x000F_FFFF_FFFF_FFFF
+    if exp == 0 {
+        return 0
+    }
+    if exp < 1023 {
+        return 0
+    }
+    let e: u64 = exp - 1023
+    let mantissa: u64 = (1u64 << 52) | frac
+    if e >= 52 {
+        if e - 52 > 11 {
+            return std.u64.MAX
+        }
+        mantissa << (e - 52)
+    } else {
+        mantissa >> (52 - e)
+    }
 }

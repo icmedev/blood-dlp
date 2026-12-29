@@ -15,10 +15,89 @@ pub fn load_fixture_bytes(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std
     std.sys.Fs.read(path)?
 }
 
+pub fn load_fixture_json(name: str) -> Json needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, DlpError } {
+    let text: str = load_fixture(name)?
+    parse_json(text, false)?
+}
+
+pub fn fixture_exists(name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(fixture_path(name))?
+}
+
 pub fn yt_info_fixture_path() -> str {
     fixture_path("yt-info.json")
 }
 
 pub fn testdata_path(name: str) -> str {
     fixture_path("yt_dlp_testdata/$name")
+}
+
+/// Minimal in-memory stand-in for `YoutubeDL` in unit tests: records screen/warning/error output
+/// and holds the parsed options and governor limits without touching the network.
+pub struct FakeYDL {
+    pub options: Options = Options {},
+    pub limits: Limits = Limits {},
+    pub screen: Vec<str> = [],
+    pub warnings: Vec<str> = [],
+    pub errors: Vec<str> = [],
+}
+
+pub fn FakeYDL.new() -> FakeYDL {
+    FakeYDL {}
+}
+
+pub fn FakeYDL.with_options(options: Options) -> FakeYDL {
+    FakeYDL { options: options.clone(), limits: Limits.from_options(options) }
+}
+
+pub fn FakeYDL.screen_line(mut ydl: FakeYDL, msg: str) {
+    ydl.screen.push(msg.clone())
+}
+
+pub fn FakeYDL.warn(mut ydl: FakeYDL, msg: str) {
+    ydl.warnings.push(msg.clone())
+}
+
+pub fn FakeYDL.error(mut ydl: FakeYDL, msg: str) {
+    ydl.errors.push(msg.clone())
+}
+
+pub fn FakeYDL.last_screen(ydl: FakeYDL) -> Option<str> {
+    if ydl.screen.len() == 0u64 {
+        return .None
+    }
+    .Some(ydl.screen[ydl.screen.len() - 1u64].clone())
+}
+
+/// Deterministic test extractor: claims URLs matching `pattern` and returns a fixed info dict.
+pub struct TestExtractor {
+    pub ie_key: str,
+    pub name: str,
+    pub pattern: str,
+    pub calls: Vec<str> = [],
+}
+
+pub fn TestExtractor.new(ie_key: str, name: str, pattern: str) -> TestExtractor {
+    TestExtractor { ie_key: ie_key.clone(), name: name.clone(), pattern: pattern.clone() }
+}
+
+pub fn TestExtractor.suitable(te: TestExtractor, url: str) -> bool {
+    match try regex.Matcher.compile(te.pattern, regex.CompileOptions {}) {
+        .Ok(re) => regex.is_match(re, url),
+        .Err(_) => false,
+    }
+}
+
+pub fn TestExtractor.extract(mut te: TestExtractor, url: str) -> Info fails { DlpError } {
+    if !te.suitable(url) {
+        fail DlpError.make(.UnsupportedUrl, "${te.name}: unsupported URL $url")
+    }
+    te.calls.push(url.clone())
+    let info: Info = Info.new()
+    info.set("id", Json.str("test-id"))
+    info.set("title", Json.str("Test Title"))
+    info.set("url", Json.str(url))
+    info.set("extractor", Json.str(te.name.clone()))
+    info.set("extractor_key", Json.str(te.ie_key.clone()))
+    info
 }

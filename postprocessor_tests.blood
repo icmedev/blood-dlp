@@ -1,6 +1,788 @@
 namespace bdlp
 
-test "PostProcessor.new keeps its name" {
-    let pp: PostProcessor = PostProcessor.new("MetadataParser")
-    assert pp.name == "MetadataParser"
+// Port of yt_dlp/test/test_postprocessors.py (57 cases).
+
+// ---------------------------------------------------------------------------
+// Helpers mirroring TestModifyChaptersPP helpers
+// ---------------------------------------------------------------------------
+
+priv fn t_pp() -> ModifyChaptersPP {
+    ModifyChaptersPP.new(.Some(YoutubeDL.new(Options {})))
+}
+
+priv fn t_jnum(v: f64) -> Json {
+    Json.num(pp_num_text(v))
+}
+
+priv fn t_chapter(start: f64, end: f64, title: str) -> Info {
+    let c = Info.new()
+    c.set("start_time", t_jnum(start))
+    c.set("end_time", t_jnum(end))
+    c.set("title", Json.str(title.clone()))
+    c
+}
+
+priv fn t_cut(start: f64, end: f64) -> Info {
+    let c = Info.new()
+    c.set("start_time", t_jnum(start))
+    c.set("end_time", t_jnum(end))
+    c.set("remove", Json.bool(true))
+    c
+}
+
+priv fn t_sponsor_titled(start: f64, end: f64, cat: str, title: str, remove: bool) -> Info {
+    let c = Info.new()
+    c.set("start_time", t_jnum(start))
+    c.set("end_time", t_jnum(end))
+    let entry: Json = Json.list([
+        Json.str(cat.clone()),
+        t_jnum(start),
+        t_jnum(end),
+        Json.str(title.clone()),
+    ])
+    c.set("_categories", Json.list([entry]))
+    if remove {
+        c.set("remove", Json.bool(true))
+    }
+    c
+}
+
+priv fn t_sponsor(start: f64, end: f64, cat: str) -> Info {
+    t_sponsor_titled(start, end, cat.clone(), sponsorblock_category_name(cat), false)
+}
+
+priv fn t_sponsor_cut(start: f64, end: f64, cat: str) -> Info {
+    t_sponsor_titled(start, end, cat.clone(), sponsorblock_category_name(cat), true)
+}
+
+priv fn t_chapters(ends: Vec<f64>, titles: Vec<str>) -> Vec<Info> {
+    assert ends.len() == titles.len()
+    let start: f64 = 0.0
+    let chapters: Vec<Info> = []
+    for i in 0..ends.len() {
+        chapters.push(t_chapter(start, ends[i], titles[i].clone()))
+        start = ends[i]
+    }
+    chapters
+}
+
+priv fn t_append(mut dst: Vec<Info>, src: Vec<Info>) {
+    for x in src {
+        dst.push(x.clone())
+    }
+}
+
+priv fn t_chap_num(info: Info, key: str) -> f64 {
+    pp_info_f64(info, key) ?? -999999.0
+}
+
+priv fn t_assert_chapters_eq(expected: Vec<Info>, actual: Vec<Info>) {
+    assert expected.len() == actual.len()
+    for i in 0..expected.len() {
+        let e: Info = expected[i].clone()
+        let a: Info = actual[i].clone()
+        assert t_chap_num(e.clone(), "start_time") == t_chap_num(a.clone(), "start_time")
+        assert t_chap_num(e.clone(), "end_time") == t_chap_num(a.clone(), "end_time")
+        assert (pp_info_str(e.clone(), "title") ?? "") == (pp_info_str(a.clone(), "title") ?? "")
+    }
+}
+
+priv fn t_assert_removed_eq(expected: Vec<Info>, actual: Vec<Info>) {
+    assert expected.len() == actual.len()
+    for i in 0..expected.len() {
+        let e: Info = expected[i].clone()
+        let a: Info = actual[i].clone()
+        assert t_chap_num(e.clone(), "start_time") == t_chap_num(a.clone(), "start_time")
+        assert t_chap_num(e.clone(), "end_time") == t_chap_num(a.clone(), "end_time")
+        assert (pp_info_bool(e.clone(), "remove") ?? false) == (pp_info_bool(a.clone(), "remove") ?? false)
+    }
+}
+
+priv fn t_check_remove_marked(
+    pp: ModifyChaptersPP,
+    chapters: Vec<Info>,
+    expected_chapters: Vec<Info>,
+    expected_removed: Vec<Info>,
+) {
+    let (actual_chapters, actual_removed) = pp.remove_marked_arrange_sponsors(chapters)
+    t_assert_chapters_eq(expected_chapters, actual_chapters)
+    t_assert_removed_eq(expected_removed, actual_removed)
+}
+
+priv fn t_run_cmd(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(args[0].clone())
+    for i in 1..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        match out.status {
+            std.sys.Exit.Code { code } => code == 0u8,
+            _ => false,
+        }
+    } catch {
+        std.sys.Nonzero { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn t_exec_err(ydl: YoutubeDL, cmd: str) -> Option<str> {
+    let res: Result<ExecPP, DlpError> = try ExecPP.new_cmd(.Some(ydl.clone()), cmd.clone())
+    match res {
+        .Ok(_) => Option.None,
+        .Err(e) => .Some(e.msg.clone()),
+    }
+}
+
+priv fn t_assert_err_contains(ydl: YoutubeDL, cmd: str, needle: str) {
+    match t_exec_err(ydl, cmd) {
+        .Some(m) => assert m.contains(needle),
+        .None => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TestMetadataFromField
+// ---------------------------------------------------------------------------
+
+test "TestMetadataFromField.test_format_to_regex" {
+    assert MetadataParserPP.format_to_regex("%(title)s - %(artist)s") == r#"(?P<title>.+)\ \-\ (?P<artist>.+)"#
+    assert MetadataParserPP.format_to_regex(r#"(?P<x>.+)"#) == r#"(?P<x>.+)"#
+    assert MetadataParserPP.format_to_regex(r#"text (?P<x>.+)"#) == r#"text (?P<x>.+)"#
+    assert MetadataParserPP.format_to_regex("x") == r#"(?s)(?P<x>.+)"#
+    assert MetadataParserPP.format_to_regex("Field_Name1") == r#"(?s)(?P<Field_Name1>.+)"#
+    assert MetadataParserPP.format_to_regex("é") == r#"(?s)(?P<é>.+)"#
+    assert MetadataParserPP.format_to_regex("invalid ") == "invalid "
+}
+
+test "TestMetadataFromField.test_field_to_template" {
+    assert MetadataParserPP.field_to_template("title")? == "%(title)s"
+    assert MetadataParserPP.field_to_template("1")? == "1"
+    assert MetadataParserPP.field_to_template("foo bar")? == "foo bar"
+    assert MetadataParserPP.field_to_template(" literal")? == " literal"
+}
+
+test "TestMetadataFromField.test_metadatafromfield" {
+    let (kind, in_part, out_part) = MetadataFromFieldPP.to_action("%(title)s \\: %(artist)s:%(title)s : %(artist)s")?
+    assert kind == MetadataActionKind.Interpret
+    assert in_part == "%(title)s : %(artist)s"
+    assert out_part == "%(title)s : %(artist)s"
+}
+
+// ---------------------------------------------------------------------------
+// TestConvertThumbnail
+// ---------------------------------------------------------------------------
+
+test "TestConvertThumbnail.test_escaping" {
+    provide { std.sys.Host } {
+        let pp: FFmpegThumbnailsConvertorPP = FFmpegThumbnailsConvertorPP.new()
+        if pp.available() {
+            let test_data_dir: str = testdata_path("thumbnails")
+            let generated_file: str = "$test_data_dir/empty.webp"
+            let gen_args: Vec<str> = [
+                pp.executable(),
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=320x320",
+                "-c:v",
+                "libwebp",
+                "-pix_fmt",
+                "yuv420p",
+                "-vframes",
+                "1",
+                generated_file.clone(),
+            ]
+            assert t_run_cmd(gen_args)
+            let file_tmpl: str = "$test_data_dir/foo %d bar/foo_%d.{}"
+            let initial_file: str = file_tmpl.replace("{}", "webp")
+            std.sys.Fs.rename(generated_file.clone(), initial_file.clone())?
+            let inputs: Vec<str> = ["webp", "png"]
+            let outputs: Vec<str> = ["png", "jpg"]
+            for i in 0..inputs.len() {
+                let out_file: str = file_tmpl.replace("{}", outputs[i].clone())
+                if std.sys.Fs.exists(out_file.clone())? {
+                    std.sys.Fs.remove(out_file.clone())?
+                }
+                let in_file: str = file_tmpl.replace("{}", inputs[i].clone())
+                let _ = pp.convert_thumbnail(in_file, outputs[i].clone())?
+                assert std.sys.Fs.exists(out_file.clone())?
+            }
+            for i in 0..outputs.len() {
+                let out_file: str = file_tmpl.replace("{}", outputs[i].clone())
+                std.sys.Fs.remove(out_file.clone())?
+            }
+            std.sys.Fs.remove(initial_file.clone())?
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TestExec
+// ---------------------------------------------------------------------------
+
+test "TestExec.test_parse_cmd" {
+    let pp: ExecPP = ExecPP.new_cmd(.Some(YoutubeDL.new(Options {})), "")?
+    let info: Info = Info.new()
+    info.set("filepath", Json.str("file name"))
+    let quoted: str = pp_shell_quote_one("file name")
+    let cmd: str = "echo $quoted"
+    assert pp.parse_cmd("echo", info.clone()) == cmd
+    assert pp.parse_cmd("echo {}", info.clone()) == cmd
+    assert pp.parse_cmd("echo %(filepath)q", info.clone()) == cmd
+}
+
+test "TestExec.test_unsafe_exec_expansion" {
+    // Test unsafe placeholder
+    let opts1: Options = Options {}
+    opts1.output_na_placeholder = ";"
+    let ydl1: YoutubeDL = YoutubeDL.new(opts1)
+    t_assert_err_contains(ydl1, "echo %(title)q", "Unsafe placeholder")
+
+    let ydl: YoutubeDL = YoutubeDL.new(Options {})
+    // Test unsafe commands
+    t_assert_err_contains(ydl.clone(), "echo \"%(title)s\"", "Unsafe conversion")
+    t_assert_err_contains(ydl.clone(), "echo \"%(title).100B\"", "Unsafe conversion")
+    t_assert_err_contains(ydl.clone(), "echo \"%(title)S\"", "Unsafe conversion")
+    t_assert_err_contains(ydl.clone(), "echo \"%(title)#j\"", "Unsafe conversion")
+    t_assert_err_contains(ydl.clone(), "echo %(title|;)q", "Unsafe default")
+    // Test safe commands
+    let safe_cmds: Vec<str> = [
+        "echo",
+        "echo {}",
+        "echo %(title)q",
+        "echo %(title|NA)q",
+        "echo %(title)#q",
+        "echo %(view_count)i",
+        "echo %(view_count)02d",
+        "echo %(aspect_ratio)f",
+        "echo %(aspect_ratio).2f",
+    ]
+    let safe_res: Result<ExecPP, DlpError> = try ExecPP.new(.Some(ydl.clone()), safe_cmds)
+    assert safe_res.is_ok()
+
+    // Test compat opt
+    let opts2: Options = Options {}
+    opts2.output_na_placeholder = ";"
+    opts2.compat_options = ["allow-unsafe-exec-expansion"]
+    let ydl2: YoutubeDL = YoutubeDL.new(opts2)
+    let compat_cmds: Vec<str> = [
+        "echo \"%(title)s\"",
+        "echo %(title)q",
+        "echo \"%(title).100B\"",
+        "echo \"%(title)S\"",
+        "echo \"%(title)#S\"",
+        "echo \"%(title)j\"",
+        "echo \"%(title)#j\"",
+        "echo %(title|;)q",
+    ]
+    let compat_res: Result<ExecPP, DlpError> = try ExecPP.new(.Some(ydl2), compat_cmds)
+    assert compat_res.is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// TestModifyChaptersPP — _remove_marked_arrange_sponsors
+// ---------------------------------------------------------------------------
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_CanGetThroughUnaltered" {
+    let pp = t_pp()
+    let chapters = t_chapters([10.0, 20.0, 30.0, 40.0], ["c1", "c2", "c3", "c4"])
+    t_check_remove_marked(pp, chapters.clone(), chapters, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_ChapterWithSponsors" {
+    let pp = t_pp()
+    let chapters = t_chapters([70.0], ["c"])
+    t_append(mut chapters, [t_sponsor(10.0, 20.0, "sponsor"), t_sponsor(30.0, 40.0, "preview"), t_sponsor(50.0, 60.0, "filler")])
+    let expected = t_chapters([10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0], ["c", "[SponsorBlock]: Sponsor", "c", "[SponsorBlock]: Preview/Recap", "c", "[SponsorBlock]: Filler Tangent", "c"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_SponsorBlockChapters" {
+    let pp = t_pp()
+    let chapters = t_chapters([70.0], ["c"])
+    t_append(mut chapters, [
+        t_sponsor_titled(10.0, 20.0, "chapter", "sb c1", false),
+        t_sponsor_titled(15.0, 16.0, "chapter", "sb c2", false),
+        t_sponsor(30.0, 40.0, "preview"),
+        t_sponsor(50.0, 60.0, "filler"),
+    ])
+    let expected = t_chapters([10.0, 15.0, 16.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0], ["c", "[SponsorBlock]: sb c1", "[SponsorBlock]: sb c1, sb c2", "[SponsorBlock]: sb c1", "c", "[SponsorBlock]: Preview/Recap", "c", "[SponsorBlock]: Filler Tangent", "c"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_UniqueNamesForOverlappingSponsors" {
+    let pp = t_pp()
+    let chapters = t_chapters([120.0], ["c"])
+    t_append(mut chapters, [
+        t_sponsor(10.0, 45.0, "sponsor"),
+        t_sponsor(20.0, 40.0, "selfpromo"),
+        t_sponsor(50.0, 70.0, "sponsor"),
+        t_sponsor(60.0, 85.0, "selfpromo"),
+        t_sponsor(90.0, 120.0, "selfpromo"),
+        t_sponsor(100.0, 110.0, "sponsor"),
+    ])
+    let expected = t_chapters([10.0, 20.0, 40.0, 45.0, 50.0, 60.0, 70.0, 85.0, 90.0, 100.0, 110.0, 120.0], ["c", "[SponsorBlock]: Sponsor", "[SponsorBlock]: Sponsor, Unpaid/Self Promotion", "[SponsorBlock]: Sponsor", "c", "[SponsorBlock]: Sponsor", "[SponsorBlock]: Sponsor, Unpaid/Self Promotion", "[SponsorBlock]: Unpaid/Self Promotion", "c", "[SponsorBlock]: Unpaid/Self Promotion", "[SponsorBlock]: Unpaid/Self Promotion, Sponsor", "[SponsorBlock]: Unpaid/Self Promotion"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_ChapterWithCuts" {
+    let pp = t_pp()
+    let cuts: Vec<Info> = [t_cut(10.0, 20.0), t_sponsor_cut(30.0, 40.0, "sponsor"), t_cut(50.0, 60.0)]
+    let chapters = t_chapters([70.0], ["c"])
+    t_append(mut chapters, cuts.clone())
+    t_check_remove_marked(pp, chapters, t_chapters([40.0], ["c"]), cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_ChapterWithSponsorsAndCuts" {
+    let pp = t_pp()
+    let chapters = t_chapters([70.0], ["c"])
+    t_append(mut chapters, [t_sponsor(10.0, 20.0, "sponsor"), t_sponsor_cut(30.0, 40.0, "selfpromo"), t_sponsor(50.0, 60.0, "interaction")])
+    let expected = t_chapters([10.0, 20.0, 40.0, 50.0, 60.0], ["c", "[SponsorBlock]: Sponsor", "c", "[SponsorBlock]: Interaction Reminder", "c"])
+    t_check_remove_marked(pp, chapters, expected, [t_cut(30.0, 40.0)])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_ChapterWithSponsorCutInTheMiddle" {
+    let pp = t_pp()
+    let cuts: Vec<Info> = [t_sponsor_cut(20.0, 30.0, "selfpromo"), t_cut(40.0, 50.0)]
+    let chapters = t_chapters([70.0], ["c"])
+    t_append(mut chapters, [t_sponsor(10.0, 60.0, "sponsor")])
+    t_append(mut chapters, cuts.clone())
+    let expected = t_chapters([10.0, 40.0, 50.0], ["c", "[SponsorBlock]: Sponsor", "c"])
+    t_check_remove_marked(pp, chapters, expected, cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_ChapterWithCutHidingSponsor" {
+    let pp = t_pp()
+    let cuts: Vec<Info> = [t_sponsor_cut(20.0, 50.0, "selfpromo")]
+    let chapters = t_chapters([60.0], ["c"])
+    t_append(mut chapters, [t_sponsor(10.0, 20.0, "intro"), t_sponsor(30.0, 40.0, "sponsor"), t_sponsor(50.0, 60.0, "outro")])
+    t_append(mut chapters, cuts.clone())
+    let expected = t_chapters([10.0, 20.0, 30.0], ["c", "[SponsorBlock]: Intermission/Intro Animation", "[SponsorBlock]: Endcards/Credits"])
+    t_check_remove_marked(pp, chapters, expected, cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_ChapterWithAdjacentSponsors" {
+    let pp = t_pp()
+    let chapters = t_chapters([70.0], ["c"])
+    t_append(mut chapters, [t_sponsor(10.0, 20.0, "sponsor"), t_sponsor(20.0, 30.0, "selfpromo"), t_sponsor(30.0, 40.0, "interaction")])
+    let expected = t_chapters([10.0, 20.0, 30.0, 40.0, 70.0], ["c", "[SponsorBlock]: Sponsor", "[SponsorBlock]: Unpaid/Self Promotion", "[SponsorBlock]: Interaction Reminder", "c"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_ChapterWithAdjacentCuts" {
+    let pp = t_pp()
+    let chapters = t_chapters([70.0], ["c"])
+    t_append(mut chapters, [
+        t_sponsor(10.0, 20.0, "sponsor"),
+        t_sponsor_cut(20.0, 30.0, "interaction"),
+        t_cut(30.0, 40.0),
+        t_sponsor_cut(40.0, 50.0, "selfpromo"),
+        t_sponsor(50.0, 60.0, "interaction"),
+    ])
+    let expected = t_chapters([10.0, 20.0, 30.0, 40.0], ["c", "[SponsorBlock]: Sponsor", "[SponsorBlock]: Interaction Reminder", "c"])
+    t_check_remove_marked(pp, chapters, expected, [t_cut(20.0, 50.0)])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_ChapterWithOverlappingSponsors" {
+    let pp = t_pp()
+    let chapters = t_chapters([70.0], ["c"])
+    t_append(mut chapters, [t_sponsor(10.0, 30.0, "sponsor"), t_sponsor(20.0, 50.0, "selfpromo"), t_sponsor(40.0, 60.0, "interaction")])
+    let expected = t_chapters([10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0], ["c", "[SponsorBlock]: Sponsor", "[SponsorBlock]: Sponsor, Unpaid/Self Promotion", "[SponsorBlock]: Unpaid/Self Promotion", "[SponsorBlock]: Unpaid/Self Promotion, Interaction Reminder", "[SponsorBlock]: Interaction Reminder", "c"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_ChapterWithOverlappingCuts" {
+    let pp = t_pp()
+    let chapters = t_chapters([70.0], ["c"])
+    t_append(mut chapters, [t_sponsor_cut(10.0, 30.0, "sponsor"), t_sponsor_cut(20.0, 50.0, "selfpromo"), t_sponsor_cut(40.0, 60.0, "interaction")])
+    t_check_remove_marked(pp, chapters, t_chapters([20.0], ["c"]), [t_cut(10.0, 60.0)])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_ChapterWithRunsOfOverlappingSponsors" {
+    let pp = t_pp()
+    let chapters = t_chapters([170.0], ["c"])
+    t_append(mut chapters, [
+        t_sponsor(0.0, 30.0, "intro"),
+        t_sponsor(20.0, 50.0, "sponsor"),
+        t_sponsor(40.0, 60.0, "selfpromo"),
+        t_sponsor(70.0, 90.0, "sponsor"),
+        t_sponsor(80.0, 100.0, "sponsor"),
+        t_sponsor(90.0, 110.0, "sponsor"),
+        t_sponsor(120.0, 140.0, "selfpromo"),
+        t_sponsor(130.0, 160.0, "interaction"),
+        t_sponsor(150.0, 170.0, "outro"),
+    ])
+    let expected = t_chapters([20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 110.0, 120.0, 130.0, 140.0, 150.0, 160.0, 170.0], ["[SponsorBlock]: Intermission/Intro Animation", "[SponsorBlock]: Intermission/Intro Animation, Sponsor", "[SponsorBlock]: Sponsor", "[SponsorBlock]: Sponsor, Unpaid/Self Promotion", "[SponsorBlock]: Unpaid/Self Promotion", "c", "[SponsorBlock]: Sponsor", "c", "[SponsorBlock]: Unpaid/Self Promotion", "[SponsorBlock]: Unpaid/Self Promotion, Interaction Reminder", "[SponsorBlock]: Interaction Reminder", "[SponsorBlock]: Interaction Reminder, Endcards/Credits", "[SponsorBlock]: Endcards/Credits"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_ChapterWithRunsOfOverlappingCuts" {
+    let pp = t_pp()
+    let chapters = t_chapters([170.0], ["c"])
+    t_append(mut chapters, [
+        t_cut(0.0, 30.0),
+        t_sponsor_cut(20.0, 50.0, "sponsor"),
+        t_cut(40.0, 60.0),
+        t_sponsor_cut(70.0, 90.0, "sponsor"),
+        t_cut(80.0, 100.0),
+        t_cut(90.0, 110.0),
+        t_sponsor_cut(120.0, 140.0, "sponsor"),
+        t_sponsor_cut(130.0, 160.0, "selfpromo"),
+        t_cut(150.0, 170.0),
+    ])
+    let expected_cuts: Vec<Info> = [t_cut(0.0, 60.0), t_cut(70.0, 110.0), t_cut(120.0, 170.0)]
+    t_check_remove_marked(pp, chapters, t_chapters([20.0], ["c"]), expected_cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_OverlappingSponsorsDifferentTitlesAfterCut" {
+    let pp = t_pp()
+    let chapters = t_chapters([60.0], ["c"])
+    t_append(mut chapters, [
+        t_sponsor(10.0, 60.0, "sponsor"),
+        t_sponsor(10.0, 40.0, "intro"),
+        t_sponsor(30.0, 50.0, "interaction"),
+        t_sponsor_cut(30.0, 50.0, "selfpromo"),
+        t_sponsor(40.0, 50.0, "interaction"),
+        t_sponsor(50.0, 60.0, "outro"),
+    ])
+    let expected = t_chapters([10.0, 30.0, 40.0], ["c", "[SponsorBlock]: Sponsor, Intermission/Intro Animation", "[SponsorBlock]: Sponsor, Endcards/Credits"])
+    t_check_remove_marked(pp, chapters, expected, [t_cut(30.0, 50.0)])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_SponsorsNoLongerOverlapAfterCut" {
+    let pp = t_pp()
+    let chapters = t_chapters([70.0], ["c"])
+    t_append(mut chapters, [
+        t_sponsor(10.0, 30.0, "sponsor"),
+        t_sponsor(20.0, 50.0, "interaction"),
+        t_sponsor_cut(30.0, 50.0, "selfpromo"),
+        t_sponsor(40.0, 60.0, "sponsor"),
+        t_sponsor(50.0, 60.0, "interaction"),
+    ])
+    let expected = t_chapters([10.0, 20.0, 40.0, 50.0], ["c", "[SponsorBlock]: Sponsor", "[SponsorBlock]: Sponsor, Interaction Reminder", "c"])
+    t_check_remove_marked(pp, chapters, expected, [t_cut(30.0, 50.0)])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_SponsorsStillOverlapAfterCut" {
+    let pp = t_pp()
+    let chapters = t_chapters([70.0], ["c"])
+    t_append(mut chapters, [
+        t_sponsor(10.0, 60.0, "sponsor"),
+        t_sponsor(20.0, 60.0, "interaction"),
+        t_sponsor_cut(30.0, 50.0, "selfpromo"),
+    ])
+    let expected = t_chapters([10.0, 20.0, 40.0, 50.0], ["c", "[SponsorBlock]: Sponsor", "[SponsorBlock]: Sponsor, Interaction Reminder", "c"])
+    t_check_remove_marked(pp, chapters, expected, [t_cut(30.0, 50.0)])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_ChapterWithRunsOfOverlappingSponsorsAndCuts" {
+    let pp = t_pp()
+    let chapters = t_chapters([200.0], ["c"])
+    t_append(mut chapters, [
+        t_sponsor(10.0, 40.0, "sponsor"),
+        t_sponsor(10.0, 30.0, "intro"),
+        t_cut(20.0, 30.0),
+        t_sponsor(30.0, 40.0, "selfpromo"),
+        t_sponsor(50.0, 70.0, "sponsor"),
+        t_sponsor(60.0, 80.0, "interaction"),
+        t_cut(70.0, 80.0),
+        t_sponsor(70.0, 90.0, "sponsor"),
+        t_sponsor(80.0, 100.0, "interaction"),
+        t_sponsor(120.0, 170.0, "selfpromo"),
+        t_sponsor(130.0, 180.0, "outro"),
+        t_cut(140.0, 150.0),
+        t_cut(150.0, 160.0),
+    ])
+    let expected = t_chapters([10.0, 20.0, 30.0, 40.0, 50.0, 70.0, 80.0, 100.0, 110.0, 130.0, 140.0, 160.0], ["c", "[SponsorBlock]: Sponsor, Intermission/Intro Animation", "[SponsorBlock]: Sponsor, Unpaid/Self Promotion", "c", "[SponsorBlock]: Sponsor", "[SponsorBlock]: Sponsor, Interaction Reminder", "[SponsorBlock]: Interaction Reminder", "c", "[SponsorBlock]: Unpaid/Self Promotion", "[SponsorBlock]: Unpaid/Self Promotion, Endcards/Credits", "[SponsorBlock]: Endcards/Credits", "c"])
+    let expected_cuts: Vec<Info> = [t_cut(20.0, 30.0), t_cut(70.0, 80.0), t_cut(140.0, 160.0)]
+    t_check_remove_marked(pp, chapters, expected, expected_cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_SponsorOverlapsMultipleChapters" {
+    let pp = t_pp()
+    let chapters = t_chapters([20.0, 40.0, 60.0, 80.0, 100.0], ["c1", "c2", "c3", "c4", "c5"])
+    t_append(mut chapters, [t_sponsor(10.0, 90.0, "sponsor")])
+    let expected = t_chapters([10.0, 90.0, 100.0], ["c1", "[SponsorBlock]: Sponsor", "c5"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_CutOverlapsMultipleChapters" {
+    let pp = t_pp()
+    let cuts: Vec<Info> = [t_cut(10.0, 90.0)]
+    let chapters = t_chapters([20.0, 40.0, 60.0, 80.0, 100.0], ["c1", "c2", "c3", "c4", "c5"])
+    t_append(mut chapters, cuts.clone())
+    let expected = t_chapters([10.0, 20.0], ["c1", "c5"])
+    t_check_remove_marked(pp, chapters, expected, cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_SponsorsWithinSomeChaptersAndOverlappingOthers" {
+    let pp = t_pp()
+    let chapters = t_chapters([10.0, 40.0, 60.0, 80.0], ["c1", "c2", "c3", "c4"])
+    t_append(mut chapters, [t_sponsor(20.0, 30.0, "sponsor"), t_sponsor(50.0, 70.0, "selfpromo")])
+    let expected = t_chapters([10.0, 20.0, 30.0, 40.0, 50.0, 70.0, 80.0], ["c1", "c2", "[SponsorBlock]: Sponsor", "c2", "c3", "[SponsorBlock]: Unpaid/Self Promotion", "c4"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_CutsWithinSomeChaptersAndOverlappingOthers" {
+    let pp = t_pp()
+    let cuts: Vec<Info> = [t_cut(20.0, 30.0), t_cut(50.0, 70.0)]
+    let chapters = t_chapters([10.0, 40.0, 60.0, 80.0], ["c1", "c2", "c3", "c4"])
+    t_append(mut chapters, cuts.clone())
+    let expected = t_chapters([10.0, 30.0, 40.0, 50.0], ["c1", "c2", "c3", "c4"])
+    t_check_remove_marked(pp, chapters, expected, cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_ChaptersAfterLastSponsor" {
+    let pp = t_pp()
+    let chapters = t_chapters([20.0, 40.0, 50.0, 60.0], ["c1", "c2", "c3", "c4"])
+    t_append(mut chapters, [t_sponsor(10.0, 30.0, "music_offtopic")])
+    let expected = t_chapters([10.0, 30.0, 40.0, 50.0, 60.0], ["c1", "[SponsorBlock]: Non-Music Section", "c2", "c3", "c4"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_ChaptersAfterLastCut" {
+    let pp = t_pp()
+    let cuts: Vec<Info> = [t_cut(10.0, 30.0)]
+    let chapters = t_chapters([20.0, 40.0, 50.0, 60.0], ["c1", "c2", "c3", "c4"])
+    t_append(mut chapters, cuts.clone())
+    let expected = t_chapters([10.0, 20.0, 30.0, 40.0], ["c1", "c2", "c3", "c4"])
+    t_check_remove_marked(pp, chapters, expected, cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_SponsorStartsAtChapterStart" {
+    let pp = t_pp()
+    let chapters = t_chapters([10.0, 20.0, 40.0], ["c1", "c2", "c3"])
+    t_append(mut chapters, [t_sponsor(20.0, 30.0, "sponsor")])
+    let expected = t_chapters([10.0, 20.0, 30.0, 40.0], ["c1", "c2", "[SponsorBlock]: Sponsor", "c3"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_CutStartsAtChapterStart" {
+    let pp = t_pp()
+    let cuts: Vec<Info> = [t_cut(20.0, 30.0)]
+    let chapters = t_chapters([10.0, 20.0, 40.0], ["c1", "c2", "c3"])
+    t_append(mut chapters, cuts.clone())
+    let expected = t_chapters([10.0, 20.0, 30.0], ["c1", "c2", "c3"])
+    t_check_remove_marked(pp, chapters, expected, cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_SponsorEndsAtChapterEnd" {
+    let pp = t_pp()
+    let chapters = t_chapters([10.0, 30.0, 40.0], ["c1", "c2", "c3"])
+    t_append(mut chapters, [t_sponsor(20.0, 30.0, "sponsor")])
+    let expected = t_chapters([10.0, 20.0, 30.0, 40.0], ["c1", "c2", "[SponsorBlock]: Sponsor", "c3"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_CutEndsAtChapterEnd" {
+    let pp = t_pp()
+    let cuts: Vec<Info> = [t_cut(20.0, 30.0)]
+    let chapters = t_chapters([10.0, 30.0, 40.0], ["c1", "c2", "c3"])
+    t_append(mut chapters, cuts.clone())
+    let expected = t_chapters([10.0, 20.0, 30.0], ["c1", "c2", "c3"])
+    t_check_remove_marked(pp, chapters, expected, cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_SponsorCoincidesWithChapters" {
+    let pp = t_pp()
+    let chapters = t_chapters([10.0, 20.0, 30.0, 40.0], ["c1", "c2", "c3", "c4"])
+    t_append(mut chapters, [t_sponsor(10.0, 30.0, "sponsor")])
+    let expected = t_chapters([10.0, 30.0, 40.0], ["c1", "[SponsorBlock]: Sponsor", "c4"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_CutCoincidesWithChapters" {
+    let pp = t_pp()
+    let cuts: Vec<Info> = [t_cut(10.0, 30.0)]
+    let chapters = t_chapters([10.0, 20.0, 30.0, 40.0], ["c1", "c2", "c3", "c4"])
+    t_append(mut chapters, cuts.clone())
+    let expected = t_chapters([10.0, 20.0], ["c1", "c4"])
+    t_check_remove_marked(pp, chapters, expected, cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_SponsorsAtVideoBoundaries" {
+    let pp = t_pp()
+    let chapters = t_chapters([20.0, 40.0, 60.0], ["c1", "c2", "c3"])
+    t_append(mut chapters, [t_sponsor(0.0, 10.0, "intro"), t_sponsor(50.0, 60.0, "outro")])
+    let expected = t_chapters([10.0, 20.0, 40.0, 50.0, 60.0], ["[SponsorBlock]: Intermission/Intro Animation", "c1", "c2", "c3", "[SponsorBlock]: Endcards/Credits"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_CutsAtVideoBoundaries" {
+    let pp = t_pp()
+    let cuts: Vec<Info> = [t_cut(0.0, 10.0), t_cut(50.0, 60.0)]
+    let chapters = t_chapters([20.0, 40.0, 60.0], ["c1", "c2", "c3"])
+    t_append(mut chapters, cuts.clone())
+    let expected = t_chapters([10.0, 30.0, 40.0], ["c1", "c2", "c3"])
+    t_check_remove_marked(pp, chapters, expected, cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_SponsorsOverlapChaptersAtVideoBoundaries" {
+    let pp = t_pp()
+    let chapters = t_chapters([10.0, 40.0, 50.0], ["c1", "c2", "c3"])
+    t_append(mut chapters, [t_sponsor(0.0, 20.0, "intro"), t_sponsor(30.0, 50.0, "outro")])
+    let expected = t_chapters([20.0, 30.0, 50.0], ["[SponsorBlock]: Intermission/Intro Animation", "c2", "[SponsorBlock]: Endcards/Credits"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_CutsOverlapChaptersAtVideoBoundaries" {
+    let pp = t_pp()
+    let cuts: Vec<Info> = [t_cut(0.0, 20.0), t_cut(30.0, 50.0)]
+    let chapters = t_chapters([10.0, 40.0, 50.0], ["c1", "c2", "c3"])
+    t_append(mut chapters, cuts.clone())
+    let expected = t_chapters([10.0], ["c2"])
+    t_check_remove_marked(pp, chapters, expected, cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_EverythingSponsored" {
+    let pp = t_pp()
+    let chapters = t_chapters([10.0, 20.0, 30.0, 40.0], ["c1", "c2", "c3", "c4"])
+    t_append(mut chapters, [t_sponsor(0.0, 20.0, "intro"), t_sponsor(20.0, 40.0, "outro")])
+    let expected = t_chapters([20.0, 40.0], ["[SponsorBlock]: Intermission/Intro Animation", "[SponsorBlock]: Endcards/Credits"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_EverythingCut" {
+    let pp = t_pp()
+    let cuts: Vec<Info> = [t_cut(0.0, 20.0), t_cut(20.0, 40.0)]
+    let chapters = t_chapters([10.0, 20.0, 30.0, 40.0], ["c1", "c2", "c3", "c4"])
+    t_append(mut chapters, cuts.clone())
+    t_check_remove_marked(pp, chapters, [], [t_cut(0.0, 40.0)])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_TinyChaptersInTheOriginalArePreserved" {
+    let pp = t_pp()
+    let chapters = t_chapters([0.1, 0.2, 0.3, 0.4], ["c1", "c2", "c3", "c4"])
+    t_check_remove_marked(pp, chapters.clone(), chapters, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_TinySponsorsAreIgnored" {
+    let pp = t_pp()
+    let chapters: Vec<Info> = [
+        t_sponsor(0.0, 0.1, "intro"),
+        t_chapter(0.1, 0.2, "c1"),
+        t_sponsor(0.2, 0.3, "sponsor"),
+        t_chapter(0.3, 0.4, "c2"),
+        t_sponsor(0.4, 0.5, "outro"),
+    ]
+    let expected = t_chapters([0.3, 0.5], ["c1", "c2"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_TinyChaptersResultingFromCutsAreIgnored" {
+    let pp = t_pp()
+    let cuts: Vec<Info> = [t_cut(1.5, 2.5)]
+    let chapters = t_chapters([2.0, 3.0, 3.5], ["c1", "c2", "c3"])
+    t_append(mut chapters, cuts.clone())
+    let expected = t_chapters([2.0, 2.5], ["c1", "c3"])
+    t_check_remove_marked(pp, chapters, expected, cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_SingleTinyChapterIsPreserved" {
+    let pp = t_pp()
+    let cuts: Vec<Info> = [t_cut(0.5, 2.0)]
+    let chapters = t_chapters([2.0], ["c"])
+    t_append(mut chapters, cuts.clone())
+    let expected = t_chapters([0.5], ["c"])
+    t_check_remove_marked(pp, chapters, expected, cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_TinyChapterAtTheStartPrependedToTheNext" {
+    let pp = t_pp()
+    let cuts: Vec<Info> = [t_cut(0.5, 2.0)]
+    let chapters = t_chapters([2.0, 4.0], ["c1", "c2"])
+    t_append(mut chapters, cuts.clone())
+    let expected = t_chapters([2.5], ["c2"])
+    t_check_remove_marked(pp, chapters, expected, cuts)
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_TinyChaptersResultingFromSponsorOverlapAreIgnored" {
+    let pp = t_pp()
+    let chapters = t_chapters([1.0, 3.0, 4.0], ["c1", "c2", "c3"])
+    t_append(mut chapters, [t_sponsor(1.5, 2.5, "sponsor")])
+    let expected = t_chapters([1.5, 2.5, 4.0], ["c1", "[SponsorBlock]: Sponsor", "c3"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_TinySponsorsOverlapsAreIgnored" {
+    let pp = t_pp()
+    let chapters = t_chapters([2.0, 3.0, 5.0], ["c1", "c2", "c3"])
+    t_append(mut chapters, [t_sponsor(1.0, 3.0, "sponsor"), t_sponsor(2.5, 4.0, "selfpromo")])
+    let expected = t_chapters([1.0, 3.0, 4.0, 5.0], ["c1", "[SponsorBlock]: Sponsor", "[SponsorBlock]: Unpaid/Self Promotion", "c3"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_TinySponsorsPrependedToTheNextSponsor" {
+    let pp = t_pp()
+    let chapters = t_chapters([4.0], ["c"])
+    t_append(mut chapters, [t_sponsor(1.5, 2.0, "sponsor"), t_sponsor(2.0, 4.0, "selfpromo")])
+    let expected = t_chapters([1.5, 4.0], ["c", "[SponsorBlock]: Unpaid/Self Promotion"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+test "TestModifyChaptersPP.test_remove_marked_arrange_sponsors_SmallestSponsorInTheOverlapGetsNamed" {
+    let pp = t_pp()
+    pp.sponsorblock_chapter_title = "[SponsorBlock]: %(name)s"
+    let chapters = t_chapters([10.0], ["c"])
+    t_append(mut chapters, [t_sponsor(2.0, 8.0, "sponsor"), t_sponsor(4.0, 6.0, "selfpromo")])
+    let expected = t_chapters([2.0, 4.0, 6.0, 8.0, 10.0], ["c", "[SponsorBlock]: Sponsor", "[SponsorBlock]: Unpaid/Self Promotion", "[SponsorBlock]: Sponsor", "c"])
+    t_check_remove_marked(pp, chapters, expected, [])
+}
+
+// ---------------------------------------------------------------------------
+// TestModifyChaptersPP — concat opts and quoting
+// ---------------------------------------------------------------------------
+
+priv fn t_test_files(n: u64) -> Vec<str> {
+    let files: Vec<str> = []
+    for _ in 0..n {
+        files.push("test")
+    }
+    files
+}
+
+test "TestModifyChaptersPP.test_make_concat_opts_CommonCase" {
+    let pp = t_pp()
+    let sponsor_chapters: Vec<Info> = [t_chapter(1.0, 2.0, "s1"), t_chapter(10.0, 20.0, "s2")]
+    let expected: str = "ffconcat version 1.0\nfile 'file:test'\noutpoint 1.000000\nfile 'file:test'\ninpoint 2.000000\noutpoint 10.000000\nfile 'file:test'\ninpoint 20.000000\n"
+    let opts = pp.make_concat_opts(sponsor_chapters, 30.0)
+    let files: Vec<str> = t_test_files(opts.len())
+    assert expected == pp.concat_spec(files, opts)
+}
+
+test "TestModifyChaptersPP.test_make_concat_opts_NoZeroDurationChunkAtVideoStart" {
+    let pp = t_pp()
+    let sponsor_chapters: Vec<Info> = [t_chapter(0.0, 1.0, "s1"), t_chapter(10.0, 20.0, "s2")]
+    let expected: str = "ffconcat version 1.0\nfile 'file:test'\ninpoint 1.000000\noutpoint 10.000000\nfile 'file:test'\ninpoint 20.000000\n"
+    let opts = pp.make_concat_opts(sponsor_chapters, 30.0)
+    let files: Vec<str> = t_test_files(opts.len())
+    assert expected == pp.concat_spec(files, opts)
+}
+
+test "TestModifyChaptersPP.test_make_concat_opts_NoZeroDurationChunkAtVideoEnd" {
+    let pp = t_pp()
+    let sponsor_chapters: Vec<Info> = [t_chapter(1.0, 2.0, "s1"), t_chapter(10.0, 20.0, "s2")]
+    let expected: str = "ffconcat version 1.0\nfile 'file:test'\noutpoint 1.000000\nfile 'file:test'\ninpoint 2.000000\noutpoint 10.000000\n"
+    let opts = pp.make_concat_opts(sponsor_chapters, 20.0)
+    let files: Vec<str> = t_test_files(opts.len())
+    assert expected == pp.concat_spec(files, opts)
+}
+
+test "TestModifyChaptersPP.test_quote_for_concat_RunsOfQuotes" {
+    let pp = t_pp()
+    assert pp.quote_for_ffmpeg("special ' ''characters'''galore") == r#"'special '\'' '\'\''characters'\'\'\''galore'"#
+}
+
+test "TestModifyChaptersPP.test_quote_for_concat_QuotesAtStart" {
+    let pp = t_pp()
+    assert pp.quote_for_ffmpeg("'''special ' characters ' galore") == r#"\'\'\''special '\'' characters '\'' galore'"#
+}
+
+test "TestModifyChaptersPP.test_quote_for_concat_QuotesAtEnd" {
+    let pp = t_pp()
+    assert pp.quote_for_ffmpeg("special ' characters ' galore'''") == r#"'special '\'' characters '\'' galore'\'\'\'"#
 }

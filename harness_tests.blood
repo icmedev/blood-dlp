@@ -1,13 +1,547 @@
 namespace bdlp
 
-test "fixture_path points under fixtures" {
-    assert fixture_path("yt-info.json") == "fixtures/yt-info.json"
-    assert testdata_path("cookies") == "fixtures/yt_dlp_testdata/cookies"
+priv fn run_blood_dlp(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("./blood-dlp")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.Process.run_status(cmd)?
 }
 
-test "gen_extractors lists youtube and generic" {
+priv fn exit_code(out: std.sys.Output) -> u64 {
+    match out.status {
+        std.sys.Exit.Code { code } => code.to_u64(),
+        std.sys.Exit.Signal { number } => 1000u64 + number.to_u64(),
+        std.sys.Exit.Unknown => 9999u64,
+    }
+}
+
+priv fn contains_str(items: Vec<str>, want: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn plugin_named(items: Vec<PluginClass>, name: str) -> bool {
+    for i in 0..items.len() {
+        if items[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Ported yt-dlp test_plugins.py (12 cases; 1 documented N/A skip for zipimport)
+// ---------------------------------------------------------------------------
+
+test "TestPlugins.test_directories_containing_plugins" {
+    provide { std.sys.Host } {
+        let state: PluginState = PluginState.new()
+        let dirs: Vec<str> = state.directories()?
+        assert contains_str(dirs, testdata_path("yt_dlp_plugins"))
+    }
+}
+
+test "TestPlugins.test_extractor_classes" {
+    provide { std.sys.Host } {
+        let state: PluginState = PluginState.new()
+        let plugins_ie: Vec<PluginClass> = state.load_plugins(extractor_plugin_spec())?
+        assert plugin_named(plugins_ie, "NormalPluginIE")
+        assert state.has_plugin_ie("NormalPluginIE")
+        match state.find_plugin_ie("NormalPluginIE") {
+            .Some(c) => assert c.module == "yt_dlp_plugins.extractor.normal",
+            .None => assert false,
+        }
+        // don't load modules with underscore prefix
+        for i in 0..state.plugin_ies.len() {
+            assert state.plugin_ies[i].module != "yt_dlp_plugins.extractor._ignore"
+        }
+        assert !state.has_plugin_ie("IgnorePluginIE")
+        // Don't load extractors with underscore prefix
+        assert !state.has_plugin_ie("_IgnoreUnderscorePluginIE")
+        // Don't load extractors not specified in __all__ (if supplied)
+        assert !state.has_plugin_ie("IgnoreNotInAllPluginIE")
+        assert state.has_plugin_ie("InAllPluginIE")
+        assert state.has_extractor_plugin("InAllPluginIE")
+        assert plugin_named(plugins_ie, "InAllPluginIE")
+        // Don't load override extractors
+        assert !state.has_plugin_ie("OverrideGenericIE")
+        assert !state.has_extractor_plugin("OverrideGenericIE")
+        assert !state.has_plugin_ie("_UnderscoreOverrideGenericIE")
+        assert !state.has_extractor_plugin("_UnderscoreOverrideGenericIE")
+    }
+}
+
+test "TestPlugins.test_postprocessor_classes" {
+    provide { std.sys.Host } {
+        let state: PluginState = PluginState.new()
+        let plugins_pp: Vec<PluginClass> = state.load_plugins(postprocessor_plugin_spec())?
+        assert plugin_named(plugins_pp, "NormalPluginPP")
+        assert state.has_plugin_pp("NormalPluginPP")
+        match state.find_plugin_pp("NormalPluginPP") {
+            .Some(c) => assert c.module == "yt_dlp_plugins.postprocessor.normal",
+            .None => assert false,
+        }
+        assert state.has_postprocessor_plugin("NormalPluginPP")
+    }
+}
+
+@skip("N/A: Blood has no Python zipimport; plugin discovery scans directories, not zipped Python modules")
+test "TestPlugins.test_importing_zipped_module" {
+    assert true
+}
+
+test "TestPlugins.test_reloading_plugins" {
+    provide { std.sys.Host } {
+        let state: PluginState = PluginState.new()
+        let _ = state.load_plugins(extractor_plugin_spec())?
+        let _ = state.load_plugins(postprocessor_plugin_spec())?
+        let paths: Vec<str> = [testdata_path("reload_plugins")]
+        state.set_search_paths(paths)
+        let plugins_ie: Vec<PluginClass> = state.load_plugins(extractor_plugin_spec())?
+        assert plugin_named(plugins_ie, "NormalPluginIE")
+        match state.find_plugin_ie("NormalPluginIE") {
+            .Some(c) => match c.replaced {
+                .Some(b) => assert b,
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        match state.find_extractor_plugin("NormalPluginIE") {
+            .Some(c) => match c.replaced {
+                .Some(b) => assert b,
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        let plugins_pp: Vec<PluginClass> = state.load_plugins(postprocessor_plugin_spec())?
+        assert plugin_named(plugins_pp, "NormalPluginPP")
+        match state.find_plugin_pp("NormalPluginPP") {
+            .Some(c) => match c.replaced {
+                .Some(b) => assert b,
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        match state.find_postprocessor_plugin("NormalPluginPP") {
+            .Some(c) => match c.replaced {
+                .Some(b) => assert b,
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "TestPlugins.test_extractor_override_plugin" {
+    provide { std.sys.Host } {
+        let state: PluginState = PluginState.new()
+        let _ = state.load_plugins(extractor_plugin_spec())?
+        match state.override_field("GenericIE", "TEST_FIELD") {
+            .Some(v) => assert v == "override",
+            .None => assert false,
+        }
+        match state.override_field("GenericIE", "SECONDARY_TEST_FIELD") {
+            .Some(v) => assert v == "underscore-override",
+            .None => assert false,
+        }
+        assert state.ie_name_with_overrides("Generic") == "generic+override+underscore-override"
+        // loading a second time doesn't wrap a second time
+        let _ = state.load_plugins(extractor_plugin_spec())?
+        assert state.ie_name_with_overrides("Generic") == "generic+override+underscore-override"
+    }
+}
+
+test "TestPlugins.test_load_all_plugin_types" {
+    provide { std.sys.Host } {
+        let state: PluginState = PluginState.new()
+        // no plugin specs registered
+        state.load_all_plugins()?
+        assert !state.has_plugin_ie("NormalPluginIE")
+        assert !state.has_plugin_pp("NormalPluginPP")
+        state.register_plugin_spec(extractor_plugin_spec())
+        state.register_plugin_spec(postprocessor_plugin_spec())
+        state.load_all_plugins()?
+        assert state.all_plugins_loaded
+        assert state.has_plugin_ie("NormalPluginIE")
+        assert state.has_plugin_pp("NormalPluginPP")
+    }
+}
+
+test "TestPlugins.test_no_plugin_dirs" {
+    provide { std.sys.Host } {
+        let state: PluginState = PluginState.new()
+        state.register_plugin_spec(extractor_plugin_spec())
+        state.register_plugin_spec(postprocessor_plugin_spec())
+        state.set_plugin_dirs([])
+        state.load_all_plugins()?
+        assert !state.has_plugin_ie("NormalPluginIE")
+        assert !state.has_plugin_pp("NormalPluginPP")
+    }
+}
+
+test "TestPlugins.test_set_plugin_dirs" {
+    provide { std.sys.Host } {
+        let state: PluginState = PluginState.new()
+        let custom: str = testdata_path("plugin_packages")
+        let dirs: Vec<str> = [custom]
+        state.set_plugin_dirs(dirs)
+        let _ = state.load_plugins(extractor_plugin_spec())?
+        assert state.has_plugin_ie("PackagePluginIE")
+        assert state.has_extractor_plugin("PackagePluginIE")
+    }
+}
+
+test "TestPlugins.test_invalid_plugin_dir" {
+    provide { std.sys.Host } {
+        let state: PluginState = PluginState.new()
+        let dirs: Vec<str> = ["invalid_dir"]
+        state.set_plugin_dirs(dirs)
+        let res: Result<Vec<PluginClass>, DlpError> = try state.load_plugins(extractor_plugin_spec())
+        assert res.is_err()
+    }
+}
+
+test "TestPlugins.test_append_plugin_dirs" {
+    provide { std.sys.Host } {
+        let state: PluginState = PluginState.new()
+        assert state.plugin_dirs.len() == 1u64
+        assert state.plugin_dirs[0] == "default"
+        let custom: str = testdata_path("plugin_packages")
+        state.append_plugin_dir(custom.clone())
+        assert state.plugin_dirs.len() == 2u64
+        assert state.plugin_dirs[0] == "default"
+        assert state.plugin_dirs[1] == custom
+        let _ = state.load_plugins(extractor_plugin_spec())?
+        assert state.has_plugin_ie("PackagePluginIE")
+    }
+}
+
+test "TestPlugins.test_get_plugin_spec" {
+    let state: PluginState = PluginState.new()
+    state.register_plugin_spec(extractor_plugin_spec())
+    state.register_plugin_spec(postprocessor_plugin_spec())
+    match state.get_plugin_spec("extractor") {
+        .Some(s) => {
+            assert s.module_name == "extractor"
+            assert s.suffix == "IE"
+            assert s == extractor_plugin_spec()
+        },
+        .None => assert false,
+    }
+    match state.get_plugin_spec("postprocessor") {
+        .Some(s) => {
+            assert s.module_name == "postprocessor"
+            assert s.suffix == "PP"
+            assert s == postprocessor_plugin_spec()
+        },
+        .None => assert false,
+    }
+    assert state.get_plugin_spec("invalid").is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Ported yt-dlp test_execution.py (5 cases, adapted to the compiled binary)
+// ---------------------------------------------------------------------------
+
+test "TestExecution.test_main_exec" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["--no-update", "--ignore-config", "--version"]
+        let out: std.sys.Output = run_blood_dlp(args)?
+        assert exit_code(out) == 0u64
+        assert out.stdout.trim() == version_line()
+    }
+}
+
+test "TestExecution.test_import" {
+    // Python `import yt_dlp` has no Blood analog; adapted to invoking the binary entry directly.
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["--version"]
+        let out: std.sys.Output = run_blood_dlp(args)?
+        assert exit_code(out) == 0u64
+        assert out.stdout.trim() == version_line()
+    }
+}
+
+test "TestExecution.test_module_exec" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["--ignore-config", "--version"]
+        let out: std.sys.Output = run_blood_dlp(args)?
+        assert exit_code(out) == 0u64
+        assert out.stdout.trim() == version_line()
+    }
+}
+
+test "TestExecution.test_cmdline_umlauts" {
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["--no-update", "--ignore-config", "ä", "--version"]
+        let out: std.sys.Output = run_blood_dlp(args)?
+        assert exit_code(out) == 0u64
+        assert out.stderr == ""
+    }
+}
+
+test "TestExecution.test_lazy_extractors" {
+    // Blood compiles the extractor registry into the binary (no lazy_extractors.py step);
+    // adapted to verifying the compiled registry through --list-extractors and in-process matching.
+    provide { std.sys.Host } {
+        let args: Vec<str> = ["--no-update", "--ignore-config", "--list-extractors"]
+        let out: std.sys.Output = run_blood_dlp(args)?
+        assert exit_code(out) == 0u64
+        assert out.stderr == ""
+        assert out.stdout.contains("youtube")
+        assert out.stdout.contains("youtube:tab")
+        assert out.stdout.contains("generic")
+        assert extractor_suitable("TestURL", "test:")
+        assert extractor_suitable("Generic", "test:")
+        assert gen_extractors().len() >= 6u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Harness unit tests (jsonx / limits / main redaction / extractors / support)
+// ---------------------------------------------------------------------------
+
+test "unit: jsonx dumps_py matches Python json.dumps defaults" {
+    let keys: Vec<str> = ["a", "b"]
+    let items: Vec<Json> = [Json.int(1i64), Json.int(2i64)]
+    let values: Vec<Json> = [Json.List { items: items }, Json.str("x")]
+    let obj: Json = Json.Object { keys: keys, values: values }
+    assert dumps_py(obj.clone(), true, Option.None) == "{\"a\": [1, 2], \"b\": \"x\"}"
+    let info: Info = Info.new()
+    info.set("k", Json.str("a\\b\"c"))
+    assert info.dump_json() == "{\"k\": \"a\\\\b\\\"c\"}"
+}
+
+test "unit: jsonx dumps_py ensure_ascii, surrogate pairs and indent" {
+    let s: str = "\u{7f}\u{e9}\u{1f600}\u{8}\u{c}\n\r\t\u{1}"
+    let info: Info = Info.new()
+    info.set("s", Json.str(s))
+    assert info.dump_json() == "{\"s\": \"\\u007f\\u00e9\\ud83d\\ude00\\b\\f\\n\\r\\t\\u0001\"}"
+    let plain: str = dumps_py(info.to_json(), false, Option.None)
+    assert plain == "{\"s\": \"\u{7f}\u{e9}\u{1f600}\\b\\f\\n\\r\\t\\u0001\"}"
+    let keys: Vec<str> = ["a", "b"]
+    let vals: Vec<Json> = [Json.List { items: [Json.int(1i64), Json.int(2i64)] }, Json.empty_object()]
+    let obj: Json = Json.Object { keys: keys, values: vals }
+    assert dumps_py(obj.clone(), true, Option.Some(2u64)) == "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": {}\n}"
+    assert dumps_py(obj, true, Option.Some(4u64)) == "{\n    \"a\": [\n        1,\n        2\n    ],\n    \"b\": {}\n}"
+}
+
+test "unit: jsonx py_float_repr matches Python repr" {
+    assert py_float_repr(1.0f64) == "1.0"
+    assert py_float_repr(1.5f64) == "1.5"
+    assert py_float_repr(1e20f64) == "1e+20"
+    assert py_float_repr(1e-5f64) == "1e-05"
+    assert py_float_repr(1e16f64) == "1e+16"
+    assert py_float_repr(1e15f64) == "1000000000000000.0"
+    assert py_float_repr(5e-324f64) == "5e-324"
+    assert py_float_repr(-0.0f64) == "-0.0"
+    assert py_float_repr(std.f64.INFINITY) == "Infinity"
+    assert py_float_repr(std.f64.NEG_INFINITY) == "-Infinity"
+    assert py_float_repr(std.f64.NAN) == "NaN"
+    let nums: Vec<Json> = [
+        Json.float(1.0f64),
+        Json.float(1e20f64),
+        Json.float(1e-5f64),
+        Json.float(1.5f64),
+        Json.float(-0.0f64),
+        Json.float(std.f64.INFINITY),
+        Json.float(std.f64.NEG_INFINITY),
+        Json.float(std.f64.NAN),
+    ]
+    assert dumps_py(Json.List { items: nums }, true, Option.None) == "[1.0, 1e+20, 1e-05, 1.5, -0.0, Infinity, -Infinity, NaN]"
+}
+
+test "unit: jsonx parse_json strict, lenient, unicode and numbers" {
+    let raw: str = r#"{"x":"\u00e9\ud83d\ude00","n":1.50,"a":1,"a":2,"big":123456789012345678901234567890}"#
+    let v: Json = parse_json(raw, false)?
+    assert dumps_py(v.clone(), true, Option.None) == "{\"x\": \"\\u00e9\\ud83d\\ude00\", \"n\": 1.5, \"a\": 1, \"a\": 2, \"big\": 123456789012345678901234567890}"
+    let info: Info = Json.as_object(v.clone()) ?? Info.new()
+    assert info.get_str("x") == .Some("\u{e9}\u{1f600}")
+    assert info.get_i64("a") == .Some(2i64)
+    assert info.get_i64("big") == .None
+    let lit: Json = parse_json("[true, false, null, NaN, Infinity, -Infinity]", false)?
+    assert dumps_py(lit, true, Option.None) == "[true, false, null, NaN, Infinity, -Infinity]"
+    let bad_strict: Result<Json, DlpError> = try parse_json("\"a\u{1}b\"", false)
+    assert bad_strict.is_err()
+    let ok_lenient: Json = parse_json("\"a\u{1}b\"", true)?
+    assert dumps_py(ok_lenient, true, Option.None) == "\"a\\u0001b\""
+    let extra: Result<Json, DlpError> = try parse_json("1 2", false)
+    assert extra.is_err()
+    let trailing: Result<Json, DlpError> = try parse_json("[1,]", false)
+    assert trailing.is_err()
+    let num: Json = parse_json("1e2", false)?
+    assert dumps_py(num, true, Option.None) == "100.0"
+}
+
+test "unit: jsonx Info ordering and sanitize_info" {
+    let info: Info = Info.new()
+    info.set("id", Json.str("x"))
+    info.set("title", Json.str("T"))
+    info.set("id", Json.str("y"))
+    assert info.keys() == ["id", "title"]
+    assert info.get_str("id") == .Some("y")
+    let _removed: Option<Json> = info.remove("title")
+    assert info.keys() == ["id"]
+    let cleaned: Info = sanitize_info_at(info.clone(), 1700000000i64)
+    assert cleaned.keys() == ["id", "epoch", "_type", "_version"]
+    assert cleaned.get_i64("epoch") == .Some(1700000000i64)
+    assert cleaned.get_str("_type") == .Some("video")
+    match cleaned.get("_version") {
+        .Some(ver) => {
+            let vin: Info = Json.as_object(ver) ?? Info.new()
+            assert vin.get_str("version") == .Some(YT_DLP_COMPAT_VERSION)
+            assert vin.get_str("repository") == .Some("yt-dlp/yt-dlp")
+        },
+        .None => assert false,
+    }
+    let dirty: Info = Info.new()
+    dirty.set("id", Json.str("x"))
+    dirty.set("__hidden", Json.int(1i64))
+    dirty.set("filename", Json.str("f"))
+    dirty.set("duration", Json.int(5i64))
+    dirty.set("entries", Json.empty_list())
+    let clean2: Info = sanitize_info_opts_at(dirty, true, 1i64)
+    assert clean2.contains("id")
+    assert clean2.contains("duration")
+    assert !clean2.contains("__hidden")
+    assert !clean2.contains("filename")
+    assert !clean2.contains("entries")
+    match clean2.get("_version") {
+        .Some(ver) => {
+            let vin: Info = Json.as_object(ver) ?? Info.new()
+            assert !vin.contains("current_git_head")
+            assert vin.contains("version")
+        },
+        .None => assert false,
+    }
+}
+
+test "unit: jsonx yt-info.json dumps byte-parity with Python json.dumps" {
+    provide { std.sys.Host } {
+        let raw: str = load_fixture("yt-info.json")?
+        let v: Json = parse_json(raw, false)?
+        let out: str = dumps_py(v.clone(), true, Option.None)
+        assert out.len() == 87910u64
+        assert std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(out))) == "bf1033c46d9db50c5c5453ddfcb79a4ec33247037db92b24e1361d0d868f6f30"
+        let info: Info = Json.as_object(v) ?? Info.new()
+        let clean: Info = sanitize_info_at(info, 0i64)
+        assert dumps_py(clean.to_json(), true, Option.None) == out
+    }
+}
+
+test "unit: sanitize_info stamps current epoch via Clock" {
+    provide { std.sys.Host } {
+        let info: Info = Info.new()
+        info.set("id", Json.str("abc"))
+        let clean: Info = sanitize_info(info)
+        match clean.get_i64("epoch") {
+            .Some(v) => assert v > 1_500_000_000i64,
+            .None => assert false,
+        }
+        assert clean.get_str("_type") == .Some("video")
+        assert clean.contains("_version")
+    }
+}
+
+test "unit: limits worker width, response cap and fragment budget" {
+    let l: Limits = Limits.new(50u64, 512u64).with_cpus(4u64)
+    assert l.workers() == 2u64
+    assert Limits.new(10u64, 512u64).with_cpus(4u64).workers() == 1u64
+    assert Limits.new(100u64, 512u64).with_cpus(4u64).workers() == 4u64
+    assert Limits.new(10000u64, 512u64).with_cpus(4u64).workers() == 64u64
+    assert Limits.new(50u64, 512u64).with_cpus(0u64).workers() == 1u64
+    assert Limits.new(50u64, 512u64).max_response_bytes() == 33_554_432u64
+    assert Limits.new(50u64, 64u64).max_response_bytes() == 16_777_216u64
+    assert Limits.new(50u64, 4u64).max_response_bytes() == 1_048_576u64
+    assert l.clamp_workers(8u64) == 2u64
+    assert l.clamp_workers(0u64) == 1u64
+    assert l.fragment_workers(8u64, 1_048_576u64) == 2u64
+    assert Limits.new(50u64, 8u64).with_cpus(4u64).fragment_workers(2u64, 1_048_576u64) == 2u64
+    assert Limits.new(50u64, 8u64).with_cpus(4u64).fragment_workers(2u64, 8_388_608u64) == 1u64
+}
+
+test "unit: limits for_n_bounded runs at governor width" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let l: Limits = Limits.new(100u64, 512u64).with_cpus(4u64)
+        let vals: Vec<u64> = l.for_n_bounded(5u64, |i: u64| -> u64 { i * 2u64 })
+        assert vals.len() == 5u64
+        assert vals[0] == 0u64
+        assert vals[4] == 8u64
+    }
+}
+
+test "unit: hide_login_info redacts secrets in all forms" {
+    let a: Vec<str> = ["-v", "--ignore-config", "--username", "johnsmith@gmail.com", "--password", "my_secret_password"]
+    let ra: Vec<str> = hide_login_info(a)
+    assert contains_str(ra, "--username")
+    assert contains_str(ra, "--password")
+    assert !contains_str(ra, "johnsmith@gmail.com")
+    assert !contains_str(ra, "my_secret_password")
+    assert contains_str(ra, "PRIVATE")
+    let b: Vec<str> = ["-v", "--ignore-config", "-u", "johnsmith@gmail.com", "-p", "my_secret_password"]
+    let rb: Vec<str> = hide_login_info(b)
+    assert contains_str(rb, "-u") && contains_str(rb, "-p")
+    assert !contains_str(rb, "johnsmith@gmail.com") && !contains_str(rb, "my_secret_password")
+    let c: Vec<str> = ["-v", "--ignore-config", "--username=johnsmith@gmail.com", "--password=my_secret_password"]
+    let rc: Vec<str> = hide_login_info(c)
+    assert contains_str(rc, "--username=PRIVATE")
+    assert contains_str(rc, "--password=PRIVATE")
+    assert !contains_str(rc, "johnsmith@gmail.com") && !contains_str(rc, "my_secret_password")
+    let d: Vec<str> = ["-v", "--ignore-config", "-u=johnsmith@gmail.com", "-p=my_secret_password"]
+    let rd: Vec<str> = hide_login_info(d)
+    assert contains_str(rd, "-u=PRIVATE") && contains_str(rd, "-p=PRIVATE")
+    assert !contains_str(rd, "johnsmith@gmail.com") && !contains_str(rd, "my_secret_password")
+    let cfg: str = format_command_line_config(a)
+    assert cfg == "['-v', '--ignore-config', '--username', 'PRIVATE', '--password', 'PRIVATE']"
+}
+
+test "unit: extractors registry, suitable dispatch and TestURL" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
     let defs: Vec<ExtractorDef> = gen_extractors()
-    assert defs.len() >= 2
-    assert get_info_extractor("Generic").is_some()
+    assert defs.len() >= 6u64
+    match get_info_extractor("Generic") {
+        .Some(d) => assert d.name == "generic",
+        .None => assert false,
+    }
     assert get_info_extractor("Nope").is_none()
+    assert extractor_suitable("Generic", "anything")
+    assert extractor_suitable("Youtube", "https://www.youtube.com/watch?v=jNQXAC9IVRw")
+    assert extractor_suitable("YoutubeTab", "https://www.youtube.com/channel/UCqj7Cz7revf5maW9g5pgNcg")
+    assert extractor_suitable("TestURL", "test:")
+    assert extractor_suitable("YoutubeSearch", "ytsearch5:youtube-dl test video")
+    match suitable_extractor("https://www.youtube.com/channel/UCqj7Cz7revf5maW9g5pgNcg") {
+        .Some(d) => assert d.ie_key == "YoutubeTab",
+        .None => assert false,
+    }
+    let info: Info = extract_with("TestURL", "test:")?
+    assert info.get_str("id") == .Some(":test")
+    }
+}
+
+test "unit: test_support fixtures, FakeYDL and TestExtractor" {
+    provide { std.sys.Host } {
+        assert fixture_path("yt-info.json") == "fixtures/yt-info.json"
+        assert testdata_path("cookies") == "fixtures/yt_dlp_testdata/cookies"
+        assert fixture_exists("yt-nsig-expected.json")?
+        let json: Json = load_fixture_json("yt-nsig-expected.json")?
+        assert Json.as_object(json).is_some()
+        let ydl: FakeYDL = FakeYDL.new()
+        ydl.screen_line("hello")
+        ydl.warn("careful")
+        ydl.error("boom")
+        assert ydl.last_screen() == .Some("hello")
+        assert ydl.warnings.len() == 1u64 && ydl.errors.len() == 1u64
+        let te: TestExtractor = TestExtractor.new("Test", "test", "(?i)https?://example\\.test/")
+        assert te.suitable("https://example.test/video")
+        assert !te.suitable("https://other.test/video")
+        let info: Info = te.extract("https://example.test/video")?
+        assert info.get_str("id") == .Some("test-id")
+        assert info.get_str("url") == .Some("https://example.test/video")
+        assert te.calls.len() == 1u64
+    }
 }

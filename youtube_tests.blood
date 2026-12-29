@@ -1,8 +1,282 @@
 namespace bdlp
 
+priv fn ert(ie: YoutubeBaseInfoExtractor, s: str) -> Option<f64> needs { std.sys.Clock } {
+    ie.extract_relative_time(s)
+}
+
+priv fn expect_str_field(info: Info, expected: Json, key: str) needs { std.test.Asserts } {
+    let got: Option<str> = match info.get(key) {
+        .Some(v) => v.as_str(),
+        .None => Option.None,
+    }
+    let want: Option<str> = jget_str(expected, key)
+    std.test.assert_eq(key, got, want)
+}
+
+priv fn expect_int_field(info: Info, expected: Json, key: str) needs { std.test.Asserts } {
+    let got: Option<i64> = jget_int_any(info.to_json(), key)
+    let want: Option<i64> = jget_int_any(expected, key)
+    std.test.assert_eq(key, got, want)
+}
+
+priv fn find_format(formats: [Json], fid: str) -> Option<Json> {
+    for f in formats {
+        if (jget_str(f, "format_id") ?? "") == fid {
+            return .Some(f.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn expect_format_height(formats: [Json], fid: str, want: Option<i64>) needs { std.test.Asserts } {
+    match find_format(formats, fid) {
+        .Some(f) => {
+            let got: Option<i64> = jget_int_any(f, "height")
+            assert got == want
+        },
+        .None => assert false,
+    }
+}
+
+priv fn check_core_parity(info: Info, expected: Json) needs { std.test.Asserts } {
+    expect_str_field(info, expected, "id")
+    expect_str_field(info, expected, "title")
+    expect_str_field(info, expected, "uploader")
+    expect_str_field(info, expected, "channel")
+    expect_str_field(info, expected, "channel_id")
+    expect_str_field(info, expected, "channel_url")
+    expect_str_field(info, expected, "uploader_id")
+    expect_str_field(info, expected, "uploader_url")
+    expect_str_field(info, expected, "upload_date")
+    expect_str_field(info, expected, "description")
+    expect_str_field(info, expected, "webpage_url")
+    expect_str_field(info, expected, "original_url")
+    expect_str_field(info, expected, "extractor")
+    expect_str_field(info, expected, "extractor_key")
+    expect_str_field(info, expected, "media_type")
+    expect_str_field(info, expected, "live_status")
+    expect_str_field(info, expected, "fulltitle")
+    expect_str_field(info, expected, "duration_string")
+    expect_str_field(info, expected, "display_id")
+    expect_str_field(info, expected, "thumbnail")
+    expect_int_field(info, expected, "duration")
+    expect_int_field(info, expected, "view_count")
+    expect_int_field(info, expected, "like_count")
+    expect_int_field(info, expected, "age_limit")
+    expect_int_field(info, expected, "timestamp")
+    assert info.get("thumbnail").is_some()
+    assert info.get("thumbnails").is_some()
+    assert info.get("formats").is_some()
+}
+
+priv fn check_format_parity(info: Info, expected: Json) needs { std.test.Asserts } {
+    let got_formats: Vec<Json> = match info.get("formats") {
+        .Some(v) => v.as_list() ?? [],
+        .None => [],
+    }
+    let want_formats: Vec<Json> = match jget(expected, "formats") {
+        .Some(v) => v.as_list() ?? [],
+        .None => [],
+    }
+    // The watch-page fixture embeds 14 adaptive formats (6 video + 8 audio,
+    // including 4 DRC variants). yt-info.json has 24: the same 14 plus 139 /
+    // 139-drc and 8 HLS (m3u8_native) variants that only exist in the network
+    // player-API response / HLS manifest, which the fixture does not carry.
+    assert got_formats.len() == 14u64
+    let matched: u64 = 0u64
+    let unexpected: u64 = 0u64
+    for gf in got_formats {
+        let fid: str = jget_str(gf, "format_id") ?? ""
+        match find_format(want_formats.view_of(), fid) {
+            .Some(wf) => {
+                matched += 1u64
+                let gh: Option<i64> = jget_int_any(gf, "height")
+                let wh: Option<i64> = jget_int_any(wf, "height")
+                assert gh == wh
+                let gw: Option<i64> = jget_int_any(gf, "width")
+                let ww: Option<i64> = jget_int_any(wf, "width")
+                assert gw == ww
+                let ge: Option<str> = jget_str(gf, "ext")
+                let we: Option<str> = jget_str(wf, "ext")
+                assert ge == we
+                let gv: Option<str> = jget_str(gf, "vcodec")
+                let wv: Option<str> = jget_str(wf, "vcodec")
+                assert gv == wv
+                let ga: Option<str> = jget_str(gf, "acodec")
+                let wa: Option<str> = jget_str(wf, "acodec")
+                assert ga == wa
+                let gn: Option<str> = jget_str(gf, "format_note")
+                let wn: Option<str> = jget_str(wf, "format_note")
+                assert gn == wn
+                let gfps: Option<i64> = jget_int_any(gf, "fps")
+                let wfps: Option<i64> = jget_int_any(wf, "fps")
+                assert gfps == wfps
+                let gfs: Option<i64> = jget_int_any(gf, "filesize")
+                let wfs: Option<i64> = jget_int_any(wf, "filesize")
+                assert gfs == wfs
+                let gres: Option<str> = jget_str(gf, "resolution")
+                let wres: Option<str> = jget_str(wf, "resolution")
+                assert gres == wres
+                let gproto: Option<str> = jget_str(gf, "protocol")
+                let wproto: Option<str> = jget_str(wf, "protocol")
+                assert gproto == wproto
+                let gdyn: Option<str> = jget_str(gf, "dynamic_range")
+                let wdyn: Option<str> = jget_str(wf, "dynamic_range")
+                assert gdyn == wdyn
+                let gcont: Option<str> = jget_str(gf, "container")
+                let wcont: Option<str> = jget_str(wf, "container")
+                assert gcont == wcont
+                let gtbr: Option<f64> = jget_f64_any(gf, "tbr")
+                let wtbr: Option<f64> = jget_f64_any(wf, "tbr")
+                assert gtbr == wtbr
+                let gabr: Option<f64> = jget_f64_any(gf, "abr")
+                let wabr: Option<f64> = jget_f64_any(wf, "abr")
+                assert gabr == wabr
+                let gvbr: Option<f64> = jget_f64_any(gf, "vbr")
+                let wvbr: Option<f64> = jget_f64_any(wf, "vbr")
+                assert gvbr == wvbr
+            },
+            .None => {
+                unexpected += 1u64
+            },
+        }
+    }
+    assert matched == 14u64
+    assert unexpected == 0u64
+    assert want_formats.len() == 24u64
+    assert want_formats.len() - matched == 10u64
+    expect_format_height(got_formats.view_of(), "160", .Some(144i64))
+    expect_format_height(got_formats.view_of(), "278", .Some(144i64))
+    expect_format_height(got_formats.view_of(), "133", .Some(240i64))
+    expect_format_height(got_formats.view_of(), "134", .Some(240i64))
+    expect_format_height(got_formats.view_of(), "242", .Some(240i64))
+    expect_format_height(got_formats.view_of(), "395", .Some(240i64))
+    expect_format_height(got_formats.view_of(), "140", Option.None)
+    expect_format_height(got_formats.view_of(), "140-drc", Option.None)
+    expect_format_height(got_formats.view_of(), "249", Option.None)
+    expect_format_height(got_formats.view_of(), "249-drc", Option.None)
+    expect_format_height(got_formats.view_of(), "250", Option.None)
+    expect_format_height(got_formats.view_of(), "250-drc", Option.None)
+    expect_format_height(got_formats.view_of(), "251", Option.None)
+    expect_format_height(got_formats.view_of(), "251-drc", Option.None)
+}
+
+test "TestYoutubeMisc.test_youtube_extract" {
+    let ie: YoutubeIE = YoutubeIE.new()
+    assert (ie.extract_id("http://www.youtube.com/watch?&v=BaW_jenozKc") ?? "") == "BaW_jenozKc"
+    assert (ie.extract_id("https://www.youtube.com/watch?&v=BaW_jenozKc") ?? "") == "BaW_jenozKc"
+    assert (ie.extract_id("https://www.youtube.com/watch?feature=player_embedded&v=BaW_jenozKc") ?? "") == "BaW_jenozKc"
+    assert (ie.extract_id("https://www.youtube.com/watch_popup?v=BaW_jenozKc") ?? "") == "BaW_jenozKc"
+    assert (ie.extract_id("http://www.youtube.com/watch?v=BaW_jenozKcsharePLED17F32AD9753930") ?? "") == "BaW_jenozKc"
+    assert (ie.extract_id("BaW_jenozKc") ?? "") == "BaW_jenozKc"
+}
+
+test "TestYoutubeMisc.test_extract_relative_time" {
+    provide { std.sys.Host } {
+        let ie: YoutubeBaseInfoExtractor = YoutubeBaseInfoExtractor.new()
+
+        assert ert(ie, "5d ago") == ert(ie, "5 days ago")
+        assert ert(ie, "1mo ago") == ert(ie, "1 month ago")
+        assert ert(ie, "2mo ago") == ert(ie, "2 months ago")
+        assert ert(ie, "1y ago") == ert(ie, "1 year ago")
+        assert ert(ie, "1yr ago") == ert(ie, "1 year ago")
+        assert ert(ie, "3w ago") == ert(ie, "3 weeks ago")
+        assert ert(ie, "3wk ago") == ert(ie, "3 weeks ago")
+
+        assert ert(ie, "30s ago").is_some()
+        assert ert(ie, "30sec ago").is_some()
+        assert ert(ie, "10min ago").is_some()
+        assert ert(ie, "5h ago").is_some()
+        assert ert(ie, "5hr ago").is_some()
+
+        assert ert(ie, "today").is_some()
+        assert ert(ie, "yesterday").is_some()
+        assert ert(ie, "now").is_some()
+
+        assert ert(ie, "5 days ago") == ert(ie, "5 day ago")
+
+        assert ert(ie, "streamed 6 days ago").is_some()
+        assert ert(ie, "5 seconds ago (edited)").is_some()
+        assert ert(ie, "updated today").is_some()
+        assert ert(ie, "8 yr ago").is_some()
+
+        assert ert(ie, "not a date string").is_none()
+        assert ert(ie, "").is_none()
+
+        let units: Vec<str> = ["s", "sec", "second", "min", "minute", "h", "hr", "hour", "d", "day", "w", "wk", "week", "mo", "month", "y", "yr", "year"]
+        for unit in units {
+            assert ert(ie, "1 ${unit} ago").is_some()
+        }
+    }
+}
+
+test "fixture parity: yt-watch.html extraction matches yt-info.json core fields" {
+    provide { std.sys.Host } {
+        let html_text: str = load_fixture("yt-watch.html")?
+        let expected_text: str = load_fixture("yt-info.json")?
+        let expected: Json = yt_parse_json(expected_text)?
+        let ie: YoutubeIE = YoutubeIE.new()
+        let info: Info = ie.extract_from_html("https://www.youtube.com/watch?v=jNQXAC9IVRw", html_text)?
+        check_core_parity(info, expected)
+        check_format_parity(info, expected)
+    }
+}
+
+test "fixture parity: yt-player-response.json extraction matches yt-info.json core fields" {
+    provide { std.sys.Host } {
+        let pr_text: str = load_fixture("yt-player-response.json")?
+        let expected_text: str = load_fixture("yt-info.json")?
+        let expected: Json = yt_parse_json(expected_text)?
+        let pr: Json = yt_parse_json(pr_text)?
+        let ie: YoutubeIE = YoutubeIE.new()
+        let info: Info = ie.extract_from_player_response("https://www.youtube.com/watch?v=jNQXAC9IVRw", pr)?
+        check_core_parity(info, expected)
+        check_format_parity(info, expected)
+    }
+}
+
+test "fixture parity: n-sig and sig outputs match yt-nsig-expected.json" {
+    provide { std.sys.Host } {
+        let exp_text: str = load_fixture("yt-nsig-expected.json")?
+        let exp: Json = yt_parse_json(exp_text)?
+        let checks: Vec<Json> = match jget(exp, "checks") {
+            .Some(v) => v.as_list() ?? [],
+            .None => [],
+        }
+        assert checks.len() == 2u64
+        let ie: YoutubeIE = YoutubeIE.new()
+        for c in checks {
+            let typ: str = jget_str(c, "type") ?? ""
+            let input: str = jget_str(c, "input") ?? ""
+            let want: str = jget_str(c, "output") ?? ""
+            let got: Option<str> = if typ == "n" { ie.solve_nsig(input) } else { ie.solve_sig(input) }
+            assert (got ?? "") == want
+        }
+        // Additional vectors verified against the same fixture player (yt-dlp EJS solver).
+        assert (ie.solve_nsig("abcdefg") ?? "") == "_svDx"
+        assert (ie.solve_nsig("1234567") ?? "") == "aHKeM"
+        assert (ie.solve_nsig("PvGTIxx") ?? "") == "pAA5D"
+        assert (ie.solve_nsig("zzzzzzz") ?? "") == "WECZF"
+        assert (ie.solve_nsig("A1b2C3d") ?? "") == "-GscJ"
+        assert (ie.solve_nsig("_-09aZq") ?? "") == "XP5jr"
+        assert (ie.solve_nsig("t3st!@#") ?? "") == "PIOTR"
+        assert (ie.solve_sig("abcdefg") ?? "") == "d"
+        assert (ie.solve_sig("PvGTIxx") ?? "") == "T"
+        assert (ie.solve_sig("A1b2C3d") ?? "") == "2"
+        assert (ie.solve_sig("abcdefghij") ?? "") == "gefd"
+        assert ie.solve_sig("abc").is_none()
+        assert ie.solve_sig("abcdef").is_none()
+        assert ie.solve_nsig("abc").is_none()
+        let js: str = load_fixture("yt-base.js")?
+        assert js.contains("g.Sa")
+    }
+}
+
 test "YoutubeIE.suitable matches watch and short urls" {
     let ie: YoutubeIE = YoutubeIE.new()
     assert ie.suitable("https://www.youtube.com/watch?v=jNQXAC9IVRw")
     assert ie.suitable("https://youtu.be/jNQXAC9IVRw")
     assert !ie.suitable("https://example.com/watch")
 }
+
+

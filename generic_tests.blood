@@ -1,6 +1,673 @@
 namespace bdlp
 
+// Port of test/test_all_urls.py (14 cases) adapted to the ported-IE registry
+// (15 IEs: Youtube family + Facebook/PBS/SoundcloudSet/Tumblr/Vimeo + Generic)
+// plus offline tests for GenericIE against the generic fixtures.
+
+priv fn info_str(info: Info, key: str) -> str {
+    match info.get(key) {
+        .Some(Json.Str { v }) => v,
+        _ => "",
+    }
+}
+
+priv fn info_i64(info: Info, key: str) -> i64 {
+    match info.get(key) {
+        .Some(Json.Num { text, .. }) => std.num.parse_i64(text) ?? 0i64,
+        _ => 0i64,
+    }
+}
+
+priv fn info_f64(info: Info, key: str) -> f64 {
+    match info.get(key) {
+        .Some(Json.Num { text, .. }) => std.num.parse_f64(text) ?? 0.0,
+        _ => 0.0,
+    }
+}
+
+priv fn info_bool(info: Info, key: str) -> bool {
+    match info.get(key) {
+        .Some(Json.Bool { v }) => v,
+        _ => false,
+    }
+}
+
+priv fn info_list(info: Info, key: str) -> Vec<Json> {
+    match info.get(key) {
+        .Some(Json.List { items }) => items,
+        _ => Vec.new<Json>(),
+    }
+}
+
+priv fn json_obj_str(v: Json, key: str) -> str {
+    match v {
+        Json.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return match values[i].clone() {
+                        Json.Str { v } => v,
+                        _ => "",
+                    }
+                }
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+priv fn assert_match(url: str, expected: Vec<str>) {
+    let got: Vec<str> = ported_matching_ie_names(url.clone())
+    assert got.len() == expected.len()
+    for i in 0..expected.len() {
+        assert got[i] == expected[i]
+    }
+}
+
+test "TestAllURLsMatching.test_youtube_playlist_matching" {
+    assert_match("ECUl4u3cNGP61MdtwGTqZA0MreSaDybji8", ["youtube:playlist"])
+    assert_match("UUBABnxM4Ar9ten8Mdjj1j0Q", ["youtube:playlist"])
+    assert_match("PL63F0C78739B09958", ["youtube:playlist"])
+    assert_match("https://www.youtube.com/AsapSCIENCE", ["youtube:tab"])
+    assert_match("https://www.youtube.com/embedded", ["youtube:tab"])
+    assert_match("https://www.youtube.com/playlist?list=UUBABnxM4Ar9ten8Mdjj1j0Q", ["youtube:tab"])
+    assert_match("https://www.youtube.com/playlist?list=PLwP_SiAcdui0KVebT0mU9Apz359a4ubsC", ["youtube:tab"])
+    assert_match("https://www.youtube.com/watch?v=AV6J6_AeFEQ&playnext=1&list=PL4023E734DA416012", ["youtube:tab"])
+    let got: Vec<str> = ported_matching_ie_names("PLtS2H6bU1M")
+    assert !got.contains("youtube:playlist")
+    assert_match("https://www.youtube.com/playlist?list=MCUS.20142101", ["youtube:tab"])
+}
+
+test "TestAllURLsMatching.test_youtube_matching" {
+    assert youtube_ie_suitable("PLtS2H6bU1M")
+    assert !youtube_ie_suitable("https://www.youtube.com/watch?v=AV6J6_AeFEQ&playnext=1&list=PL4023E734DA416012")
+    assert_match("http://youtu.be/BaW_jenozKc", ["youtube"])
+    assert_match("https://youtube.googleapis.com/v/BaW_jenozKc", ["youtube"])
+    assert_match("http://www.cleanvideosearch.com/media/action/yt/watch?videoId=8v_4O44sfjM", ["youtube"])
+}
+
+test "TestAllURLsMatching.test_youtube_channel_matching" {
+    assert_match("https://www.youtube.com/channel/HCtnHdj3df7iM", ["youtube:tab"])
+    assert_match("https://www.youtube.com/channel/HCtnHdj3df7iM?feature=gb_ch_rec", ["youtube:tab"])
+    assert_match("https://www.youtube.com/channel/HCtnHdj3df7iM/videos", ["youtube:tab"])
+}
+
+test "TestAllURLsMatching.test_youtube_user_matching" {
+    assert_match("http://www.youtube.com/NASAgovVideo/videos", ["youtube:tab"])
+}
+
+test "TestAllURLsMatching.test_youtube_feeds" {
+    assert_match("https://www.youtube.com/feed/library", ["youtube:tab"])
+    assert_match("https://www.youtube.com/feed/history", ["youtube:tab"])
+    assert_match("https://www.youtube.com/feed/watch_later", ["youtube:tab"])
+    assert_match("https://www.youtube.com/feed/subscriptions", ["youtube:tab"])
+}
+
+test "TestAllURLsMatching.test_youtube_search_matching" {
+    assert_match("http://www.youtube.com/results?search_query=making+mustard", ["youtube:search_url"])
+    assert_match("https://www.youtube.com/results?baz=bar&search_query=youtube-dl+test+video&filters=video&lclk=video", ["youtube:search_url"])
+}
+
+test "TestAllURLsMatching.test_facebook_matching" {
+    let ie: FacebookIE = FacebookIE.new()
+    assert ie.suitable("https://www.facebook.com/Shiniknoh#!/photo.php?v=10153317450565268")
+    assert ie.suitable("https://www.facebook.com/cindyweather?fref=ts#!/photo.php?v=10152183998945793")
+}
+
+test "TestAllURLsMatching.test_no_duplicates" {
+    let ies: Vec<PortedIE> = ported_ies()
+    let corpus: str = test_url_corpus()
+    let count: u64 = 0
+    for line in corpus.lines() {
+        let parts: Vec<str> = line.split("\t")
+        assert parts.len() == 2u64
+        let owner_class: str = "${parts[0]}IE"
+        let url: str = parts[1].clone()
+        count = count + 1u64
+        for i in 0..ies.len() {
+            let ie: PortedIE = ies[i].clone()
+            let expected: bool = ie.class_name == "GenericIE" || ie.class_name == owner_class
+            let got: bool = ported_ie_suitable(ie, url)
+            assert got == expected
+        }
+    }
+    assert count == 320u64
+}
+
+test "TestAllURLsMatching.test_keywords" {
+    assert_match(":ytsubs", ["youtube:subscriptions"])
+    assert_match(":ytsubscriptions", ["youtube:subscriptions"])
+    assert_match(":ythistory", ["youtube:history"])
+}
+
+test "TestAllURLsMatching.test_vimeo_matching" {
+    assert_match("https://vimeo.com/channels/tributes", ["vimeo:channel"])
+    assert_match("https://vimeo.com/channels/31259", ["vimeo:channel"])
+    assert_match("https://vimeo.com/channels/31259/53576664", ["vimeo"])
+    assert_match("https://vimeo.com/user7108434", ["vimeo:user"])
+    assert_match("https://vimeo.com/user7108434/videos", ["vimeo:user"])
+    assert_match("https://vimeo.com/user21297594/review/75524534/3c257a1b5d", ["vimeo:review"])
+}
+
+test "TestAllURLsMatching.test_soundcloud_not_matching_sets" {
+    assert_match("http://soundcloud.com/floex/sets/gone-ep", ["soundcloud:set"])
+}
+
+test "TestAllURLsMatching.test_tumblr" {
+    assert_match("http://tatianamaslanydaily.tumblr.com/post/54196191430/orphan-black-dvd-extra-behind-the-scenes", ["Tumblr"])
+    assert_match("http://tatianamaslanydaily.tumblr.com/post/54196191430", ["Tumblr"])
+}
+
+test "TestAllURLsMatching.test_pbs" {
+    assert_match("http://video.pbs.org/viralplayer/2365173446/", ["pbs"])
+    assert_match("http://video.pbs.org/widget/partnerplayer/980042464/", ["pbs"])
+}
+
+test "TestAllURLsMatching.test_no_duplicated_ie_names" {
+    let seen: Vec<str> = []
+    for ie in ported_ies() {
+        let low: str = std.text.ascii_lower_str(ie.ie_name)
+        assert !seen.contains(low.clone())
+        seen.push(low)
+    }
+    assert seen.len() == 15u64
+}
+
+// ---------------------------------------------------------------------------
+// GenericIE offline tests (fixtures + inline pages)
+// ---------------------------------------------------------------------------
+
 test "GenericIE.suitable matches any url" {
     let ie: GenericIE = GenericIE.new()
     assert ie.suitable("https://example.com/video")
+    assert ie.suitable("PLtS2H6bU1M")
+    assert GenericIE.valid_url() == ".*"
+    assert GenericIE.ie_name() == "generic"
+}
+
+test "GenericIE extracts HTML5 media entries from fixture" {
+    provide { std.sys.SystemFs } {
+        let html: str = load_fixture("generic-video.html")?
+        let ie: GenericIE = GenericIE.new()
+        let info: Info = ie.extract_from_html("http://127.0.0.1/generic-video.html", html)?
+        assert info_str(info.clone(), "id") == "generic-video-1"
+        assert info_str(info.clone(), "title") == "Sample Clip \u{2014} HTML5 Video (1)"
+        assert info_str(info.clone(), "description") == "A short synthetic HTML5 video page used as an offline fixture for the generic extractor."
+        assert info_str(info.clone(), "thumbnail") == "https://media.example.com/thumbs/sample-clip.jpg"
+        let formats: Vec<Json> = info_list(info.clone(), "formats")
+        assert formats.len() == 2u64
+        let url0: str = json_obj_str(formats[0].clone(), "url")
+        let url1: str = json_obj_str(formats[1].clone(), "url")
+        assert url0 == "https://media.example.com/videos/sample-clip.mp4"
+        assert url1 == "https://media.example.com/videos/sample-clip.webm"
+        assert json_obj_str(formats[0].clone(), "ext") == "mp4"
+        assert json_obj_str(formats[1].clone(), "ext") == "webm"
+    }
+}
+
+test "GenericIE extracts JSON-LD VideoObject from fixture" {
+    provide { std.sys.SystemFs } {
+        let html: str = load_fixture("generic-jsonld.html")?
+        let ie: GenericIE = GenericIE.new()
+        let info: Info = ie.extract_from_html("http://127.0.0.1/generic-jsonld.html", html)?
+        assert info_str(info.clone(), "_type") == "video"
+        assert info_str(info.clone(), "title") == "Sample Clip \u{2014} JSON-LD VideoObject"
+        assert info_str(info.clone(), "description") == "A short synthetic JSON-LD VideoObject page used as an offline fixture for the generic extractor."
+        assert info_str(info.clone(), "ext") == "mp4"
+        assert info_f64(info.clone(), "duration") == 12.0
+        assert info_i64(info.clone(), "timestamp") == 1768471200i64
+        assert info_str(info.clone(), "upload_date") == "20260115"
+        assert info_i64(info.clone(), "width") == 640i64
+        assert info_i64(info.clone(), "height") == 360i64
+        assert info_str(info.clone(), "thumbnail") == "https://media.example.com/thumbs/sample-clip.jpg"
+        let url: str = info_str(info.clone(), "url")
+        assert url.starts_with("https://media.example.com/videos/sample-clip.mp4")
+        let thumbs: Vec<Json> = info_list(info.clone(), "thumbnails")
+        assert thumbs.len() == 2u64
+    }
+}
+
+test "GenericIE direct media content-type branch" {
+    let ie: GenericIE = GenericIE.new()
+    let info: Info = ie.extract_from_response(
+        "https://media.example.com/videos/sample-clip.mp4",
+        "sample-clip",
+        "binary",
+        "video/mp4",
+        "",
+        "https://media.example.com/videos/sample-clip.mp4",
+    )?
+    assert info_str(info.clone(), "id") == "sample-clip"
+    assert info_str(info.clone(), "title") == "sample-clip"
+    assert info_bool(info.clone(), "direct")
+    let formats: Vec<Json> = info_list(info.clone(), "formats")
+    assert formats.len() == 1u64
+    assert json_obj_str(formats[0].clone(), "url") == "https://media.example.com/videos/sample-clip.mp4"
+    assert json_obj_str(formats[0].clone(), "ext") == "mp4"
+    assert json_obj_str(formats[0].clone(), "format_id") == "mp4"
+}
+
+test "GenericIE non-html body returns direct link" {
+    let ie: GenericIE = GenericIE.new()
+    let info: Info = ie.extract_from_response(
+        "https://media.example.com/videos/sample-clip.webm",
+        "sample-clip",
+        "not html bytes",
+        "application/octet-stream",
+        "",
+        "https://media.example.com/videos/sample-clip.webm",
+    )?
+    assert info_bool(info.clone(), "direct")
+    assert info_str(info.clone(), "url") == "https://media.example.com/videos/sample-clip.webm"
+    assert info_str(info.clone(), "ext") == "webm"
+}
+
+test "GenericIE RSS feed extraction" {
+    let rss: str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Test Feed</title><description>Feed desc</description><item><title>First</title><link>https://example.com/one.mp4</link><pubDate>Wed, 21 Oct 2015 07:28:00 GMT</pubDate></item><item><title>Second</title><enclosure url="https://example.com/two.mp4" type="video/mp4"/></item></channel></rss>"#
+    let ie: GenericIE = GenericIE.new()
+    let info: Info = ie.extract_from_html("http://example.com/rss.xml", rss)?
+    assert info_str(info.clone(), "_type") == "playlist"
+    assert info_str(info.clone(), "id") == "http://example.com/rss.xml"
+    assert info_str(info.clone(), "title") == "Test Feed"
+    assert info_str(info.clone(), "description") == "Feed desc"
+    let entries: Vec<Json> = info_list(info.clone(), "entries")
+    assert entries.len() == 2u64
+    assert json_obj_str(entries[0].clone(), "title") == "First"
+    assert json_obj_str(entries[0].clone(), "url") == "https://example.com/one.mp4"
+    assert json_obj_str(entries[1].clone(), "url") == "https://example.com/two.mp4"
+}
+
+test "GenericIE og:video embed detection" {
+    let page: str = r#"<html><head><title>OG Page</title><meta property="og:title" content="OG Title"><meta property="og:video" content="https://cdn.example.com/v.mp4"></head><body></body></html>"#
+    let ie: GenericIE = GenericIE.new()
+    let info: Info = ie.extract_from_html("https://example.com/page", page)?
+    assert info_str(info.clone(), "id") == "v"
+    assert info_str(info.clone(), "url") == "https://cdn.example.com/v.mp4"
+    assert info_str(info.clone(), "title") == "OG Title"
+    assert info_str(info.clone(), "uploader") == "example.com"
+}
+
+test "GenericIE twitter:player iframe embed" {
+    let page: str = r#"<html><head><title>Player</title><meta name="twitter:player" content="https://player.example.com/embed/123"></head></html>"#
+    let ie: GenericIE = GenericIE.new()
+    let info: Info = ie.extract_from_html("https://example.com/page", page)?
+    assert info_str(info.clone(), "_type") == "url_transparent"
+    assert info_str(info.clone(), "url") == "https://player.example.com/embed/123"
+}
+
+test "GenericIE meta refresh redirect" {
+    let page: str = r#"<html><head><meta http-equiv="refresh" content="0; URL='https://example.com/target'"></head></html>"#
+    let ie: GenericIE = GenericIE.new()
+    let info: Info = ie.extract_from_html("https://example.com/page", page)?
+    assert info_str(info.clone(), "_type") == "url_transparent"
+    assert info_str(info.clone(), "url") == "https://example.com/target"
+}
+
+test "GenericIE KVS license token" {
+    let token: Vec<i64> = kvs_get_license_token("1234567890")
+    let expected: Vec<i64> = [3i64, 4i64, 5i64, 6i64, 4i64, 5i64, 6i64, 7i64, 5i64, 6i64, 7i64, 8i64, 6i64, 7i64, 8i64, 9i64, 1i64, 2i64, 3i64, 4i64, 6i64, 7i64, 8i64, 9i64]
+    assert token.len() == expected.len()
+    for i in 0..expected.len() {
+        assert token[i] == expected[i]
+    }
+}
+
+test "GenericIE Atom feed extraction" {
+    let atom: str = r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Atom Feed</title><subtitle>Atom desc</subtitle><entry><title>One</title><link rel="alternate" href="https://example.com/one.mp4"/><id>urn:one</id><published>2026-01-15T10:00:00Z</published></entry><entry><title>Two</title><link rel="enclosure" href="https://example.com/two.mp4"/></entry></feed>"#
+    let ie: GenericIE = GenericIE.new()
+    let info: Info = ie.extract_from_html("http://example.com/atom.xml", atom)?
+    assert info_str(info.clone(), "_type") == "playlist"
+    assert info_str(info.clone(), "title") == "Atom Feed"
+    assert info_str(info.clone(), "description") == "Atom desc"
+    let entries: Vec<Json> = info_list(info.clone(), "entries")
+    assert entries.len() == 2u64
+    assert json_obj_str(entries[0].clone(), "title") == "One"
+    assert json_obj_str(entries[0].clone(), "url").starts_with("https://example.com/one.mp4")
+    assert json_obj_str(entries[1].clone(), "url").starts_with("https://example.com/two.mp4")
+}
+
+test "GenericIE multiple HTML5 videos form playlist" {
+    let page: str = r#"<html><head><title>Two Clips</title></head><body><video controls><source src="/a.mp4" type="video/mp4"></video><video controls><source src="/b.webm" type="video/webm"></video></body></html>"#
+    let ie: GenericIE = GenericIE.new()
+    let info: Info = ie.extract_from_html("https://example.com/two", page)?
+    assert info_str(info.clone(), "_type") == "playlist"
+    assert info_str(info.clone(), "id") == "two"
+    let entries: Vec<Json> = info_list(info.clone(), "entries")
+    assert entries.len() == 2u64
+    assert json_obj_str(entries[0].clone(), "title") == "Two Clips (1)"
+    assert json_obj_str(entries[1].clone(), "title") == "Two Clips (2)"
+    assert json_obj_str(entries[0].clone(), "id") == "two-1"
+    assert json_obj_str(entries[1].clone(), "id") == "two-2"
+}
+
+test "GenericIE embed URL unicode escapes" {
+    let page: str = r#"<html><head><title>Escaped</title></head><body><script>var x = {flashvars: "foo&file=https:\/\/cdn.example.com\/a\u0026b.mp4"};</script></body></html>"#
+    let ie: GenericIE = GenericIE.new()
+    let info: Info = ie.extract_from_html("https://example.com/page", page)?
+    assert info_str(info.clone(), "id") == "a&b"
+    assert info_str(info.clone(), "url") == "https://cdn.example.com/a&b.mp4"
+    assert info_str(info.clone(), "title") == "Escaped"
+}
+
+priv fn test_url_corpus() -> str {
+    r#"YoutubeHistory	:ythistory
+Youtube	https://www.youtube.com/watch?v=YE7VzlLtp-4&t=1s&end=9
+Youtube	//www.YouTube.com/watch?v=yZIXLfi8CZQ
+Youtube	https://www.youtube.com/watch?v=YE7VzlLtp-4&v=BaW_jenozKc
+Youtube	https://www.youtube.com/watch?v=a9LDPn-MO4I
+Youtube	https://www.youtube.com/watch?v=IB3lcPjvWLA
+Youtube	https://youtube.com/watch?v=HtVdAasjOgU
+Youtube	https://youtube.com/watch?v=HsUATh_Nc2U
+Youtube	https://youtube.com/watch?v=Tq92D6wQ1mg
+Youtube	https://youtube.com/watch?v=MeJVWBSsPAY
+Youtube	https://youtube.com/watch?v=Cr381pDsSsA
+Youtube	__2ABJjxzNo
+Youtube	lqQg6PlCWgI
+Youtube	https://www.youtube.com/watch?v=_b-2C3KPAM0
+Youtube	qEJwOuvDf7I
+Youtube	https://www.youtube.com/watch?v=FIl7x6_3R5Y
+Youtube	https://www.youtube.com/embed/CsmdDsKjzN8
+Youtube	https://www.youtube.com/watch?v=zaPI8MvL8pg
+Youtube	https://www.youtube.com/watch?v=gVfLd0zydlo
+Youtube	https://vid.plus/FlRa-iH7PGw
+Youtube	https://zwearz.com/watch/9lWxNJF-ufM/electra-woman-dyna-girl-official-trailer-grace-helbig.html
+Youtube	https://www.youtube.com/watch?v=lsguqyKfVQg
+Youtube	https://www.youtube.com/watch?v=Ms7iBXnlUO8
+Youtube	https://www.youtube.com/watch?v=Q39EVAstoRM
+Youtube	https://www.youtube.com/watch?v=FRhJzUSJbGI
+Youtube	https://www.youtube.com/watch?v=M4gD1WSo5mA
+Youtube	https://www.youtube.com/watch?v=eQcmzGIKrzg
+Youtube	https://www.youtube.com/watch?feature=player_embedded&amp;amp;v=V36LpHqtcDY
+Youtube	https://www.youtube.com/watch?v=i1Ko8UG-Tdo
+Youtube	https://www.youtube.com/watch?v=yYr8q0y5Jfg
+Youtube	https://www.youtube.com/watch?v=iqKdEhx-dD4
+Youtube	https://www.youtube.com/watch?v=6SJNVb0GnPI
+Youtube	1t24XAntNCY
+Youtube	sJL6WA-aGkQ
+Youtube	https://invidio.us/watch?v=YE7VzlLtp-4
+Youtube	https://redirect.invidious.io/watch?v=YE7VzlLtp-4
+Youtube	https://redirect.invidious.io/Yh0AhrY9GjA
+Youtube	https://www.youtube.com/watch?v=s7_qI6_mIXc
+Youtube	https://www.youtube.com/watch?v=Z4Vy8R84T1U
+Youtube	https://music.youtube.com/watch?v=MgNrAu2pzNs
+Youtube	https://www.youtubekids.com/watch?v=3b8nCWDgZ6Q
+Youtube	DJztXj2GPfl
+Youtube	https://www.youtube.com/watch?v=x41yOUIvK2k
+Youtube	https://www.youtube.com/watch?v=CHqg6qOn4no
+Youtube	https://www.youtube.com/watch?v=gVfgbahppCY
+Youtube	https://www.youtube.com/watch_popup?v=63RmMXCd_bQ
+Youtube	OtqTfy26tG0
+Youtube	https://www.youtube.com/watch?v=nGC3D_FkCmg
+Youtube	https://www.youtube.com/watch?v=SZJvDhaSDnc
+Youtube	cBvYw8_A0vQ
+Youtube	WaOKSUlf4TM
+Youtube	https://music.youtube.com/watch?v=XclachpHxis
+Youtube	https://www.youtube.com/watch?v=wsQiKKfKxug
+Youtube	https://www.youtube.com/watch?v=YOelRv7fMxY
+Youtube	https://music.youtube.com/watch?v=MgNrAu2pzNs
+Youtube	https://www.youtube.com/shorts/BGQWPY4IigY
+Youtube	https://www.youtube.com/watch?v=5KLPxDtMqe8
+Youtube	https://www.youtube.com/watch?v=2NUZ8W2llS4
+Youtube	https://www.youtube.com/watch?v=mzZzzBU6lrM
+Youtube	https://www.youtube.com/watch?v=jfKfPfyJRdk
+Youtube	https://www.youtube.com/watch?v=tjjjtzRLHvA
+Youtube	https://www.youtube.com/watch?v=el3E4MbxRqQ
+Youtube	https://www.youtube.com/watch?v=gHKT4uU8Zng
+Youtube	https://www.youtube.com/watch?v=zgdo7-RRjgo
+Youtube	https://www.youtube.com/watch?v=kX3nB4PpJko
+Youtube	https://www.youtube.com/watch?v=Tq92D6wQ1mg
+Youtube	https://www.youtube.com/live/qVv6vCqciTM
+Youtube	https://www.youtube.com/watch?v=wSSmNUl9Snw
+Youtube	https://www.youtube.com/shorts/18NGQq7p3LY
+Youtube	https://music.youtube.com/watch?v=DbCvuSGfR3Y
+Youtube	https://www.youtube.com/watch?v=brhfDfLdDZ8
+Youtube	https://www.youtube.com/watch?v=_A9KsMbWh4E
+Youtube	https://www.youtube.com/watch?v=f6HNySwZV4c
+Youtube	https://www.youtube.com/watch?v=3dHQb2Nhma0
+YoutubePlaylist	PLBB231211A4F62143
+YoutubePlaylist	PLtPgu7CB4gbY9oDN3drwC3cMbJggS7dKl
+YoutubePlaylist	https://www.youtube.com/embed/videoseries?list=PL6IaIsEjSbf96XFRuNccS_RuEXwNdsoEu
+YoutubePlaylist	http://www.youtube.com/embed/_xDOZElKyNU?list=PLsyOSbh5bs16vubvKePAQ1x3PhKavfBIl
+YoutubePlaylist	TLGGrESM50VT6acwMjAyMjAxNw
+YoutubePlaylist	OLAK5uy_m4xAFdmMC5rX3Ji3g93pQe3hqLZw_9LhM
+YoutubeSearchURL	https://www.youtube.com/results?baz=bar&search_query=youtube-dl+test+video&filters=video&lclk=video
+YoutubeSearchURL	https://www.youtube.com/results?search_query=python&sp=EgIQAg%253D%253D
+YoutubeSearchURL	https://www.youtube.com/results?search_query=%23cats
+YoutubeSearchURL	https://www.youtube.com/results?search_query=kurzgesagt&sp=EgIQAg%253D%253D
+YoutubeSearchURL	https://www.youtube.com/results?q=test&sp=EgQIBBgB
+YoutubeSubscriptions	:ytsubs
+YoutubeSubscriptions	:ytsubscriptions
+YoutubeTab	https://www.youtube.com/c/ИгорьКлейнер/playlists?view=1&flow=grid
+YoutubeTab	https://www.youtube.com/user/igorkle1/playlists?view=1&sort=dd
+YoutubeTab	https://www.youtube.com/c/3blue1brown/playlists?view=50&sort=dd&shelf_id=3
+YoutubeTab	https://www.youtube.com/user/ThirstForScience/playlists
+YoutubeTab	https://www.youtube.com/c/ChristophLaimer/playlists
+YoutubeTab	https://www.youtube.com/playlist?list=PLt5yu3-wZAlSLRHmI1qNm0wjyVNWw1pCU
+YoutubeTab	https://www.youtube.com/playlist?list=PL4lCao7KL_QFodcLWhDpGCYnngnHtQ-Xf
+YoutubeTab	https://www.youtube.com/channel/UCTwECeGqMZee77BjdoYtI2Q/featured
+YoutubeTab	https://www.youtube.com/channel/UCTwECeGqMZee77BjdoYtI2Q/videos
+YoutubeTab	https://www.youtube.com/channel/UCTwECeGqMZee77BjdoYtI2Q/videos?view=0&sort=p&flow=grid
+YoutubeTab	https://www.youtube.com/channel/UCTwECeGqMZee77BjdoYtI2Q/playlists
+YoutubeTab	https://www.youtube.com/channel/UCtS3BcCw-tITPFYSvkbP0Bg/posts
+YoutubeTab	https://www.youtube.com/c/3blue1brown/search?query=linear%20algebra
+YoutubeTab	https://invidio.us/channel/UCmlqkdCBesrv2Lak1mF_MxA
+YoutubeTab	https://www.youtubekids.com/channel/UCmlqkdCBesrv2Lak1mF_MxA
+YoutubeTab	https://music.youtube.com/channel/UCmlqkdCBesrv2Lak1mF_MxA
+YoutubeTab	https://www.youtube.com/playlist?list=PLwP_SiAcdui0KVebT0mU9Apz359a4ubsC
+YoutubeTab	https://www.youtube.com/playlist?list=UUBABnxM4Ar9ten8Mdjj1j0Q
+YoutubeTab	http://www.youtube.com/user/NASAgovVideo/videos
+YoutubeTab	https://www.youtube.com/playlist?list=UUXw-G3eDE9trcvY2sBMM_aA
+YoutubeTab	https://www.youtube.com/playlist?list=PLYwq8WOe86_xGmR7FrcJq8Sb7VW8K3Tt2
+YoutubeTab	https://www.youtube.com/playlist?list=UU8l9frL61Yl5KFOl87nIm2w
+YoutubeTab	https://www.youtube.com/playlist?list=PLzH6n4zXuckpfMu_4Ff8E7Z1behQks5ba
+YoutubeTab	https://invidio.us/playlist?list=PL4lCao7KL_QFVb7Iudeipvc2BCavECqzc
+YoutubeTab	https://www.youtube.com/watch?v=FqZTN594JQw&list=PLMYEtVRpaqY00V9W81Cwmzp6N6vZqfUKD4
+YoutubeTab	https://www.youtubekids.com/watch?v=Agk7R8I8o5U&list=PUZ6jURNr1WQZCNHF0ao-c0g
+YoutubeTab	https://www.youtube.com/watch?v=MuAGGZNfUkU&list=RDMM
+YoutubeTab	https://www.youtube.com/channel/UCoMdktPbSTixAyNGwb-UYkQ/live
+YoutubeTab	https://www.youtube.com/user/TheYoungTurks/live
+YoutubeTab	https://www.youtube.com/channel/UC1yBKRuGpC1tSM73A0ZjYjQ/live
+YoutubeTab	https://www.youtube.com/c/CommanderVideoHq/live
+YoutubeTab	https://www.youtube.com/user/numberphile/live
+YoutubeTab	https://www.youtube.com/feed/trending
+YoutubeTab	https://www.youtube.com/feed/library
+YoutubeTab	https://www.youtube.com/feed/history
+YoutubeTab	https://www.youtube.com/feed/subscriptions
+YoutubeTab	https://www.youtube.com/feed/watch_later
+YoutubeTab	https://www.youtube.com/feed/recommended
+YoutubeTab	https://www.youtube.com/watch?v=UC6u0Tct-Fo&list=PL36D642111D65BE7C
+YoutubeTab	https://www.youtube.com/course
+YoutubeTab	https://www.youtube.com/zsecurity
+YoutubeTab	http://www.youtube.com/NASAgovVideo/videos
+YoutubeTab	https://www.youtube.com/TheYoungTurks/live
+YoutubeTab	https://www.youtube.com/hashtag/cctv9
+YoutubeTab	https://www.youtube.com/watch?list=PLW4dVinRY435CBE_JD3t-0SRXKfnZHS1P&feature=youtu.be&v=M9cJMXmQ_ZU
+YoutubeTab	https://music.youtube.com/playlist?list=PLRBp0Fe2GpgmgoscNFLxNyBVSFVdYmFkq
+YoutubeTab	https://music.youtube.com/browse/UC1a8OFewdjuLq6KlF8M_8Ng
+YoutubeTab	https://music.youtube.com/browse/VLPLRBp0Fe2GpgmgoscNFLxNyBVSFVdYmFkq
+YoutubeTab	https://music.youtube.com/browse/UC9ALqqC4aIeG5iDs7i90Bfw
+YoutubeTab	https://www.youtube.com/channel/UCtFRv9O2AHqOZjjynzrv-xg
+YoutubeTab	https://music.youtube.com/browse/MPREb_gTAcphH99wE
+YoutubeTab	https://www.youtube.com/playlist?list=PLt5yu3-wZAlQLfIN0MMgp0wVV6MP3bM4_
+YoutubeTab	https://www.youtube.com/feed/recommended
+YoutubeTab	https://www.youtube.com/user/theCodyReeder/videos?view=0&sort=da&flow=grid
+YoutubeTab	https://music.youtube.com/browse/UC9ALqqC4aIeG5iDs7i90Bfw
+YoutubeTab	https://www.youtube.com/channel/UCwVVpHQ2Cs9iGJfpdFngePQ
+YoutubeTab	https://www.youtube.com/playlist?list=PLx-_-Kk4c89oOHEDQAojOXzEzemXxoqx6
+YoutubeTab	https://www.youtube.com/channel/UCiu-3thuViMebBjw_5nWYrA/playlists
+YoutubeTab	https://www.youtube.com/playlist?list=PLt5yu3-wZAlQAaPZ5Z-rJoTdbT-45Q7c0
+YoutubeTab	https://www.youtube.com/feed/sfv_audio_pivot?bp=8gUrCikSJwoLMkd0VmtzQk1ZRk0SCzJHdFZrc0JNWUZNGgsyR3RWa3NCTVlGTQ==
+YoutubeTab	https://www.youtube.com/channel/UCEH7P7kyJIkS_gJf93VYbmg/live
+YoutubeTab	https://www.youtube.com/channel/UCQvWX73GQygcwXOTSf_VDVg/letsplay
+YoutubeTab	https://www.youtube.com/channel/UCQvWX73GQygcwXOTSf_VDVg/home
+YoutubeTab	https://www.youtube.com/channel/UCK9V2B22uJYu3N7eR_BT9QA
+YoutubeTab	https://www.youtube.com/@NotJustBikes/shorts
+YoutubeTab	https://www.youtube.com/channel/UC3eYAvjCVwNHgkaGbXX3sig/streams
+YoutubeTab	https://www.youtube.com/channel/UC2yXPzFejc422buOIzn_0CA
+YoutubeTab	https://www.youtube.com/news
+YoutubeTab	https://www.youtube.com/c/TKFShorts
+YoutubeTab	https://www.youtube.com/feed/trending
+YoutubeTab	https://www.youtube.com/feed/trending?bp=4gIcGhpnYW1pbmdfY29ycHVzX21vc3RfcG9wdWxhcg%3D%3D
+YoutubeTab	https://www.youtube.com/channel/UCiu-3thuViMebBjw_5nWYrA/shorts
+YoutubeTab	https://www.youtube.com/channel/UCQvWX73GQygcwXOTSf_VDVg/live
+YoutubeTab	https://www.youtube.com/channel/UCiu-3thuViMebBjw_5nWYrA/channels
+YoutubeTab	https://www.youtube.com/@3blue1brown/about
+YoutubeTab	https://www.youtube.com/@99percentinvisiblepodcast/podcasts
+YoutubeTab	https://www.youtube.com/@TeamCoco/playlists
+YoutubeTab	https://www.youtube.com/@AHimitsu/releases
+YoutubeTab	https://www.youtube.com/playlist?list=UUxqPAgubo4coVn9Lx1FuKcg
+YoutubeTab	https://www.youtube.com/channel/UC7_YxT-KID8kRbqZo7MyscQ
+YoutubeTab	https://www.youtube.com/@sbcitygov/streams
+YoutubeTab	https://www.youtube.com/playlist?list=PLzMNc_TBkmzei1ejIkbjNUP9J7q0hmepM
+YoutubeTab	https://www.youtube.com/playlist?list=UUMOXuqSBlHAE6Xw-yeJA0Tunw
+Facebook	https://www.facebook.com/radiokicksfm/videos/3676516585958356/
+Facebook	https://www.facebook.com/video.php?v=637842556329505&fref=nf
+Facebook	https://www.facebook.com/video.php?v=274175099429670
+Facebook	https://www.facebook.com/video.php?v=957955867617029
+Facebook	https://www.facebook.com/maxlayn/posts/10153807558977570
+Facebook	https://m.facebook.com/story.php?story_fbid=1035862816472149&id=116132035111903
+Facebook	https://www.facebook.com/barackobama/posts/10153664894881749
+Facebook	https://www.facebook.com/cnn/videos/10155529876156509/
+Facebook	https://www.facebook.com/yaroslav.korpan/videos/1417995061575415/
+Facebook	https://www.facebook.com/LaGuiaDelVaron/posts/1072691702860471
+Facebook	https://www.facebook.com/groups/1024490957622648/permalink/1396382447100162/
+Facebook	https://www.facebook.com/groups/1645456212344334/posts/3737828833107051/
+Facebook	https://www.facebook.com/attn/posts/pfbid0j1Czf2gGDVqeQ8KiMLFm3pWN8GxsQmeRrVhimWDzMuKQoR8r4b1knNsejELmUgyhl
+Facebook	https://www.facebook.com/permalink.php?story_fbid=pfbid0fqQuVEQyXRa9Dp4RcaTR14KHU3uULHV1EK7eckNXSH63JMuoALsAvVCJ97zAGitil&id=100068861234290
+Facebook	https://www.facebook.com/story.php?story_fbid=pfbid0Fnzhm8UuzjBYpPMNFzaSpFE9UmLdU4fJN8qTANi1Dmtj5q7DNrL5NERXfsAzDEV7l&id=100073071055552
+Facebook	https://www.facebook.com/video.php?v=10204634152394104
+Facebook	https://www.facebook.com/amogood/videos/1618742068337349/?fref=nf
+Facebook	https://www.facebook.com/ChristyClarkForBC/videos/vb.22819070941/10153870694020942/?type=2&theater
+Facebook	facebook:544765982287235
+Facebook	https://www.facebook.com/groups/164828000315060/permalink/764967300301124/
+Facebook	https://zh-hk.facebook.com/peoplespower/videos/1135894589806027/
+Facebook	https://www.facebookwkhpilnemxj7asaniu7vnjjbiltxjqhye3mhbshg7kx5tfyd.onion/video.php?v=274175099429670
+Facebook	https://www.facebook.com/onlycleverentertainment/videos/1947995502095005/
+Facebook	https://www.facebook.com/WatchESLOne/videos/359649331226507/
+Facebook	https://www.facebook.com/100033620354545/videos/106560053808006/
+Facebook	https://www.facebook.com/watch/?v=647537299265662
+Facebook	https://www.facebook.com/PankajShahLondon/posts/10157667649866271
+Facebook	https://m.facebook.com/Alliance.Police.Department/posts/4048563708499330
+Facebook	https://www.facebook.com/groups/ateistiskselskab/permalink/10154930137678856/
+Facebook	https://www.facebook.com/watch/live/?v=1823658634322275
+Facebook	https://www.facebook.com/watchparty/211641140192478
+Facebook	https://m.facebook.com/events/1509582499515440
+Facebook	https://www.facebook.com/groups/1513990329015294/posts/d41d8cd9/2013209885760000/?app=fbl
+Facebook	https://www.facebook.com/watch/?v=1388064706077874
+PBS	http://www.pbs.org/tpt/constitution-usa-peter-sagal/watch/a-more-perfect-union/
+PBS	https://www.thirteen.org/programs/the-woodwrights-shop/carving-away-with-mary-may-tioglz/
+PBS	http://www.pbs.org/wgbh/pages/frontline/losing-iraq/
+PBS	http://www.pbs.org/newshour/bb/education-jan-june12-cyberschools_02-23/
+PBS	http://www.pbs.org/wnet/gperf/dudamel-conducts-verdi-requiem-hollywood-bowl-full-episode/3374/
+PBS	http://www.pbs.org/wgbh/nova/earth/killer-typhoon.html
+PBS	http://www.pbs.org/wgbh/pages/frontline/united-states-of-secrets/
+PBS	http://www.pbs.org/wgbh/americanexperience/films/great-war/
+PBS	http://www.pbs.org/wgbh/americanexperience/films/death/player/
+PBS	http://www.pbs.org/video/2365245528/
+PBS	http://www.pbs.org/food/features/a-chefs-life-season-3-episode-5-prickly-business/
+PBS	http://www.pbs.org/wgbh/pages/frontline/the-atomic-artists
+PBS	http://www.pbs.org/video/2365641075/
+PBS	https://www.pbs.org/video/pbs-newshour-full-episode-july-31-2017-1501539057/
+PBS	http://www.pbs.org/wgbh/roadshow/watch/episode/2105-indianapolis-hour-2/
+PBS	https://www.pbs.org/wgbh/masterpiece/episodes/victoria-s2-e1/
+PBS	https://player.pbs.org/partnerplayer/tOz9tM5ljOXQqIIWke53UA==/
+PBS	https://www.pbssocal.org/shows/newshour/clip/capehart-johnson-1715984001
+PBS	http://player.pbs.org/widget/partnerplayer/2365297708/?start=0&end=0&chapterbar=false&endscreen=false&topbar=true
+PBS	http://watch.knpb.org/video/2365616055/
+PBS	https://player.pbs.org/portalplayer/3004638221/?uid=
+PBS	https://www.pbs.org/video/caregiving
+SoundcloudSet	https://soundcloud.com/the-concept-band/sets/the-royal-concept-ep
+SoundcloudSet	https://soundcloud.com/leviryan/sets/out-of-spite
+SoundcloudSet	https://soundcloud.com/the-concept-band/sets/the-royal-concept-ep/token
+SoundcloudSet	https://soundcloud.com/discover/sets/weekly::flacmatic
+SoundcloudSet	https://soundcloud.com/discover/sets/charts-top:all-music:de
+SoundcloudSet	https://soundcloud.com/discover/sets/charts-top:hiphoprap:kr
+Tumblr	http://tatianamaslanydaily.tumblr.com/post/54196191430/orphan-black-dvd-extra-behind-the-scenes
+Tumblr	https://maskofthedragon.tumblr.com/post/626907179849564160/mona-talking-in-english
+Tumblr	https://shieldfoss.tumblr.com/post/675519763813908480
+Tumblr	https://jujanon.tumblr.com/post/159704441298/my-baby-eating
+Tumblr	https://bartlebyshop.tumblr.com/post/180294460076/duality-of-bird
+Tumblr	https://afloweroutofstone.tumblr.com/post/675661759168823296/the-blues-remembers-everything-the-country-forgot
+Tumblr	https://prozdvoices.tumblr.com/post/673201091169681408/what-recording-voice-acting-sounds-like
+Tumblr	https://dominustempori.tumblr.com/post/673572712813297664/youtubes-all-right-for-some-pretty-cool
+Tumblr	https://silami.tumblr.com/post/84250043974/my-bad-river-flows-in-you-impression-on-maschine
+Tumblr	https://www.tumblr.com/autumnsister/765162750456578048?source=share
+Tumblr	https://patricia-taxxon.tumblr.com/post/704473755725004800/patricia-taxxon-agnes-hilda-patricia-taxxon
+Tumblr	https://www.tumblr.com/felixcosm/730460905855467520/if-youre-looking-for-new-music-to-write-or
+Tumblr	https://silverfoxstole.tumblr.com/post/765305403763556352/jamie-robertson-doctor-who-8th-doctor
+Tumblr	https://www.tumblr.com/beyourselfchulanmaria/703505323122638848/chu-lan-maria-the-playlist-%E5%BF%83%E7%9A%84%E5%91%BC%E5%96%9A-call-of-the
+Tumblr	https://www.tumblr.com/funvibecentral/759390024460632064
+Tumblr	https://fansofcolor.tumblr.com/post/660637918605475840/blockquote-class-tiktok-embed
+Tumblr	https://www.tumblr.com/anyaboz/765332564457209856/my-music-video-for-selkie-by-nobodys-wolf-child
+Tumblr	https://www.tumblr.com/anarcho-skamunist/722224493650722816/hollow-knight-stream-right-now-going-to-fight
+VimeoChannel	https://vimeo.com/channels/tributes
+Vimeo	http://vimeo.com/56015672#at=0
+Vimeo	https://player.vimeo.com/video/54469442
+Vimeo	http://vimeo.com/68375962
+Vimeo	http://vimeo.com/channels/keypeele/75629013
+Vimeo	http://vimeo.com/76979871
+Vimeo	https://player.vimeo.com/video/98044508
+Vimeo	https://vimeo.com/33951933
+Vimeo	https://vimeo.com/393756517
+Vimeo	https://vimeo.com/channels/tributes/6213729
+Vimeo	https://vimeo.com/73445910
+Vimeo	https://player.vimeo.com/video/68375962
+Vimeo	http://vimeo.com/moogaloop.swf?clip_id=2539741
+Vimeo	https://vimeo.com/109815029
+Vimeo	https://vimeo.com/groups/travelhd/videos/22439234
+Vimeo	https://vimeo.com/album/2632481/video/79010983
+Vimeo	https://vimeo.com/showcase/3253534/video/119195465
+Vimeo	https://vimeo.com/7809605
+Vimeo	https://vimeo.com/160743502/abd0e13fb4
+Vimeo	https://vimeo.com/138909882
+Vimeo	https://vimeo.com/channels/staffpicks/143603739
+Vimeo	https://vimeo.com/392479337/a52724358e
+Vimeo	https://vimeo.com/581039021/9603038895
+Vimeo	https://player.vimeo.com/video/756714419
+Vimeo	https://vimeo.com/144579403/ec02229140
+Vimeo	https://player.vimeo.com/video/859028877
+Vimeo	https://vimeo.com/user26785108/newspiritualguide
+VimeoReview	https://vimeo.com/user170863801/review/996447483/a316d6ed8d
+VimeoReview	https://vimeo.com/user21297594/review/75524534/3c257a1b5d
+VimeoReview	https://vimeo.com/user22258446/review/91613211/13f927e053
+VimeoReview	https://vimeo.com/user37284429/review/138823582/c4d865efde
+VimeoUser	https://vimeo.com/nkistudio/videos
+VimeoUser	https://vimeo.com/nkistudio/
+Generic	https://media.w3.org/2010/05/sintel/trailer.mp4
+Generic	http://ai-radio.org:8000/radio.opus
+Generic	https://ftp.nluug.nl/video/nluug/2014-11-20_nj14/zaal-2/5_Lennart_Poettering_-_Systemd.webm
+Generic	https://stream-akamai.castr.com/5b9352dbda7b8c769937e459/live_2361c920455111ea85db6911fe397b9e/index.fmp4.m3u8
+Generic	http://calimero.tk/muzik/FictionJunction-Parallel_Hearts.flac
+Generic	https://www.extra.cz/cauky-lidi-70-dil-babis-predstavil-pohadky-prymulanek-nebo-andrejovy-nove-saty-ac867
+Generic	https://cdn.bitmovin.com/content/assets/art-of-motion-dash-hls-progressive/m3u8s/f08e80da-bf1d-4e3d-8899-f0f6155f6efa.m3u8
+Generic	https://raw.githubusercontent.com/grafov/m3u8/refs/heads/master/sample-playlists/master.m3u8
+Generic	https://cdn.bitmovin.com/content/assets/art-of-motion-dash-hls-progressive/mpds/f08e80da-bf1d-4e3d-8899-f0f6155f6efa.mpd
+Generic	https://livesim2.dashif.org/livesim2/ato_10/testpic_2s/Manifest.mpd
+Generic	https://api.new.livestream.com/accounts/21/events/7954027/videos/166558123.secure.smil
+Generic	https://shellac-archive.ch/repository/xspf/22-AL0019Z.xspf
+Generic	http://phihag.de/2014/youtube-dl/rss2.xml
+Generic	https://anchor.fm/s/dd00e14/podcast/rss
+Generic	https://www.omnycontent.com/d/playlist/a7b4f8fe-59d9-4afc-a79a-a90101378abf/bf2c1d80-3656-4449-9d00-a903004e8f84/efbff746-e7c1-463a-9d80-a903004e8f8f/podcast.rss
+Generic	https://www.interfax.ru/rss.asp
+Generic	https://www.filmarkivet.se/movies/paris-d-moll/
+Generic	https://www.dagbladet.no/nyheter/etter-ett-ars-planlegging-klaffet-endelig-alt---jeg-matte-ta-en-liten-dans/60413035
+Generic	https://www.abc.net.au/res/libraries/cinerama2/examples/single_clip.htm
+Generic	https://flowplayer.com/resources/demos/standard-setup
+Generic	https://media.nationalarchives.gov.uk/index.php/webinar-using-discovery-national-archives-online-catalogue/
+Generic	https://www.indiedb.com/games/king-machine/videos
+Generic	https://foodschmooze.org/
+Generic	http://www.suffolk.edu/sjc/live.php
+Generic	https://bogmedia.org/videos/21217/40-nochey-2016/
+Generic	https://youix.com/video/leningrad-zoj/
+Generic	https://shooshtime.com/videos/346037/fresh-out-of-the-shower/
+Generic	https://www.kvs-demo.com/video/105/kelis-4th-of-july/
+Generic	https://www.kvs-demo.com/embed/105/
+Generic	https://beltzlaw.com/
+Generic	https://cine.ar/
+Generic	https://www.nu.nl/280161/video/hoe-een-bladvlo-dit-verwoestende-japanse-onkruid-moet-vernietigen.html
+Generic	https://www.autoweek.nl/autotests/artikel/porsche-911-gt3-rs-rij-impressie-2/
+Generic	https://breezy.hr/
+Generic	https://gist.githubusercontent.com/bashonly/2aae0862c50f4a4b84f220c315767208/raw/e3380d413749dabbe804c9c2d8fd9a45142475c7/videojs_hls_test.html
+Generic	https://ortcam.com/solidworks-%d1%83%d1%80%d0%be%d0%ba-6-%d0%bd%d0%b0%d1%81%d1%82%d1%80%d0%be%d0%b9%d0%ba%d0%b0-%d1%87%d0%b5%d1%80%d1%82%d0%b5%d0%b6%d0%b0_33f9b7351.html?vid=33f9b7351
+Generic	https://www.google.com/url?rct=j&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DcmQHVoWB5FY"#
 }

@@ -10,6 +10,9 @@ pub enum Json {
     Object { keys: Vec<str>, values: Vec<Json> },
 }
 
+pub const YT_DLP_RELEASE_GIT_HEAD: str = "7912b5ffb83f2ec6781f7945c295edd493522224"
+pub const YT_DLP_ORIGIN: str = "yt-dlp/yt-dlp"
+
 pub fn Json.null() -> Json {
     Json.Null
 }
@@ -26,12 +29,35 @@ pub fn Json.num(text: str) -> Json {
     Json.Num { text: text.clone(), is_int: false }
 }
 
+pub fn Json.float(v: f64) -> Json {
+    Json.Num { text: py_float_repr(v), is_int: false }
+}
+
 pub fn Json.str(v: str) -> Json {
     Json.Str { v: v.clone() }
 }
 
 pub fn Json.list(items: Vec<Json>) -> Json {
     Json.List { items: items.clone() }
+}
+
+pub fn Json.empty_list() -> Json {
+    Json.List { items: [] }
+}
+
+pub fn Json.object(keys: Vec<str>, values: Vec<Json>) -> Json {
+    Json.Object { keys: keys.clone(), values: values.clone() }
+}
+
+pub fn Json.empty_object() -> Json {
+    Json.Object { keys: [], values: [] }
+}
+
+pub fn Json.is_null(value: Json) -> bool {
+    match value {
+        Json.Null => true,
+        _ => false,
+    }
 }
 
 pub fn Json.as_str(value: Json) -> Option<str> {
@@ -49,15 +75,35 @@ pub fn Json.as_bool(value: Json) -> Option<bool> {
 }
 
 pub fn Json.as_i64(value: Json) -> Option<i64> {
-    match value {
-        Json.Num { text, is_int } => if is_int { .Some(std.num.parse_i64(text) ?? 0i64) } else { .None },
+    match value.clone() {
+        Json.Num { text, is_int } => {
+            if is_int {
+                try { Option.Some(std.num.parse_i64(text)?) } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None }
+            } else {
+                Option.None
+            }
+        },
         _ => .None,
     }
 }
 
 pub fn Json.as_f64(value: Json) -> Option<f64> {
-    match value {
-        Json.Num { text, .. } => .Some(std.num.parse_f64(text) ?? 0.0),
+    match value.clone() {
+        Json.Num { text, .. } => {
+            if text == "NaN" {
+                return .Some(std.f64.NAN)
+            }
+            if text == "Infinity" {
+                return .Some(std.f64.INFINITY)
+            }
+            if text == "-Infinity" {
+                return .Some(std.f64.NEG_INFINITY)
+            }
+            match try std.num.parse_f64(text) {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        },
         _ => .None,
     }
 }
@@ -70,7 +116,7 @@ pub fn Json.as_list(value: Json) -> Option<Vec<Json>> {
 }
 
 pub fn Json.as_object(value: Json) -> Option<Info> {
-    match value {
+    match value.clone() {
         Json.Object { keys, values } => {
             let info: Info = Info.new()
             for i in 0..keys.len() {
@@ -82,6 +128,10 @@ pub fn Json.as_object(value: Json) -> Option<Info> {
     }
 }
 
+pub fn Json.as_info(value: Json) -> Option<Info> {
+    Json.as_object(value)
+}
+
 /// Python-dict-shaped object: unique keys in first-insertion order, last value wins.
 pub struct Info {
     priv keys: Vec<str>,
@@ -90,6 +140,10 @@ pub struct Info {
 
 pub fn Info.new() -> Info {
     Info { keys: [], values: [] }
+}
+
+pub fn Info.from_json(value: Json) -> Option<Info> {
+    Json.as_object(value)
 }
 
 pub fn Info.len(info: Info) -> u64 {
@@ -126,6 +180,26 @@ pub fn Info.set(mut info: Info, key: str, value: Json) {
     }
 }
 
+pub fn Info.set_str(mut info: Info, key: str, v: str) {
+    info.set(key, Json.str(v))
+}
+
+pub fn Info.set_int(mut info: Info, key: str, v: i64) {
+    info.set(key, Json.int(v))
+}
+
+pub fn Info.set_bool(mut info: Info, key: str, v: bool) {
+    info.set(key, Json.bool(v))
+}
+
+pub fn Info.set_float(mut info: Info, key: str, v: f64) {
+    info.set(key, Json.float(v))
+}
+
+pub fn Info.set_null(mut info: Info, key: str) {
+    info.set(key, Json.Null)
+}
+
 pub fn Info.get_view(info: Info, key: str) -> Option<view Json> {
     match info.find_index(key) {
         .Some(i) => info.values.get_view(i),
@@ -140,11 +214,39 @@ pub fn Info.get(info: Info, key: str) -> Option<Json> {
     }
 }
 
+pub fn Info.get_str(info: Info, key: str) -> Option<str> {
+    match info.get(key) {
+        .Some(v) => Json.as_str(v),
+        .None => .None,
+    }
+}
+
+pub fn Info.get_i64(info: Info, key: str) -> Option<i64> {
+    match info.get(key) {
+        .Some(v) => Json.as_i64(v),
+        .None => .None,
+    }
+}
+
+pub fn Info.get_f64(info: Info, key: str) -> Option<f64> {
+    match info.get(key) {
+        .Some(v) => Json.as_f64(v),
+        .None => .None,
+    }
+}
+
+pub fn Info.get_bool(info: Info, key: str) -> Option<bool> {
+    match info.get(key) {
+        .Some(v) => Json.as_bool(v),
+        .None => .None,
+    }
+}
+
 pub fn Info.remove(mut info: Info, key: str) -> Option<Json> {
     match info.find_index(key) {
         .Some(i) => {
             let _removed_key: str = info.keys.remove(i) ?? ""
-            let removed_value: Json = std.Vec.replace(mut info.values, i, Json.Null) ?? Json.Null
+            let removed_value: Json = info.values.remove(i) ?? Json.Null
             .Some(removed_value)
         },
         .None => .None,
@@ -171,50 +273,654 @@ pub fn Info.dump_json(info: Info) -> str {
     dumps_py(info.to_json(), true, Option.None)
 }
 
-/// Escapes a string the way Python's `json.dumps` does (stub: handles common escapes).
-pub fn dumps_str(s: str, ensure_ascii: bool) -> str {
-    let _ = ensure_ascii
-    let out: str = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
-    "\"$out\""
+pub fn Info.dump_json_pretty(info: Info, indent: u64) -> str {
+    dumps_py(info.to_json(), true, Option.Some(indent))
 }
 
-/// Python-compatible `json.dumps` rendering (stub; harness seam completes float/ascii/indent parity).
-pub fn dumps_py(v: Json, ensure_ascii: bool, indent: Option<u64>) -> str {
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+priv fn push_hex4(mut out: str, v: u32) {
+    let shift: u32 = 12u32
+    while shift < 100u32 {
+        let d: u32 = (v >> shift) & 15u32
+        let byte: u8 = HEX_DIGITS.byte(d.to_u64()) & 127u8
+        std.text.push_byte(mut out, byte)
+        if shift == 0u32 {
+            return
+        }
+        shift = shift - 4u32
+    }
+}
+
+priv fn push_hex2(mut out: str, v: u32) {
+    let d1: u32 = (v >> 4u32) & 15u32
+    let d2: u32 = v & 15u32
+    std.text.push_byte(mut out, HEX_DIGITS.byte(d1.to_u64()) & 127u8)
+    std.text.push_byte(mut out, HEX_DIGITS.byte(d2.to_u64()) & 127u8)
+}
+
+/// Escapes a string the way Python's `json.dumps` does.
+pub fn dumps_str(s: str, ensure_ascii: bool) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        let cp: u32 = c
+        if cp == 34u32 {
+            out.push("\\\"")
+        } else if cp == 92u32 {
+            out.push("\\\\")
+        } else if cp == 8u32 {
+            out.push("\\b")
+        } else if cp == 12u32 {
+            out.push("\\f")
+        } else if cp == 10u32 {
+            out.push("\\n")
+        } else if cp == 13u32 {
+            out.push("\\r")
+        } else if cp == 9u32 {
+            out.push("\\t")
+        } else if cp < 32u32 {
+            out.push("\\u00")
+            push_hex2(mut out, cp)
+        } else if ensure_ascii && cp >= 127u32 {
+            if cp <= 65535u32 {
+                out.push("\\u")
+                push_hex4(mut out, cp)
+            } else {
+                let n: u32 = cp - 65536u32
+                let hi: u32 = 55296u32 + (n >> 10u32)
+                let lo: u32 = 56320u32 + (n & 1023u32)
+                out.push("\\u")
+                push_hex4(mut out, hi)
+                out.push("\\u")
+                push_hex4(mut out, lo)
+            }
+        } else {
+            std.text.push_scalar(mut out, cp)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Python `repr(float)` / `json.dumps` float text (`1.0`, `1e+20`, `1e-05`, `Infinity`, `NaN`).
+pub fn py_float_repr(v: f64) -> str {
+    let s: str = std.text.show(v)
+    if s == "inf" {
+        return "Infinity"
+    }
+    if s == "-inf" {
+        return "-Infinity"
+    }
+    if s == "nan" || s == "-nan" || s == "NaN" {
+        return "NaN"
+    }
+    if !s.contains("e") {
+        return s
+    }
+    let idx: u64 = s.find("e") ?? 0u64
+    let mantissa: str = s[0..idx].clone()
+    let exp: str = s[idx + 1u64..s.len()].clone()
+    let negative: bool = exp.starts_with("-")
+    let sign: str = if negative { "-" } else { "+" }
+    let digits: str = if negative || exp.starts_with("+") {
+        exp[1u64..exp.len()].clone()
+    } else {
+        exp
+    }
+    let padded: str = if digits.len() < 2u64 {
+        "0$digits"
+    } else {
+        digits
+    }
+    "${mantissa}e${sign}${padded}"
+}
+
+priv fn normalize_num(text: str, is_int: bool) -> str {
+    if is_int {
+        if text == "-0" {
+            return "0"
+        }
+        return text.clone()
+    }
+    if text == "NaN" || text == "Infinity" || text == "-Infinity" {
+        return text.clone()
+    }
+    match try std.num.parse_f64(text) {
+        .Ok(v) => py_float_repr(v),
+        .Err(_) => text.clone(),
+    }
+}
+
+priv fn pad_spaces(n: u64) -> str {
+    std.text.repeat(" ", n)
+}
+
+priv fn dumps_at(v: Json, ensure_ascii: bool, indent: Option<u64>, level: u64) -> str {
     match v.clone() {
         Json.Null => "null",
         Json.Bool { v } => if v { "true" } else { "false" },
-        Json.Num { text, .. } => text,
+        Json.Num { text, is_int } => normalize_num(text, is_int),
         Json.Str { v } => dumps_str(v, ensure_ascii),
-        Json.List { items } => {
+        Json.List { items } => dumps_list(items, ensure_ascii, indent, level),
+        Json.Object { keys, values } => dumps_object(keys, values, ensure_ascii, indent, level),
+    }
+}
+
+priv fn dumps_list(items: Vec<Json>, ensure_ascii: bool, indent: Option<u64>, level: u64) -> str {
+    if items.len() == 0u64 {
+        return "[]"
+    }
+    match indent {
+        .None => {
             let parts: Vec<str> = []
-            for item in move items {
-                parts.push(dumps_py(item, ensure_ascii, indent))
+            for i in 0..items.len() {
+                parts.push(dumps_at(items[i].clone(), ensure_ascii, Option.None, level))
             }
             "[${std.text.join(parts, ", ")}]"
         },
-        Json.Object { keys, values } => {
+        .Some(n) => {
+            let out: str = "["
+            let inner: str = pad_spaces(n * (level + 1u64))
+            for i in 0..items.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                out.push("\n")
+                out.push(inner)
+                out.push(dumps_at(items[i].clone(), ensure_ascii, indent, level + 1u64))
+            }
+            out.push("\n")
+            out.push(pad_spaces(n * level))
+            out.push("]")
+            out
+        },
+    }
+}
+
+priv fn dumps_object(keys: Vec<str>, values: Vec<Json>, ensure_ascii: bool, indent: Option<u64>, level: u64) -> str {
+    if keys.len() == 0u64 {
+        return "{}"
+    }
+    match indent {
+        .None => {
             let parts: Vec<str> = []
             for i in 0..keys.len() {
-                let k: str = dumps_str(keys[i], ensure_ascii)
-                let val: str = dumps_py(values[i].clone(), ensure_ascii, indent)
+                let k: str = dumps_str(keys[i].clone(), ensure_ascii)
+                let val: str = dumps_at(values[i].clone(), ensure_ascii, Option.None, level)
                 parts.push("$k: $val")
             }
             "{${std.text.join(parts, ", ")}}"
         },
+        .Some(n) => {
+            let out: str = "{"
+            let inner: str = pad_spaces(n * (level + 1u64))
+            for i in 0..keys.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                out.push("\n")
+                out.push(inner)
+                out.push(dumps_str(keys[i].clone(), ensure_ascii))
+                out.push(": ")
+                out.push(dumps_at(values[i].clone(), ensure_ascii, indent, level + 1u64))
+            }
+            out.push("\n")
+            out.push(pad_spaces(n * level))
+            out.push("}")
+            out
+        },
     }
 }
 
+/// Python-compatible `json.dumps` rendering: separators `", "`/`": "`, `ensure_ascii`, indent,
+/// Python float repr, insertion order and duplicate keys preserved.
+pub fn dumps_py(v: Json, ensure_ascii: bool, indent: Option<u64>) -> str {
+    dumps_at(v, ensure_ascii, indent, 0u64)
+}
+
+priv fn hex_digit(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8).to_u32()
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 97u8 + 10u8).to_u32()
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 65u8 + 10u8).to_u32()
+    }
+    255u32
+}
+
+priv fn utf8_len(b: u8) -> u64 {
+    if b >= 240u8 {
+        4u64
+    } else if b >= 224u8 {
+        3u64
+    } else if b >= 192u8 {
+        2u64
+    } else {
+        1u64
+    }
+}
+
+priv struct JsonParser {
+    text: str,
+    pos: u64,
+    len: u64,
+    lenient: bool,
+}
+
+priv fn json_err(p: JsonParser, msg: str) -> DlpError {
+    let at: u64 = if p.pos > p.len { p.len } else { p.pos }
+    let line: u64 = 1u64
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < at {
+        if p.text.byte(i) == 10u8 {
+            line = line + 1u64
+            line_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let col: u64 = at - line_start + 1u64
+    DlpError.make(.Json, "$msg: line $line column $col (char $at)")
+}
+
+priv fn JsonParser.skip_ws(mut p: JsonParser) {
+    while p.pos < p.len {
+        let b: u8 = p.text.byte(p.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos = p.pos + 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn JsonParser.starts_with_at(p: JsonParser, lit: str) -> bool {
+    if p.pos + lit.len() > p.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < lit.len() {
+        if p.text.byte(p.pos + i) != lit.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn JsonParser.parse_hex4(mut p: JsonParser) -> u32 fails { DlpError } {
+    if p.pos + 4u64 > p.len {
+        fail json_err(p, "Invalid \\uXXXX escape")
+    }
+    let v: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let d: u32 = hex_digit(p.text.byte(p.pos + i))
+        if d > 15u32 {
+            fail json_err(p, "Invalid \\uXXXX escape")
+        }
+        v = (v << 4u32) | d
+        i = i + 1u64
+    }
+    p.pos = p.pos + 4u64
+    v
+}
+
+priv fn JsonParser.parse_string(mut p: JsonParser) -> str fails { DlpError } {
+    p.pos = p.pos + 1u64
+    let out: str = ""
+    while p.pos < p.len {
+        let b: u8 = p.text.byte(p.pos)
+        if b == 34u8 {
+            p.pos = p.pos + 1u64
+            return out
+        }
+        if b == 92u8 {
+            p.pos = p.pos + 1u64
+            if p.pos >= p.len {
+                fail json_err(p, "Unterminated string starting at")
+            }
+            let esc: u8 = p.text.byte(p.pos)
+            p.pos = p.pos + 1u64
+            if esc == 34u8 {
+                out.push("\"")
+            } else if esc == 92u8 {
+                out.push("\\")
+            } else if esc == 47u8 {
+                out.push("/")
+            } else if esc == 98u8 {
+                std.text.push_scalar(mut out, 8u32)
+            } else if esc == 102u8 {
+                std.text.push_scalar(mut out, 12u32)
+            } else if esc == 110u8 {
+                std.text.push_scalar(mut out, 10u32)
+            } else if esc == 114u8 {
+                std.text.push_scalar(mut out, 13u32)
+            } else if esc == 116u8 {
+                std.text.push_scalar(mut out, 9u32)
+            } else if esc == 117u8 {
+                let cp: u32 = p.parse_hex4()?
+                if cp >= 55296u32 && cp <= 56319u32 {
+                    if p.pos + 6u64 <= p.len && p.text.byte(p.pos) == 92u8 && p.text.byte(p.pos + 1u64) == 117u8 {
+                        let save: u64 = p.pos
+                        p.pos = p.pos + 2u64
+                        let lo: u32 = p.parse_hex4()?
+                        if lo >= 56320u32 && lo <= 57343u32 {
+                            let combined: u32 = 65536u32 + ((cp - 55296u32) << 10u32) + (lo - 56320u32)
+                            std.text.push_scalar(mut out, combined)
+                        } else {
+                            p.pos = save
+                            std.text.push_scalar(mut out, 65533u32)
+                        }
+                    } else {
+                        std.text.push_scalar(mut out, 65533u32)
+                    }
+                } else if cp >= 56320u32 && cp <= 57343u32 {
+                    std.text.push_scalar(mut out, 65533u32)
+                } else {
+                    std.text.push_scalar(mut out, cp)
+                }
+            } else {
+                fail json_err(p, "Invalid \\escape")
+            }
+        } else if b < 32u8 {
+            if !p.lenient {
+                fail json_err(p, "Invalid control character at")
+            }
+            std.text.push_scalar(mut out, b.to_u32())
+            p.pos = p.pos + 1u64
+        } else if b < 128u8 {
+            std.text.push_byte(mut out, b)
+            p.pos = p.pos + 1u64
+        } else {
+            let n: u64 = utf8_len(b)
+            if p.pos + n > p.len {
+                fail json_err(p, "Unterminated string starting at")
+            }
+            let chunk: str = p.text[p.pos..p.pos + n].clone()
+            out.push(chunk)
+            p.pos = p.pos + n
+        }
+    }
+    fail json_err(p, "Unterminated string starting at")
+}
+
+priv fn JsonParser.parse_number(mut p: JsonParser) -> Json fails { DlpError } {
+    let start: u64 = p.pos
+    if p.pos < p.len && p.text.byte(p.pos) == 45u8 {
+        p.pos = p.pos + 1u64
+    }
+    if p.pos >= p.len {
+        fail json_err(p, "Expecting value")
+    }
+    let b0: u8 = p.text.byte(p.pos)
+    if b0 == 48u8 {
+        p.pos = p.pos + 1u64
+        if p.pos < p.len {
+            let bn: u8 = p.text.byte(p.pos)
+            if bn >= 48u8 && bn <= 57u8 {
+                fail json_err(p, "Leading zeros are not permitted")
+            }
+        }
+    } else if b0 >= 49u8 && b0 <= 57u8 {
+        p.pos = p.pos + 1u64
+        while p.pos < p.len && p.text.byte(p.pos) >= 48u8 && p.text.byte(p.pos) <= 57u8 {
+            p.pos = p.pos + 1u64
+        }
+    } else {
+        fail json_err(p, "Expecting value")
+    }
+    let is_float: bool = false
+    if p.pos < p.len && p.text.byte(p.pos) == 46u8 {
+        is_float = true
+        p.pos = p.pos + 1u64
+        let frac_start: u64 = p.pos
+        while p.pos < p.len && p.text.byte(p.pos) >= 48u8 && p.text.byte(p.pos) <= 57u8 {
+            p.pos = p.pos + 1u64
+        }
+        if p.pos == frac_start {
+            fail json_err(p, "Expecting value")
+        }
+    }
+    if p.pos < p.len && (p.text.byte(p.pos) == 101u8 || p.text.byte(p.pos) == 69u8) {
+        is_float = true
+        p.pos = p.pos + 1u64
+        if p.pos < p.len && (p.text.byte(p.pos) == 43u8 || p.text.byte(p.pos) == 45u8) {
+            p.pos = p.pos + 1u64
+        }
+        let exp_start: u64 = p.pos
+        while p.pos < p.len && p.text.byte(p.pos) >= 48u8 && p.text.byte(p.pos) <= 57u8 {
+            p.pos = p.pos + 1u64
+        }
+        if p.pos == exp_start {
+            fail json_err(p, "Expecting value")
+        }
+    }
+    let text: str = p.text[start..p.pos].clone()
+    Json.Num { text: text, is_int: !is_float }
+}
+
+priv fn JsonParser.parse_literal(mut p: JsonParser, lit: str, value: Json) -> Json fails { DlpError } {
+    if !p.starts_with_at(lit) {
+        fail json_err(p, "Expecting value")
+    }
+    p.pos = p.pos + lit.len()
+    value.clone()
+}
+
+priv fn JsonParser.parse_list(mut p: JsonParser) -> Json fails { DlpError } {
+    p.pos = p.pos + 1u64
+    let items: Vec<Json> = []
+    p.skip_ws()
+    if p.pos < p.len && p.text.byte(p.pos) == 93u8 {
+        p.pos = p.pos + 1u64
+        return Json.List { items: items }
+    }
+    while p.pos < p.len {
+        let v: Json = p.parse_value()?
+        items.push(v)
+        p.skip_ws()
+        if p.pos >= p.len {
+            fail json_err(p, "Expecting ',' delimiter")
+        }
+        let b: u8 = p.text.byte(p.pos)
+        if b == 44u8 {
+            p.pos = p.pos + 1u64
+            p.skip_ws()
+        } else if b == 93u8 {
+            p.pos = p.pos + 1u64
+            return Json.List { items: items }
+        } else {
+            fail json_err(p, "Expecting ',' delimiter")
+        }
+    }
+    fail json_err(p, "Expecting ',' delimiter")
+}
+
+priv fn JsonParser.parse_object(mut p: JsonParser) -> Json fails { DlpError } {
+    p.pos = p.pos + 1u64
+    let keys: Vec<str> = []
+    let values: Vec<Json> = []
+    p.skip_ws()
+    if p.pos < p.len && p.text.byte(p.pos) == 125u8 {
+        p.pos = p.pos + 1u64
+        return Json.Object { keys: keys, values: values }
+    }
+    while p.pos < p.len {
+        if p.text.byte(p.pos) != 34u8 {
+            fail json_err(p, "Expecting property name enclosed in double quotes")
+        }
+        let k: str = p.parse_string()?
+        p.skip_ws()
+        if p.pos >= p.len || p.text.byte(p.pos) != 58u8 {
+            fail json_err(p, "Expecting ':' delimiter")
+        }
+        p.pos = p.pos + 1u64
+        p.skip_ws()
+        let v: Json = p.parse_value()?
+        keys.push(k)
+        values.push(v)
+        p.skip_ws()
+        if p.pos >= p.len {
+            fail json_err(p, "Expecting ',' delimiter")
+        }
+        let b: u8 = p.text.byte(p.pos)
+        if b == 44u8 {
+            p.pos = p.pos + 1u64
+            p.skip_ws()
+        } else if b == 125u8 {
+            p.pos = p.pos + 1u64
+            return Json.Object { keys: keys, values: values }
+        } else {
+            fail json_err(p, "Expecting ',' delimiter")
+        }
+    }
+    fail json_err(p, "Expecting ',' delimiter")
+}
+
+priv fn JsonParser.parse_value(mut p: JsonParser) -> Json fails { DlpError } {
+    if p.pos >= p.len {
+        fail json_err(p, "Expecting value")
+    }
+    let b: u8 = p.text.byte(p.pos)
+    if b == 123u8 {
+        return p.parse_object()?
+    }
+    if b == 91u8 {
+        return p.parse_list()?
+    }
+    if b == 34u8 {
+        return Json.Str { v: p.parse_string()? }
+    }
+    if b == 116u8 {
+        return p.parse_literal("true", Json.Bool { v: true })?
+    }
+    if b == 102u8 {
+        return p.parse_literal("false", Json.Bool { v: false })?
+    }
+    if b == 110u8 {
+        return p.parse_literal("null", Json.Null)?
+    }
+    if b == 78u8 {
+        return p.parse_literal("NaN", Json.Num { text: "NaN", is_int: false })?
+    }
+    if b == 73u8 {
+        return p.parse_literal("Infinity", Json.Num { text: "Infinity", is_int: false })?
+    }
+    if b == 45u8 {
+        if p.starts_with_at("-Infinity") {
+            return p.parse_literal("-Infinity", Json.Num { text: "-Infinity", is_int: false })?
+        }
+        return p.parse_number()?
+    }
+    if b >= 48u8 && b <= 57u8 {
+        return p.parse_number()?
+    }
+    fail json_err(p, "Expecting value")
+}
+
+/// Parses JSON text into the ordered `Json` tree. `lenient` allows unescaped control characters
+/// in strings (Python `json.loads(..., strict=False)`), matching yt-dlp's `LenientJSONDecoder`.
 pub fn parse_json(text: str, lenient: bool) -> Json fails { DlpError } {
-    if text.len() == 0 || lenient {
-        fail DlpError.make(.Json, "jsonx.parse_json is not implemented yet")
+    let p: JsonParser = JsonParser { text: text.clone(), pos: 0u64, len: text.len(), lenient: lenient }
+    p.skip_ws()
+    if p.pos >= p.len {
+        fail json_err(p, "Expecting value")
     }
-    fail DlpError.make(.Json, "jsonx.parse_json is not implemented yet")
+    let v: Json = p.parse_value()?
+    p.skip_ws()
+    if p.pos != p.len {
+        fail json_err(p, "Extra data")
+    }
+    v
 }
 
-pub fn sanitize_info(info: Info) -> Info {
-    info.clone()
+pub fn version_json() -> Json {
+    let keys: Vec<str> = ["version", "current_git_head", "release_git_head", "repository"]
+    let values: Vec<Json> = [
+        Json.str(YT_DLP_COMPAT_VERSION),
+        Json.Null,
+        Json.str(YT_DLP_RELEASE_GIT_HEAD),
+        Json.str(YT_DLP_ORIGIN),
+    ]
+    Json.Object { keys: keys, values: values }
 }
 
-pub fn py_float_repr(v: f64) -> str {
-    std.text.show(v)
+priv fn reject_private_key(k: str, v: Json) -> bool {
+    if Json.is_null(v.clone()) {
+        return true
+    }
+    if k.starts_with("__") {
+        return true
+    }
+    match k {
+        "requested_downloads" | "requested_formats" | "requested_subtitles" | "requested_entries" | "entries" | "filepath" | "_filename" | "filename" | "infojson_filename" | "original_url" | "playlist_autonumber" => true,
+        _ => false,
+    }
+}
+
+priv fn filter_json(v: Json, remove_private_keys: bool) -> Json {
+    if !remove_private_keys {
+        return v.clone()
+    }
+    match v.clone() {
+        Json.List { items } => {
+            let out: Vec<Json> = []
+            for item in items {
+                out.push(filter_json(item, true))
+            }
+            Json.List { items: out }
+        },
+        Json.Object { keys, values } => {
+            let out_keys: Vec<str> = []
+            let out_vals: Vec<Json> = []
+            for i in 0..keys.len() {
+                let k: str = keys[i].clone()
+                let val: Json = values[i].clone()
+                if !reject_private_key(k.clone(), val.clone()) {
+                    out_keys.push(k)
+                    out_vals.push(filter_json(val, true))
+                }
+            }
+            Json.Object { keys: out_keys, values: out_vals }
+        },
+        other => other,
+    }
+}
+
+/// yt-dlp `YoutubeDL.sanitize_info(info, remove_private_keys)` with an explicit epoch.
+pub fn sanitize_info_opts_at(info: Info, remove_private_keys: bool, epoch: i64) -> Info {
+    let src: Info = info.clone()
+    if !src.contains("epoch") {
+        src.set("epoch", Json.int(epoch))
+    }
+    if !src.contains("_type") {
+        src.set("_type", Json.str("video"))
+    }
+    if !src.contains("_version") {
+        src.set("_version", version_json())
+    }
+    let out: Info = Info.new()
+    for i in 0..src.keys.len() {
+        let k: str = src.keys[i].clone()
+        let v: Json = src.values[i].clone()
+        if !(remove_private_keys && reject_private_key(k.clone(), v.clone())) {
+            out.set(k, filter_json(v, remove_private_keys))
+        }
+    }
+    out
+}
+
+/// yt-dlp `sanitize_info` with a supplied epoch (pure, for tests).
+pub fn sanitize_info_at(info: Info, epoch: i64) -> Info {
+    sanitize_info_opts_at(info, false, epoch)
+}
+
+/// yt-dlp `YoutubeDL.sanitize_info(info)`: appends `epoch`, `_type` and `_version` when missing.
+pub fn sanitize_info(info: Info) -> Info needs { std.sys.Clock } {
+    let epoch: i64 = std.time.wall_ns() / 1_000_000_000i64
+    sanitize_info_at(info, epoch)
 }

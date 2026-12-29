@@ -1,7 +1,72 @@
 namespace bdlp
 
-test "empty cookie jar has no cookie header" {
-    let jar: YoutubeDLCookieJar = YoutubeDLCookieJar.new()
-    assert jar.get_cookie_header("https://example.com/").is_none()
-    assert jar.get_cookies_for_url("https://example.com/").len() == 0
+// Ports of yt-dlp `test/test_YoutubeDLCookieJar.py` (5 cases, 1-1 names/fixtures/assertions).
+
+priv fn jar_cookie_value(jar: YoutubeDLCookieJar, domain: str, path: str, name: str) -> Option<str> {
+    for c in jar.cookies {
+        if c.domain == domain && c.path == path && c.name == name {
+            return .Some(c.value.clone())
+        }
+    }
+    Option.None
+}
+
+test "test_keep_session_cookies" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bdlp_cookies")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let jar: YoutubeDLCookieJar = YoutubeDLCookieJar.with_filename(testdata_path("cookies/session_cookies.txt"))
+        jar.load_default()?
+        let out_path: str = std.path.join(base, "session_cookies.txt")
+        jar.save(out_path)?
+        let temp: str = std.sys.Fs.read_text(out_path)?
+        let re1 = regex.Matcher.compile(
+            r"www\.foobar\.foobar\s+FALSE\s+/\s+TRUE\s+0\s+YoutubeDLExpiresEmpty\s+YoutubeDLExpiresEmptyValue",
+            regex.CompileOptions {},
+        )?
+        assert regex.is_match(re1, temp)
+        let re2 = regex.Matcher.compile(
+            r"www\.foobar\.foobar\s+FALSE\s+/\s+TRUE\s+0\s+YoutubeDLExpires0\s+YoutubeDLExpires0Value",
+            regex.CompileOptions {},
+        )?
+        assert regex.is_match(re2, temp)
+    }
+}
+
+test "test_strip_httponly_prefix" {
+    provide { std.sys.Host } {
+        let jar: YoutubeDLCookieJar = YoutubeDLCookieJar.with_filename(testdata_path("cookies/httponly_cookies.txt"))
+        jar.load_default()?
+        assert jar_cookie_value(jar, "www.foobar.foobar", "/", "HTTPONLY_COOKIE") == .Some("HTTPONLY_COOKIE_VALUE")
+        assert jar_cookie_value(jar, "www.foobar.foobar", "/", "JS_ACCESSIBLE_COOKIE") == .Some("JS_ACCESSIBLE_COOKIE_VALUE")
+    }
+}
+
+test "test_malformed_cookies" {
+    provide { std.sys.Host } {
+        let jar: YoutubeDLCookieJar = YoutubeDLCookieJar.with_filename(testdata_path("cookies/malformed_cookies.txt"))
+        jar.load_default()?
+        assert jar.cookies.len() == 0
+    }
+}
+
+test "test_get_cookie_header" {
+    provide { std.sys.Host } {
+        let jar: YoutubeDLCookieJar = YoutubeDLCookieJar.with_filename(testdata_path("cookies/httponly_cookies.txt"))
+        jar.load_default()?
+        let header: Option<str> = jar.get_cookie_header("https://www.foobar.foobar")
+        assert (header ?? "").contains("HTTPONLY_COOKIE")
+    }
+}
+
+test "test_get_cookies_for_url" {
+    provide { std.sys.Host } {
+        let jar: YoutubeDLCookieJar = YoutubeDLCookieJar.with_filename(testdata_path("cookies/session_cookies.txt"))
+        jar.load_default()?
+        let cookies: Vec<Cookie> = jar.get_cookies_for_url("https://www.foobar.foobar/")
+        assert cookies.len() == 2
+        let cookies2: Vec<Cookie> = jar.get_cookies_for_url("https://foobar.foobar/")
+        assert cookies2.len() == 0
+    }
 }

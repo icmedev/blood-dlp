@@ -6,6 +6,10 @@ pub const DEFAULT_MAX_CPU_PERCENT: u64 = 50
 pub const DEFAULT_MAX_RAM_MB: u64 = 512
 /// Default per-request response cap in bytes (32 MiB).
 pub const MAX_RESPONSE_BYTES_DEFAULT: u64 = 33_554_432
+/// Fallback logical CPU count (no public CPU-count API without FFI).
+pub const DEFAULT_LOGICAL_CPUS: u64 = 4
+/// Upper bound on worker width regardless of CPU budget.
+pub const MAX_WORKERS: u64 = 64
 
 /// CPU/RAM governor configured from `--max-cpu-percent` / `--max-ram-mb` (env fallbacks).
 @derive(Copy)
@@ -23,14 +27,46 @@ pub fn Limits.default() -> Limits {
     Limits {}
 }
 
+pub fn Limits.with_cpus(limits: Limits, logical_cpus: u64) -> Limits {
+    Limits { max_cpu_percent: limits.max_cpu_percent, max_ram_mb: limits.max_ram_mb, logical_cpus: logical_cpus }
+}
+
+pub fn Limits.from_options(options: Options) -> Limits {
+    Limits { max_cpu_percent: options.max_cpu, max_ram_mb: options.max_ram_mb }
+}
+
+/// Reads `BLOOD_DLP_MAX_CPU` / `BLOOD_DLP_MAX_RAM` fallbacks (invalid values keep defaults).
+pub fn Limits.from_env() -> Limits needs { std.sys.Env } {
+    let pct: u64 = DEFAULT_MAX_CPU_PERCENT
+    let ram: u64 = DEFAULT_MAX_RAM_MB
+    if std.sys.Env.var_non_empty("BLOOD_DLP_MAX_CPU") is .Some(s) {
+        pct = std.num.parse_u64(s) ?? DEFAULT_MAX_CPU_PERCENT
+    }
+    if std.sys.Env.var_non_empty("BLOOD_DLP_MAX_RAM") is .Some(s) {
+        ram = std.num.parse_u64(s) ?? DEFAULT_MAX_RAM_MB
+    }
+    Limits { max_cpu_percent: pct, max_ram_mb: ram }
+}
+
 /// Worker width: clamp(logical_cpus * max_cpu_percent / 100, 1, 64).
 pub fn Limits.workers(limits: Limits) -> u64 {
-    let cpus: u64 = limits.logical_cpus
-    let raw: u64 = cpus * limits.max_cpu_percent / 100u64
+    let cpus: u64 = if limits.logical_cpus < 1u64 {
+        1u64
+    } else if limits.logical_cpus > MAX_WORKERS {
+        MAX_WORKERS
+    } else {
+        limits.logical_cpus
+    }
+    let pct: u64 = if limits.max_cpu_percent > 6400u64 {
+        6400u64
+    } else {
+        limits.max_cpu_percent
+    }
+    let raw: u64 = cpus * pct / 100u64
     if raw < 1u64 {
         1u64
-    } else if raw > 64u64 {
-        64u64
+    } else if raw > MAX_WORKERS {
+        MAX_WORKERS
     } else {
         raw
     }
@@ -38,10 +74,58 @@ pub fn Limits.workers(limits: Limits) -> u64 {
 
 /// Per-request buffered body cap: min(32 MiB, max_ram_mb / 4).
 pub fn Limits.max_response_bytes(limits: Limits) -> u64 {
-    let cap: u64 = (limits.max_ram_mb / 4u64) * 1_048_576u64
-    if cap < MAX_RESPONSE_BYTES_DEFAULT {
+    let quarter: u64 = limits.max_ram_mb / 4u64
+    if quarter >= 32u64 {
+        MAX_RESPONSE_BYTES_DEFAULT
+    } else {
+        quarter * 1_048_576u64
+    }
+}
+
+/// `min(max(requested, 1), workers())`: bounded concurrency for fragments/downloads.
+pub fn Limits.clamp_workers(limits: Limits, requested: u64) -> u64 {
+    let width: u64 = limits.workers()
+    if requested < 1u64 {
+        1u64
+    } else if requested > width {
+        width
+    } else {
+        requested
+    }
+}
+
+/// Fragment worker count bounded by both the CPU budget and the RAM budget for estimated buffers.
+pub fn Limits.fragment_workers(limits: Limits, requested: u64, est_fragment_bytes: u64) -> u64 {
+    let base: u64 = limits.clamp_workers(requested)
+    if est_fragment_bytes == 0u64 {
+        return base
+    }
+    let ram_mb: u64 = if limits.max_ram_mb > 1_048_576u64 {
+        1_048_576u64
+    } else {
+        limits.max_ram_mb
+    }
+    let budget_bytes: u64 = ram_mb * 1_048_576u64
+    let by_ram: u64 = budget_bytes / est_fragment_bytes
+    let cap: u64 = if by_ram < 1u64 {
+        1u64
+    } else {
+        by_ram
+    }
+    if base > cap {
         cap
     } else {
-        MAX_RESPONSE_BYTES_DEFAULT
+        base
     }
+}
+
+/// `std.tasks.for_n_bounded` with the governor's worker width (the runtime concurrency limit;
+/// `scope(max_concurrency = N)` only accepts a literal).
+pub fn Limits.for_n_bounded<T: std.Portable>(limits: Limits, n: u64, f: |u64| -> T from {}) -> Vec<T> needs { std.tasks.Tasks } {
+    std.tasks.for_n_bounded<T>(n, limits.workers(), f)
+}
+
+/// `std.tasks.for_n_unordered` with the governor's worker width.
+pub fn Limits.for_n_unordered(limits: Limits, n: u64, f: |u64| -> () from {}) needs { std.tasks.Tasks } {
+    std.tasks.for_n_unordered(n, limits.workers(), f)
 }

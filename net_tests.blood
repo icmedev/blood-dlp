@@ -1,8 +1,553 @@
 namespace bdlp
 
-test "http response header lookup is case-insensitive" {
-    let headers: Vec<(str, str)> = [("Content-Type", "text/plain")]
-    let resp: HttpResponse = HttpResponse { status: 200u16, headers: headers, body: [], url: "https://example.test/", final_url: "https://example.test/" }
-    assert (resp.header("content-type") ?? "") == "text/plain"
-    assert resp.text()? == ""
+// Ports of yt-dlp test/test_networking_utils.py (40 cases) and
+// test/test_downloader_http.py (2 cases). Test names match yt-dlp's methods;
+// parametrized cases carry their inputs in brackets.
+
+// ---------------------------------------------------------------------------
+// TestNetworkingUtils
+// ---------------------------------------------------------------------------
+
+test "TestNetworkingUtils.test_select_proxy" {
+    let proxies: Vec<(str, str)> = [
+        ("all", "socks5://example.com"),
+        ("http", "http://example.com:1080"),
+        ("no", "bypass.example.com,yt-dl.org"),
+    ]
+    assert select_proxy("https://example.com", proxies) == Option.Some("socks5://example.com")
+    assert select_proxy("http://example.com", proxies) == Option.Some("http://example.com:1080")
+    assert select_proxy("http://bypass.example.com", proxies) == Option.None
+    assert select_proxy("https://yt-dl.org", proxies) == Option.None
+}
+
+test "TestNetworkingUtils.test_make_socks_proxy_opts[socks5h://example.com]" {
+    let expected: ProxyOpts = ProxyOpts {
+        proxytype: ProxyType.Socks5,
+        addr: "example.com",
+        port: 1080u16,
+        rdns: true,
+        username: Option.None,
+        password: Option.None,
+    }
+    assert make_socks_proxy_opts("socks5h://example.com")? == expected
+}
+
+test "TestNetworkingUtils.test_make_socks_proxy_opts[socks5://user:@example.com:5555]" {
+    let expected: ProxyOpts = ProxyOpts {
+        proxytype: ProxyType.Socks5,
+        addr: "example.com",
+        port: 5555u16,
+        rdns: false,
+        username: Option.Some("user"),
+        password: Option.Some(""),
+    }
+    assert make_socks_proxy_opts("socks5://user:@example.com:5555")? == expected
+}
+
+test "TestNetworkingUtils.test_make_socks_proxy_opts[socks4://u%40ser+name:pa%20ss+word@127.0.0.1:1080]" {
+    let expected: ProxyOpts = ProxyOpts {
+        proxytype: ProxyType.Socks4,
+        addr: "127.0.0.1",
+        port: 1080u16,
+        rdns: false,
+        username: Option.Some("u@ser+name"),
+        password: Option.Some("pa ss+word"),
+    }
+    assert make_socks_proxy_opts("socks4://u%40ser+name:pa%20ss+word@127.0.0.1:1080")? == expected
+}
+
+test "TestNetworkingUtils.test_make_socks_proxy_opts[socks4a://:pa%20ss@127.0.0.1]" {
+    let expected: ProxyOpts = ProxyOpts {
+        proxytype: ProxyType.Socks4a,
+        addr: "127.0.0.1",
+        port: 1080u16,
+        rdns: true,
+        username: Option.Some(""),
+        password: Option.Some("pa ss"),
+    }
+    assert make_socks_proxy_opts("socks4a://:pa%20ss@127.0.0.1")? == expected
+}
+
+test "TestNetworkingUtils.test_make_socks_proxy_unknown" {
+    let err_msg: str = try {
+        let _ = make_socks_proxy_opts("socks://127.0.0.1")?
+        ""
+    } catch {
+        DlpError { msg, .. } => msg,
+    }
+    assert err_msg == "Unknown SOCKS proxy version: socks"
+}
+
+@skip("System uses certifi as default. The test is not valid")
+test "TestNetworkingUtils.test_load_certifi" {
+    let c1: SslCertContext = SslCertContext.new()
+    ssl_load_certs(mut c1, true)
+    assert c1.loaded && c1.use_certifi
+    let c2: SslCertContext = SslCertContext.new()
+    ssl_load_certs(mut c2, false)
+    assert c2.loaded && !c2.use_certifi
+    assert c1.get_ca_certs().len() == c2.get_ca_certs().len()
+}
+
+test "TestNetworkingUtils.test_get_redirect_method[GET,303]" {
+    assert get_redirect_method("GET", 303u16) == "GET"
+}
+
+test "TestNetworkingUtils.test_get_redirect_method[HEAD,303]" {
+    assert get_redirect_method("HEAD", 303u16) == "HEAD"
+}
+
+test "TestNetworkingUtils.test_get_redirect_method[PUT,303]" {
+    assert get_redirect_method("PUT", 303u16) == "GET"
+}
+
+test "TestNetworkingUtils.test_get_redirect_method[POST,301]" {
+    assert get_redirect_method("POST", 301u16) == "GET"
+}
+
+test "TestNetworkingUtils.test_get_redirect_method[HEAD,301]" {
+    assert get_redirect_method("HEAD", 301u16) == "HEAD"
+}
+
+test "TestNetworkingUtils.test_get_redirect_method[POST,302]" {
+    assert get_redirect_method("POST", 302u16) == "GET"
+}
+
+test "TestNetworkingUtils.test_get_redirect_method[HEAD,302]" {
+    assert get_redirect_method("HEAD", 302u16) == "HEAD"
+}
+
+test "TestNetworkingUtils.test_get_redirect_method[PUT,302]" {
+    assert get_redirect_method("PUT", 302u16) == "PUT"
+}
+
+test "TestNetworkingUtils.test_get_redirect_method[POST,308]" {
+    assert get_redirect_method("POST", 308u16) == "POST"
+}
+
+test "TestNetworkingUtils.test_get_redirect_method[POST,307]" {
+    assert get_redirect_method("POST", 307u16) == "POST"
+}
+
+test "TestNetworkingUtils.test_get_redirect_method[HEAD,308]" {
+    assert get_redirect_method("HEAD", 308u16) == "HEAD"
+}
+
+test "TestNetworkingUtils.test_get_redirect_method[HEAD,307]" {
+    assert get_redirect_method("HEAD", 307u16) == "HEAD"
+}
+
+test "TestNetworkingUtils.test_add_accept_encoding_header[br]" {
+    let headers: HTTPHeaderDict = HTTPHeaderDict.from_pairs([("Accept-Encoding", "br")])
+    let supported: Vec<str> = ["gzip", "br"]
+    add_accept_encoding_header(mut headers, supported)
+    assert headers == HTTPHeaderDict.from_pairs([("Accept-Encoding", "br")])
+}
+
+test "TestNetworkingUtils.test_add_accept_encoding_header[empty]" {
+    let headers: HTTPHeaderDict = HTTPHeaderDict.from_pairs([])
+    let supported: Vec<str> = ["gzip", "br"]
+    add_accept_encoding_header(mut headers, supported)
+    assert headers == HTTPHeaderDict.from_pairs([("Accept-Encoding", "gzip, br")])
+}
+
+test "TestNetworkingUtils.test_add_accept_encoding_header[content-type]" {
+    let headers: HTTPHeaderDict = HTTPHeaderDict.from_pairs([("Content-type", "application/json")])
+    let supported: Vec<str> = []
+    add_accept_encoding_header(mut headers, supported)
+    assert headers == HTTPHeaderDict.from_pairs([("Content-type", "application/json"), ("Accept-Encoding", "identity")])
+    assert headers.sensitive() == [("Content-type", "application/json"), ("Accept-Encoding", "identity")]
+}
+
+test "TestNetworkingUtils.test_should_strip_sensitive_headers[https://example.com/ -> https://github.com/]" {
+    assert should_strip_sensitive_headers("https://example.com/", "https://github.com/")
+}
+
+test "TestNetworkingUtils.test_should_strip_sensitive_headers[https://example.com/ -> https://www.example.com/]" {
+    assert should_strip_sensitive_headers("https://example.com/", "https://www.example.com/")
+}
+
+test "TestNetworkingUtils.test_should_strip_sensitive_headers[https://www.example.com/ -> https://example.com/]" {
+    assert should_strip_sensitive_headers("https://www.example.com/", "https://example.com/")
+}
+
+test "TestNetworkingUtils.test_should_strip_sensitive_headers[https://www.example.com/ -> https://other.example.com/]" {
+    assert should_strip_sensitive_headers("https://www.example.com/", "https://other.example.com/")
+}
+
+test "TestNetworkingUtils.test_should_strip_sensitive_headers[https://example.com/ -> https://example.com:999/]" {
+    assert should_strip_sensitive_headers("https://example.com/", "https://example.com:999/")
+}
+
+test "TestNetworkingUtils.test_should_strip_sensitive_headers[https://example.com:999/ -> https://example.com:443/]" {
+    assert should_strip_sensitive_headers("https://example.com:999/", "https://example.com:443/")
+}
+
+test "TestNetworkingUtils.test_should_strip_sensitive_headers[https://example.com:999/ -> https://example.com/]" {
+    assert should_strip_sensitive_headers("https://example.com:999/", "https://example.com/")
+}
+
+test "TestNetworkingUtils.test_should_strip_sensitive_headers[https://example.com/ -> http://example.com/]" {
+    assert should_strip_sensitive_headers("https://example.com/", "http://example.com/")
+}
+
+test "TestNetworkingUtils.test_should_not_strip_sensitive_headers[https://example.com/ -> https://example.com/path]" {
+    assert !should_strip_sensitive_headers("https://example.com/", "https://example.com/path")
+}
+
+test "TestNetworkingUtils.test_should_not_strip_sensitive_headers[https://example.com:443/ -> https://example.com/]" {
+    assert !should_strip_sensitive_headers("https://example.com:443/", "https://example.com/")
+}
+
+test "TestNetworkingUtils.test_should_not_strip_sensitive_headers[https://example.com/ -> https://example.com:443/]" {
+    assert !should_strip_sensitive_headers("https://example.com/", "https://example.com:443/")
+}
+
+test "TestNetworkingUtils.test_should_not_strip_sensitive_headers[http://example.com:80/ -> http://example.com/]" {
+    assert !should_strip_sensitive_headers("http://example.com:80/", "http://example.com/")
+}
+
+test "TestNetworkingUtils.test_should_not_strip_sensitive_headers[http://example.com/ -> http://example.com:80/]" {
+    assert !should_strip_sensitive_headers("http://example.com/", "http://example.com:80/")
+}
+
+test "TestNetworkingUtils.test_should_not_strip_sensitive_headers[http://example.com/ -> https://example.com/]" {
+    assert !should_strip_sensitive_headers("http://example.com/", "https://example.com/")
+}
+
+// ---------------------------------------------------------------------------
+// TestInstanceStoreMixin
+// ---------------------------------------------------------------------------
+
+test "TestInstanceStoreMixin.test_mixin" {
+    let store: InstanceStore = InstanceStore.new()
+
+    let d1: Vec<(str, InstanceArg)> = [
+        ("d", InstanceArg.Nested { entries: [
+            ("a", InstanceArg.Int { v: 1 }),
+            ("b", InstanceArg.Int { v: 2 }),
+            ("c", InstanceArg.Set { items: [InstanceArg.Str { v: "d" }, InstanceArg.Int { v: 4 }] }),
+        ] }),
+    ]
+    let d2: Vec<(str, InstanceArg)> = [
+        ("d", InstanceArg.Nested { entries: [
+            ("a", InstanceArg.Int { v: 1 }),
+            ("b", InstanceArg.Int { v: 2 }),
+            ("c", InstanceArg.Set { items: [InstanceArg.Str { v: "e" }, InstanceArg.Int { v: 4 }] }),
+        ] }),
+    ]
+    let d3: Vec<(str, InstanceArg)> = [
+        ("d", InstanceArg.Nested { entries: [
+            ("a", InstanceArg.Int { v: 1 }),
+            ("b", InstanceArg.Int { v: 2 }),
+            ("g", InstanceArg.Set { items: [InstanceArg.Str { v: "d" }, InstanceArg.Int { v: 4 }] }),
+        ] }),
+    ]
+    assert store.get_instance(d1) == store.get_instance(d1)
+    assert store.get_instance(d2) != store.get_instance(d1)
+    assert store.get_instance(d1) != store.get_instance(d3)
+
+    let e1: Vec<(str, InstanceArg)> = [("d", InstanceArg.Int { v: 1 }), ("e", InstanceArg.List { items: [1, 2, 3] })]
+    let e2: Vec<(str, InstanceArg)> = [("d", InstanceArg.Int { v: 1 }), ("e", InstanceArg.List { items: [1, 2, 3, 4] })]
+    assert store.get_instance(e1) == store.get_instance(e1)
+    assert store.get_instance(e1) != store.get_instance(e2)
+
+    // Object identity of cookiejar is represented by a unique id token.
+    let cookiejar_id: u64 = 1u64
+    let fresh_jar_id: u64 = 2u64
+    let b1: Vec<(str, InstanceArg)> = [("b", InstanceArg.List { items: [1, 2] }), ("c", InstanceArg.Jar { id: cookiejar_id })]
+    let b_fresh: Vec<(str, InstanceArg)> = [("b", InstanceArg.List { items: [1, 2] }), ("c", InstanceArg.Jar { id: fresh_jar_id })]
+    let b1_reordered: Vec<(str, InstanceArg)> = [("c", InstanceArg.Jar { id: cookiejar_id }), ("b", InstanceArg.List { items: [1, 2] })]
+    assert store.get_instance(b1) == store.get_instance(b1)
+    assert store.get_instance(b1) != store.get_instance(b_fresh)
+    // Different order
+    assert store.get_instance(b1_reordered) == store.get_instance(b1)
+
+    let t_key: Vec<(str, InstanceArg)> = [("t", InstanceArg.Int { v: 1234 })]
+    let m: u64 = store.get_instance(t_key)
+    assert store.get_instance(t_key) == m
+    store.clear_instances()
+    assert store.get_instance(t_key) != m
+}
+
+// ---------------------------------------------------------------------------
+// TestNetworkingExceptions
+// ---------------------------------------------------------------------------
+
+priv fn net_test_create_response(status: u16) -> Response {
+    let headers: Vec<(str, str)> = [("tesT", "test")]
+    Response.new(status, "http://example.com", headers, std.bytes.of_str("test"))
+}
+
+test "TestNetworkingExceptions.test_http_error" {
+    let response: Response = net_test_create_response(403u16)
+    let response_reason: str = response.reason.clone()
+    let error: HTTPError = HTTPError.new(response)
+    assert error.status == 403u16
+    assert std.text.show(error) == error.msg && error.msg == "HTTP Error 403: Forbidden"
+    assert error.reason == response_reason
+    assert error.response.status == 403u16 && error.response.url == "http://example.com"
+    assert error.response.get_header("test") == Option.Some("test")
+    let data: Vec<u8> = error.response.read(Option.None)
+    assert data == std.bytes.of_str("test")
+    assert HTTPError.repr(error) == "<HTTPError 403: Forbidden>"
+}
+
+test "TestNetworkingExceptions.test_redirect_http_error" {
+    let response: Response = net_test_create_response(301u16)
+    let error: HTTPError = HTTPError.new_redirect(response, true)
+    assert std.text.show(error) == error.msg && error.msg == "HTTP Error 301: Moved Permanently (redirect loop detected)"
+    assert error.reason == "Moved Permanently"
+}
+
+test "TestNetworkingExceptions.test_incomplete_read_error" {
+    let error: IncompleteRead = IncompleteRead.new(4u64, Option.Some(3u64), Option.Some("test"))
+    assert IncompleteRead.repr(error) == "<IncompleteRead: 4 bytes read, 3 more expected>"
+    assert std.text.show(error) == error.msg && error.msg == "4 bytes read, 3 more expected"
+    assert error.partial == 4u64
+    assert error.expected == Option.Some(3u64)
+    assert error.cause == Option.Some("test")
+
+    let error2: IncompleteRead = IncompleteRead.new(3u64, Option.None, Option.None)
+    assert IncompleteRead.repr(error2) == "<IncompleteRead: 3 bytes read>"
+    assert std.text.show(error2) == "3 bytes read"
+}
+
+// ---------------------------------------------------------------------------
+// TestHttpFD (local 127.0.0.1 HTTP server, 10 KiB mp4, regular + chunked)
+// ---------------------------------------------------------------------------
+
+priv const NET_TEST_SIZE: u64 = 10_240u64
+
+priv fn net_test_read_head(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+        let s: str = buf.to_str() ?? ""
+        if s.contains("\r\n\r\n") {
+            return s
+        }
+        if got == 0u64 {
+            return s
+        }
+    }
+}
+
+priv fn net_test_find_header(head: str, name: str) -> Option<str> {
+    let lines: Vec<str> = head.split("\r\n")
+    for i in 1..lines.len() {
+        let line: str = lines[i].clone()
+        let colon: u64 = line.find(":") ?? std.u64.MAX
+        if colon != std.u64.MAX {
+            let key: str = line[0..colon].clone()
+            if key.eq_ignore_ascii_case(name) {
+                return Option.Some(line[colon + 1u64..].clone().trim())
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn net_test_request_path(head: str) -> str {
+    let lines: Vec<str> = head.split("\r\n")
+    if lines.len() == 0 {
+        return ""
+    }
+    let line: str = lines[0].clone()
+    let sp1: u64 = line.find(" ") ?? std.u64.MAX
+    if sp1 == std.u64.MAX {
+        return ""
+    }
+    let rest: str = line[sp1 + 1u64..].clone()
+    let sp2: u64 = rest.find(" ") ?? std.u64.MAX
+    if sp2 == std.u64.MAX {
+        return rest
+    }
+    rest[0..sp2].clone()
+}
+
+priv fn net_test_parse_range(val: str) -> Option<(u64, u64)> {
+    let eq: u64 = val.find("=") ?? std.u64.MAX
+    if eq == std.u64.MAX {
+        return Option.None
+    }
+    let rest: str = val[eq + 1u64..].clone()
+    let dash: u64 = rest.find("-") ?? std.u64.MAX
+    if dash == std.u64.MAX {
+        return Option.None
+    }
+    let start: Option<u64> = try std.num.parse_u64(rest[0..dash].clone())
+    let end: Option<u64> = try std.num.parse_u64(rest[dash + 1u64..].clone())
+    match (start, end) {
+        (.Some(a), .Some(b)) => if a <= b { Option.Some((a, b)) } else { Option.None },
+        _ => Option.None,
+    }
+}
+
+priv fn net_test_build_response(head: str) -> Vec<u8> {
+    let path: str = net_test_request_path(head)
+    let range_enabled: bool = path == "/regular" || path == "/no-content-length"
+    let content_length_enabled: bool = path != "/no-content-length" && path != "/no-range-no-content-length"
+    let body_len: u64 = NET_TEST_SIZE
+    let extra_headers: str = ""
+    if range_enabled {
+        match net_test_find_header(head, "Range") {
+            .Some(v) => match net_test_parse_range(v) {
+                .Some((start, end)) => {
+                    body_len = end - start + 1u64
+                    extra_headers = "Content-Range: bytes $start-$end/${NET_TEST_SIZE}\r\n"
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    let head_out: str = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n"
+    head_out.push(extra_headers)
+    if content_length_enabled {
+        head_out.push("Content-Length: $body_len\r\n")
+    }
+    head_out.push("Connection: close\r\n\r\n")
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(head_out)
+    for i in 0..body_len {
+        let _ = i
+        out.push_byte(35u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn net_test_serve(listener: std.os.Fd, total: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let served: u64 = 0
+    while served < total {
+        let conn: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let head: str = net_test_read_head(conn)?
+        let resp: Vec<u8> = net_test_build_response(head)
+        std.sys.Net.send(conn, resp.view_of())?
+        served += 1u64
+    }
+}
+
+priv fn net_test_download(url: str, dest: str, chunk_size: u64) -> u64 needs { HttpClient, std.sys.Fs } fails { DlpError } {
+    let out: Vec<u8> = []
+    let total: u64 = 0
+    let content_len: u64 = 0
+    loop {
+        let req: HttpRequest = HttpRequest.get(url).with_cookies(false)
+        if chunk_size > 0u64 {
+            let end: u64 = if content_len > 0u64 && total + chunk_size - 1u64 >= content_len {
+                content_len - 1u64
+            } else {
+                total + chunk_size - 1u64
+            }
+            req = req.with_header("Range", "bytes=$total-$end")
+        }
+        let stream: HttpStream = HttpClient.open_stream(req)?
+        defer { HttpClient.close_stream(move stream) ?? () }
+        let status: u16 = stream.status
+        let headers: Vec<(str, str)> = stream.headers.clone()
+        if status < 200u16 || status >= 300u16 {
+            fail DlpError.make(.Download, "unexpected HTTP status $status")
+        }
+        let data: Vec<u8> = HttpClient.read_stream_all(mut stream)?
+        if data.len() > 0u64 {
+            out.push_bytes(data.view_of())
+        }
+        total = out.len()
+        if chunk_size == 0u64 {
+            break
+        }
+        let cr_opt: Option<str> = Option.None
+        for i in 0..headers.len() {
+            if headers[i].0.eq_ignore_ascii_case("Content-Range") {
+                cr_opt = Option.Some(headers[i].1.clone())
+            }
+        }
+        match cr_opt {
+            .None => break,
+            .Some(cr) => {
+                let slash: u64 = cr.rfind("/") ?? std.u64.MAX
+                if slash == std.u64.MAX {
+                    break
+                }
+                let tot_opt: Option<u64> = try std.num.parse_u64(cr[slash + 1u64..].clone())
+                match tot_opt {
+                    .Some(t) => {
+                        content_len = t
+                        if total >= content_len {
+                            break
+                        }
+                    },
+                    .None => break,
+                }
+            },
+        }
+        if data.len() == 0u64 {
+            break
+        }
+    }
+    let n: u64 = out.len()
+    match (try std.sys.Fs.write(dest, out)) {
+        .Ok(_) => (),
+        .Err(_) => fail DlpError.make(.Download, "unable to write $dest"),
+    }
+    n
+}
+
+priv fn net_test_file_ok(path: str) -> bool needs { std.sys.Fs } {
+    let data: Vec<u8> = std.sys.Fs.read(path) ?? []
+    if data.len() != NET_TEST_SIZE {
+        return false
+    }
+    for i in 0..data.len() {
+        if data[i] != 35u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn net_test_download_all(chunk_size: u64, server_requests: u64) needs { HttpClient, std.sys.Fs, std.sys.Net, std.sys.Env, std.tasks.Tasks } fails { DlpError, std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix("bdlp-http")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir: str = std.r#test.TempDir.path(td)
+    let dest: str = "$dir/testfile.mp4"
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let srv_ok: bool = scope {
+        let srv = fork { net_test_serve(listener, server_requests)? }
+        let loop_res: Result<(), DlpError> = try {
+            let endpoints: Vec<str> = ["regular", "no-content-length", "no-range", "no-range-no-content-length"]
+            for ep in endpoints {
+                let url: str = "http://127.0.0.1:$port/$ep"
+                let got: u64 = net_test_download(url, dest, chunk_size)?
+                assert got == NET_TEST_SIZE
+                assert net_test_file_ok(dest)
+            }
+            ()
+        }
+        let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+        assert joined.is_ok()
+        match loop_res {
+            .Ok(_) => true,
+            .Err(e) => fail e,
+        }
+    }
+    assert srv_ok
+}
+
+@timeout(ms: 20000)
+test "TestHttpFD.test_regular" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        net_test_download_all(0u64, 4u64)?
+    }
+}
+
+@timeout(ms: 20000)
+test "TestHttpFD.test_chunked" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        net_test_download_all(1000u64, 24u64)?
+    }
 }

@@ -1,5 +1,329 @@
 namespace bdlp
 
+// ============================================================================
+// Port of yt_dlp/postprocessor/ (common.py, ffmpeg.py, modify_chapters.py,
+// metadataparser.py, exec.py, sponsorblock.py, embedthumbnail.py,
+// movefilesafterdownload.py, xattrpp.py) to Blood.
+// ============================================================================
+
+pub const DEFAULT_SPONSORBLOCK_CHAPTER_TITLE: str = "[SponsorBlock]: %(category_names)l"
+const TINY_CHAPTER_DURATION: f64 = 1.0
+const UNSAFE_DEFAULT_CHARS: str = "\"' \n\t;&|^$%*<>{}()[]`#\\"
+const SAFE_EXEC_CONVERSIONS: str = "difq"
+
+// ---------------------------------------------------------------------------
+// Small helpers (kept local to this file; integration may swap for utils seam)
+// ---------------------------------------------------------------------------
+
+priv fn pp_fmin(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn pp_fmax(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+pub fn pp_copy_str(s: str) -> str {
+    let out: str = ""
+    out.push(s)
+    out
+}
+
+pub fn pp_nul() -> str {
+    std.text.from_scalar(0u32)
+}
+
+pub fn pp_empty_files() -> Vec<str> {
+    let v: Vec<str> = []
+    v
+}
+
+pub fn pp_fmt6(x: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, 6)
+}
+
+pub fn pp_num_text(x: f64) -> str {
+    std.text.show(x)
+}
+
+pub fn pp_json_f64(v: Json) -> Option<f64> {
+    match v {
+        Json.Num { text, .. } => .Some(std.num.parse_f64(text) ?? 0.0),
+        Json.Str { v } => {
+            let parsed: Result<f64, std.Malformed> = try { std.num.parse_f64(v.clone())? }
+            match parsed {
+                .Ok(x) => .Some(x),
+                .Err(_) => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn pp_info_f64(info: Info, key: str) -> Option<f64> {
+    match info.get(key) {
+        .Some(v) => pp_json_f64(v),
+        .None => .None,
+    }
+}
+
+pub fn pp_info_str(info: Info, key: str) -> Option<str> {
+    match info.get(key) {
+        .Some(v) => match v {
+            Json.Str { v } => .Some(v),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn pp_info_bool(info: Info, key: str) -> Option<bool> {
+    match info.get(key) {
+        .Some(v) => match v {
+            Json.Bool { v } => .Some(v),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn pp_info_list(info: Info, key: str) -> Vec<Json> {
+    match info.get(key) {
+        .Some(v) => v.as_list() ?? [],
+        .None => [],
+    }
+}
+
+pub fn pp_info_chapter_list(info: Info, key: str) -> Vec<Info> {
+    let out: Vec<Info> = []
+    for v in pp_info_list(info, key) {
+        out.push(v.as_object() ?? Info.new())
+    }
+    out
+}
+
+pub fn pp_json_to_str(v: Json) -> str {
+    match v {
+        Json.Str { v } => v.clone(),
+        Json.Num { text, .. } => text.clone(),
+        Json.Bool { v } => if v { "True" } else { "False" },
+        Json.Null => "None",
+        _ => dumps_py(v, false, Option.None),
+    }
+}
+
+/// Python `shlex.quote` / `shlex.join` for a single POSIX shell word.
+pub fn pp_shell_quote_one(s: str) -> str {
+    if s.len() == 0 {
+        return "''"
+    }
+    let safe: bool = true
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 64u8 || b == 37u8
+            || b == 43u8 || b == 61u8 || b == 58u8 || b == 44u8 || b == 46u8
+            || b == 47u8 || b == 45u8
+        if !ok {
+            safe = false
+            break
+        }
+    }
+    if safe {
+        return s.clone()
+    }
+    let out: str = "'"
+    for i in 0..s.len() {
+        if s.byte(i) == 39u8 {
+            out.push("'\\''")
+        } else {
+            let ch: str = s[i..i + 1].clone()
+            out.push(ch)
+        }
+    }
+    out.push("'")
+    out
+}
+
+pub fn pp_shell_quote_list(args: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for a in args {
+        parts.push(pp_shell_quote_one(a.clone()))
+    }
+    std.text.join(parts, " ")
+}
+
+/// Splits a filename into (stem, ".ext") like `os.path.splitext`.
+pub fn pp_split_ext(filename: str) -> (str, str) {
+    let last_dot: i64 = -1i64
+    let i: u64 = 0
+    while i < filename.len() {
+        let b: u8 = filename.byte(i)
+        if b == 47u8 {
+            last_dot = -1i64
+        } else if b == 46u8 {
+            last_dot = i.to_i64()
+        }
+        i += 1
+    }
+    if last_dot < 0 {
+        return (filename.clone(), "")
+    }
+    let dot: u64 = last_dot.to_u64()
+    (filename[0..dot].clone(), filename[dot..filename.len()].clone())
+}
+
+pub fn pp_prepend_extension(filename: str, ext: str) -> str {
+    let (name, real_ext) = pp_split_ext(filename)
+    if real_ext.len() > 0 {
+        "$name.$ext$real_ext"
+    } else {
+        "$filename.$ext"
+    }
+}
+
+pub fn pp_replace_extension(filename: str, new_ext: str, expected_real_ext: Option<str>) -> str {
+    let (name, real_ext) = pp_split_ext(filename)
+    let base: str = filename.clone()
+    match expected_real_ext {
+        .Some(exp) => {
+            if real_ext.len() > 1 && real_ext[1..real_ext.len()] == exp {
+                base = name
+            }
+        },
+        .None => {
+            base = name
+        },
+    }
+    "$base.$new_ext"
+}
+
+pub fn pp_determine_ext(url: str) -> str {
+    if url.len() == 0 || !url.contains(".") {
+        return "unknown_video"
+    }
+    let qpos: u64 = url.find("?") ?? url.len()
+    let head: str = url[0..qpos].clone()
+    let dot: u64 = head.rfind(".") ?? head.len()
+    if dot >= head.len() {
+        return "unknown_video"
+    }
+    let guess: str = head[dot + 1..head.len()].clone()
+    if guess.len() == 0 {
+        return "unknown_video"
+    }
+    let ok: bool = true
+    for i in 0..guess.len() {
+        let b: u8 = guess.byte(i)
+        if !((b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)) {
+            ok = false
+            break
+        }
+    }
+    if ok { guess } else { "unknown_video" }
+}
+
+pub fn pp_ordered_set(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if !out.contains(item.clone()) {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn pp_iso639_short2long(code: str) -> Option<str> {
+    match code {
+        "en" => .Some("eng"),
+        "de" => .Some("ger"),
+        "fr" => .Some("fre"),
+        "es" => .Some("spa"),
+        "it" => .Some("ita"),
+        "pt" => .Some("por"),
+        "ru" => .Some("rus"),
+        "ja" => .Some("jpn"),
+        "ko" => .Some("kor"),
+        "zh" => .Some("chi"),
+        "ar" => .Some("ara"),
+        "hi" => .Some("hin"),
+        "id" => .Some("ind"),
+        "nl" => .Some("dut"),
+        "pl" => .Some("pol"),
+        "tr" => .Some("tur"),
+        "vi" => .Some("vie"),
+        "th" => .Some("tha"),
+        "sv" => .Some("swe"),
+        "uk" => .Some("ukr"),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Media extension tables (yt-dlp utils/_utils.py MEDIA_EXTENSIONS)
+// ---------------------------------------------------------------------------
+
+pub fn pp_common_video_exts() -> Vec<str> {
+    ["avi", "flv", "mkv", "mov", "mp4", "webm"]
+}
+
+pub fn pp_common_audio_exts() -> Vec<str> {
+    ["aiff", "alac", "flac", "m4a", "mka", "mp3", "ogg", "opus", "wav"]
+}
+
+pub fn pp_video_exts() -> Vec<str> {
+    ["3g2", "3gp", "f4v", "mk3d", "divx", "mpg", "ogv", "m4v", "wmv", "avi", "flv", "mkv", "mov", "mp4", "webm"]
+}
+
+pub fn pp_audio_exts() -> Vec<str> {
+    ["aac", "ape", "asf", "f4a", "f4b", "m4b", "m4r", "oga", "ogx", "spx", "vorbis", "wma", "weba", "aiff", "alac", "flac", "m4a", "mka", "mp3", "ogg", "opus", "wav"]
+}
+
+pub fn pp_thumbnail_exts() -> Vec<str> {
+    ["jpg", "png", "webp"]
+}
+
+pub fn pp_subtitle_exts() -> Vec<str> {
+    ["srt", "vtt", "ass", "lrc"]
+}
+
+/// `resolve_mapping(source, mapping)` from ffmpeg.py: (target, error_message).
+pub fn pp_resolve_mapping(source: str, mapping: str) -> (Option<str>, Option<str>) {
+    let lower: str = std.text.ascii_lower_str(mapping)
+    for pair in lower.split("/") {
+        let gt: u64 = pair.find(">") ?? pair.len()
+        if gt >= pair.len() {
+            let target: str = pair.trim().clone()
+            if target == source {
+                return (.Some(target.clone()), .Some("already is in target format $source"))
+            }
+            return (.Some(target), Option.None)
+        }
+        let left: str = pair[0..gt].trim().clone()
+        let right: str = pair[gt + 1..pair.len()].trim().clone()
+        if left == source {
+            if right == source {
+                return (.Some(right.clone()), .Some("already is in target format $source"))
+            }
+            return (.Some(right), Option.None)
+        }
+    }
+    (Option.None, .Some("could not find a mapping for $source"))
+}
+
+pub fn pp_create_mapping_re(supported: Vec<str>) -> str {
+    let alts: Vec<str> = []
+    for s in supported {
+        alts.push(s.clone())
+    }
+    let joined: str = std.text.join(alts, "|")
+    "(?:\\s*\\w+\\s*>)?\\s*(?:$joined)\\s*(?:/(?:(?:\\s*\\w+\\s*>)?\\s*(?:$joined)\\s*))*$"
+}
+
+// ---------------------------------------------------------------------------
+// PostProcessor base (common.py)
+// ---------------------------------------------------------------------------
+
 pub struct PostProcessor {
     pub name: str = "",
 }
@@ -9,11 +333,77 @@ pub fn PostProcessor.new(name: str) -> PostProcessor {
 }
 
 pub fn PostProcessor.run(pp: PostProcessor, info: Info) -> Info fails { DlpError } {
+    let _ = pp
     info.clone()
 }
 
+pub fn PostProcessor.run_full(pp: PostProcessor, info: Info) -> (Vec<str>, Info) fails { DlpError } {
+    let _ = pp
+    ([], info.clone())
+}
+
+pub fn PostProcessor.pp_key(pp: PostProcessor) -> str {
+    let name: str = pp.name.clone()
+    if name.ends_with("PP") {
+        name = name[0..name.len() - 2].clone()
+    }
+    if name.len() >= 6 && std.text.ascii_lower_str(name[0..6].clone()) == "ffmpeg" {
+        name = name[6..name.len()].clone()
+    }
+    name
+}
+
+pub fn PostProcessor.to_screen(pp: PostProcessor, text: str) {
+    let _ = pp
+    let _ = text
+}
+
+pub fn PostProcessor.report_warning(pp: PostProcessor, text: str) {
+    let _ = pp
+    let _ = text
+}
+
+pub fn PostProcessor.write_debug(pp: PostProcessor, text: str) {
+    let _ = pp
+    let _ = text
+}
+
+pub fn PostProcessor.try_utime(pp: PostProcessor, path: str, atime: f64, mtime: f64, errnote: str) {
+    let _ = pp
+    let _ = path
+    let _ = atime
+    let _ = mtime
+    let _ = errnote
+}
+
+/// `_restrict_to(video=..., audio=..., images=...)` format type check.
+pub fn pp_format_type(info: Info) -> str {
+    let vcodec: str = pp_info_str(info, "vcodec") ?? ""
+    if vcodec != "none" {
+        return "video"
+    }
+    let acodec: str = pp_info_str(info, "acodec") ?? ""
+    if acodec != "none" {
+        return "audio"
+    }
+    "images"
+}
+
+pub fn pp_restrict_allows(info: Info, video: bool, audio: bool, images: bool) -> bool {
+    match pp_format_type(info) {
+        "video" => video,
+        "audio" => audio,
+        _ => images,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FFmpegPostProcessor (ffmpeg.py)
+// ---------------------------------------------------------------------------
+
 pub struct FFmpegPostProcessor {
     pub ffmpeg_location: Option<str> = .None,
+    pub downloader: Option<YoutubeDL> = .None,
 }
 
 pub fn FFmpegPostProcessor.new(ffmpeg_location: Option<str>) -> FFmpegPostProcessor {
@@ -21,22 +411,3914 @@ pub fn FFmpegPostProcessor.new(ffmpeg_location: Option<str>) -> FFmpegPostProces
 }
 
 pub fn FFmpegPostProcessor.run(pp: FFmpegPostProcessor, info: Info) -> Info fails { DlpError } {
+    let _ = pp
     info.clone()
+}
+
+pub fn FFmpegPostProcessor.run_full(pp: FFmpegPostProcessor, info: Info) -> (Vec<str>, Info) fails { DlpError } {
+    let _ = pp
+    ([], info.clone())
+}
+
+pub fn FFmpegPostProcessor.ffmpeg_path(pp: FFmpegPostProcessor) -> Option<str> {
+    match pp.ffmpeg_location {
+        .Some(loc) => .Some(loc.clone()),
+        .None => .Some("ffmpeg"),
+    }
+}
+
+pub fn FFmpegPostProcessor.ffprobe_path(pp: FFmpegPostProcessor) -> Option<str> {
+    match pp.ffmpeg_location {
+        .Some(loc) => .Some("$loc/ffprobe"),
+        .None => .Some("ffprobe"),
+    }
+}
+
+pub struct ProcResult {
+    pub stdout: str = "",
+    pub stderr: str = "",
+    pub code: i64 = -1,
+    pub ok: bool = false,
+}
+
+pub fn pp_exit_code(status: std.sys.Exit) -> i64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => (0i64 - number.to_i64()),
+        std.sys.Exit.Unknown => -1i64,
+    }
+}
+
+pub fn pp_run_process(args: Vec<str>) -> ProcResult needs { std.sys.Process } {
+    if args.len() == 0 {
+        return ProcResult {}
+    }
+    let cmd = std.sys.command(args[0].clone())
+    for i in 1..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        let code: i64 = pp_exit_code(out.status)
+        ProcResult { stdout: out.stdout.clone(), stderr: out.stderr.clone(), code: code, ok: code == 0 }
+    } catch {
+        std.sys.Nonzero { output } => {
+            let code: i64 = pp_exit_code(output.status)
+            ProcResult { stdout: output.stdout.clone(), stderr: output.stderr.clone(), code: code, ok: false }
+        },
+        std.sys.IoError { .. } => ProcResult {},
+    }
+}
+
+/// Runs `ffmpeg -bsfs` and returns the detected version (e.g. "9.1") or None.
+pub fn pp_detect_ffmpeg_version(exe: str) -> Option<str> needs { std.sys.Process } {
+    let res: ProcResult = pp_run_process([exe.clone(), "-bsfs"])
+    if !res.ok {
+        return Option.None
+    }
+    let combined: str = "${res.stdout}${res.stderr}"
+    let pat: str = "version"
+    let at: u64 = combined.find(pat) ?? combined.len()
+    if at >= combined.len() {
+        return .Some("present")
+    }
+    let i: u64 = at + pat.len()
+    while i < combined.len() && (combined.byte(i) == 32u8 || combined.byte(i) == 9u8) {
+        i += 1
+    }
+    let start: u64 = i
+    while i < combined.len() {
+        let b: u8 = combined.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 45u8 || b == 95u8
+            || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !ok {
+            break
+        }
+        i += 1
+    }
+    if i == start {
+        return .Some("present")
+    }
+    let ver: str = combined[start..i].clone()
+    if ver.starts_with("n") {
+        let rest: str = ver[1..ver.len()].clone()
+        let all_digits: bool = rest.len() > 0
+        for k in 0..rest.len() {
+            let b: u8 = rest.byte(k)
+            if !((b >= 48u8 && b <= 57u8) || b == 46u8) {
+                all_digits = false
+                break
+            }
+        }
+        if all_digits {
+            ver = rest
+        }
+    }
+    .Some(ver)
+}
+
+pub fn FFmpegPostProcessor.available(pp: FFmpegPostProcessor) -> bool needs { std.sys.Process } {
+    match pp.ffmpeg_path() {
+        .Some(exe) => pp_detect_ffmpeg_version(exe).is_some(),
+        .None => false,
+    }
+}
+
+pub fn FFmpegPostProcessor.executable(pp: FFmpegPostProcessor) -> Option<str> {
+    pp.ffmpeg_path()
+}
+
+pub fn FFmpegPostProcessor.probe_available(pp: FFmpegPostProcessor) -> bool needs { std.sys.Process } {
+    match pp.ffprobe_path() {
+        .Some(exe) => pp_detect_ffmpeg_version(exe).is_some(),
+        .None => false,
+    }
+}
+
+pub fn FFmpegPostProcessor.probe_executable(pp: FFmpegPostProcessor) -> Option<str> {
+    pp.ffprobe_path()
+}
+
+pub fn FFmpegPostProcessor.check_version(pp: FFmpegPostProcessor) needs { std.sys.Process } fails { DlpError } {
+    if !pp.available() {
+        fail DlpError.make(.PostProcessing, "ffmpeg not found. Please install or provide the path using --ffmpeg-location")
+    }
+}
+
+pub fn FFmpegPostProcessor.stream_copy_opts(copy: bool, ext: Option<str>) -> Vec<str> {
+    let opts: Vec<str> = ["-map", "0", "-dn", "-ignore_unknown"]
+    if copy {
+        opts.push("-c")
+        opts.push("copy")
+    }
+    if ext is .Some(e) {
+        if e == "mp4" || e == "mov" || e == "m4a" {
+            opts.push("-c:s")
+            opts.push("mov_text")
+        }
+    }
+    opts
+}
+
+pub fn FFmpegPostProcessor.ffmpeg_filename_argument(fname: str) -> str {
+    if fname.starts_with("http://") || fname.starts_with("https://") {
+        return fname.clone()
+    }
+    if fname == "-" {
+        return fname.clone()
+    }
+    "file:$fname"
+}
+
+pub fn FFmpegPostProcessor.quote_for_ffmpeg(string: str) -> str {
+    let replaced: str = string.replace("'", "'\\''")
+    let reduced: str = replaced.replace("'''", "'")
+    let out: str = reduced.clone()
+    if out.starts_with("'") {
+        out = out[1..out.len()].clone()
+    } else {
+        out = "'$out"
+    }
+    if out.ends_with("'") {
+        out = out[0..out.len() - 1].clone()
+    } else {
+        out.push("'")
+    }
+    out
+}
+
+pub fn FFmpegPostProcessor.concat_spec(in_files: Vec<str>, concat_opts: Vec<ConcatOpt>) -> str {
+    let out: str = "ffconcat version 1.0\n"
+    for i in 0..in_files.len() {
+        let file: str = in_files[i].clone()
+        let farg: str = FFmpegPostProcessor.ffmpeg_filename_argument(file)
+        let quoted: str = FFmpegPostProcessor.quote_for_ffmpeg(farg)
+        out.push("file $quoted\n")
+        if i < concat_opts.len() {
+            let opts: ConcatOpt = concat_opts[i].clone()
+            if opts.inpoint is .Some(v) {
+                out.push("inpoint $v\n")
+            }
+            if opts.outpoint is .Some(v) {
+                out.push("outpoint $v\n")
+            }
+            if opts.duration is .Some(v) {
+                out.push("duration $v\n")
+            }
+        }
+    }
+    out
+}
+
+pub fn FFmpegPostProcessor.real_run_ffmpeg(
+    pp: FFmpegPostProcessor,
+    input_path_opts: Vec<(str, Vec<str>)>,
+    output_path_opts: Vec<(str, Vec<str>)>,
+    expected_retcodes: Vec<i64>,
+) -> str needs { std.sys.Process } fails { DlpError } {
+    pp.check_version()?
+    let exe: str = pp.executable() ?? "ffmpeg"
+    let cmd: Vec<str> = [exe.clone(), "-y"]
+    if exe.ends_with("ffmpeg") {
+        cmd.push("-loglevel")
+        cmd.push("repeat+info")
+    }
+    for pair in input_path_opts {
+        let path: str = pair.0
+        if path.len() == 0 {
+            continue
+        }
+        for opt in pair.1 {
+            cmd.push(opt.clone())
+        }
+        cmd.push("-i")
+        cmd.push(FFmpegPostProcessor.ffmpeg_filename_argument(path))
+    }
+    for pair in output_path_opts {
+        let path: str = pair.0
+        if path.len() == 0 {
+            continue
+        }
+        for opt in pair.1 {
+            cmd.push(opt.clone())
+        }
+        cmd.push("-movflags")
+        cmd.push("+faststart")
+        cmd.push(FFmpegPostProcessor.ffmpeg_filename_argument(path))
+    }
+    let res: ProcResult = pp_run_process(cmd)
+    let allowed: bool = if expected_retcodes.len() == 0 {
+        res.code == 0
+    } else {
+        let hit: bool = false
+        for rc in expected_retcodes {
+            if rc == res.code {
+                hit = true
+            }
+        }
+        hit
+    }
+    if !allowed {
+        let lines: Vec<str> = res.stderr.trim().lines()
+        let last: str = if lines.len() > 0 { lines[lines.len() - 1].clone() } else { res.stderr.trim().clone() }
+        fail DlpError.make(.PostProcessing, last)
+    }
+    res.stderr.clone()
+}
+
+pub fn FFmpegPostProcessor.run_ffmpeg(
+    pp: FFmpegPostProcessor,
+    path: str,
+    out_path: Option<str>,
+    opts: Vec<str>,
+) needs { std.sys.Process } fails { DlpError } {
+    let outputs: Vec<(str, Vec<str>)> = []
+    match out_path {
+        .Some(p) => outputs.push((p.clone(), opts.clone())),
+        .None => {},
+    }
+    let _: str = pp.real_run_ffmpeg([(path.clone(), [])], outputs, [0i64])?
+}
+
+pub fn FFmpegPostProcessor.run_ffmpeg_multiple_files(
+    pp: FFmpegPostProcessor,
+    input_paths: Vec<str>,
+    out_path: str,
+    opts: Vec<str>,
+) needs { std.sys.Process } fails { DlpError } {
+    let inputs: Vec<(str, Vec<str>)> = []
+    for p in input_paths {
+        inputs.push((p.clone(), []))
+    }
+    let _: str = pp.real_run_ffmpeg(inputs, [(out_path.clone(), opts.clone())], [0i64])?
+}
+
+pub fn FFmpegPostProcessor.get_audio_codec(pp: FFmpegPostProcessor, path: str) -> Option<str> needs { std.sys.Process } fails { DlpError } {
+    let use_ffprobe: bool = pp.probe_available()
+    if !use_ffprobe && !pp.available() {
+        fail DlpError.make(.PostProcessing, "ffprobe and ffmpeg not found. Please install or provide the path using --ffmpeg-location")
+    }
+    let args: Vec<str> = []
+    if use_ffprobe {
+        args.push(pp.probe_executable() ?? "ffprobe")
+        args.push("-show_streams")
+        args.push(FFmpegPostProcessor.ffmpeg_filename_argument(path.clone()))
+    } else {
+        args.push(pp.executable() ?? "ffmpeg")
+        args.push("-i")
+        args.push(FFmpegPostProcessor.ffmpeg_filename_argument(path.clone()))
+    }
+    let res: ProcResult = pp_run_process(args)
+    let expected: i64 = if use_ffprobe { 0i64 } else { 1i64 }
+    if res.code != expected {
+        return Option.None
+    }
+    if use_ffprobe {
+        let audio_codec: Option<str> = .None
+        for line in res.stdout.lines() {
+            if line.starts_with("codec_name=") {
+                let eq: u64 = line.find("=") ?? line.len()
+                if eq < line.len() {
+                    audio_codec = .Some(line[eq + 1..line.len()].trim().clone())
+                }
+            } else if line.trim() == "codec_type=audio" {
+                if audio_codec is .Some(c) {
+                    return .Some(c.clone())
+                }
+            }
+        }
+        return Option.None
+    }
+    let combined: str = res.stderr.clone()
+    let at: u64 = combined.find("Stream #") ?? combined.len()
+    if at < combined.len() {
+        let i: u64 = at
+        while i + 8 < combined.len() {
+            if combined[i..i + 7].clone() == "Audio: " {
+                let j: u64 = i + 7
+                let start: u64 = j
+                while j < combined.len() {
+                    let b: u8 = combined.byte(j)
+                    if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8)) {
+                        break
+                    }
+                    j += 1
+                }
+                if j > start {
+                    return .Some(combined[start..j].clone())
+                }
+                break
+            }
+            i += 1
+        }
+    }
+    Option.None
+}
+
+pub fn FFmpegPostProcessor.get_metadata_object(
+    pp: FFmpegPostProcessor,
+    path: str,
+    opts: Vec<str>,
+) -> Json needs { std.sys.Process } fails { DlpError } {
+    let args: Vec<str> = [
+        pp.probe_executable() ?? "ffprobe",
+        "-hide_banner",
+        "-show_format",
+        "-show_streams",
+        "-print_format",
+        "json",
+    ]
+    for o in opts {
+        args.push(o.clone())
+    }
+    args.push(FFmpegPostProcessor.ffmpeg_filename_argument(path.clone()))
+    let res: ProcResult = pp_run_process(args)
+    let parsed: Json = parse_json(res.stdout.clone(), false)?
+    parsed
+}
+
+pub fn FFmpegPostProcessor.get_stream_number(
+    pp: FFmpegPostProcessor,
+    path: str,
+    keys: Vec<str>,
+    value: Json,
+) -> (Option<u64>, u64) needs { std.sys.Process } fails { DlpError } {
+    let meta: Json = pp.get_metadata_object(path, [])?
+    let streams: Vec<Json> = match meta {
+        Json.Object { keys: ks, values: vs } => {
+            let out: Vec<Json> = []
+            for i in 0..ks.len() {
+                if ks[i] == "streams" {
+                    out = vs[i].as_list() ?? []
+                }
+            }
+            out
+        },
+        _ => [],
+    }
+    let target: str = pp_json_to_str(value.clone())
+    for i in 0..streams.len() {
+        let stream: Json = streams[i].clone()
+        match stream {
+            Json.Object { keys: ks, values: vs } => {
+                let cur: Json = Json.Null
+                let found: bool = true
+                for k in keys {
+                    let next_found: bool = false
+                    let next_val: Json = Json.Null
+                    for j in 0..ks.len() {
+                        if ks[j] == k {
+                            next_val = vs[j].clone()
+                            next_found = true
+                            break
+                        }
+                    }
+                    if !next_found {
+                        found = false
+                        break
+                    }
+                    cur = next_val
+                }
+                if found && pp_json_to_str(cur.clone()) == target {
+                    return (.Some(i), streams.len())
+                }
+            },
+            _ => {},
+        }
+    }
+    (Option.None, streams.len())
+}
+
+pub fn FFmpegPostProcessor.fixup_chapters(pp: FFmpegPostProcessor, mut info: Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError } {
+    let chapters: Vec<Json> = pp_info_list(info.clone(), "chapters")
+    if chapters.len() > 0 {
+        let last: Json = chapters[chapters.len() - 1].clone()
+        let end_missing: bool = true
+        match last {
+            Json.Object { keys: ks, values: vs } => {
+                for i in 0..ks.len() {
+                    if ks[i] == "end_time" {
+                        if pp_json_f64(vs[i].clone()) is .Some(e) {
+                            if e > 0.0 {
+                                end_missing = false
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        if end_missing {
+            let filepath: str = pp_info_str(info.clone(), "filepath") ?? ""
+            let dur: f64 = pp.get_real_video_duration(filepath, true)?
+            let updated: Vec<Json> = []
+            for i in 0..chapters.len() {
+                if i == chapters.len() - 1 {
+                    let ch: Info = Info.new()
+                    match chapters[i].clone() {
+                        Json.Object { keys: ks, values: vs } => {
+                            for j in 0..ks.len() {
+                                ch.set(ks[j].clone(), vs[j].clone())
+                            }
+                        },
+                        _ => {},
+                    }
+                    ch.set("end_time", Json.num(pp_num_text(dur)))
+                    updated.push(ch.to_json())
+                } else {
+                    updated.push(chapters[i].clone())
+                }
+            }
+            info.set("chapters", Json.list(updated))
+        }
+    }
+    let _ = pp
+}
+
+pub fn FFmpegPostProcessor.get_real_video_duration(pp: FFmpegPostProcessor, filepath: str, fatal: bool) -> f64 needs { std.sys.Process } fails { DlpError } {
+    let meta: Json = pp.get_metadata_object(filepath.clone(), [])?
+    let duration: Option<f64> = .None
+    match meta {
+        Json.Object { keys: ks, values: vs } => {
+            for i in 0..ks.len() {
+                if ks[i] == "format" {
+                    match vs[i].clone() {
+                        Json.Object { keys: fks, values: fvs } => {
+                            for j in 0..fks.len() {
+                                if fks[j] == "duration" {
+                                    duration = pp_json_f64(fvs[j].clone())
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    match duration {
+        .Some(d) if d > 0.0 => d,
+        _ => {
+            if fatal {
+                fail DlpError.make(.PostProcessing, "Unable to determine video duration: ffprobe returned empty duration")
+            }
+            fail DlpError.make(.PostProcessing, "ffprobe returned empty duration")
+        },
+    }
+}
+
+pub fn FFmpegPostProcessor.duration_mismatch(pp: FFmpegPostProcessor, d1: Option<f64>, d2: Option<f64>, tolerance: f64) -> Option<bool> {
+    let _ = pp
+    match (d1, d2) {
+        (.Some(a), .Some(b)) => {
+            if a == 0.0 || b == 0.0 {
+                return Option.None
+            }
+            let diff: f64 = if a > b { a - b } else { b - a }
+            .Some(diff > tolerance)
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn FFmpegPostProcessor.force_keyframes(pp: FFmpegPostProcessor, filename: str, timestamps: Vec<f64>) -> str needs { std.sys.Process } fails { DlpError } {
+    let uniq: Vec<f64> = []
+    for t in timestamps {
+        if !uniq.contains(t) {
+            uniq.push(t)
+        }
+    }
+    let ts: Vec<f64> = []
+    let start_idx: u64 = if uniq.len() > 0 && uniq[0] == 0.0 { 1 } else { 0 }
+    for i in start_idx..uniq.len() {
+        ts.push(uniq[i])
+    }
+    let keyframe_file: str = pp_prepend_extension(filename.clone(), "keyframes.temp")
+    let parts: Vec<str> = []
+    for t in ts {
+        parts.push(pp_fmt6(t))
+    }
+    let opts: Vec<str> = FFmpegPostProcessor.stream_copy_opts(false, .Some(pp_determine_ext(filename.clone())))
+    opts.push("-force_key_frames")
+    opts.push(std.text.join(parts, ","))
+    pp.run_ffmpeg(filename.clone(), .Some(keyframe_file.clone()), opts)?
+    keyframe_file
+}
+
+pub fn FFmpegPostProcessor.concat_files(
+    pp: FFmpegPostProcessor,
+    in_files: Vec<str>,
+    out_file: str,
+    concat_opts: Vec<ConcatOpt>,
+) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    let concat_file: str = "$out_file.concat"
+    let opts: Vec<ConcatOpt> = concat_opts.clone()
+    if opts.len() == 0 {
+        for _ in in_files {
+            opts.push(ConcatOpt {})
+        }
+    }
+    let spec: str = FFmpegPostProcessor.concat_spec(in_files, opts)
+    std.sys.write_text(concat_file.clone(), spec)?
+    let out_flags: Vec<str> = FFmpegPostProcessor.stream_copy_opts(true, .Some(pp_determine_ext(out_file.clone())))
+    pp.real_run_ffmpeg(
+        [(concat_file.clone(), ["-hide_banner", "-nostdin", "-f", "concat", "-safe", "0"])],
+        [(out_file.clone(), out_flags)],
+        [0i64],
+    )?
+    std.sys.Fs.remove(concat_file)?
+}
+
+// ---------------------------------------------------------------------------
+// MetadataParserPP / MetadataFromFieldPP (metadataparser.py)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum MetadataActionKind {
+    Interpret,
+    Replace,
+}
+
+pub struct MetadataAction {
+    pub kind: MetadataActionKind,
+    pub field: str,
+    pub search: str,
+    pub replace: str,
 }
 
 pub struct MetadataParserPP {
     pub rules: Vec<str> = [],
+    pub actions: Vec<MetadataAction> = [],
 }
 
-@derive(Copy)
+pub fn MetadataParserPP.new(rules: Vec<str>) -> MetadataParserPP {
+    MetadataParserPP { rules: rules.clone(), actions: [] }
+}
+
+/// Python `re.escape` (3.7+): escape only regex metacharacters.
+pub fn pp_re_escape(s: str) -> str {
+    let special: str = "()[]{}?*+-|^$\\.&~# \t\n\r"
+    let out: str = ""
+    for i in 0..s.len() {
+        let ch: str = s[i..i + 1].clone()
+        if special.contains(ch.clone()) {
+            out.push("\\")
+        }
+        out.push(ch)
+    }
+    out
+}
+
+/// Python `re.fullmatch(r'\w+', s)` (Unicode-aware via regex.is_word_scalar).
+pub fn pp_is_word_run(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let chars = s.chars()
+    for ch in chars {
+        let cp: u32 = ch
+        if !regex.is_word_scalar(cp) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn MetadataParserPP.format_to_regex(fmt: str) -> str {
+    if pp_is_word_run(fmt.clone()) {
+        return "(?s)(?P<$fmt>.+)"
+    }
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i + 3 < fmt.len() {
+        if fmt.byte(i) == 37u8 && fmt.byte(i + 1) == 40u8 {
+            let j: u64 = i + 2
+            while j < fmt.len() {
+                let ch: str = fmt[j..j + 1].clone()
+                let chars = ch.chars()
+                let is_word: bool = false
+                for c in chars {
+                    let cp: u32 = c
+                    if regex.is_word_scalar(cp) {
+                        is_word = true
+                    }
+                }
+                if !is_word {
+                    break
+                }
+                j += 1
+            }
+            if j > i + 2 && j + 1 < fmt.len() && fmt.byte(j) == 41u8 && fmt.byte(j + 1) == 115u8 {
+                starts.push(i)
+                ends.push(j + 2)
+                names.push(fmt[i + 2..j].clone())
+                i = j + 2
+                continue
+            }
+        }
+        i += 1
+    }
+    if starts.len() == 0 {
+        return fmt.clone()
+    }
+    let out: str = ""
+    let lastpos: u64 = 0
+    for k in 0..starts.len() {
+        let s: u64 = starts[k]
+        let e: u64 = ends[k]
+        if s > lastpos {
+            out.push(pp_re_escape(fmt[lastpos..s].clone()))
+        }
+        out.push("(?P<${names[k]}>.+)")
+        lastpos = e
+    }
+    if lastpos < fmt.len() {
+        out.push(pp_re_escape(fmt[lastpos..fmt.len()].clone()))
+    }
+    out
+}
+
+pub fn MetadataParserPP.validate_outtmpl(tmpl: str) -> Option<str> {
+    // Minimal check: a stray '%' not followed by '%' or '(' is rejected.
+    let i: u64 = 0
+    while i < tmpl.len() {
+        if tmpl.byte(i) == 37u8 {
+            if i + 1 >= tmpl.len() {
+                return .Some("incomplete format")
+            }
+            let nxt: u8 = tmpl.byte(i + 1)
+            if nxt == 37u8 {
+                i += 2
+                continue
+            }
+            if nxt == 40u8 {
+                let close: u64 = tmpl.find_from(")", i + 2) ?? tmpl.len()
+                if close >= tmpl.len() {
+                    return .Some("incomplete format key")
+                }
+                i = close + 1
+                while i < tmpl.len() {
+                    let b: u8 = tmpl.byte(i)
+                    let ok: bool = b == 35u8 || b == 48u8 || b == 45u8 || b == 43u8 || b == 32u8
+                        || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 104u8 || b == 108u8 || b == 76u8
+                        || "diouxXeEfFgGcrsaljhqBUDS".contains(tmpl[i..i + 1].clone())
+                    if !ok {
+                        return .Some("unsupported format character")
+                    }
+                    if "diouxXeEfFgGcrsaljhqBUDS".contains(tmpl[i..i + 1].clone()) {
+                        i += 1
+                        break
+                    }
+                    i += 1
+                }
+                continue
+            }
+            let s: str = tmpl[i..i + 1].clone()
+            if "diouxXeEfFgGcrsa".contains(s) {
+                i += 1
+                continue
+            }
+            return .Some("unsupported format character")
+        }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn MetadataParserPP.field_to_template(tmpl: str) -> str fails { DlpError } {
+    let simple: bool = tmpl.len() > 0
+    for i in 0..tmpl.len() {
+        let b: u8 = tmpl.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+        if !ok {
+            simple = false
+            break
+        }
+    }
+    if simple {
+        return "%($tmpl)s"
+    }
+    match MetadataParserPP.validate_outtmpl(tmpl.clone()) {
+        .Some(err) => fail DlpError.make(.Usage, err),
+        .None => tmpl.clone(),
+    }
+}
+
+pub fn MetadataParserPP.validate_action(action: MetadataActionKind, args: Vec<str>) -> bool fails { DlpError } {
+    match action {
+        MetadataActionKind.Interpret => {
+            if args.len() < 2 {
+                fail DlpError.make(.Usage, "interpret action requires FROM and TO")
+            }
+            let _ = MetadataParserPP.field_to_template(args[0].clone())?
+            let _ = MetadataParserPP.format_to_regex(args[1].clone())
+            true
+        },
+        MetadataActionKind.Replace => {
+            if args.len() < 3 {
+                fail DlpError.make(.Usage, "replace action requires FIELD, SEARCH and REPLACE")
+            }
+            true
+        },
+    }
+}
+
+pub struct MetadataFromFieldPP {
+    pub formats: Vec<str> = [],
+}
+
+pub fn MetadataFromFieldPP.new(formats: Vec<str>) -> MetadataFromFieldPP {
+    MetadataFromFieldPP { formats: formats.clone() }
+}
+
+pub fn MetadataFromFieldPP.to_action(f: str) -> (MetadataActionKind, str, str) fails { DlpError } {
+    let colon: i64 = -1i64
+    let i: u64 = 0
+    while i + 1 < f.len() {
+        if f.byte(i) == 58u8 {
+            let escaped: bool = i > 0 && f.byte(i - 1) == 92u8
+            if !escaped {
+                colon = i.to_i64()
+                break
+            }
+        }
+        i += 1
+    }
+    if colon < 0 {
+        fail DlpError.make(.Usage, "it should be FROM:TO, not '$f'")
+    }
+    let c: u64 = colon.to_u64()
+    let in_slice: str = f[0..c].clone()
+    let in_part: str = in_slice.replace("\\:", ":")
+    let out_part: str = f[c + 1..f.len()].clone()
+    (MetadataActionKind.Interpret, in_part, out_part)
+}
+
+pub fn MetadataFromFieldPP.format_to_regex(fmt: str) -> str {
+    MetadataParserPP.format_to_regex(fmt)
+}
+
+pub fn MetadataFromFieldPP.field_to_template(tmpl: str) -> str fails { DlpError } {
+    MetadataParserPP.field_to_template(tmpl)?
+}
+
+// ---------------------------------------------------------------------------
+// ModifyChaptersPP (modify_chapters.py)
+// ---------------------------------------------------------------------------
+
+pub struct SponsorCategory {
+    pub category: str = "",
+    pub start: f64 = 0.0,
+    pub end: f64 = 0.0,
+    pub title: str = "",
+}
+
+pub struct Chapter {
+    pub start_time: f64 = 0.0,
+    pub end_time: f64 = 0.0,
+    pub title: Option<str> = .None,
+    pub remove: bool = false,
+    pub was_cut: bool = false,
+    pub has_categories: bool = false,
+    pub categories: Vec<SponsorCategory> = [],
+    pub cut_idx: Option<u64> = .None,
+    pub category: Option<str> = .None,
+    pub category_list: Vec<str> = [],
+    pub name: Option<str> = .None,
+    pub category_names: Vec<str> = [],
+}
+
+pub fn Chapter.new(start: f64, end: f64) -> Chapter {
+    Chapter { start_time: start, end_time: end }
+}
+
+pub struct ConcatOpt {
+    pub inpoint: Option<str> = .None,
+    pub outpoint: Option<str> = .None,
+    pub duration: Option<str> = .None,
+}
+
+pub struct HeapItem {
+    pub start_time: f64 = 0.0,
+    pub idx: u64 = 0,
+    pub chapter: Chapter = Chapter {},
+}
+
 pub struct ModifyChaptersPP {
     pub sponsorblock: bool = false,
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+    pub remove_chapters_patterns: Vec<str> = [],
+    pub remove_sponsor_segments: Vec<str> = [],
+    pub ranges_to_remove: Vec<(f64, f64)> = [],
+    pub sponsorblock_chapter_title: str = DEFAULT_SPONSORBLOCK_CHAPTER_TITLE,
+    pub force_keyframes: bool = false,
 }
 
-pub struct MoveFilesAfterDownloadPP {
-    pub target: str = "",
+pub fn ModifyChaptersPP.new(downloader: Option<YoutubeDL>) -> ModifyChaptersPP {
+    ModifyChaptersPP {
+        downloader: downloader.clone(),
+        sponsorblock_chapter_title: DEFAULT_SPONSORBLOCK_CHAPTER_TITLE.clone(),
+    }
 }
+
+pub fn sponsorblock_category_name(cat: str) -> str {
+    match cat {
+        "sponsor" => "Sponsor",
+        "intro" => "Intermission/Intro Animation",
+        "outro" => "Endcards/Credits",
+        "selfpromo" => "Unpaid/Self Promotion",
+        "preview" => "Preview/Recap",
+        "filler" => "Filler Tangent",
+        "interaction" => "Interaction Reminder",
+        "music_offtopic" => "Non-Music Section",
+        "hook" => "Hook/Greetings",
+        "poi_highlight" => "Highlight",
+        "chapter" => "Chapter",
+        _ => cat.clone(),
+    }
+}
+
+pub fn sponsorblock_non_skippable(cat: str) -> bool {
+    cat == "poi_highlight" || cat == "chapter"
+}
+
+pub fn chapter_from_info(info: Info) -> Chapter {
+    let ch = Chapter.new(pp_info_f64(info.clone(), "start_time") ?? 0.0, pp_info_f64(info.clone(), "end_time") ?? 0.0)
+    match pp_info_str(info.clone(), "title") {
+        .Some(t) => ch.title = .Some(t),
+        .None => {},
+    }
+    ch.remove = pp_info_bool(info.clone(), "remove") ?? false
+    if info.contains("_categories") {
+        ch.has_categories = true
+        for entry in pp_info_list(info.clone(), "_categories") {
+            match entry.as_list() {
+                .Some(parts) => {
+                    if parts.len() >= 4 {
+                        let cat: str = parts[0].as_str() ?? ""
+                        let s: f64 = pp_json_f64(parts[1].clone()) ?? 0.0
+                        let e: f64 = pp_json_f64(parts[2].clone()) ?? 0.0
+                        let t: str = parts[3].as_str() ?? ""
+                        ch.categories.push(SponsorCategory { category: cat, start: s, end: e, title: t })
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    ch
+}
+
+pub fn chapter_to_info(ch: Chapter) -> Info {
+    let info = Info.new()
+    info.set("start_time", Json.num(pp_num_text(ch.start_time)))
+    info.set("end_time", Json.num(pp_num_text(ch.end_time)))
+    match ch.title {
+        .Some(t) => info.set("title", Json.str(t)),
+        .None => {},
+    }
+    if ch.remove {
+        info.set("remove", Json.bool(true))
+    }
+    if ch.has_categories {
+        let cats: Vec<Json> = []
+        for c in ch.categories {
+            cats.push(Json.list([
+                Json.str(c.category.clone()),
+                Json.num(pp_num_text(c.start)),
+                Json.num(pp_num_text(c.end)),
+                Json.str(c.title.clone()),
+            ]))
+        }
+        info.set("_categories", Json.list(cats))
+    }
+    if ch.category is .Some(c) {
+        info.set("category", Json.str(c.clone()))
+    }
+    if ch.category_list.len() > 0 {
+        let vals: Vec<Json> = []
+        for c in ch.category_list {
+            vals.push(Json.str(c.clone()))
+        }
+        info.set("categories", Json.list(vals))
+    }
+    if ch.name is .Some(n) {
+        info.set("name", Json.str(n.clone()))
+    }
+    if ch.category_names.len() > 0 {
+        let vals: Vec<Json> = []
+        for n in ch.category_names {
+            vals.push(Json.str(n.clone()))
+        }
+        info.set("category_names", Json.list(vals))
+    }
+    info
+}
+
+pub fn sponsor_cats_equal(a: Vec<SponsorCategory>, b: Vec<SponsorCategory>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].category != b[i].category || a[i].start != b[i].start || a[i].end != b[i].end || a[i].title != b[i].title {
+            return false
+        }
+    }
+    true
+}
+
+priv fn heap_less(a: HeapItem, b: HeapItem) -> bool {
+    if a.start_time < b.start_time {
+        return true
+    }
+    if a.start_time > b.start_time {
+        return false
+    }
+    a.idx < b.idx
+}
+
+priv fn heap_sift_up(mut h: Vec<HeapItem>, mut pos: u64) {
+    while pos > 0 {
+        let parent: u64 = (pos - 1) / 2
+        if heap_less(h[pos].clone(), h[parent].clone()) {
+            let tmp: HeapItem = h[parent].clone()
+            h[parent] = h[pos].clone()
+            h[pos] = tmp
+            pos = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_sift_down(mut h: Vec<HeapItem>, mut pos: u64) {
+    let n: u64 = h.len()
+    while true {
+        let left: u64 = pos * 2 + 1
+        if left >= n {
+            break
+        }
+        let smallest: u64 = left
+        let right: u64 = left + 1
+        if right < n && heap_less(h[right].clone(), h[left].clone()) {
+            smallest = right
+        }
+        if heap_less(h[smallest].clone(), h[pos].clone()) {
+            let tmp: HeapItem = h[pos].clone()
+            h[pos] = h[smallest].clone()
+            h[smallest] = tmp
+            pos = smallest
+        } else {
+            break
+        }
+    }
+}
+
+pub fn pp_heap_push(mut h: Vec<HeapItem>, move item: HeapItem) {
+    h.push(item)
+    let pos: u64 = h.len() - 1
+    heap_sift_up(mut h, mut pos)
+}
+
+pub fn pp_heap_pop(mut h: Vec<HeapItem>) -> HeapItem {
+    let n: u64 = h.len()
+    if n == 1 {
+        let item: HeapItem = h[0].clone()
+        h.clear()
+        return item
+    }
+    let root: HeapItem = h[0].clone()
+    let last: HeapItem = h[n - 1].clone()
+    h.pop() ?? HeapItem {}
+    h[0] = last
+    let pos: u64 = 0
+    heap_sift_down(mut h, mut pos)
+    root
+}
+
+priv fn pp_append_cut(mut cuts: Vec<Chapter>, c: Chapter) -> u64 {
+    let n: u64 = cuts.len()
+    if n > 0 && cuts[n - 1].end_time >= c.start_time {
+        if c.end_time > cuts[n - 1].end_time {
+            cuts[n - 1].end_time = c.end_time
+        }
+    } else {
+        cuts.push(c.clone())
+    }
+    cuts.len() - 1
+}
+
+priv fn pp_append_chapter(mut new_chapters: Vec<Chapter>, cuts: Vec<Chapter>, c_in: Chapter) {
+    let c: Chapter = c_in.clone()
+    let cut_idx: u64 = cuts.len()
+    if c.cut_idx is .Some(v) {
+        cut_idx = v
+        c.cut_idx = Option.None
+    }
+    let excess: f64 = 0.0
+    while cut_idx < cuts.len() {
+        let cut: Chapter = cuts[cut_idx].clone()
+        if cut.start_time >= c.end_time {
+            break
+        }
+        if cut.end_time > c.start_time {
+            excess += pp_fmin(cut.end_time, c.end_time)
+            excess -= pp_fmax(cut.start_time, c.start_time)
+        }
+        cut_idx += 1
+    }
+    let length: f64 = c.end_time - c.start_time - excess
+    if length <= 0.0 {
+        return
+    }
+    let start: f64 = if new_chapters.len() > 0 { new_chapters[new_chapters.len() - 1].end_time } else { 0.0 }
+    c.start_time = start
+    c.end_time = start + length
+    new_chapters.push(c.clone())
+}
+
+/// Renders the sponsorblock chapter title template (subset of evaluate_outtmpl
+/// needed by ModifyChaptersPP: %(field)s / %(field)l and defaults).
+pub fn pp_render_sponsor_title(template: str, c: Chapter) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < template.len() {
+        if template.byte(i) == 37u8 && i + 1 < template.len() && template.byte(i + 1) == 40u8 {
+            let close: u64 = template.find_from(")", i + 2) ?? template.len()
+            if close < template.len() {
+                let key: str = template[i + 2..close].clone()
+                let j: u64 = close + 1
+                let flags: str = ""
+                while j < template.len() {
+                    let b: u8 = template.byte(j)
+                    if b == 35u8 {
+                        flags.push("#")
+                        j += 1
+                    } else if b == 48u8 || b == 45u8 || b == 43u8 || b == 32u8 || (b >= 48u8 && b <= 57u8) || b == 46u8 {
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                let conv: str = if j < template.len() { template[j..j + 1].clone() } else { "s" }
+                if j < template.len() {
+                    j += 1
+                }
+                let bar: u64 = key.find("|") ?? key.len()
+                let field: str = key[0..bar].clone()
+                let default: Option<str> = if bar < key.len() { .Some(key[bar + 1..key.len()].clone()) } else { .None }
+                let value: Option<str> = .None
+                if field == "name" {
+                    value = c.name.clone()
+                } else if field == "category" {
+                    value = c.category.clone()
+                } else if field == "title" {
+                    value = c.title.clone()
+                } else if field == "category_names" {
+                    let delim: str = if flags.contains("#") { "\n" } else { ", " }
+                    value = .Some(std.text.join(c.category_names, delim))
+                } else if field == "categories" {
+                    let delim: str = if flags.contains("#") { "\n" } else { ", " }
+                    value = .Some(std.text.join(c.category_list, delim))
+                } else if field == "start_time" {
+                    value = .Some(pp_num_text(c.start_time))
+                } else if field == "end_time" {
+                    value = .Some(pp_num_text(c.end_time))
+                }
+                match value {
+                    .Some(v) => {
+                        if conv == "l" {
+                            out.push(v)
+                        } else {
+                            out.push(v)
+                        }
+                    },
+                    .None => {
+                        match default {
+                            .Some(d) => out.push(d),
+                            .None => out.push("NA"),
+                        }
+                    },
+                }
+                i = j
+                continue
+            }
+        }
+        out.push(template[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn pp_remove_tiny_rename_sponsors(pp: ModifyChaptersPP, mut chapters: Vec<Chapter>) -> Vec<Chapter> {
+    let new_chapters: Vec<Chapter> = []
+    let title_tmpl: str = pp.sponsorblock_chapter_title.clone()
+    let n: u64 = chapters.len()
+    for i in 0..n {
+        let c: Chapter = chapters[i].clone()
+        let tiny: bool = (c.was_cut || c.has_categories) && (c.end_time - c.start_time < TINY_CHAPTER_DURATION)
+        if tiny {
+            if new_chapters.len() == 0 {
+                if i < n - 1 {
+                    chapters[i + 1].start_time = c.start_time
+                    continue
+                }
+            } else {
+                if i < n - 1 {
+                    let prev_is_sponsor: bool = new_chapters[new_chapters.len() - 1].category.is_some()
+                    let next_is_sponsor: bool = chapters[i + 1].has_categories
+                    let cur_is_sponsor: bool = c.has_categories
+                    if (!cur_is_sponsor && prev_is_sponsor && !next_is_sponsor)
+                        || (cur_is_sponsor && !prev_is_sponsor && next_is_sponsor) {
+                        chapters[i + 1].start_time = c.start_time
+                        continue
+                    }
+                }
+                new_chapters[new_chapters.len() - 1].end_time = c.end_time
+                continue
+            }
+        }
+        c.was_cut = false
+        let cats: Vec<SponsorCategory> = c.categories.clone()
+        let had_cats: bool = c.has_categories
+        c.has_categories = false
+        c.categories = []
+        if had_cats && cats.len() > 0 {
+            let min_idx: u64 = 0
+            let min_dur: f64 = cats[0].end - cats[0].start
+            for k in 1..cats.len() {
+                let d: f64 = cats[k].end - cats[k].start
+                if d < min_dur {
+                    min_dur = d
+                    min_idx = k
+                }
+            }
+            let chosen: SponsorCategory = cats[min_idx].clone()
+            c.category = .Some(chosen.category.clone())
+            c.name = .Some(chosen.title.clone())
+            let cat_list: Vec<str> = []
+            let names_list: Vec<str> = []
+            for cat in cats {
+                if !cat_list.contains(cat.category.clone()) {
+                    cat_list.push(cat.category.clone())
+                }
+                if !names_list.contains(cat.title.clone()) {
+                    names_list.push(cat.title.clone())
+                }
+            }
+            c.category_list = cat_list
+            c.category_names = names_list
+            c.title = .Some(pp_render_sponsor_title(title_tmpl, c.clone()))
+            if new_chapters.len() > 0
+                && new_chapters[new_chapters.len() - 1].category.is_some()
+                && (new_chapters[new_chapters.len() - 1].title ?? "") == (c.title ?? "") {
+                new_chapters[new_chapters.len() - 1].end_time = c.end_time
+                continue
+            }
+        }
+        new_chapters.push(c.clone())
+    }
+    new_chapters
+}
+
+pub fn ModifyChaptersPP.remove_marked_arrange_sponsors(pp: ModifyChaptersPP, chapters_info: Vec<Info>) -> (Vec<Info>, Vec<Info>) {
+    let cuts: Vec<Chapter> = []
+    let new_chapters: Vec<Chapter> = []
+    let heap: Vec<HeapItem> = []
+    let input: Vec<Chapter> = []
+    for info in chapters_info {
+        input.push(chapter_from_info(info))
+    }
+    for i in 0..input.len() {
+        let ch: Chapter = input[i].clone()
+        let item: HeapItem = HeapItem { start_time: ch.start_time, idx: i, chapter: ch }
+        pp_heap_push(mut heap, item)
+    }
+    let cur_item: HeapItem = pp_heap_pop(mut heap)
+    let cur_i: u64 = cur_item.idx
+    let cur_chapter: Chapter = cur_item.chapter
+    while heap.len() > 0 {
+        let item: HeapItem = pp_heap_pop(mut heap)
+        let i: u64 = item.idx
+        let c: Chapter = item.chapter
+        if cur_chapter.end_time <= c.start_time {
+            if cur_chapter.remove {
+                let _ = pp_append_cut(mut cuts, cur_chapter.clone())
+            } else {
+                pp_append_chapter(mut new_chapters, cuts, cur_chapter.clone())
+            }
+            cur_i = i
+            cur_chapter = c
+            continue
+        }
+        if cur_chapter.remove {
+            if c.remove {
+                if c.end_time > cur_chapter.end_time {
+                    cur_chapter.end_time = c.end_time
+                }
+            } else if cur_chapter.end_time < c.end_time {
+                c.start_time = cur_chapter.end_time
+                c.was_cut = true
+                pp_heap_push(mut heap, HeapItem { start_time: c.start_time, idx: i, chapter: c.clone() })
+            }
+        } else if c.remove {
+            cur_chapter.was_cut = true
+            if cur_chapter.end_time <= c.end_time {
+                cur_chapter.end_time = c.start_time
+                pp_append_chapter(mut new_chapters, cuts, cur_chapter.clone())
+                cur_i = i
+                cur_chapter = c
+                continue
+            }
+            if cur_chapter.has_categories {
+                let after_c: Chapter = cur_chapter.clone()
+                after_c.start_time = c.end_time
+                after_c.categories = []
+                let cur_cats: Vec<SponsorCategory> = []
+                for cat in cur_chapter.categories {
+                    if cat.start < c.start_time {
+                        cur_cats.push(cat.clone())
+                    }
+                    if cat.end > c.end_time {
+                        after_c.categories.push(cat.clone())
+                    }
+                }
+                cur_chapter.categories = cur_cats
+                if !sponsor_cats_equal(cur_chapter.categories.clone(), after_c.categories.clone()) {
+                    pp_heap_push(mut heap, HeapItem { start_time: after_c.start_time, idx: cur_i, chapter: after_c.clone() })
+                    cur_chapter.end_time = c.start_time
+                    pp_append_chapter(mut new_chapters, cuts, cur_chapter.clone())
+                    cur_i = i
+                    cur_chapter = c
+                    continue
+                }
+            }
+            let idx: u64 = pp_append_cut(mut cuts, c.clone())
+            if cur_chapter.cut_idx is .None {
+                cur_chapter.cut_idx = .Some(idx)
+            }
+        } else if cur_chapter.has_categories && !c.has_categories {
+            if cur_chapter.end_time < c.end_time {
+                c.start_time = cur_chapter.end_time
+                c.was_cut = true
+                pp_heap_push(mut heap, HeapItem { start_time: c.start_time, idx: i, chapter: c.clone() })
+            }
+        } else {
+            cur_chapter.was_cut = true
+            c.was_cut = true
+            if cur_chapter.end_time > c.end_time {
+                let after_c: Chapter = cur_chapter.clone()
+                after_c.start_time = c.end_time
+                pp_heap_push(mut heap, HeapItem { start_time: after_c.start_time, idx: cur_i, chapter: after_c.clone() })
+            } else if c.end_time > cur_chapter.end_time {
+                let after_cur: Chapter = c.clone()
+                after_cur.start_time = cur_chapter.end_time
+                pp_heap_push(mut heap, HeapItem { start_time: after_cur.start_time, idx: cur_i, chapter: after_cur.clone() })
+                c.end_time = cur_chapter.end_time
+            }
+            if cur_chapter.has_categories {
+                let merged: Vec<SponsorCategory> = []
+                for cat in cur_chapter.categories {
+                    merged.push(cat.clone())
+                }
+                for cat in c.categories {
+                    merged.push(cat.clone())
+                }
+                c.categories = merged
+                c.has_categories = true
+            }
+            if cur_chapter.cut_idx is .Some(ci) {
+                c.cut_idx = .Some(ci)
+            }
+            cur_chapter.end_time = c.start_time
+            pp_append_chapter(mut new_chapters, cuts, cur_chapter.clone())
+            cur_i = i
+            cur_chapter = c
+        }
+    }
+    if cur_chapter.remove {
+        let _ = pp_append_cut(mut cuts, cur_chapter.clone())
+    } else {
+        pp_append_chapter(mut new_chapters, cuts, cur_chapter.clone())
+    }
+    let final_chapters: Vec<Chapter> = pp_remove_tiny_rename_sponsors(pp, mut new_chapters)
+    let out_chapters: Vec<Info> = []
+    for ch in final_chapters {
+        out_chapters.push(chapter_to_info(ch))
+    }
+    let out_cuts: Vec<Info> = []
+    for ch in cuts {
+        out_cuts.push(chapter_to_info(ch))
+    }
+    (out_chapters, out_cuts)
+}
+
+pub fn ModifyChaptersPP.make_concat_opts(pp: ModifyChaptersPP, chapters_to_remove: Vec<Info>, duration: f64) -> Vec<ConcatOpt> {
+    let _ = pp
+    let opts: Vec<ConcatOpt> = [ConcatOpt {}]
+    for s in chapters_to_remove {
+        let start: f64 = pp_info_f64(s.clone(), "start_time") ?? 0.0
+        let end: f64 = pp_info_f64(s.clone(), "end_time") ?? 0.0
+        if start == 0.0 {
+            opts[opts.len() - 1].inpoint = .Some(pp_fmt6(end))
+            continue
+        }
+        opts[opts.len() - 1].outpoint = .Some(pp_fmt6(start))
+        if end < duration {
+            opts.push(ConcatOpt { inpoint: .Some(pp_fmt6(end)) })
+        }
+    }
+    opts
+}
+
+pub fn ModifyChaptersPP.concat_spec(pp: ModifyChaptersPP, in_files: Vec<str>, concat_opts: Vec<ConcatOpt>) -> str {
+    let _ = pp
+    FFmpegPostProcessor.concat_spec(in_files, concat_opts)
+}
+
+pub fn ModifyChaptersPP.quote_for_ffmpeg(pp: ModifyChaptersPP, string: str) -> str {
+    let _ = pp
+    FFmpegPostProcessor.quote_for_ffmpeg(string)
+}
+
+pub fn pp_regex_search(pattern: str, hay: str) -> bool {
+    try {
+        let re = regex.Matcher.compile(pattern.clone(), regex.CompileOptions {})?
+        regex.find(re, hay.clone()) is .Some(_)
+    } catch {
+        regex.Refused { .. } => false,
+    }
+}
+
+pub fn ModifyChaptersPP.mark_chapters_to_remove(
+    pp: ModifyChaptersPP,
+    mut chapters: Vec<Info>,
+    mut sponsor_chapters: Vec<Info>,
+) -> (Vec<Info>, Vec<Info>) {
+    if pp.remove_chapters_patterns.len() > 0 {
+        for i in 0..chapters.len() {
+            let title: str = pp_info_str(chapters[i].clone(), "title") ?? ""
+            for pat in pp.remove_chapters_patterns {
+                if pp_regex_search(pat, title) {
+                    chapters[i].set("remove", Json.bool(true))
+                    break
+                }
+            }
+        }
+    }
+    if pp.remove_sponsor_segments.len() > 0 {
+        for i in 0..sponsor_chapters.len() {
+            let cat: str = pp_info_str(sponsor_chapters[i].clone(), "category") ?? ""
+            if pp.remove_sponsor_segments.contains(cat.clone()) {
+                sponsor_chapters[i].set("remove", Json.bool(true))
+            }
+        }
+    }
+    for r in pp.ranges_to_remove {
+        let ch = Info.new()
+        ch.set("start_time", Json.num(pp_num_text(r.0)))
+        ch.set("end_time", Json.num(pp_num_text(r.1)))
+        ch.set("category", Json.str("manually_removed"))
+        ch.set("_categories", Json.list([Json.list([
+            Json.str("manually_removed"),
+            Json.num(pp_num_text(r.0)),
+            Json.num(pp_num_text(r.1)),
+            Json.str("Manually removed"),
+        ])]))
+        ch.set("remove", Json.bool(true))
+        sponsor_chapters.push(ch)
+    }
+    (chapters.clone(), sponsor_chapters.clone())
+}
+
+pub fn ModifyChaptersPP.get_supported_subs(pp: ModifyChaptersPP, info: Info) -> Vec<str> {
+    let _ = pp
+    let out: Vec<str> = []
+    match info.get("requested_subtitles") {
+        .Some(Json.Object { keys: _ks, values: vs }) => {
+            for v in vs {
+                let filepath: str = pp_info_str(v.as_object() ?? Info.new(), "filepath") ?? ""
+                let ext: str = pp_info_str(v.as_object() ?? Info.new(), "ext") ?? ""
+                if filepath.len() == 0 {
+                    continue
+                }
+                if !(ext == "srt" || ext == "vtt" || ext == "ass" || ext == "lrc") {
+                    continue
+                }
+                out.push(filepath)
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn ModifyChaptersPP.remove_chapters(
+    pp: ModifyChaptersPP,
+    filename: str,
+    ranges_to_cut: Vec<Info>,
+    concat_opts: Vec<ConcatOpt>,
+    force_keyframes: bool,
+) -> str needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    let in_file: str = filename.clone()
+    let out_file: str = pp_prepend_extension(in_file.clone(), "temp")
+    if force_keyframes {
+        let ts: Vec<f64> = []
+        for c in ranges_to_cut {
+            ts.push(pp_info_f64(c.clone(), "start_time") ?? 0.0)
+            ts.push(pp_info_f64(c.clone(), "end_time") ?? 0.0)
+        }
+        let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+        in_file = base.force_keyframes(in_file.clone(), ts)?
+    }
+    let files: Vec<str> = []
+    for _ in concat_opts {
+        files.push(in_file.clone())
+    }
+    let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+    base.concat_files(files, out_file.clone(), concat_opts)?
+    if in_file != filename {
+        std.sys.Fs.remove(in_file)?
+    }
+    out_file
+}
+
+pub fn ModifyChaptersPP.run_full(pp: ModifyChaptersPP, mut info: Info) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+    base.fixup_chapters(mut info)?
+    let chapters_in: Vec<Info> = pp_info_chapter_list(info.clone(), "chapters")
+    let sponsor_in: Vec<Info> = pp_info_chapter_list(info.clone(), "sponsorblock_chapters")
+    let (chapters, sponsor_chapters) = pp.mark_chapters_to_remove(mut chapters_in, mut sponsor_in)
+    if chapters.len() == 0 && sponsor_chapters.len() == 0 {
+        return (pp_empty_files(), info.clone())
+    }
+    let filepath: str = pp_info_str(info.clone(), "filepath") ?? ""
+    let real_duration: f64 = base.get_real_video_duration(filepath.clone(), true)?
+    let all: Vec<Info> = []
+    if chapters.len() == 0 {
+        let ch = Info.new()
+        ch.set("start_time", Json.num("0"))
+        let dur_opt: Option<f64> = pp_info_f64(info.clone(), "duration")
+        ch.set("end_time", Json.num(pp_num_text(dur_opt ?? real_duration)))
+        ch.set("title", Json.str(pp_info_str(info.clone(), "title") ?? ""))
+        all.push(ch)
+    } else {
+        for c in chapters {
+            all.push(c.clone())
+        }
+    }
+    for c in sponsor_chapters {
+        all.push(c.clone())
+    }
+    let (new_chapters, cuts) = pp.remove_marked_arrange_sponsors(all)
+    info.set("chapters", Json.list({
+        let vals: Vec<Json> = []
+        for c in new_chapters.clone() {
+            vals.push(c.to_json())
+        }
+        vals
+    }))
+    if cuts.len() == 0 {
+        return (pp_empty_files(), info.clone())
+    }
+    if new_chapters.len() == 0 {
+        return (pp_empty_files(), info.clone())
+    }
+    let last_end: f64 = pp_info_f64(new_chapters[new_chapters.len() - 1].clone(), "end_time") ?? 0.0
+    let original_duration: Option<f64> = pp_info_f64(info.clone(), "duration")
+    info.set("duration", Json.num(pp_num_text(last_end)))
+    let mismatch: Option<bool> = base.duration_mismatch(.Some(real_duration), original_duration, 1.0)
+    if mismatch is .Some(true) {
+        if !(base.duration_mismatch(.Some(real_duration), .Some(last_end), 2.0) ?? false) {
+            return (pp_empty_files(), info.clone())
+        }
+    }
+    let concat_opts: Vec<ConcatOpt> = pp.make_concat_opts(cuts.clone(), real_duration)
+    let out_file: str = pp.remove_chapters(filepath.clone(), cuts.clone(), concat_opts.clone(), pp.force_keyframes)?
+    let uncut: str = pp_prepend_extension(filepath.clone(), "uncut")
+    std.sys.Fs.rename(filepath.clone(), uncut.clone())?
+    std.sys.Fs.rename(out_file.clone(), filepath.clone())?
+    let files: Vec<str> = [uncut]
+    (files, info.clone())
+}
+
+// ---------------------------------------------------------------------------
+// ExecPP (exec.py)
+// ---------------------------------------------------------------------------
 
 pub struct ExecPP {
     pub cmd: str = "",
+    pub cmds: Vec<str> = [],
+    pub na_placeholder: str = "NA",
+    pub compat_opts: Vec<str> = [],
+    pub downloader: Option<YoutubeDL> = .None,
+}
+
+pub fn pp_find_spec_end(template: str, close: u64) -> u64 {
+    // Given the index of ')' closing a %(...) key, returns the index just past
+    // the conversion format spec.
+    let j: u64 = close + 1
+    while j < template.len() {
+        let b: u8 = template.byte(j)
+        if b == 35u8 || b == 48u8 || b == 45u8 || b == 43u8 || b == 32u8 || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 104u8 || b == 108u8 || b == 76u8 {
+            j += 1
+            continue
+        }
+        if "diouxXeEfFgGcrsaljhqBUDS".contains(template[j..j + 1].clone()) {
+            return j + 1
+        }
+        break
+    }
+    j
+}
+
+pub fn pp_has_unsafe_default_bytes(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        for j in 0..UNSAFE_DEFAULT_CHARS.len() {
+            if UNSAFE_DEFAULT_CHARS.byte(j) == b {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn pp_validate_exec_template(template: str, na: str) -> Option<str> {
+    let i: u64 = 0
+    while i < template.len() {
+        if template.byte(i) == 37u8 && i + 1 < template.len() && template.byte(i + 1) == 40u8 {
+            let close: u64 = template.find_from(")", i + 2) ?? template.len()
+            if close >= template.len() {
+                i += 1
+                continue
+            }
+            let key: str = template[i + 2..close].clone()
+            let j: u64 = close + 1
+            let start_fmt: u64 = j
+            while j < template.len() {
+                let b: u8 = template.byte(j)
+                if b == 35u8 || b == 48u8 || b == 45u8 || b == 43u8 || b == 32u8 || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 104u8 || b == 108u8 || b == 76u8 {
+                    j += 1
+                    continue
+                }
+                if "diouxXeEfFgGcrsaljhqBUDS".contains(template[j..j + 1].clone()) {
+                    j += 1
+                }
+                break
+            }
+            let fmt: str = template[start_fmt..j].clone()
+            let last_conv: str = if fmt.len() > 0 { fmt[fmt.len() - 1..fmt.len()].clone() } else { "" }
+            let is_safe_conv: bool = false
+            if last_conv.len() == 1 && SAFE_EXEC_CONVERSIONS.contains(last_conv.clone()) {
+                is_safe_conv = true
+            }
+            if !is_safe_conv {
+                return .Some("Unsafe conversion(s) in exec command: '$template'\nConversions such as %()s are too dangerous to be used in --exec command templates; use %()q instead.")
+            }
+            let bar: u64 = key.find("|") ?? key.len()
+            let has_unsafe: bool = if bar < key.len() {
+                pp_has_unsafe_default_bytes(key[bar + 1..key.len()])
+            } else {
+                pp_has_unsafe_default_bytes(na)
+            }
+            let default_is_na: bool = if bar < key.len() { key[bar + 1..key.len()] == na } else { true }
+            if has_unsafe {
+                if default_is_na {
+                    return .Some("Unsafe placeholder for exec command: '$na'\nThe --output-na-placeholder argument also applies to --exec command templates.")
+                }
+                return .Some("Unsafe default(s) in exec command: '$template'\nConversions are not applied to --exec command template defaults, e.g. %(...|DEFAULT;)q.")
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn ExecPP.new(downloader: Option<YoutubeDL>, exec_cmds: Vec<str>) -> ExecPP fails { DlpError } {
+    let na: str = "NA"
+    let compat: Vec<str> = []
+    match downloader {
+        .Some(ydl) => {
+            na = ydl.options.output_na_placeholder.clone()
+            compat = ydl.options.compat_options.clone()
+        },
+        .None => {},
+    }
+    let pp = ExecPP { cmd: "", cmds: exec_cmds.clone(), na_placeholder: na.clone(), compat_opts: compat.clone(), downloader: downloader.clone() }
+    let allow_unsafe: bool = compat.contains("allow-unsafe-exec-expansion")
+    if downloader is .Some(_) && !allow_unsafe {
+        for cmd in exec_cmds {
+            match pp_validate_exec_template(cmd.clone(), na.clone()) {
+                .Some(err) => fail DlpError.make(.PostProcessing, err),
+                .None => {},
+            }
+        }
+    }
+    pp
+}
+
+pub fn ExecPP.new_cmd(downloader: Option<YoutubeDL>, exec_cmd: str) -> ExecPP fails { DlpError } {
+    ExecPP.new(downloader, [exec_cmd.clone()])?
+}
+
+pub fn ExecPP.parse_cmd(pp: ExecPP, cmd: str, info: Info) -> str {
+    let out: str = ""
+    let has_replacements: bool = false
+    let na_ph: str = pp.na_placeholder.clone()
+    let i: u64 = 0
+    while i < cmd.len() {
+        if cmd.byte(i) == 37u8 && i + 1 < cmd.len() && cmd.byte(i + 1) == 40u8 {
+            let close: u64 = cmd.find_from(")", i + 2) ?? cmd.len()
+            if close < cmd.len() {
+                let key: str = cmd[i + 2..close].clone()
+                let j: u64 = close + 1
+                let fmt_start: u64 = j
+                while j < cmd.len() {
+                    let b: u8 = cmd.byte(j)
+                    if b == 35u8 || b == 48u8 || b == 45u8 || b == 43u8 || b == 32u8 || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 104u8 || b == 108u8 || b == 76u8 {
+                        j += 1
+                        continue
+                    }
+                    if "diouxXeEfFgGcrsaljhqBUDS".contains(cmd[j..j + 1].clone()) {
+                        j += 1
+                    }
+                    break
+                }
+                let fmt: str = cmd[fmt_start..j].clone()
+                let flags: str = if fmt.starts_with("#") { "#" } else { "" }
+                let conv: str = if fmt.len() > 0 { fmt[fmt.len() - 1..fmt.len()].clone() } else { "s" }
+                let bar: u64 = key.find("|") ?? key.len()
+                let field: str = key[0..bar].clone()
+                let default: Option<str> = if bar < key.len() { .Some(key[bar + 1..key.len()].clone()) } else { .None }
+                let field_val: Option<Json> = info.get(field)
+                let val_opt: Option<Json> = .None
+                match field_val {
+                    .Some(v) => {
+                        if !(v.clone() is Json.Null) {
+                            val_opt = .Some(v.clone())
+                        }
+                    },
+                    .None => {},
+                }
+                let rendered: str = match val_opt {
+                    .Some(v) => {
+                        if conv == "q" {
+                            if flags.contains("#") && v.clone().as_list() is .Some(_) {
+                                let items: Vec<Json> = v.as_list() ?? []
+                                let strs: Vec<str> = []
+                                for it in items {
+                                    strs.push(pp_json_to_str(it))
+                                }
+                                pp_shell_quote_list(strs)
+                            } else {
+                                pp_shell_quote_one(pp_json_to_str(v.clone()))
+                            }
+                        } else if conv == "j" {
+                            dumps_py(v.clone(), true, Option.None)
+                        } else if conv == "i" || conv == "d" {
+                            let n: f64 = pp_json_f64(v.clone()) ?? 0.0
+                            std.text.show(n.to_i64())
+                        } else if conv == "f" {
+                            let n: f64 = pp_json_f64(v.clone()) ?? 0.0
+                            std.text.show(n)
+                        } else {
+                            pp_json_to_str(v.clone())
+                        }
+                    },
+                    .None => match default {
+                        .Some(d) => d,
+                        .None => pp_copy_str(na_ph),
+                    },
+                }
+                out.push(rendered)
+                has_replacements = true
+                i = j
+                continue
+            }
+        }
+        out.push(cmd[i..i + 1].clone())
+        i += 1
+    }
+    if has_replacements {
+        return out
+    }
+    let fallback: str = cmd.clone()
+    let filepath: Option<str> = pp_info_str(info.clone(), "filepath")
+    if filepath is .None {
+        filepath = pp_info_str(info.clone(), "_filename")
+    }
+    match filepath {
+        .Some(fp) => {
+            if !fallback.contains("{}") {
+                fallback.push(" {}")
+            }
+            fallback = fallback.replace("{}", pp_shell_quote_one(fp.clone()))
+            fallback
+        },
+        .None => fallback,
+    }
+}
+
+pub fn ExecPP.run_full(pp: ExecPP, info: Info) -> (Vec<str>, Info) needs { std.sys.Process } fails { DlpError } {
+    for tmpl in pp.cmds {
+        let cmd: str = pp.parse_cmd(tmpl.clone(), info)
+        let res: ProcResult = pp_run_process(["/bin/sh", "-c", cmd.clone()])
+        if !res.ok {
+            fail DlpError.make(.PostProcessing, "Command returned error code ${res.code}")
+        }
+    }
+    let none: Vec<str> = []
+    (none, info.clone())
+}
+
+pub fn ExecPP.run(pp: ExecPP, info: Info) -> Info fails { DlpError } {
+    let _ = pp
+    info.clone()
+}
+
+// ---------------------------------------------------------------------------
+// FFmpegThumbnailsConvertorPP (ffmpeg.py)
+// ---------------------------------------------------------------------------
+
+pub struct FFmpegThumbnailsConvertorPP {
+    pub ffmpeg_location: Option<str> = .None,
+    pub downloader: Option<YoutubeDL> = .None,
+    pub mapping: Option<str> = .None,
+}
+
+pub fn FFmpegThumbnailsConvertorPP.new() -> FFmpegThumbnailsConvertorPP {
+    FFmpegThumbnailsConvertorPP {}
+}
+
+pub fn FFmpegThumbnailsConvertorPP.with_format(format: Option<str>) -> FFmpegThumbnailsConvertorPP {
+    FFmpegThumbnailsConvertorPP { mapping: format.clone() }
+}
+
+pub fn FFmpegThumbnailsConvertorPP.base(pp: FFmpegThumbnailsConvertorPP) -> FFmpegPostProcessor {
+    FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+}
+
+pub fn FFmpegThumbnailsConvertorPP.available(pp: FFmpegThumbnailsConvertorPP) -> bool needs { std.sys.Process } {
+    pp.base().available()
+}
+
+pub fn FFmpegThumbnailsConvertorPP.executable(pp: FFmpegThumbnailsConvertorPP) -> str {
+    pp.base().executable() ?? "ffmpeg"
+}
+
+pub fn FFmpegThumbnailsConvertorPP.options(target_ext: str) -> Vec<str> {
+    let opts: Vec<str> = ["-update", "1"]
+    if target_ext == "jpg" {
+        opts.push("-bsf:v")
+        opts.push("mjpeg2jpeg")
+    }
+    opts
+}
+
+pub fn FFmpegThumbnailsConvertorPP.convert_thumbnail(
+    pp: FFmpegThumbnailsConvertorPP,
+    thumbnail_filename: str,
+    target_ext: str,
+) -> str needs { std.sys.Process } fails { DlpError } {
+    let thumbnail_conv_filename: str = pp_replace_extension(thumbnail_filename.clone(), target_ext.clone(), Option.None)
+    let (_, source_ext) = pp_split_ext(thumbnail_filename.clone())
+    let in_opts: Vec<str> = if source_ext == ".gif" { [] } else { ["-f", "image2", "-pattern_type", "none"] }
+    let base: FFmpegPostProcessor = pp.base()
+    base.real_run_ffmpeg(
+        [(thumbnail_filename.clone(), in_opts)],
+        [(thumbnail_conv_filename.clone(), FFmpegThumbnailsConvertorPP.options(target_ext.clone()))],
+        [0i64],
+    )?
+    thumbnail_conv_filename
+}
+
+pub fn FFmpegThumbnailsConvertorPP.run_full(
+    pp: FFmpegThumbnailsConvertorPP,
+    mut info: Info,
+) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    let files_to_delete: Vec<str> = []
+    let has_thumbnail: bool = false
+    let mapping: str = pp.mapping.clone() ?? ""
+    let thumbnails: Vec<Json> = pp_info_list(info.clone(), "thumbnails")
+    let updated_thumbs: Vec<Json> = []
+    for i in 0..thumbnails.len() {
+        let td_info: Info = thumbnails[i].as_object() ?? Info.new()
+        let original: str = pp_info_str(td_info.clone(), "filepath") ?? ""
+        if original.len() == 0 {
+            updated_thumbs.push(thumbnails[i].clone())
+            continue
+        }
+        has_thumbnail = true
+        let (_, ext_with_dot) = pp_split_ext(original.clone())
+        let ext: str = if ext_with_dot.len() > 1 { std.text.ascii_lower_str(ext_with_dot[1..ext_with_dot.len()].clone()) } else { "" }
+        if ext == "jpeg" {
+            ext = "jpg"
+        }
+        let (target_opt, skip_msg) = pp_resolve_mapping(ext.clone(), mapping)
+        let filepath: str = original.clone()
+        if skip_msg is .Some(_) {
+            updated_thumbs.push(thumbnails[i].clone())
+            continue
+        }
+        if target_opt is .Some(target) {
+            filepath = pp.convert_thumbnail(original.clone(), target.clone())?
+            files_to_delete.push(original.clone())
+            td_info.set("filepath", Json.str(filepath.clone()))
+        }
+        updated_thumbs.push(td_info.to_json())
+    }
+    if has_thumbnail {
+        info.set("thumbnails", Json.list(updated_thumbs))
+    }
+    (files_to_delete, info.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Path / file helpers used by the postprocessor classes
+// ---------------------------------------------------------------------------
+
+pub fn pp_basename(path: str) -> str {
+    let slash: u64 = path.rfind("/") ?? path.len()
+    if slash >= path.len() {
+        return path.clone()
+    }
+    path[slash + 1..path.len()].clone()
+}
+
+pub fn pp_dirname(path: str) -> str {
+    let slash: u64 = path.rfind("/") ?? path.len()
+    if slash >= path.len() {
+        return ""
+    }
+    if slash == 0 {
+        return "/"
+    }
+    path[0..slash].clone()
+}
+
+pub fn pp_join(a: str, b: str) -> str {
+    if a.len() == 0 {
+        return b.clone()
+    }
+    if a.ends_with("/") {
+        return "$a$b"
+    }
+    "$a/$b"
+}
+
+pub fn pp_abspath(path: str) -> str {
+    if path.starts_with("/") {
+        return path.clone()
+    }
+    path.clone()
+}
+
+pub fn pp_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+pub fn pp_remove_if_exists(path: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(path) ?? ()
+}
+
+pub fn pp_ensure_dir_exists(filepath: str) -> bool needs { std.sys.Fs } {
+    let dir: str = pp_dirname(filepath)
+    if dir.len() > 0 {
+        let _ = std.sys.Fs.make_dir_all(dir) ?? ()
+    }
+    true
+}
+
+pub fn pp_make_parent_dirs(filepath: str) needs { std.sys.Fs } {
+    let _ = pp_ensure_dir_exists(filepath)
+}
+
+pub fn pp_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read(path) ?? []
+}
+
+pub fn pp_image_type(path: str) -> str needs { std.sys.Fs } {
+    let data: Vec<u8> = pp_read_bytes(path.clone())
+    if data.len() >= 12 {
+        if data[0] == 82u8 && data[1] == 73u8 && data[2] == 70u8 && data[3] == 70u8
+            && data[8] == 87u8 && data[9] == 69u8 && data[10] == 66u8 && data[11] == 80u8 {
+            return "webp"
+        }
+    }
+    if data.len() >= 8 && data[0] == 137u8 && data[1] == 80u8 && data[2] == 78u8 && data[3] == 71u8 {
+        return "png"
+    }
+    if data.len() >= 3 && data[0] == 255u8 && data[1] == 216u8 && data[2] == 255u8 {
+        return "jpeg"
+    }
+    if data.len() >= 3 && data[0] == 71u8 && data[1] == 73u8 && data[2] == 70u8 {
+        return "gif"
+    }
+    ""
+}
+
+pub fn pp_json_is_none(v: Json) -> bool {
+    match v {
+        Json.Null => true,
+        _ => false,
+    }
+}
+
+pub fn pp_compile_regex(pattern: str) -> Option<regex.Matcher> {
+    let res: Result<regex.Matcher, regex.Refused> = try { regex.Matcher.compile(pattern.clone(), regex.CompileOptions {})? }
+    match res {
+        .Ok(m) => .Some(m),
+        .Err(_) => .None,
+    }
+}
+
+/// Python `re.subn(pattern, repl, text)` with `\1`/`\g<name>` replacement refs.
+pub fn pp_re_subn(pattern: str, repl: str, text: str) -> (str, u64) {
+    let out: str = ""
+    let count: u64 = 0
+    match pp_compile_regex(pattern.clone()) {
+        .Some(re) => {
+            let caps_list: Vec<regex.Captures> = re.captures_all(text.clone())
+            let last: u64 = 0
+            for caps in caps_list {
+                let span: Option<(u64, u64)> = caps.group(0)
+                match span {
+                    .Some((lo, hi)) => {
+                        out.push(text[last..lo])
+                        out.push(pp_expand_repl(re, caps, text, repl))
+                        last = hi
+                        count += 1
+                    },
+                    .None => {},
+                }
+            }
+            out.push(text[last..text.len()].clone())
+        },
+        .None => {
+            out.push(text.clone())
+        },
+    }
+    (out, count)
+}
+
+pub fn pp_expand_repl(re: regex.Matcher, caps: regex.Captures, text: str, repl: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < repl.len() {
+        let b: u8 = repl.byte(i)
+        if b == 92u8 && i + 1 < repl.len() {
+            let nxt: u8 = repl.byte(i + 1)
+            if nxt >= 48u8 && nxt <= 57u8 {
+                let idx: u64 = (nxt - 48u8).to_u64()
+                match caps.group(idx) {
+                    .Some((lo, hi)) => out.push(text[lo..hi].clone()),
+                    .None => {},
+                }
+                i += 2
+                continue
+            }
+            if nxt == 103u8 && i + 2 < repl.len() && repl.byte(i + 2) == 60u8 {
+                let close: u64 = repl.find_from(">", i + 3) ?? repl.len()
+                if close < repl.len() {
+                    let name: str = repl[i + 3..close].clone()
+                    match caps.named(name) {
+                        .Some((lo, hi)) => out.push(text[lo..hi].clone()),
+                        .None => {},
+                    }
+                    i = close + 1
+                    continue
+                }
+            }
+            if nxt == 92u8 {
+                out.push("\\")
+                i += 2
+                continue
+            }
+        }
+        out.push(repl[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+/// Minimal `evaluate_outtmpl` for metadata interpret actions (%(field)s).
+pub fn pp_eval_outtmpl(template: str, info: Info) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < template.len() {
+        if template.byte(i) == 37u8 && i + 1 < template.len() && template.byte(i + 1) == 40u8 {
+            let close: u64 = template.find_from(")", i + 2) ?? template.len()
+            if close < template.len() {
+                let key: str = template[i + 2..close].clone()
+                let bar: u64 = key.find("|") ?? key.len()
+                let field: str = key[0..bar].clone()
+                let default: Option<str> = if bar < key.len() { .Some(key[bar + 1..key.len()].clone()) } else { .None }
+                let j: u64 = close + 1
+                while j < template.len() {
+                    let b: u8 = template.byte(j)
+                    if b == 35u8 || b == 48u8 || b == 45u8 || b == 43u8 || b == 32u8 || (b >= 48u8 && b <= 57u8) || b == 46u8 {
+                        j += 1
+                    } else if "diouxXeEfFgGcrsaljhqBUDS".contains(template[j..j + 1].clone()) {
+                        j += 1
+                        break
+                    } else {
+                        break
+                    }
+                }
+                let v: Option<Json> = info.get(field)
+                match v {
+                    .Some(jv) if !pp_json_is_none(jv.clone()) => out.push(pp_json_to_str(jv)),
+                    _ => match default {
+                        .Some(d) => out.push(d),
+                        .None => out.push("NA"),
+                    },
+                }
+                i = j
+                continue
+            }
+        }
+        out.push(template[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn MetadataParserPP.interpret_action(inp: str, out: str) -> MetadataAction fails { DlpError } {
+    let template: str = MetadataParserPP.field_to_template(inp.clone())?
+    let pattern: str = MetadataParserPP.format_to_regex(out.clone())
+    MetadataAction { kind: MetadataActionKind.Interpret, field: template, search: pattern, replace: "" }
+}
+
+pub fn MetadataParserPP.replace_action(field: str, search: str, replace: str) -> MetadataAction {
+    MetadataAction { kind: MetadataActionKind.Replace, field: field.clone(), search: search.clone(), replace: replace.clone() }
+}
+
+pub fn MetadataParserPP.apply_action(mut info: Info, action: MetadataAction) -> bool fails { DlpError } {
+    match action.kind {
+        MetadataActionKind.Interpret => {
+            let data_to_parse: str = pp_eval_outtmpl(action.field.clone(), info.clone())
+            match pp_compile_regex(action.search.clone()) {
+                .Some(re) => {
+                    match re.captures(data_to_parse.clone()) {
+                        .Some(caps) => {
+                            let names = re.capture_names()
+                            for name in names {
+                                if name.len() == 0 {
+                                    continue
+                                }
+                                match caps.named(name.clone()) {
+                                    .Some((lo, hi)) => {
+                                        info.set(name.clone(), Json.str(data_to_parse[lo..hi].clone()))
+                                    },
+                                    .None => {},
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => fail DlpError.make(.PostProcessing, "invalid metadata regex"),
+            }
+            true
+        },
+        MetadataActionKind.Replace => {
+            let val: Option<Json> = info.get(action.field.clone())
+            match val {
+                .Some(v) => match v {
+                    Json.Str { v } => {
+                        let (new_val, n) = pp_re_subn(action.search.clone(), action.replace.clone(), v.clone())
+                        if n > 0 {
+                            info.set(action.field.clone(), Json.str(new_val.clone()))
+                        }
+                    },
+                    _ => {},
+                },
+                .None => {},
+            }
+            true
+        },
+    }
+}
+
+pub fn MetadataParserPP.run_full(pp: MetadataParserPP, info: Info) -> (Vec<str>, Info) fails { DlpError } {
+    let work: Info = info.clone()
+    for action in pp.actions {
+        let _ = MetadataParserPP.apply_action(mut work, action.clone())?
+    }
+    (pp_empty_files(), work.clone())
+}
+
+pub fn MetadataParserPP.run(pp: MetadataParserPP, info: Info) -> Info fails { DlpError } {
+    let work: Info = info.clone()
+    let (_, out) = pp.run_full(work)?
+    out
+}
+
+pub fn MetadataFromFieldPP.actions(formats: Vec<str>) -> Vec<MetadataAction> fails { DlpError } {
+    let out: Vec<MetadataAction> = []
+    for f in formats {
+        let (kind, in_part, out_part) = MetadataFromFieldPP.to_action(f.clone())?
+        let _ = kind
+        out.push(MetadataParserPP.interpret_action(in_part.clone(), out_part.clone())?)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// MoveFilesAfterDownloadPP (movefilesafterdownload.py)
+// ---------------------------------------------------------------------------
+
+pub struct MoveFilesAfterDownloadPP {
+    pub target: str = "",
+    pub downloader: Option<YoutubeDL> = .None,
+    pub downloaded: bool = true,
+}
+
+pub fn MoveFilesAfterDownloadPP.new(downloader: Option<YoutubeDL>, downloaded: bool) -> MoveFilesAfterDownloadPP {
+    MoveFilesAfterDownloadPP { target: "", downloader: downloader.clone(), downloaded: downloaded }
+}
+
+pub fn MoveFilesAfterDownloadPP.pp_key(pp: MoveFilesAfterDownloadPP) -> str {
+    let _ = pp
+    "MoveFiles"
+}
+
+pub fn MoveFilesAfterDownloadPP.run_full(
+    pp: MoveFilesAfterDownloadPP,
+    mut info: Info,
+) -> (Vec<str>, Info) needs { std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    let filepath: str = pp_info_str(info.clone(), "filepath") ?? ""
+    let dl_path: str = pp_dirname(filepath.clone())
+    let dl_name: str = pp_basename(filepath.clone())
+    let finaldir: str = pp_info_str(info.clone(), "finaldir_override") ?? pp_info_str(info.clone(), "__finaldir") ?? dl_path.clone()
+    let finalpath: str = pp_join(finaldir.clone(), dl_name.clone())
+    let files_map: Vec<(str, str)> = []
+    match info.get("__files_to_move") {
+        .Some(Json.Object { keys: ks, values: vs }) => {
+            for i in 0..ks.len() {
+                files_map.push((ks[i].clone(), pp_json_to_str(vs[i].clone())))
+            }
+        },
+        _ => {},
+    }
+    if pp.downloaded {
+        let found: bool = false
+        for i in 0..files_map.len() {
+            if files_map[i].0 == filepath {
+                files_map[i].1 = finalpath.clone()
+                found = true
+            }
+        }
+        if !found {
+            files_map.push((filepath.clone(), finalpath.clone()))
+        }
+    }
+    for pair in files_map.clone() {
+        let oldfile: str = pair.0.clone()
+        let newfile: str = pair.1.clone()
+        if newfile.len() == 0 {
+            newfile = pp_join(finaldir, pp_basename(oldfile))
+        }
+        if pp_abspath(oldfile.clone()) == pp_abspath(newfile.clone()) {
+            continue
+        }
+        if !pp_exists(oldfile.clone()) {
+            continue
+        }
+        if pp_exists(newfile.clone()) {
+            let overwrites: bool = true
+            match pp.downloader {
+                .Some(ydl) => {
+                    if ydl.options.no_overwrites {
+                        overwrites = false
+                    }
+                },
+                .None => {},
+            }
+            if overwrites {
+                pp_remove_if_exists(newfile.clone())
+            } else {
+                continue
+            }
+        }
+        pp_make_parent_dirs(newfile.clone())
+        std.sys.Fs.rename(oldfile.clone(), newfile.clone())?
+    }
+    let out_map: Vec<Json> = []
+    for pair in files_map {
+        out_map.push(Json.str(pair.1.clone()))
+    }
+    // Rebuild the __files_to_move object (keys kept).
+    let obj_keys: Vec<str> = []
+    let obj_vals: Vec<Json> = []
+    for pair in files_map {
+        obj_keys.push(pair.0.clone())
+        obj_vals.push(Json.str(pair.1.clone()))
+    }
+    info.set("__files_to_move", Json.Object { keys: obj_keys, values: obj_vals })
+    info.set("filepath", Json.str(finalpath.clone()))
+    (pp_empty_files(), info.clone())
+}
+
+// ---------------------------------------------------------------------------
+// SponsorBlockPP (sponsorblock.py)
+// ---------------------------------------------------------------------------
+
+pub struct SponsorBlockPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub categories: Vec<str> = [],
+    pub api_url: str = "https://sponsor.ajay.app",
+    pub ffmpeg_location: Option<str> = .None,
+}
+
+pub fn SponsorBlockPP.default_categories() -> Vec<str> {
+    ["sponsor", "intro", "outro", "selfpromo", "preview", "filler", "interaction", "music_offtopic", "hook", "poi_highlight", "chapter"]
+}
+
+pub fn SponsorBlockPP.new(downloader: Option<YoutubeDL>, categories: Vec<str>, api: Option<str>) -> SponsorBlockPP {
+    let cats: Vec<str> = if categories.len() == 0 { SponsorBlockPP.default_categories() } else { categories.clone() }
+    let api_url: str = "https://sponsor.ajay.app"
+    match api {
+        .Some(a) => {
+            if a.starts_with("http://") || a.starts_with("https://") {
+                api_url = a.clone()
+            } else {
+                api_url = "https://$a"
+            }
+        },
+        .None => {},
+    }
+    SponsorBlockPP { downloader: downloader.clone(), categories: cats, api_url: api_url, ffmpeg_location: Option.None }
+}
+
+pub fn SponsorBlockPP.is_poi(cat: str) -> bool {
+    cat == "poi_highlight"
+}
+
+pub fn SponsorBlockPP.segment_passes_filter(seg: Info, duration: Option<f64>) -> bool {
+    let start_end: Vec<Json> = pp_info_list(seg.clone(), "segment")
+    if start_end.len() < 2 {
+        return false
+    }
+    let start: f64 = pp_json_f64(start_end[0].clone()) ?? 0.0
+    let end: f64 = pp_json_f64(start_end[1].clone()) ?? 0.0
+    if start == 0.0 && end == 0.0 {
+        return false
+    }
+    if start <= 1.0 {
+        start = 0.0
+    }
+    let cat: str = pp_info_str(seg.clone(), "category") ?? ""
+    if SponsorBlockPP.is_poi(cat.clone()) {
+        end += 1.0
+    }
+    let dur_opt: Option<f64> = duration
+    match dur_opt {
+        .Some(d) => {
+            if d - end <= 1.0 {
+                end = d
+            }
+        },
+        .None => {},
+    }
+    let video_duration: f64 = pp_info_f64(seg.clone(), "videoDuration") ?? 0.0
+    let diff: f64 = match dur_opt {
+        .Some(d) => if video_duration != 0.0 { let x: f64 = d - video_duration; if x < 0.0 { 0.0 - x } else { x } } else { 0.0 },
+        .None => 0.0,
+    }
+    let seg_len: f64 = end - start
+    if diff < 1.0 {
+        return true
+    }
+    if diff < 5.0 && seg_len > 0.0 && diff / seg_len < 0.05 {
+        return true
+    }
+    false
+}
+
+pub fn SponsorBlockPP.to_chapter(seg: Info) -> Info {
+    let start_end: Vec<Json> = pp_info_list(seg.clone(), "segment")
+    let start: f64 = if start_end.len() > 0 { pp_json_f64(start_end[0].clone()) ?? 0.0 } else { 0.0 }
+    let end: f64 = if start_end.len() > 1 { pp_json_f64(start_end[1].clone()) ?? 0.0 } else { 0.0 }
+    let cat: str = pp_info_str(seg.clone(), "category") ?? ""
+    let title: str = if cat == "chapter" {
+        pp_info_str(seg.clone(), "description") ?? ""
+    } else {
+        sponsorblock_category_name(cat.clone())
+    }
+    let ch = Info.new()
+    ch.set("start_time", Json.num(pp_num_text(start)))
+    ch.set("end_time", Json.num(pp_num_text(end)))
+    ch.set("category", Json.str(cat.clone()))
+    ch.set("title", Json.str(title.clone()))
+    ch.set("type", Json.str(pp_info_str(seg.clone(), "actionType") ?? ""))
+    ch.set("_categories", Json.list([Json.list([
+        Json.str(cat.clone()),
+        Json.num(pp_num_text(start)),
+        Json.num(pp_num_text(end)),
+        Json.str(title.clone()),
+    ])]))
+    ch
+}
+
+pub fn SponsorBlockPP.get_sponsor_chapters(pp: SponsorBlockPP, segments: Vec<Info>, duration: Option<f64>) -> Vec<Info> {
+    let _ = pp
+    let out: Vec<Info> = []
+    for seg in segments {
+        let start_end: Vec<Json> = pp_info_list(seg.clone(), "segment")
+        if start_end.len() >= 2 {
+            let start: f64 = pp_json_f64(start_end[0].clone()) ?? 0.0
+            let end: f64 = pp_json_f64(start_end[1].clone()) ?? 0.0
+            if start == 0.0 && end == 0.0 {
+                continue
+            }
+            if start <= 1.0 {
+                start = 0.0
+            }
+            let cat: str = pp_info_str(seg.clone(), "category") ?? ""
+            if SponsorBlockPP.is_poi(cat.clone()) {
+                end += 1.0
+            }
+            match duration {
+                .Some(d) => {
+                    if d - end <= 1.0 {
+                        end = d
+                    }
+                },
+                .None => {},
+            }
+            let video_duration: f64 = pp_info_f64(seg.clone(), "videoDuration") ?? 0.0
+            let diff: f64 = match duration {
+                .Some(d) => if video_duration != 0.0 { let x: f64 = d - video_duration; if x < 0.0 { 0.0 - x } else { x } } else { 0.0 },
+                .None => 0.0,
+            }
+            let seg_len: f64 = end - start
+            let pass: bool = diff < 1.0 || (diff < 5.0 && seg_len > 0.0 && diff / seg_len < 0.05)
+            if !pass {
+                continue
+            }
+            let norm: Info = seg.clone()
+            norm.set("segment", Json.list([Json.num(pp_num_text(start)), Json.num(pp_num_text(end))]))
+            out.push(SponsorBlockPP.to_chapter(norm))
+        }
+    }
+    out
+}
+
+pub fn SponsorBlockPP.run_full(pp: SponsorBlockPP, mut info: Info) -> (Vec<str>, Info) fails { DlpError } {
+    let _ = pp
+    // Network fetch of skipSegments is wired through the net seam; when
+    // segments are already present on the info dict, convert them.
+    let segments: Vec<Info> = pp_info_chapter_list(info.clone(), "sponsor_segments")
+    if segments.len() > 0 {
+        let dur: Option<f64> = pp_info_f64(info.clone(), "duration")
+        let chapters: Vec<Info> = pp.get_sponsor_chapters(segments, dur)
+        let vals: Vec<Json> = []
+        for ch in chapters {
+            vals.push(ch.to_json())
+        }
+        info.set("sponsorblock_chapters", Json.list(vals))
+    }
+    (pp_empty_files(), info.clone())
+}
+
+// ---------------------------------------------------------------------------
+// FFmpegExtractAudioPP (ffmpeg.py)
+// ---------------------------------------------------------------------------
+
+pub struct FFmpegExtractAudioPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+    pub mapping: str = "best",
+    pub preferred_quality: Option<f64> = .None,
+    pub nopostoverwrites: bool = false,
+}
+
+pub fn FFmpegExtractAudioPP.new(
+    downloader: Option<YoutubeDL>,
+    preferredcodec: Option<str>,
+    preferredquality: Option<str>,
+    nopostoverwrites: bool,
+) -> FFmpegExtractAudioPP {
+    let mapping: str = match preferredcodec {
+        .Some(c) => c.clone(),
+        .None => "best",
+    }
+    let quality: Option<f64> = match preferredquality {
+        .Some(q) => pp_json_f64(Json.Str { v: q.clone() }),
+        .None => Option.None,
+    }
+    FFmpegExtractAudioPP { downloader: downloader.clone(), mapping: mapping, preferred_quality: quality, nopostoverwrites: nopostoverwrites }
+}
+
+pub fn FFmpegExtractAudioPP.common_audio_exts() -> Vec<str> {
+    let exts: Vec<str> = pp_common_audio_exts()
+    exts.push("wma")
+    exts
+}
+
+pub fn FFmpegExtractAudioPP.supported_exts() -> Vec<str> {
+    ["mp3", "aac", "m4a", "opus", "vorbis", "flac", "alac", "wav"]
+}
+
+pub fn pp_acodec_info(codec: str) -> Option<(str, Option<str>, Vec<str>)> {
+    match codec {
+        "mp3" => .Some(("mp3", .Some("libmp3lame"), [])),
+        "aac" => .Some(("m4a", .Some("aac"), ["-f", "adts"])),
+        "m4a" => .Some(("m4a", .Some("aac"), ["-bsf:a", "aac_adtstoasc"])),
+        "opus" => .Some(("opus", .Some("libopus"), [])),
+        "vorbis" => .Some(("ogg", .Some("libvorbis"), [])),
+        "flac" => .Some(("flac", .Some("flac"), [])),
+        "alac" => .Some(("m4a", Option.None, ["-acodec", "alac"])),
+        "wav" => .Some(("wav", Option.None, ["-f", "wav"])),
+        _ => Option.None,
+    }
+}
+
+pub fn FFmpegExtractAudioPP.quality_args(pp: FFmpegExtractAudioPP, codec: str) -> Vec<str> {
+    match pp.preferred_quality {
+        .None => [],
+        .Some(q) => {
+            if q > 10.0 {
+                return ["-b:a", "${pp_num_text(q)}k"]
+            }
+            let limits: Option<(f64, f64)> = match codec {
+                "libmp3lame" => .Some((10.0, 0.0)),
+                "libvorbis" => .Some((0.0, 10.0)),
+                "aac" => .Some((0.1, 4.0)),
+                "libfdk_aac" => .Some((1.0, 5.0)),
+                _ => Option.None,
+            }
+            match limits {
+                .Some((hi, lo)) => {
+                    let v: f64 = lo + (hi - lo) * (q / 10.0)
+                    if codec == "libfdk_aac" {
+                        ["-vbr", pp_num_text(v.to_i64().to_f64())]
+                    } else {
+                        ["-q:a", pp_num_text(v)]
+                    }
+                },
+                .None => [],
+            }
+        },
+    }
+}
+
+pub fn FFmpegExtractAudioPP.run_ffmpeg(
+    pp: FFmpegExtractAudioPP,
+    path: str,
+    out_path: str,
+    codec: Option<str>,
+    more_opts: Vec<str>,
+) needs { std.sys.Process } fails { DlpError } {
+    let opts: Vec<str> = ["-vn"]
+    match codec {
+        .Some(c) => {
+            opts.push("-acodec")
+            opts.push(c.clone())
+        },
+        .None => {},
+    }
+    for o in more_opts {
+        opts.push(o.clone())
+    }
+    let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+    let res: Result<(), DlpError> = try { base.run_ffmpeg(path.clone(), .Some(out_path.clone()), opts)? }
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail DlpError.make(.PostProcessing, "audio conversion failed: ${e.msg}"),
+    }
+}
+
+pub fn FFmpegExtractAudioPP.run_full(
+    pp: FFmpegExtractAudioPP,
+    mut info: Info,
+) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    if !pp_restrict_allows(info.clone(), true, true, false) {
+        return (pp_empty_files(), info.clone())
+    }
+    let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+    let path: str = pp_info_str(info.clone(), "filepath") ?? ""
+    let orig_path: str = path.clone()
+    let source_ext: str = pp_info_str(info.clone(), "ext") ?? ""
+    let (target_opt, _skip_opt) = pp_resolve_mapping(source_ext.clone(), pp.mapping.clone())
+    let target_format: Option<str> = target_opt
+    if target_format is .Some(t) {
+        if t == "best" && FFmpegExtractAudioPP.common_audio_exts().contains(source_ext.clone()) {
+            target_format = Option.None
+        }
+    }
+    let target: str = match target_format {
+        .Some(t) => t.clone(),
+        .None => return (pp_empty_files(), info.clone()),
+    }
+    base.check_version()?
+    let filecodec_opt: Option<str> = base.get_audio_codec(path.clone())?
+    let filecodec: str = match filecodec_opt {
+        .Some(c) => c.clone(),
+        .None => fail DlpError.make(.PostProcessing, "WARNING: unable to obtain file audio codec with ffprobe"),
+    }
+    let extension: str = ""
+    let acodec: str = ""
+    let more_opts: Vec<str> = []
+    if filecodec == "aac" && (target == "m4a" || target == "best") {
+        extension = "m4a"
+        acodec = "copy"
+        more_opts = ["-bsf:a", "aac_adtstoasc"]
+    } else if target == "best" || target == filecodec {
+        match pp_acodec_info(filecodec.clone()) {
+            .Some(info_tuple) => {
+                extension = info_tuple.0.clone()
+                acodec = "copy"
+                more_opts = info_tuple.2.clone()
+            },
+            .None => {
+                extension = "mp3"
+                acodec = "libmp3lame"
+                more_opts = []
+            },
+        }
+    } else {
+        match pp_acodec_info(target.clone()) {
+            .Some(info_tuple) => {
+                extension = info_tuple.0.clone()
+                acodec = match info_tuple.1 {
+                    .Some(a) => a.clone(),
+                    .None => "",
+                }
+                more_opts = info_tuple.2.clone()
+            },
+            .None => fail DlpError.make(.PostProcessing, "could not find an audio codec for $target"),
+        }
+    }
+    let final_more: Vec<str> = if acodec != "copy" {
+        pp.quality_args(acodec.clone())
+    } else {
+        more_opts.clone()
+    }
+    let new_path: str = pp_replace_extension(path.clone(), extension.clone(), .Some(source_ext.clone()))
+    let temp_path: str = new_path.clone()
+    let final_orig: str = orig_path
+    if new_path == path {
+        if acodec == "copy" {
+            return (pp_empty_files(), info.clone())
+        }
+        final_orig = pp_prepend_extension(path.clone(), "orig")
+        temp_path = pp_prepend_extension(path.clone(), "temp")
+    }
+    if pp.nopostoverwrites && pp_exists(new_path.clone()) && pp_exists(final_orig.clone()) {
+        return (pp_empty_files(), info.clone())
+    }
+    let codec_opt: Option<str> = if acodec.len() > 0 { .Some(acodec.clone()) } else { Option.None }
+    pp.run_ffmpeg(path.clone(), temp_path.clone(), codec_opt, final_more)?
+    std.sys.Fs.rename(path.clone(), final_orig.clone())?
+    std.sys.Fs.rename(temp_path.clone(), new_path.clone())?
+    info.set("filepath", Json.str(new_path.clone()))
+    info.set("ext", Json.str(extension.clone()))
+    let files: Vec<str> = [final_orig]
+    (files, info.clone())
+}
+
+// ---------------------------------------------------------------------------
+// FFmpegVideoConvertorPP / FFmpegVideoRemuxerPP
+// ---------------------------------------------------------------------------
+
+pub struct FFmpegVideoConvertorPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+    pub mapping: Option<str> = .None,
+    pub action: str = "converting",
+}
+
+pub fn FFmpegVideoConvertorPP.new(downloader: Option<YoutubeDL>, preferedformat: Option<str>) -> FFmpegVideoConvertorPP {
+    FFmpegVideoConvertorPP { downloader: downloader.clone(), mapping: preferedformat.clone(), action: "converting" }
+}
+
+pub fn FFmpegVideoConvertorPP.supported_exts() -> Vec<str> {
+    let out: Vec<str> = []
+    for e in ["avi", "flv", "mkv", "mov", "mp4", "webm", "gif"] {
+        out.push(e.clone())
+    }
+    for e in ["aiff", "alac", "flac", "m4a", "mka", "mp3", "ogg", "opus", "wav", "aac", "vorbis"] {
+        out.push(e.clone())
+    }
+    out
+}
+
+pub fn FFmpegVideoConvertorPP.options(target_ext: str) -> Vec<str> {
+    let opts: Vec<str> = FFmpegPostProcessor.stream_copy_opts(false, Option.None)
+    if target_ext == "avi" {
+        opts.push("-c:v")
+        opts.push("libxvid")
+        opts.push("-vtag")
+        opts.push("XVID")
+    }
+    opts
+}
+
+pub fn pp_video_convertor_run(
+    downloader: Option<YoutubeDL>,
+    ffmpeg_location: Option<str>,
+    mapping: Option<str>,
+    action: str,
+    remux: bool,
+    mut info: Info,
+) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    let _ = downloader
+    if !pp_restrict_allows(info.clone(), true, true, false) {
+        return (pp_empty_files(), info.clone())
+    }
+    let filename: str = pp_info_str(info.clone(), "filepath") ?? ""
+    let source_ext: str = std.text.ascii_lower_str(pp_info_str(info.clone(), "ext") ?? "")
+    let mapping_str: str = match mapping {
+        .Some(m) => m.clone(),
+        .None => source_ext.clone(),
+    }
+    let (target_opt, skip_opt) = pp_resolve_mapping(source_ext.clone(), mapping_str)
+    let target_ext: str = match target_opt {
+        .Some(t) => t.clone(),
+        .None => return (pp_empty_files(), info.clone()),
+    }
+    if skip_opt is .Some(_) {
+        return (pp_empty_files(), info.clone())
+    }
+    let outpath: str = pp_replace_extension(filename.clone(), target_ext.clone(), .Some(source_ext.clone()))
+    let opts: Vec<str> = if remux {
+        FFmpegPostProcessor.stream_copy_opts(true, Option.None)
+    } else {
+        FFmpegVideoConvertorPP.options(target_ext.clone())
+    }
+    let base = FFmpegPostProcessor { ffmpeg_location: ffmpeg_location.clone(), downloader: Option.None }
+    let _ = base.run_ffmpeg(filename.clone(), .Some(outpath.clone()), opts)?
+    info.set("filepath", Json.str(outpath.clone()))
+    info.set("format", Json.str(target_ext.clone()))
+    info.set("ext", Json.str(target_ext.clone()))
+    let _ = action
+    let files: Vec<str> = [filename]
+    (files, info.clone())
+}
+
+pub fn FFmpegVideoConvertorPP.run_full(pp: FFmpegVideoConvertorPP, mut info: Info) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    pp_video_convertor_run(pp.downloader.clone(), pp.ffmpeg_location.clone(), pp.mapping.clone(), pp.action.clone(), false, mut info)?
+}
+
+pub struct FFmpegVideoRemuxerPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+    pub mapping: Option<str> = .None,
+    pub action: str = "remuxing",
+}
+
+pub fn FFmpegVideoRemuxerPP.new(downloader: Option<YoutubeDL>, preferedformat: Option<str>) -> FFmpegVideoRemuxerPP {
+    FFmpegVideoRemuxerPP { downloader: downloader.clone(), mapping: preferedformat.clone(), action: "remuxing" }
+}
+
+pub fn FFmpegVideoRemuxerPP.run_full(pp: FFmpegVideoRemuxerPP, mut info: Info) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    pp_video_convertor_run(pp.downloader.clone(), pp.ffmpeg_location.clone(), pp.mapping.clone(), pp.action.clone(), true, mut info)?
+}
+
+// ---------------------------------------------------------------------------
+// FFmpegEmbedSubtitlePP
+// ---------------------------------------------------------------------------
+
+pub struct FFmpegEmbedSubtitlePP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+    pub already_have_subtitle: bool = false,
+}
+
+pub fn FFmpegEmbedSubtitlePP.new(downloader: Option<YoutubeDL>, already_have_subtitle: bool) -> FFmpegEmbedSubtitlePP {
+    FFmpegEmbedSubtitlePP { downloader: downloader.clone(), already_have_subtitle: already_have_subtitle }
+}
+
+pub fn FFmpegEmbedSubtitlePP.supported_exts() -> Vec<str> {
+    ["mp4", "mov", "m4a", "webm", "mkv", "mka"]
+}
+
+pub fn FFmpegEmbedSubtitlePP.run_full(
+    pp: FFmpegEmbedSubtitlePP,
+    mut info: Info,
+) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    if !pp_restrict_allows(info.clone(), true, true, false) {
+        return (pp_empty_files(), info.clone())
+    }
+    let ext: str = pp_info_str(info.clone(), "ext") ?? ""
+    if !FFmpegEmbedSubtitlePP.supported_exts().contains(ext.clone()) {
+        return (pp_empty_files(), info.clone())
+    }
+    let subs: Vec<(str, Info)> = []
+    match info.get("requested_subtitles") {
+        .Some(Json.Object { keys: ks, values: vs }) => {
+            for i in 0..ks.len() {
+                subs.push((ks[i].clone(), vs[i].as_object() ?? Info.new()))
+            }
+        },
+        _ => {},
+    }
+    if subs.len() == 0 {
+        return (pp_empty_files(), info.clone())
+    }
+    let filename: str = pp_info_str(info.clone(), "filepath") ?? ""
+    let sub_langs: Vec<str> = []
+    let sub_names: Vec<str> = []
+    let sub_filenames: Vec<str> = []
+    for pair in subs {
+        let lang: str = pair.0
+        let sub_info: Info = pair.1
+        let fp: str = pp_info_str(sub_info.clone(), "filepath") ?? ""
+        if fp.len() == 0 || !pp_exists(fp.clone()) {
+            continue
+        }
+        let sub_ext: str = pp_info_str(sub_info.clone(), "ext") ?? ""
+        if sub_ext == "json" {
+            continue
+        }
+        if ext != "webm" || sub_ext == "vtt" {
+            sub_langs.push(lang.clone())
+            sub_names.push(pp_info_str(sub_info.clone(), "name") ?? "")
+            sub_filenames.push(fp.clone())
+        }
+    }
+    if sub_langs.len() == 0 {
+        return (pp_empty_files(), info.clone())
+    }
+    let inputs: Vec<str> = [filename.clone()]
+    for f in sub_filenames.clone() {
+        inputs.push(f.clone())
+    }
+    let opts: Vec<str> = FFmpegPostProcessor.stream_copy_opts(true, .Some(ext.clone()))
+    opts.push("-map")
+    opts.push("-0:s")
+    for i in 0..sub_langs.len() {
+        opts.push("-map")
+        opts.push("${i + 1}:0")
+        let lang: str = sub_langs[i].clone()
+        let lang_code: str = pp_iso639_short2long(lang.clone()) ?? lang.clone()
+        opts.push("-metadata:s:s:$i")
+        opts.push("language=$lang_code")
+        let name: str = sub_names[i].clone()
+        if name.len() > 0 {
+            opts.push("-metadata:s:s:$i")
+            opts.push("handler_name=$name")
+            opts.push("-metadata:s:s:$i")
+            opts.push("title=$name")
+        }
+    }
+    let temp_filename: str = pp_prepend_extension(filename.clone(), "temp")
+    let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+    let _ = base.run_ffmpeg_multiple_files(inputs, temp_filename.clone(), opts)?
+    std.sys.Fs.rename(temp_filename.clone(), filename.clone())?
+    let files: Vec<str> = if pp.already_have_subtitle { [] } else { sub_filenames }
+    (files, info.clone())
+}
+
+// ---------------------------------------------------------------------------
+// FFmpegMetadataPP
+// ---------------------------------------------------------------------------
+
+pub struct FFmpegMetadataPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+    pub add_metadata: bool = true,
+    pub add_chapters: bool = true,
+    pub add_infojson: str = "if_exists",
+}
+
+pub fn FFmpegMetadataPP.new(downloader: Option<YoutubeDL>, add_metadata: bool, add_chapters: bool, add_infojson: str) -> FFmpegMetadataPP {
+    FFmpegMetadataPP {
+        downloader: downloader.clone(),
+        add_metadata: add_metadata,
+        add_chapters: add_chapters,
+        add_infojson: add_infojson.clone(),
+    }
+}
+
+pub fn FFmpegMetadataPP.options(target_ext: str) -> Vec<str> {
+    let audio_only: bool = target_ext == "m4a"
+    let opts: Vec<str> = FFmpegPostProcessor.stream_copy_opts(!audio_only, Option.None)
+    if audio_only {
+        opts.push("-vn")
+        opts.push("-acodec")
+        opts.push("copy")
+    }
+    opts
+}
+
+pub fn pp_ffmpeg_escape_metadata(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b == 92u8 || b == 61u8 || b == 59u8 || b == 35u8 || b == 10u8 {
+            out.push("\\")
+        }
+        out.push(text[i..i + 1].clone())
+    }
+    out
+}
+
+pub fn FFmpegMetadataPP.chapter_opts(chapters: Vec<Info>, metadata_filename: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let content: str = ";FFMETADATA1\n"
+    for chapter in chapters {
+        content.push("[CHAPTER]\nTIMEBASE=1/1000\n")
+        let start: f64 = pp_info_f64(chapter.clone(), "start_time") ?? 0.0
+        let end: f64 = pp_info_f64(chapter.clone(), "end_time") ?? 0.0
+        content.push("START=${(start * 1000.0).to_i64()}\n")
+        content.push("END=${(end * 1000.0).to_i64()}\n")
+        let title: str = pp_info_str(chapter.clone(), "title") ?? ""
+        if title.len() > 0 {
+            content.push("title=${pp_ffmpeg_escape_metadata(title)}\n")
+        }
+    }
+    std.sys.write_text(metadata_filename.clone(), content)?
+    let opts: Vec<str> = ["-map_metadata", "1"]
+    opts
+}
+
+pub fn pp_meta_set(mut m: Vec<(str, str)>, key: str, value: str) {
+    for i in 0..m.len() {
+        if m[i].0 == key {
+            m[i].1 = value.clone()
+            return
+        }
+    }
+    m.push((key.clone(), value.clone()))
+}
+
+pub fn pp_meta_get(m: Vec<(str, str)>, key: str) -> Option<str> {
+    for i in 0..m.len() {
+        if m[i].0 == key {
+            return .Some(m[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn pp_meta_add(mut common: Vec<(str, str)>, info: Info, meta_list: Vec<str>, info_list: Vec<str>) {
+    let lookup: Vec<str> = ["meta_"]
+    if info_list.len() > 0 {
+        for k in info_list.clone() {
+            lookup.push(k.clone())
+        }
+    } else {
+        for k in meta_list.clone() {
+            lookup.push(k.clone())
+        }
+    }
+    let value_opt: Option<Json> = Option.None
+    for key in lookup {
+        match info.get(key.clone()) {
+            .Some(v) => {
+                if !pp_json_is_none(v.clone()) {
+                    value_opt = .Some(v.clone())
+                    break
+                }
+            },
+            .None => {},
+        }
+    }
+    match value_opt {
+        .Some(v) => {
+            let value: str = match v.clone() {
+                Json.List { items } => {
+                    let parts: Vec<str> = []
+                    for it in items {
+                        parts.push(pp_json_to_str(it))
+                    }
+                    std.text.join(parts, ", ")
+                },
+                _ => pp_json_to_str(v.clone()),
+            }
+            if value.len() > 0 {
+                value = value.replace(pp_nul(), "")
+                for key in meta_list {
+                    pp_meta_set(mut common, key.clone(), value.clone())
+                }
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn FFmpegMetadataPP.metadata_opts(pp: FFmpegMetadataPP, info: Info) -> Vec<str> {
+    let common: Vec<(str, str)> = []
+    pp_meta_add(mut common, info.clone(), ["title"], ["track", "title"])
+    pp_meta_add(mut common, info.clone(), ["date"], ["upload_date"])
+    pp_meta_add(mut common, info.clone(), ["description", "synopsis"], ["description"])
+    pp_meta_add(mut common, info.clone(), ["purl", "comment"], ["webpage_url"])
+    pp_meta_add(mut common, info.clone(), ["track"], ["track_number"])
+    pp_meta_add(mut common, info.clone(), ["artist"], ["artist", "artists", "creator", "creators", "uploader", "uploader_id"])
+    pp_meta_add(mut common, info.clone(), ["composer"], ["composer", "composers"])
+    pp_meta_add(mut common, info.clone(), ["genre"], ["genre", "genres", "categories", "tags"])
+    pp_meta_add(mut common, info.clone(), ["album"], ["album", "series"])
+    pp_meta_add(mut common, info.clone(), ["album_artist"], ["album_artist", "album_artists"])
+    pp_meta_add(mut common, info.clone(), ["disc"], ["disc_number"])
+    pp_meta_add(mut common, info.clone(), ["show"], ["series"])
+    pp_meta_add(mut common, info.clone(), ["season_number"], [])
+    pp_meta_add(mut common, info.clone(), ["episode_id"], ["episode", "episode_id"])
+    pp_meta_add(mut common, info.clone(), ["episode_sort"], ["episode_number"])
+    let compat: Vec<str> = match pp.downloader {
+        .Some(ydl) => ydl.options.compat_options.clone(),
+        .None => [],
+    }
+    if compat.contains("embed-metadata") {
+        pp_meta_add(mut common, info.clone(), ["comment"], ["description"])
+        // remove synopsis
+        let kept: Vec<(str, str)> = []
+        for pair in common {
+            if pair.0 != "synopsis" {
+                kept.push(pair.clone())
+            }
+        }
+        common.clear()
+        for pair in kept {
+            common.push(pair.clone())
+        }
+    }
+    // meta_<idx>_<key> entries
+    let extra: Vec<(str, Vec<(str, str)>)> = []
+    for pair in info.entries() {
+        let key: str = pair.0
+        if !key.starts_with("meta") {
+            continue
+        }
+        let rest: str = key[4..key.len()].clone()
+        let i: u64 = 0
+        while i < rest.len() {
+            let b: u8 = rest.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i >= rest.len() || rest.byte(i) != 95u8 {
+            continue
+        }
+        let idx: str = if i == 0 { "common" } else { rest[0..i].clone() }
+        let subkey: str = rest[i + 1..rest.len()].clone()
+        let value: Json = pair.1
+        if pp_json_is_none(value.clone()) {
+            continue
+        }
+        let v: str = pp_json_to_str(value.clone()).replace(pp_nul(), "")
+        let found_group: bool = false
+        for g in 0..extra.len() {
+            if extra[g].0 == idx {
+                pp_meta_set(mut extra[g].1, subkey, v)
+                found_group = true
+            }
+        }
+        if !found_group {
+            let entries: Vec<(str, str)> = []
+            pp_meta_set(mut entries, subkey, v)
+            extra.push((idx.clone(), entries.clone()))
+        }
+    }
+    let opts: Vec<str> = ["-write_id3v1", "1"]
+    for pair in common {
+        opts.push("-metadata")
+        opts.push("${pair.0}=${pair.1}")
+    }
+    // requested formats / streams
+    let formats: Vec<Info> = pp_info_chapter_list(info.clone(), "requested_formats")
+    if formats.len() == 0 {
+        formats.push(info.clone())
+    }
+    let stream_idx: u64 = 0
+    for fmt in formats {
+        let vcodec: str = pp_info_str(fmt.clone(), "vcodec") ?? ""
+        let acodec: str = pp_info_str(fmt.clone(), "acodec") ?? ""
+        let stream_count: u64 = if vcodec != "none" && acodec != "none" { 2 } else { 1 }
+        let lang: str = pp_info_str(fmt.clone(), "language") ?? ""
+        if lang.len() == 3 {
+            lang = std.text.ascii_lower_str(lang.clone())
+        } else {
+            let lower: str = std.text.ascii_lower_str(lang.clone())
+            lang = pp_iso639_short2long(lower.clone()) ?? lang.clone()
+        }
+        for si in stream_idx..stream_idx + stream_count {
+            let key: str = std.text.show(si)
+            let entries: Vec<(str, str)> = []
+            for g in extra.clone() {
+                if g.0 == key {
+                    entries = g.1.clone()
+                }
+            }
+            if lang.len() > 0 && pp_meta_get(entries.clone(), "language") is .None {
+                pp_meta_set(mut entries, "language", lang.clone())
+            }
+            for pair in entries {
+                opts.push("-metadata:s:$si")
+                opts.push("${pair.0}=${pair.1}")
+            }
+        }
+        stream_idx = stream_idx + stream_count
+    }
+    opts
+}
+
+pub fn FFmpegMetadataPP.infojson_opts(
+    pp: FFmpegMetadataPP,
+    mut info: Info,
+    infofn_in: Option<str>,
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+    let infofn: str = infofn_in.clone() ?? ""
+    if infofn.len() == 0 || !pp_exists(infofn.clone()) {
+        if pp.add_infojson != "always" {
+            return []
+        }
+        if infofn.len() == 0 {
+            infofn = pp_replace_extension(pp_info_str(info.clone(), "filepath") ?? "", "info.json", pp_info_str(info.clone(), "ext"))
+        }
+        let _ = pp_ensure_dir_exists(infofn.clone())
+        std.sys.write_text(infofn.clone(), info.dump_json())?
+        info.set("infojson_filename", Json.str(infofn.clone()))
+    }
+    let filepath: str = pp_info_str(info.clone(), "filepath") ?? ""
+    let (old_stream, new_stream) = base.get_stream_number(filepath.clone(), ["tags", "mimetype"], Json.str("application/json"))?
+    let opts: Vec<str> = []
+    if old_stream is .Some(old) {
+        opts.push("-map")
+        opts.push("-0:$old")
+        new_stream = new_stream - 1
+    }
+    opts.push("-attach")
+    opts.push(FFmpegPostProcessor.ffmpeg_filename_argument(infofn.clone()))
+    opts.push("-metadata:s:$new_stream")
+    opts.push("mimetype=application/json")
+    opts.push("-metadata:s:$new_stream")
+    opts.push("filename=info.json")
+    opts
+}
+
+pub fn FFmpegMetadataPP.run_full(
+    pp: FFmpegMetadataPP,
+    mut info: Info,
+) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    if !pp_restrict_allows(info.clone(), true, true, false) {
+        return (pp_empty_files(), info.clone())
+    }
+    let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+    base.fixup_chapters(mut info)?
+    let filename: str = pp_info_str(info.clone(), "filepath") ?? ""
+    let files_to_delete: Vec<str> = []
+    let options: Vec<str> = []
+    let metadata_filename: Option<str> = Option.None
+    let chapters: Vec<Info> = pp_info_chapter_list(info.clone(), "chapters")
+    if pp.add_chapters && chapters.len() > 0 {
+        let meta_fn: str = pp_replace_extension(filename.clone(), "meta", Option.None)
+        for o in FFmpegMetadataPP.chapter_opts(chapters, meta_fn.clone())? {
+            options.push(o.clone())
+        }
+        files_to_delete.push(meta_fn.clone())
+        metadata_filename = .Some(meta_fn.clone())
+    }
+    if pp.add_metadata {
+        for o in pp.metadata_opts(info.clone()) {
+            options.push(o.clone())
+        }
+    }
+    if pp.add_infojson != "never" {
+        let ext: str = pp_info_str(info.clone(), "ext") ?? ""
+        if ext == "mkv" || ext == "mka" {
+            let infojson_filename: Option<str> = pp_info_str(info.clone(), "infojson_filename")
+            for o in pp.infojson_opts(mut info, infojson_filename.clone())? {
+                options.push(o.clone())
+            }
+        }
+    }
+    if options.len() == 0 {
+        return (pp_empty_files(), info.clone())
+    }
+    let temp_filename: str = pp_prepend_extension(filename.clone(), "temp")
+    let inputs: Vec<str> = [filename.clone()]
+    match metadata_filename {
+        .Some(m) => inputs.push(m.clone()),
+        .None => {},
+    }
+    let all_opts: Vec<str> = FFmpegMetadataPP.options(pp_info_str(info.clone(), "ext") ?? "")
+    for o in options {
+        all_opts.push(o.clone())
+    }
+    let _ = base.run_ffmpeg_multiple_files(inputs, temp_filename.clone(), all_opts)?
+    for f in files_to_delete {
+        pp_remove_if_exists(f.clone())
+    }
+    std.sys.Fs.rename(temp_filename.clone(), filename.clone())?
+    (pp_empty_files(), info.clone())
+}
+
+// ---------------------------------------------------------------------------
+// FFmpegMergerPP
+// ---------------------------------------------------------------------------
+
+pub struct FFmpegMergerPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+}
+
+pub fn FFmpegMergerPP.new(downloader: Option<YoutubeDL>, ffmpeg_location: Option<str>) -> FFmpegMergerPP {
+    FFmpegMergerPP { downloader: downloader.clone(), ffmpeg_location: ffmpeg_location.clone() }
+}
+
+pub fn FFmpegMergerPP.can_merge(pp: FFmpegMergerPP) -> bool {
+    let _ = pp
+    true
+}
+
+pub fn FFmpegMergerPP.run_full(
+    pp: FFmpegMergerPP,
+    mut info: Info,
+) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    if !pp_restrict_allows(info.clone(), true, true, false) {
+        return (pp_empty_files(), info.clone())
+    }
+    let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+    let filename: str = pp_info_str(info.clone(), "filepath") ?? ""
+    let temp_filename: str = pp_prepend_extension(filename.clone(), "temp")
+    let args: Vec<str> = ["-c", "copy"]
+    let audio_streams: u64 = 0
+    let formats: Vec<Info> = pp_info_chapter_list(info.clone(), "requested_formats")
+    for i in 0..formats.len() {
+        let fmt: Info = formats[i].clone()
+        let acodec: str = pp_info_str(fmt.clone(), "acodec") ?? ""
+        if acodec != "none" {
+            args.push("-map")
+            args.push("$i:a:0")
+            let protocol: str = pp_info_str(fmt.clone(), "protocol") ?? ""
+            let aac_fixup: bool = false
+            if protocol.starts_with("m3u8") {
+                let fmt_path: str = pp_info_str(fmt.clone(), "filepath") ?? ""
+                if base.get_audio_codec(fmt_path)? is .Some(c) {
+                    if c == "aac" {
+                        aac_fixup = true
+                    }
+                }
+            }
+            if aac_fixup {
+                args.push("-bsf:a:$audio_streams")
+                args.push("aac_adtstoasc")
+            }
+            audio_streams += 1
+        }
+        let vcodec: str = pp_info_str(fmt.clone(), "vcodec") ?? ""
+        if vcodec != "none" {
+            args.push("-map")
+            args.push("$i:v:0")
+        }
+    }
+    let files_to_merge: Vec<str> = []
+    for v in pp_info_list(info.clone(), "__files_to_merge") {
+        files_to_merge.push(pp_json_to_str(v))
+    }
+    let _ = base.run_ffmpeg_multiple_files(files_to_merge.clone(), temp_filename.clone(), args)?
+    std.sys.Fs.rename(temp_filename.clone(), filename.clone())?
+    (files_to_merge, info.clone())
+}
+
+// ---------------------------------------------------------------------------
+// FFmpeg fixup postprocessors
+// ---------------------------------------------------------------------------
+
+pub fn pp_ffmpeg_fixup(
+    downloader: Option<YoutubeDL>,
+    ffmpeg_location: Option<str>,
+    msg: str,
+    filename: str,
+    options: Vec<str>,
+) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    let temp_filename: str = pp_prepend_extension(filename.clone(), "temp")
+    let base = FFmpegPostProcessor { ffmpeg_location: ffmpeg_location.clone(), downloader: downloader.clone() }
+    let _ = base.run_ffmpeg(filename.clone(), .Some(temp_filename.clone()), options)?
+    std.sys.Fs.rename(temp_filename.clone(), filename.clone())?
+    let _ = msg
+}
+
+pub struct FFmpegFixupStretchedPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+}
+
+pub fn FFmpegFixupStretchedPP.new(downloader: Option<YoutubeDL>, ffmpeg_location: Option<str>) -> FFmpegFixupStretchedPP {
+    FFmpegFixupStretchedPP { downloader: downloader.clone(), ffmpeg_location: ffmpeg_location.clone() }
+}
+
+pub fn FFmpegFixupStretchedPP.run_full(pp: FFmpegFixupStretchedPP, info: Info) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    if pp_format_type(info.clone()) != "video" {
+        return (pp_empty_files(), info.clone())
+    }
+    let ratio_opt: Option<f64> = pp_info_f64(info.clone(), "stretched_ratio")
+    match ratio_opt {
+        .Some(ratio) if ratio != 1.0 => {
+            let opts: Vec<str> = FFmpegPostProcessor.stream_copy_opts(true, Option.None)
+            opts.push("-aspect")
+            opts.push(pp_fmt6(ratio))
+            pp_ffmpeg_fixup(pp.downloader.clone(), pp.ffmpeg_location.clone(), "Fixing aspect ratio", pp_info_str(info.clone(), "filepath") ?? "", opts)?
+        },
+        _ => {},
+    }
+    (pp_empty_files(), info.clone())
+}
+
+pub struct FFmpegFixupM4aPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+}
+
+pub fn FFmpegFixupM4aPP.new(downloader: Option<YoutubeDL>, ffmpeg_location: Option<str>) -> FFmpegFixupM4aPP {
+    FFmpegFixupM4aPP { downloader: downloader.clone(), ffmpeg_location: ffmpeg_location.clone() }
+}
+
+pub fn FFmpegFixupM4aPP.run_full(pp: FFmpegFixupM4aPP, info: Info) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    if !pp_restrict_allows(info.clone(), false, true, false) {
+        return (pp_empty_files(), info.clone())
+    }
+    if (pp_info_str(info.clone(), "container") ?? "") == "m4a_dash" {
+        let opts: Vec<str> = FFmpegPostProcessor.stream_copy_opts(true, Option.None)
+        opts.push("-f")
+        opts.push("mp4")
+        pp_ffmpeg_fixup(pp.downloader.clone(), pp.ffmpeg_location.clone(), "Correcting container", pp_info_str(info.clone(), "filepath") ?? "", opts)?
+    }
+    (pp_empty_files(), info.clone())
+}
+
+pub struct FFmpegFixupM3u8PP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+}
+
+pub fn FFmpegFixupM3u8PP.new(downloader: Option<YoutubeDL>, ffmpeg_location: Option<str>) -> FFmpegFixupM3u8PP {
+    FFmpegFixupM3u8PP { downloader: downloader.clone(), ffmpeg_location: ffmpeg_location.clone() }
+}
+
+pub fn FFmpegFixupM3u8PP.needs_fixup(pp: FFmpegFixupM3u8PP, info: Info) -> bool needs { std.sys.Process } {
+    let ext: str = pp_info_str(info.clone(), "ext") ?? ""
+    if !(ext == "mp4" || ext == "m4a") {
+        return false
+    }
+    let protocol: str = pp_info_str(info.clone(), "protocol") ?? ""
+    if !protocol.starts_with("m3u8") {
+        return false
+    }
+    let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+    let path: str = pp_info_str(info.clone(), "filepath") ?? ""
+    let res: Result<Json, DlpError> = try { base.get_metadata_object(path.clone(), [])? }
+    match res {
+        .Ok(meta) => {
+            match meta {
+                Json.Object { keys: ks, values: vs } => {
+                    for i in 0..ks.len() {
+                        if ks[i] == "format" {
+                            match vs[i].clone() {
+                                Json.Object { keys: fks, values: fvs } => {
+                                    for j in 0..fks.len() {
+                                        if fks[j] == "format_name" {
+                                            let val: str = std.text.ascii_lower_str(pp_json_to_str(fvs[j].clone()))
+                                            return val == "mpegts"
+                                        }
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                    false
+                },
+                _ => false,
+            }
+        },
+        .Err(_) => true,
+    }
+}
+
+pub fn FFmpegFixupM3u8PP.run_full(pp: FFmpegFixupM3u8PP, info: Info) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    if !pp_restrict_allows(info.clone(), true, true, false) {
+        return (pp_empty_files(), info.clone())
+    }
+    if pp.needs_fixup(info.clone()) {
+        let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+        let path: str = pp_info_str(info.clone(), "filepath") ?? ""
+        let opts: Vec<str> = FFmpegPostProcessor.stream_copy_opts(true, Option.None)
+        opts.push("-f")
+        opts.push("mp4")
+        if base.get_audio_codec(path.clone())? is .Some(c) {
+            if c == "aac" {
+                opts.push("-bsf:a")
+                opts.push("aac_adtstoasc")
+            }
+        }
+        pp_ffmpeg_fixup(pp.downloader.clone(), pp.ffmpeg_location.clone(), "Fixing MPEG-TS in MP4 container", path.clone(), opts)?
+    }
+    (pp_empty_files(), info.clone())
+}
+
+pub fn pp_ffmpeg_has_setts(exe: str) -> bool needs { std.sys.Process } {
+    let res: ProcResult = pp_run_process([exe.clone(), "-bsfs"])
+    if !res.ok {
+        return false
+    }
+    for line in res.stdout.lines() {
+        if line.trim() == "setts" {
+            return true
+        }
+    }
+    false
+}
+
+pub struct FFmpegFixupTimestampPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+    pub trim: str = "0.001",
+}
+
+pub fn FFmpegFixupTimestampPP.new(downloader: Option<YoutubeDL>, ffmpeg_location: Option<str>, trim: f64) -> FFmpegFixupTimestampPP {
+    FFmpegFixupTimestampPP { downloader: downloader.clone(), ffmpeg_location: ffmpeg_location.clone(), trim: pp_num_text(trim) }
+}
+
+pub fn FFmpegFixupTimestampPP.run_full(pp: FFmpegFixupTimestampPP, info: Info) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    if !pp_restrict_allows(info.clone(), true, true, false) {
+        return (pp_empty_files(), info.clone())
+    }
+    let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+    base.check_version()?
+    let exe: str = base.executable() ?? "ffmpeg"
+    let opts: Vec<str> = []
+    if pp_ffmpeg_has_setts(exe) {
+        opts.push("-c")
+        opts.push("copy")
+        opts.push("-bsf")
+        opts.push("setts=ts=TS-STARTPTS")
+    } else {
+        opts.push("-vf")
+        opts.push("setpts=PTS-STARTPTS")
+    }
+    for o in FFmpegPostProcessor.stream_copy_opts(false, Option.None) {
+        opts.push(o.clone())
+    }
+    opts.push("-ss")
+    opts.push(pp.trim.clone())
+    pp_ffmpeg_fixup(pp.downloader.clone(), pp.ffmpeg_location.clone(), "Fixing frame timestamp", pp_info_str(info.clone(), "filepath") ?? "", opts)?
+    (pp_empty_files(), info.clone())
+}
+
+pub fn pp_copy_stream_run(
+    downloader: Option<YoutubeDL>,
+    ffmpeg_location: Option<str>,
+    message: str,
+    info: Info,
+) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    if !pp_restrict_allows(info.clone(), true, true, false) {
+        return (pp_empty_files(), info.clone())
+    }
+    let opts: Vec<str> = FFmpegPostProcessor.stream_copy_opts(true, Option.None)
+    pp_ffmpeg_fixup(downloader, ffmpeg_location, message, pp_info_str(info.clone(), "filepath") ?? "", opts)?
+    (pp_empty_files(), info.clone())
+}
+
+pub struct FFmpegCopyStreamPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+    pub message: str = "Copying stream",
+}
+
+pub fn FFmpegCopyStreamPP.new(downloader: Option<YoutubeDL>, ffmpeg_location: Option<str>, message: str) -> FFmpegCopyStreamPP {
+    FFmpegCopyStreamPP { downloader: downloader.clone(), ffmpeg_location: ffmpeg_location.clone(), message: message.clone() }
+}
+
+pub fn FFmpegCopyStreamPP.run_full(pp: FFmpegCopyStreamPP, info: Info) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    pp_copy_stream_run(pp.downloader.clone(), pp.ffmpeg_location.clone(), pp.message.clone(), info)?
+}
+
+pub struct FFmpegFixupDurationPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+}
+
+pub fn FFmpegFixupDurationPP.new(downloader: Option<YoutubeDL>, ffmpeg_location: Option<str>) -> FFmpegFixupDurationPP {
+    FFmpegFixupDurationPP { downloader: downloader.clone(), ffmpeg_location: ffmpeg_location.clone() }
+}
+
+pub fn FFmpegFixupDurationPP.run_full(pp: FFmpegFixupDurationPP, info: Info) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    pp_copy_stream_run(pp.downloader.clone(), pp.ffmpeg_location.clone(), "Fixing video duration", info)?
+}
+
+pub struct FFmpegFixupDuplicateMoovPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+}
+
+pub fn FFmpegFixupDuplicateMoovPP.new(downloader: Option<YoutubeDL>, ffmpeg_location: Option<str>) -> FFmpegFixupDuplicateMoovPP {
+    FFmpegFixupDuplicateMoovPP { downloader: downloader.clone(), ffmpeg_location: ffmpeg_location.clone() }
+}
+
+pub fn FFmpegFixupDuplicateMoovPP.run_full(pp: FFmpegFixupDuplicateMoovPP, info: Info) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    pp_copy_stream_run(pp.downloader.clone(), pp.ffmpeg_location.clone(), "Fixing duplicate MOOV atoms", info)?
+}
+
+// ---------------------------------------------------------------------------
+// FFmpegSubtitlesConvertorPP
+// ---------------------------------------------------------------------------
+
+pub struct FFmpegSubtitlesConvertorPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+    pub format: Option<str> = .None,
+}
+
+pub fn FFmpegSubtitlesConvertorPP.new(downloader: Option<YoutubeDL>, format: Option<str>) -> FFmpegSubtitlesConvertorPP {
+    FFmpegSubtitlesConvertorPP { downloader: downloader.clone(), format: format.clone() }
+}
+
+pub fn FFmpegSubtitlesConvertorPP.supported_exts() -> Vec<str> {
+    pp_subtitle_exts()
+}
+
+pub fn pp_sub_format_opts(fmt: str) -> Vec<str> {
+    let opts: Vec<str> = ["-f", fmt.clone()]
+    opts
+}
+
+pub fn FFmpegSubtitlesConvertorPP.run_full(
+    pp: FFmpegSubtitlesConvertorPP,
+    mut info: Info,
+) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    let new_ext: str = pp.format.clone() ?? ""
+    let new_format: str = if new_ext == "vtt" { "webvtt" } else { new_ext.clone() }
+    let subs: Vec<(str, Info)> = []
+    match info.get("requested_subtitles") {
+        .Some(Json.Object { keys: ks, values: vs }) => {
+            for i in 0..ks.len() {
+                subs.push((ks[i].clone(), vs[i].as_object() ?? Info.new()))
+            }
+        },
+        _ => {},
+    }
+    if subs.len() == 0 {
+        return (pp_empty_files(), info.clone())
+    }
+    let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+    let sub_filenames: Vec<str> = []
+    let new_keys: Vec<str> = []
+    let new_vals: Vec<Json> = []
+    for pair in subs {
+        let lang: str = pair.0
+        let sub: Info = pair.1
+        let old_file: str = pp_info_str(sub.clone(), "filepath") ?? ""
+        if old_file.len() == 0 || !pp_exists(old_file.clone()) {
+            new_keys.push(lang.clone())
+            new_vals.push(sub.to_json())
+            continue
+        }
+        let ext: str = pp_info_str(sub.clone(), "ext") ?? ""
+        if ext == new_ext || ext == "json" {
+            new_keys.push(lang.clone())
+            new_vals.push(sub.to_json())
+            continue
+        }
+        if ext == "dfxp" || ext == "ttml" || ext == "tt" {
+            // dfxp2srt is owned by utils seam; keep the file untouched for now.
+            new_keys.push(lang.clone())
+            new_vals.push(sub.to_json())
+            continue
+        }
+        sub_filenames.push(old_file.clone())
+        let new_file: str = pp_replace_extension(old_file.clone(), new_ext, Option.None)
+        let _ = base.run_ffmpeg(old_file.clone(), .Some(new_file.clone()), pp_sub_format_opts(new_format))?
+        let data: str = std.sys.Fs.read_text(new_file.clone()) ?? ""
+        let updated = Info.new()
+        updated.set("ext", Json.str(new_ext))
+        updated.set("data", Json.str(data.clone()))
+        updated.set("filepath", Json.str(new_file.clone()))
+        new_keys.push(lang.clone())
+        new_vals.push(updated.to_json())
+    }
+    let obj = Json.Object { keys: new_keys, values: new_vals }
+    info.set("requested_subtitles", obj)
+    (sub_filenames, info.clone())
+}
+
+// ---------------------------------------------------------------------------
+// FFmpegSplitChaptersPP
+// ---------------------------------------------------------------------------
+
+pub struct FFmpegSplitChaptersPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+    pub force_keyframes: bool = false,
+}
+
+pub fn FFmpegSplitChaptersPP.new(downloader: Option<YoutubeDL>, ffmpeg_location: Option<str>, force_keyframes: bool) -> FFmpegSplitChaptersPP {
+    FFmpegSplitChaptersPP { downloader: downloader.clone(), ffmpeg_location: ffmpeg_location.clone(), force_keyframes: force_keyframes }
+}
+
+pub fn FFmpegSplitChaptersPP.run_full(
+    pp: FFmpegSplitChaptersPP,
+    mut info: Info,
+) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    if !pp_restrict_allows(info.clone(), true, true, false) {
+        return (pp_empty_files(), info.clone())
+    }
+    let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+    base.fixup_chapters(mut info)?
+    let chapters: Vec<Info> = pp_info_chapter_list(info.clone(), "chapters")
+    if chapters.len() == 0 {
+        return (pp_empty_files(), info.clone())
+    }
+    let in_file: str = pp_info_str(info.clone(), "filepath") ?? ""
+    let original_file: str = in_file.clone()
+    if pp.force_keyframes && chapters.len() > 1 {
+        let ts: Vec<f64> = []
+        for c in chapters.clone() {
+            ts.push(pp_info_f64(c.clone(), "start_time") ?? 0.0)
+        }
+        in_file = base.force_keyframes(in_file.clone(), ts)?
+    }
+    for idx in 0..chapters.len() {
+        let chapter: Info = chapters[idx].clone()
+        let info_copy: Info = info.clone()
+        info_copy.set("section_number", Json.int((idx + 1).to_i64()))
+        info_copy.set("section_title", Json.str(pp_info_str(chapter.clone(), "title") ?? ""))
+        info_copy.set("section_start", Json.num(pp_num_text(pp_info_f64(chapter.clone(), "start_time") ?? 0.0)))
+        info_copy.set("section_end", Json.num(pp_num_text(pp_info_f64(chapter.clone(), "end_time") ?? 0.0)))
+        let destination: str = prepare_filename(info_copy, "chapter")?
+        let _ = pp_ensure_dir_exists(destination.clone())
+        let start: f64 = pp_info_f64(chapter.clone(), "start_time") ?? 0.0
+        let end: f64 = pp_info_f64(chapter.clone(), "end_time") ?? 0.0
+        let opts: Vec<str> = ["-ss", pp_num_text(start), "-t", pp_num_text(end - start)]
+        let out_opts: Vec<str> = FFmpegPostProcessor.stream_copy_opts(true, Option.None)
+        let _ = base.real_run_ffmpeg([(in_file.clone(), opts)], [(destination.clone(), out_opts)], [0i64])?
+    }
+    if in_file != original_file {
+        pp_remove_if_exists(in_file.clone())
+    }
+    (pp_empty_files(), info.clone())
+}
+
+// ---------------------------------------------------------------------------
+// FFmpegConcatPP
+// ---------------------------------------------------------------------------
+
+pub struct FFmpegConcatPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+    pub only_multi_video: bool = false,
+}
+
+pub fn FFmpegConcatPP.new(downloader: Option<YoutubeDL>, ffmpeg_location: Option<str>, only_multi_video: bool) -> FFmpegConcatPP {
+    FFmpegConcatPP { downloader: downloader.clone(), ffmpeg_location: ffmpeg_location.clone(), only_multi_video: only_multi_video }
+}
+
+pub fn FFmpegConcatPP.get_codecs(pp: FFmpegConcatPP, file: str) -> str needs { std.sys.Process } fails { DlpError } {
+    let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+    let meta: Json = base.get_metadata_object(file.clone(), [])?
+    let names: Vec<str> = []
+    match meta {
+        Json.Object { keys: ks, values: vs } => {
+            for i in 0..ks.len() {
+                if ks[i] == "streams" {
+                    for s in vs[i].as_list() ?? [] {
+                        let so: Info = s.as_object() ?? Info.new()
+                        let name: str = pp_info_str(so.clone(), "codec_name") ?? ""
+                        if name.len() > 0 {
+                            names.push(name.clone())
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    std.text.join(names, ",")
+}
+
+pub fn FFmpegConcatPP.concat_files(
+    pp: FFmpegConcatPP,
+    in_files: Vec<str>,
+    out_file: str,
+) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    let _ = pp
+    (pp_empty_files(), Info.new())
+}
+
+pub fn FFmpegConcatPP.concat_files_list(
+    pp: FFmpegConcatPP,
+    in_files: Vec<str>,
+    out_file: str,
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    if !pp_ensure_dir_exists(out_file.clone()) {
+        return pp_empty_files()
+    }
+    if in_files.len() == 1 {
+        if pp_abspath(in_files[0].clone()) != pp_abspath(out_file.clone()) {
+            std.sys.Fs.rename(in_files[0].clone(), out_file.clone())?
+        }
+        return pp_empty_files()
+    }
+    let first_codecs: str = pp.get_codecs(in_files[0].clone())?
+    for i in 1..in_files.len() {
+        let codecs: str = pp.get_codecs(in_files[i].clone())?
+        if codecs != first_codecs {
+            fail DlpError.make(.PostProcessing, "The files have different streams/codecs and cannot be concatenated. Either select different formats or --recode-video them to a common format")
+        }
+    }
+    let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+    base.concat_files(in_files.clone(), out_file.clone(), [])?
+    in_files.clone()
+}
+
+pub fn FFmpegConcatPP.run_full(
+    pp: FFmpegConcatPP,
+    mut info: Info,
+) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    if !pp_restrict_allows(info.clone(), true, true, false) {
+        return (pp_empty_files(), info.clone())
+    }
+    let entries: Vec<Info> = pp_info_chapter_list(info.clone(), "entries")
+    if entries.len() == 0 {
+        return (pp_empty_files(), info.clone())
+    }
+    if pp.only_multi_video && (pp_info_str(info.clone(), "_type") ?? "") != "multi_video" {
+        return (pp_empty_files(), info.clone())
+    }
+    let in_files: Vec<str> = []
+    for e in entries.clone() {
+        let rd: Vec<Info> = pp_info_chapter_list(e.clone(), "requested_downloads")
+        if rd.len() > 0 {
+            let fp: str = pp_info_str(rd[0].clone(), "filepath") ?? ""
+            if fp.len() > 0 {
+                in_files.push(fp.clone())
+            }
+        }
+    }
+    if in_files.len() < entries.len() {
+        fail DlpError.make(.PostProcessing, "Aborting concatenation because some downloads failed")
+    }
+    let dir: str = pp_dirname(pp_info_str(info.clone(), "filepath") ?? "")
+    let out_file: str = pp_join(dir, "playlist.mkv")
+    let files_to_delete: Vec<str> = pp.concat_files_list(in_files, out_file.clone())?
+    let rd_new = Info.new()
+    rd_new.set("filepath", Json.str(out_file.clone()))
+    rd_new.set("ext", Json.str("mkv"))
+    info.set("requested_downloads", Json.list([rd_new.to_json()]))
+    (files_to_delete, info.clone())
+}
+
+// ---------------------------------------------------------------------------
+// EmbedThumbnailPP (embedthumbnail.py)
+// ---------------------------------------------------------------------------
+
+pub struct EmbedThumbnailPP {
+    pub downloader: Option<YoutubeDL> = .None,
+    pub ffmpeg_location: Option<str> = .None,
+    pub already_have_thumbnail: bool = false,
+}
+
+pub fn EmbedThumbnailPP.new(downloader: Option<YoutubeDL>, already_have_thumbnail: bool) -> EmbedThumbnailPP {
+    EmbedThumbnailPP { downloader: downloader.clone(), already_have_thumbnail: already_have_thumbnail }
+}
+
+pub fn EmbedThumbnailPP.run_full(
+    pp: EmbedThumbnailPP,
+    mut info: Info,
+) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    if !pp_restrict_allows(info.clone(), true, true, false) {
+        return (pp_empty_files(), info.clone())
+    }
+    let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
+    let filename: str = pp_info_str(info.clone(), "filepath") ?? ""
+    let temp_filename: str = pp_prepend_extension(filename.clone(), "temp")
+    let thumbs: Vec<Info> = pp_info_chapter_list(info.clone(), "thumbnails")
+    if thumbs.len() == 0 {
+        return (pp_empty_files(), info.clone())
+    }
+    let found_idx: Option<u64> = Option.None
+    for k in 0..thumbs.len() {
+        let j: u64 = thumbs.len() - 1 - k
+        if (pp_info_str(thumbs[j].clone(), "filepath") ?? "").len() > 0 {
+            found_idx = .Some(j)
+            break
+        }
+    }
+    let idx: u64 = match found_idx {
+        .Some(i) => i,
+        .None => return (pp_empty_files(), info.clone()),
+    }
+    let thumbnail_filename: str = pp_info_str(thumbs[idx].clone(), "filepath") ?? ""
+    if !pp_exists(thumbnail_filename.clone()) {
+        return (pp_empty_files(), info.clone())
+    }
+    // fixup_webp
+    let (_, ext_dot) = pp_split_ext(thumbnail_filename.clone())
+    if ext_dot.len() > 0 && std.text.ascii_lower_str(ext_dot.clone()) != ".webp" && pp_image_type(thumbnail_filename.clone()) == "webp" {
+        let webp_filename: str = pp_replace_extension(thumbnail_filename.clone(), "webp", Option.None)
+        std.sys.Fs.rename(thumbnail_filename.clone(), webp_filename.clone())?
+        thumbs[idx].set("filepath", Json.str(webp_filename.clone()))
+        thumbnail_filename = webp_filename.clone()
+    }
+    let original_thumbnail: str = thumbnail_filename.clone();
+    let ext: str = pp_info_str(info.clone(), "ext") ?? ""
+    let (_, thumb_ext_dot) = pp_split_ext(thumbnail_filename.clone())
+    let thumbnail_ext: str = if thumb_ext_dot.len() > 1 { thumb_ext_dot[1..thumb_ext_dot.len()].clone() } else { "" }
+    if ext != "mkv" && ext != "mka" && thumbnail_ext != "jpg" && thumbnail_ext != "jpeg" && thumbnail_ext != "png" {
+        let convertor = FFmpegThumbnailsConvertorPP { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone(), mapping: Option.None }
+        thumbnail_filename = convertor.convert_thumbnail(thumbnail_filename.clone(), "png")?
+        thumbnail_ext = "png"
+    }
+    let success: bool = true
+    if ext == "mp3" {
+        let opts: Vec<str> = ["-c", "copy", "-map", "0:0", "-map", "1:0", "-write_id3v1", "1", "-id3v2_version", "3", "-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)"]
+        let _ = base.run_ffmpeg_multiple_files([filename.clone(), thumbnail_filename.clone()], temp_filename.clone(), opts)?
+    } else if ext == "mkv" || ext == "mka" {
+        let opts: Vec<str> = FFmpegPostProcessor.stream_copy_opts(true, Option.None)
+        let mime_ext: str = thumbnail_ext.replace("jpg", "jpeg")
+        let mimetype: str = "image/$mime_ext"
+        let (old_stream, new_stream_0) = base.get_stream_number(filename.clone(), ["tags", "mimetype"], Json.str(mimetype.clone()))?
+        let new_stream: u64 = new_stream_0
+        if old_stream is .Some(old) {
+            opts.push("-map")
+            opts.push("-0:$old")
+            new_stream = new_stream - 1
+        }
+        opts.push("-attach")
+        opts.push(FFmpegPostProcessor.ffmpeg_filename_argument(thumbnail_filename.clone()))
+        opts.push("-metadata:s:$new_stream")
+        opts.push("mimetype=$mimetype")
+        opts.push("-metadata:s:$new_stream")
+        opts.push("filename=cover.$thumbnail_ext")
+        let _ = base.run_ffmpeg(filename.clone(), .Some(temp_filename.clone()), opts)?
+    } else if ext == "m4a" || ext == "mp4" || ext == "m4v" || ext == "mov" {
+        let opts: Vec<str> = FFmpegPostProcessor.stream_copy_opts(true, Option.None)
+        opts.push("-map")
+        opts.push("1")
+        let (old_stream, new_stream_0) = base.get_stream_number(filename.clone(), ["disposition", "attached_pic"], Json.int(1))?
+        let new_stream: u64 = new_stream_0
+        if old_stream is .Some(old) {
+            opts.push("-map")
+            opts.push("-0:$old")
+            new_stream = new_stream - 1
+        }
+        opts.push("-disposition:$new_stream")
+        opts.push("attached_pic")
+        let _ = base.run_ffmpeg_multiple_files([filename.clone(), thumbnail_filename.clone()], temp_filename.clone(), opts)?
+    } else if ext == "ogg" || ext == "opus" || ext == "flac" {
+        fail DlpError.make(.PostProcessing, "module mutagen was not found. Please install using `python3 -m pip install mutagen`")
+    } else {
+        fail DlpError.make(.PostProcessing, "Supported filetypes for thumbnail embedding are: mp3, mkv/mka, ogg/opus/flac, m4a/mp4/m4v/mov")
+    }
+    if success && temp_filename != filename {
+        std.sys.Fs.rename(temp_filename.clone(), filename.clone())?
+    }
+    let converted: bool = original_thumbnail != thumbnail_filename
+    if converted || !pp.already_have_thumbnail {
+        pp_remove_if_exists(thumbnail_filename.clone())
+    }
+    if converted && !pp.already_have_thumbnail {
+        pp_remove_if_exists(original_thumbnail.clone())
+    }
+    info.set("thumbnails", Json.list({
+        let vals: Vec<Json> = []
+        for t in thumbs {
+            vals.push(t.to_json())
+        }
+        vals
+    }))
+    (pp_empty_files(), info.clone())
+}
+
+// ---------------------------------------------------------------------------
+// XAttrMetadataPP (xattrpp.py) — xattrs are not exposed by std.sys; no-op.
+// ---------------------------------------------------------------------------
+
+pub struct XAttrMetadataPP {
+    pub downloader: Option<YoutubeDL> = .None,
+}
+
+pub fn XAttrMetadataPP.new(downloader: Option<YoutubeDL>) -> XAttrMetadataPP {
+    XAttrMetadataPP { downloader: downloader.clone() }
+}
+
+pub fn XAttrMetadataPP.run_full(pp: XAttrMetadataPP, info: Info) -> (Vec<str>, Info) {
+    let _ = pp
+    (pp_empty_files(), info.clone())
+}
+
+// ---------------------------------------------------------------------------
+// PostProcessor pipeline (common.py run wrapper / yt-dlp chain)
+// ---------------------------------------------------------------------------
+
+pub enum PostProcessorKind {
+    Base(PostProcessor),
+    MetadataParser(MetadataParserPP),
+    ModifyChapters(ModifyChaptersPP),
+    Exec(ExecPP),
+    MoveFiles(MoveFilesAfterDownloadPP),
+    ExtractAudio(FFmpegExtractAudioPP),
+    VideoConvertor(FFmpegVideoConvertorPP),
+    VideoRemuxer(FFmpegVideoRemuxerPP),
+    EmbedSubtitle(FFmpegEmbedSubtitlePP),
+    Metadata(FFmpegMetadataPP),
+    Merger(FFmpegMergerPP),
+    FixupStretched(FFmpegFixupStretchedPP),
+    FixupM4a(FFmpegFixupM4aPP),
+    FixupM3u8(FFmpegFixupM3u8PP),
+    FixupTimestamp(FFmpegFixupTimestampPP),
+    CopyStream(FFmpegCopyStreamPP),
+    FixupDuration(FFmpegFixupDurationPP),
+    FixupDuplicateMoov(FFmpegFixupDuplicateMoovPP),
+    SubtitlesConvertor(FFmpegSubtitlesConvertorPP),
+    SplitChapters(FFmpegSplitChaptersPP),
+    ThumbnailsConvertor(FFmpegThumbnailsConvertorPP),
+    Concat(FFmpegConcatPP),
+    EmbedThumbnail(EmbedThumbnailPP),
+    SponsorBlock(SponsorBlockPP),
+    XAttrMetadata(XAttrMetadataPP),
+}
+
+pub fn pp_chain_run(
+    steps: Vec<PostProcessorKind>,
+    mut info: Info,
+) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError, std.sys.IoError } {
+    let all_files: Vec<str> = []
+    for step in steps {
+        let (files, new_info) = match step {
+            PostProcessorKind.Base(p) => p.run_full(info.clone())?,
+            PostProcessorKind.MetadataParser(p) => p.run_full(info.clone())?,
+            PostProcessorKind.ModifyChapters(p) => p.run_full(mut info)?,
+            PostProcessorKind.Exec(p) => p.run_full(info.clone())?,
+            PostProcessorKind.MoveFiles(p) => p.run_full(mut info)?,
+            PostProcessorKind.ExtractAudio(p) => p.run_full(mut info)?,
+            PostProcessorKind.VideoConvertor(p) => p.run_full(mut info)?,
+            PostProcessorKind.VideoRemuxer(p) => p.run_full(mut info)?,
+            PostProcessorKind.EmbedSubtitle(p) => p.run_full(mut info)?,
+            PostProcessorKind.Metadata(p) => p.run_full(mut info)?,
+            PostProcessorKind.Merger(p) => p.run_full(mut info)?,
+            PostProcessorKind.FixupStretched(p) => p.run_full(info.clone())?,
+            PostProcessorKind.FixupM4a(p) => p.run_full(info.clone())?,
+            PostProcessorKind.FixupM3u8(p) => p.run_full(info.clone())?,
+            PostProcessorKind.FixupTimestamp(p) => p.run_full(info.clone())?,
+            PostProcessorKind.CopyStream(p) => p.run_full(info.clone())?,
+            PostProcessorKind.FixupDuration(p) => p.run_full(info.clone())?,
+            PostProcessorKind.FixupDuplicateMoov(p) => p.run_full(info.clone())?,
+            PostProcessorKind.SubtitlesConvertor(p) => p.run_full(mut info)?,
+            PostProcessorKind.SplitChapters(p) => p.run_full(mut info)?,
+            PostProcessorKind.ThumbnailsConvertor(p) => p.run_full(mut info)?,
+            PostProcessorKind.Concat(p) => p.run_full(mut info)?,
+            PostProcessorKind.EmbedThumbnail(p) => p.run_full(mut info)?,
+            PostProcessorKind.SponsorBlock(p) => p.run_full(mut info)?,
+            PostProcessorKind.XAttrMetadata(p) => p.run_full(info.clone()),
+        }
+        for f in files {
+            all_files.push(f.clone())
+        }
+        info = new_info
+    }
+    (all_files, info.clone())
 }

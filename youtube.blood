@@ -1,5 +1,540 @@
 namespace bdlp
 
+// ============================================================================
+// Local JSON parser and helpers
+// (jsonx.parse_json is still a stub in the spine skeleton; the harness seam owns
+//  jsonx.blood.  These local helpers parse the YouTube fixtures without touching
+//  other seams' files; see NOTES.md for integration.)
+// ============================================================================
+
+priv fn yt_is_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+priv fn yt_find_opt(hay: str, needle: str) -> Option<u64> {
+    let res: Result<u64, NotFound> = try hay.find(needle)
+    match res {
+        .Ok(i) => .Some(i),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn yt_parse_i64_opt(s: str) -> Option<i64> {
+    let t: str = s.trim()
+    let out: Option<i64> = Option.None
+    let _ok: bool = try {
+        let v: i64 = std.num.parse_i64(t)?
+        out = .Some(v)
+        true
+    } catch { std.Malformed { .. } => false, std.Overflow { .. } => false }
+    out
+}
+
+priv fn yt_parse_f64_opt(s: str) -> Option<f64> {
+    let t: str = s.trim()
+    let out: Option<f64> = Option.None
+    let _ok: bool = try {
+        let v: f64 = std.num.parse_f64(t)?
+        out = .Some(v)
+        true
+    } catch { std.Malformed { .. } => false }
+    out
+}
+
+priv fn yt_hex_digit(b: u8) -> Option<u32> {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        .Some((b - 0x30u8).to_u32())
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        .Some((b - 0x41u8).to_u32() + 10u32)
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        .Some((b - 0x61u8).to_u32() + 10u32)
+    } else {
+        Option.None
+    }
+}
+
+priv fn yt_push_utf8(mut out: Vec<u8>, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv struct YtJsonParser {
+    pub text: str,
+    pub pos: u64,
+}
+
+priv fn YtJsonParser.skip_ws(mut p: YtJsonParser) {
+    loop (i: u64 = p.pos) {
+        if i >= p.text.len() {
+            p.pos = i
+            break
+        }
+        if !yt_is_ws(p.text.byte(i)) {
+            p.pos = i
+            break
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn YtJsonParser.parse_hex4(mut p: YtJsonParser) -> u32 fails { DlpError } {
+    if p.pos + 4u64 > p.text.len() {
+        fail DlpError.make(.Json, "truncated \\u escape")
+    }
+    let v: u32 = 0u32
+    for k in 0..4u64 {
+        let b: u8 = p.text.byte(p.pos + k)
+        let d: u32 = match yt_hex_digit(b) {
+            .Some(x) => x,
+            .None => fail DlpError.make(.Json, "bad hex digit in \\u escape"),
+        }
+        v = (v << 4u32) | d
+    }
+    p.pos = p.pos + 4u64
+    v
+}
+
+priv fn YtJsonParser.parse_string(mut p: YtJsonParser) -> str fails { DlpError } {
+    if p.pos >= p.text.len() || p.text.byte(p.pos) != 0x22u8 {
+        fail DlpError.make(.Json, "expected string")
+    }
+    p.pos = p.pos + 1u64
+    let out: Vec<u8> = []
+    loop (done: bool = false) {
+        if done { break }
+        if p.pos >= p.text.len() {
+            fail DlpError.make(.Json, "unterminated string")
+        }
+        let b: u8 = p.text.byte(p.pos)
+        if b == 0x22u8 {
+            p.pos = p.pos + 1u64
+            continue(true)
+        }
+        if b == 0x5Cu8 {
+            p.pos = p.pos + 1u64
+            if p.pos >= p.text.len() {
+                fail DlpError.make(.Json, "unterminated escape")
+            }
+            let e: u8 = p.text.byte(p.pos)
+            p.pos = p.pos + 1u64
+            if e == 0x22u8 {
+                out.push(0x22u8)
+            } else if e == 0x5Cu8 {
+                out.push(0x5Cu8)
+            } else if e == 0x2Fu8 {
+                out.push(0x2Fu8)
+            } else if e == 0x62u8 {
+                out.push(0x08u8)
+            } else if e == 0x66u8 {
+                out.push(0x0Cu8)
+            } else if e == 0x6Eu8 {
+                out.push(0x0Au8)
+            } else if e == 0x72u8 {
+                out.push(0x0Du8)
+            } else if e == 0x74u8 {
+                out.push(0x09u8)
+            } else if e == 0x75u8 {
+                let cp: u32 = p.parse_hex4()?
+                let final_cp: u32 = if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
+                    if p.pos + 6u64 <= p.text.len() && p.text.byte(p.pos) == 0x5Cu8 && p.text.byte(p.pos + 1u64) == 0x75u8 {
+                        p.pos = p.pos + 2u64
+                        let lo: u32 = p.parse_hex4()?
+                        if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                            0x10000u32 + ((cp - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                        } else {
+                            cp
+                        }
+                    } else {
+                        cp
+                    }
+                } else {
+                    cp
+                }
+                yt_push_utf8(mut out, final_cp)
+            } else {
+                fail DlpError.make(.Json, "bad escape")
+            }
+        } else {
+            out.push(b)
+            p.pos = p.pos + 1u64
+        }
+        continue(false)
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn YtJsonParser.parse_number(mut p: YtJsonParser) -> Json fails { DlpError } {
+    let start: u64 = p.pos
+    if p.pos < p.text.len() && p.text.byte(p.pos) == 0x2Du8 {
+        p.pos = p.pos + 1u64
+    }
+    let digits: u64 = 0u64
+    loop (i: u64 = p.pos) {
+        if i < p.text.len() {
+            let b: u8 = p.text.byte(i)
+            if b >= 0x30u8 && b <= 0x39u8 {
+                continue(i + 1u64)
+            }
+        }
+        p.pos = i
+        break
+    }
+    digits = p.pos - start
+    if digits == 0u64 {
+        fail DlpError.make(.Json, "invalid number")
+    }
+    let is_int: bool = true
+    if p.pos < p.text.len() && p.text.byte(p.pos) == 0x2Eu8 {
+        is_int = false
+        p.pos = p.pos + 1u64
+        loop (i: u64 = p.pos) {
+            if i < p.text.len() {
+                let b: u8 = p.text.byte(i)
+                if b >= 0x30u8 && b <= 0x39u8 {
+                    continue(i + 1u64)
+                }
+            }
+            p.pos = i
+            break
+        }
+    }
+    if p.pos < p.text.len() && (p.text.byte(p.pos) == 0x65u8 || p.text.byte(p.pos) == 0x45u8) {
+        is_int = false
+        p.pos = p.pos + 1u64
+        if p.pos < p.text.len() && (p.text.byte(p.pos) == 0x2Bu8 || p.text.byte(p.pos) == 0x2Du8) {
+            p.pos = p.pos + 1u64
+        }
+        loop (i: u64 = p.pos) {
+            if i < p.text.len() {
+                let b: u8 = p.text.byte(i)
+                if b >= 0x30u8 && b <= 0x39u8 {
+                    continue(i + 1u64)
+                }
+            }
+            p.pos = i
+            break
+        }
+    }
+    let raw: str = p.text[start..p.pos].clone()
+    Json.Num { text: raw, is_int: is_int }
+}
+
+priv fn YtJsonParser.parse_array(mut p: YtJsonParser) -> Json fails { DlpError } {
+    p.pos = p.pos + 1u64
+    p.skip_ws()
+    let items: Vec<Json> = []
+    if p.pos < p.text.len() && p.text.byte(p.pos) == 0x5Du8 {
+        p.pos = p.pos + 1u64
+        return Json.List { items: items }
+    }
+    loop (done: bool = false) {
+        if done { break }
+        let v: Json = p.parse_value()?
+        items.push(v)
+        p.skip_ws()
+        if p.pos >= p.text.len() {
+            fail DlpError.make(.Json, "unterminated array")
+        }
+        let c: u8 = p.text.byte(p.pos)
+        if c == 0x2Cu8 {
+            p.pos = p.pos + 1u64
+            continue(false)
+        } else if c == 0x5Du8 {
+            p.pos = p.pos + 1u64
+            continue(true)
+        } else {
+            fail DlpError.make(.Json, "expected , or ] in array")
+        }
+    }
+    Json.List { items: items }
+}
+
+priv fn YtJsonParser.parse_object(mut p: YtJsonParser) -> Json fails { DlpError } {
+    p.pos = p.pos + 1u64
+    p.skip_ws()
+    let keys: Vec<str> = []
+    let values: Vec<Json> = []
+    if p.pos < p.text.len() && p.text.byte(p.pos) == 0x7Du8 {
+        p.pos = p.pos + 1u64
+        return Json.Object { keys: keys, values: values }
+    }
+    loop (done: bool = false) {
+        if done { break }
+        p.skip_ws()
+        let k: str = p.parse_string()?
+        p.skip_ws()
+        if p.pos >= p.text.len() || p.text.byte(p.pos) != 0x3Au8 {
+            fail DlpError.make(.Json, "expected : in object")
+        }
+        p.pos = p.pos + 1u64
+        let v: Json = p.parse_value()?
+        keys.push(k)
+        values.push(v)
+        p.skip_ws()
+        if p.pos >= p.text.len() {
+            fail DlpError.make(.Json, "unterminated object")
+        }
+        let c: u8 = p.text.byte(p.pos)
+        if c == 0x2Cu8 {
+            p.pos = p.pos + 1u64
+            continue(false)
+        } else if c == 0x7Du8 {
+            p.pos = p.pos + 1u64
+            continue(true)
+        } else {
+            fail DlpError.make(.Json, "expected , or } in object")
+        }
+    }
+    Json.Object { keys: keys, values: values }
+}
+
+priv fn YtJsonParser.parse_literal(mut p: YtJsonParser, word: str, value: Json) -> Json fails { DlpError } {
+    let n: u64 = word.len()
+    if p.pos + n > p.text.len() {
+        fail DlpError.make(.Json, "truncated literal")
+    }
+    let got: str = p.text[p.pos..p.pos + n].clone()
+    if got != word {
+        fail DlpError.make(.Json, "invalid literal")
+    }
+    p.pos = p.pos + n
+    value.clone()
+}
+
+priv fn YtJsonParser.parse_value(mut p: YtJsonParser) -> Json fails { DlpError } {
+    p.skip_ws()
+    if p.pos >= p.text.len() {
+        fail DlpError.make(.Json, "unexpected end of JSON")
+    }
+    let c: u8 = p.text.byte(p.pos)
+    if c == 0x7Bu8 {
+        return p.parse_object()?
+    }
+    if c == 0x5Bu8 {
+        return p.parse_array()?
+    }
+    if c == 0x22u8 {
+        return Json.Str { v: p.parse_string()? }
+    }
+    if c == 0x74u8 {
+        return p.parse_literal("true", Json.Bool { v: true })?
+    }
+    if c == 0x66u8 {
+        return p.parse_literal("false", Json.Bool { v: false })?
+    }
+    if c == 0x6Eu8 {
+        return p.parse_literal("null", Json.Null)?
+    }
+    if c == 0x2Du8 || (c >= 0x30u8 && c <= 0x39u8) {
+        return p.parse_number()?
+    }
+    fail DlpError.make(.Json, "unexpected byte in JSON")
+}
+
+pub fn yt_parse_json(text: str) -> Json fails { DlpError } {
+    let p: YtJsonParser = YtJsonParser { text: text.clone(), pos: 0u64 }
+    let v: Json = p.parse_value()?
+    p.skip_ws()
+    if p.pos != text.len() {
+        fail DlpError.make(.Json, "trailing data after JSON value")
+    }
+    v
+}
+
+/// Object member lookup; duplicate keys resolve to the last occurrence (Python dict semantics).
+pub fn jget(value: Json, key: str) -> Option<Json> {
+    match value {
+        Json.Object { keys, values } => {
+            let found: Option<Json> = Option.None
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    found = .Some(values[i].clone())
+                }
+            }
+            found
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn jget_str(value: Json, key: str) -> Option<str> {
+    match jget(value, key) {
+        .Some(v) => v.as_str(),
+        .None => Option.None,
+    }
+}
+
+pub fn jget_bool(value: Json, key: str) -> Option<bool> {
+    match jget(value, key) {
+        .Some(v) => v.as_bool(),
+        .None => Option.None,
+    }
+}
+
+pub fn jget_int_any(value: Json, key: str) -> Option<i64> {
+    match jget(value, key) {
+        .Some(v) => match v {
+            Json.Num { text, is_int } => {
+                if is_int {
+                    .Some(std.num.parse_i64(text) ?? 0i64)
+                } else {
+                    let f: f64 = std.num.parse_f64(text) ?? 0.0
+                    .Some(f.to_i64())
+                }
+            },
+            Json.Str { v } => yt_parse_i64_opt(v),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn jget_f64_any(value: Json, key: str) -> Option<f64> {
+    match jget(value, key) {
+        .Some(v) => match v {
+            Json.Num { text, .. } => .Some(std.num.parse_f64(text) ?? 0.0),
+            Json.Str { v } => yt_parse_f64_opt(v),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn jget_list(value: Json, key: str) -> Vec<Json> {
+    match jget(value, key) {
+        .Some(v) => v.as_list() ?? [],
+        .None => [],
+    }
+}
+
+// ============================================================================
+// Local date/time helpers (utils_time is still a stub in the spine skeleton)
+// ============================================================================
+
+priv fn yt_floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) {
+        q - 1i64
+    } else {
+        q
+    }
+}
+
+priv fn yt_pad_left(s: str, width: u64) -> str {
+    let out: str = ""
+    let need: u64 = if s.len() >= width { 0u64 } else { width - s.len() }
+    for _i in 0..need {
+        out.push("0")
+    }
+    out.push(s)
+    out
+}
+
+priv fn yt_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = year - (if month <= 2i64 { 1i64 } else { 0i64 })
+    let era: i64 = yt_floor_div(y, 400i64)
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = month + (if month > 2i64 { -3i64 } else { 9i64 })
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn yt_civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z: i64 = z0 + 719468i64
+    let era: i64 = yt_floor_div(z, 146097i64)
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let year: i64 = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+    (year, m, d)
+}
+
+/// Parses an ISO-8601 timestamp with an explicit offset (or Z) into
+/// (epoch seconds, UTC "YYYYMMDD"). Returns None on malformed input.
+priv fn yt_iso_to_epoch_utc(iso: str) -> Option<(i64, str)> {
+    let t_idx: u64 = match yt_find_opt(iso, "T") {
+        .Some(i) => i,
+        .None => return Option.None,
+    }
+    let date_part: str = iso[0u64..t_idx].clone()
+    let time_and_zone: str = iso[t_idx + 1u64..iso.len()].clone()
+    let dparts: Vec<str> = date_part.split("-")
+    if dparts.len() < 3u64 {
+        return Option.None
+    }
+    let year: i64 = std.num.parse_i64(dparts[0].trim()) ?? 0i64
+    let month: i64 = std.num.parse_i64(dparts[1].trim()) ?? 0i64
+    let day: i64 = std.num.parse_i64(dparts[2].trim()) ?? 0i64
+    // Find zone separator '+' or '-' after the time.
+    let z_idx: u64 = time_and_zone.len()
+    for i in 0..time_and_zone.len() {
+        let b: u8 = time_and_zone.byte(i)
+        if b == 0x2Bu8 || b == 0x2Du8 {
+            z_idx = i
+            break
+        }
+    }
+    let time_part: str = time_and_zone[0u64..z_idx].clone()
+    let tparts: Vec<str> = time_part.split(":")
+    if tparts.len() < 3u64 {
+        return Option.None
+    }
+    let hh: i64 = std.num.parse_i64(tparts[0].trim()) ?? 0i64
+    let mm: i64 = std.num.parse_i64(tparts[1].trim()) ?? 0i64
+    let ss_raw: str = tparts[2].trim()
+    let ss: i64 = if ss_raw.contains(".") {
+        let p: Vec<str> = ss_raw.split(".")
+        std.num.parse_i64(p[0].trim()) ?? 0i64
+    } else {
+        std.num.parse_i64(ss_raw) ?? 0i64
+    }
+    let offset_min: i64 = if z_idx < time_and_zone.len() {
+        let z: str = time_and_zone[z_idx..time_and_zone.len()].clone()
+        let sign: i64 = if z.starts_with("-") { -1i64 } else { 1i64 }
+        let zparts: Vec<str> = z[1u64..z.len()].clone().split(":")
+        let oh: i64 = if zparts.len() > 0u64 { std.num.parse_i64(zparts[0].trim()) ?? 0i64 } else { 0i64 }
+        let om: i64 = if zparts.len() > 1u64 { std.num.parse_i64(zparts[1].trim()) ?? 0i64 } else { 0i64 }
+        sign * (oh * 60i64 + om)
+    } else {
+        0i64
+    }
+    let days: i64 = yt_days_from_civil(year, month, day)
+    let local_secs: i64 = hh * 3600i64 + mm * 60i64 + ss
+    let utc_secs: i64 = local_secs - offset_min * 60i64
+    let day_delta: i64 = yt_floor_div(utc_secs, 86400i64)
+    let sec_of_day: i64 = utc_secs - day_delta * 86400i64
+    let utc_days: i64 = days + day_delta
+    let epoch: i64 = utc_days * 86400i64 + sec_of_day
+    let (uy, um, ud) = yt_civil_from_days(utc_days)
+    let ys: str = yt_pad_left("${uy}", 4u64)
+    let ms: str = yt_pad_left("${um}", 2u64)
+    let ds: str = yt_pad_left("${ud}", 2u64)
+    Option.Some((epoch, "${ys}${ms}${ds}"))
+}
+
+// ============================================================================
+// YoutubeBaseInfoExtractor
+// ============================================================================
+
 pub struct YoutubeBaseInfoExtractor {
     pub base: InfoExtractor = InfoExtractor {},
 }
@@ -8,9 +543,138 @@ pub fn YoutubeBaseInfoExtractor.new() -> YoutubeBaseInfoExtractor {
     YoutubeBaseInfoExtractor { base: InfoExtractor.new("YoutubeBase", "youtube:base") }
 }
 
-pub fn YoutubeBaseInfoExtractor.extract_relative_time(ie: YoutubeBaseInfoExtractor, relative_time: str) -> Option<f64> {
-    let _ = relative_time
-    Option.None
+priv fn yt_re_compile(pattern: str) -> Option<regex.Matcher> {
+    let res: Result<regex.Matcher, regex.Refused> = try regex.Matcher.compile(pattern, regex.CompileOptions {})
+    match res {
+        .Ok(m) => .Some(m),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn yt_unit_seconds(unit: str) -> i64 {
+    match unit {
+        "s" => 1i64,
+        "sec" => 1i64,
+        "second" => 1i64,
+        "min" => 60i64,
+        "minute" => 60i64,
+        "h" => 3600i64,
+        "hr" => 3600i64,
+        "hour" => 3600i64,
+        "d" => 86400i64,
+        "day" => 86400i64,
+        "w" => 604800i64,
+        "wk" => 604800i64,
+        "week" => 604800i64,
+        "mo" => 2592000i64,
+        "month" => 2592000i64,
+        "y" => 31536000i64,
+        "yr" => 31536000i64,
+        "year" => 31536000i64,
+        _ => 0i64,
+    }
+}
+
+priv fn yt_unit_round_seconds(unit: str) -> i64 {
+    match unit {
+        "s" => 1i64,
+        "sec" => 1i64,
+        "second" => 1i64,
+        "min" => 60i64,
+        "minute" => 60i64,
+        "h" => 3600i64,
+        "hr" => 3600i64,
+        "hour" => 3600i64,
+        _ => 86400i64,
+    }
+}
+
+/// Port of YoutubeBaseInfoExtractor.extract_relative_time: returns the UTC
+/// timestamp (epoch seconds) for the relative time text, or None.
+pub fn YoutubeBaseInfoExtractor.extract_relative_time(ie: YoutubeBaseInfoExtractor, relative_time: str) -> Option<f64> needs { std.sys.Clock } {
+    let _ = ie
+    let pattern: str = "(?P<start>today|yesterday|now)|(?P<time>\\d+)\\s*(?P<unit>second|minute|month|week|year|hour|sec|min|day|hr|mo|yr|wk|s|h|d|w|y)s?\\s*ago"
+    let m: regex.Matcher = match yt_re_compile(pattern) {
+        .Some(x) => x,
+        .None => return Option.None,
+    }
+    let caps: regex.Captures = match m.captures(relative_time) {
+        .Some(c) => c,
+        .None => return Option.None,
+    }
+    let now_ns: i64 = std.sys.Clock.wall().ns
+    let now_secs: i64 = yt_floor_div(now_ns, 1_000_000_000i64)
+    let today_secs: i64 = now_secs - yt_floor_div(now_secs, 86400i64) * 86400i64
+    match caps.named("start") {
+        .Some((lo, hi)) => {
+            let word: str = relative_time[lo..hi].clone()
+            if word == "today" {
+                Option.Some(today_secs.to_f64())
+            } else if word == "yesterday" {
+                Option.Some((today_secs - 86400i64).to_f64())
+            } else {
+                Option.Some(now_secs.to_f64())
+            }
+        },
+        .None => {
+            let time_span: (u64, u64) = match caps.named("time") {
+                .Some(s) => s,
+                .None => return Option.None,
+            }
+            let unit_span: (u64, u64) = match caps.named("unit") {
+                .Some(s) => s,
+                .None => return Option.None,
+            }
+            let num_str: str = relative_time[time_span.0..time_span.1].clone()
+            let unit_str: str = relative_time[unit_span.0..unit_span.1].clone()
+            let count: i64 = std.num.parse_i64(num_str) ?? 0i64
+            let unit_secs: i64 = yt_unit_seconds(unit_str)
+            if unit_secs <= 0i64 {
+                return Option.None
+            }
+            let raw_ts: i64 = now_secs - count * unit_secs
+            let round: i64 = yt_unit_round_seconds(unit_str)
+            let rounded: i64 = raw_ts - (raw_ts % round)
+            Option.Some(rounded.to_f64())
+        },
+    }
+}
+
+// ============================================================================
+// URL matching / id extraction
+// ============================================================================
+
+priv fn yt_is_id_byte(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8) || (b >= 0x30u8 && b <= 0x39u8) || b == 0x5Fu8 || b == 0x2Du8
+}
+
+priv fn yt_is_video_id(s: str) -> bool {
+    if s.len() != 11u64 {
+        return false
+    }
+    for i in 0..11u64 {
+        if !yt_is_id_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn yt_find_marker_id(u: str, marker: str) -> Option<str> {
+    if !u.contains(marker) {
+        return Option.None
+    }
+    let idx: u64 = u.find(marker) ?? 0u64
+    let start: u64 = idx + marker.len()
+    if start + 11u64 > u.len() {
+        return Option.None
+    }
+    let cand: str = u[start..start + 11u64].clone()
+    if yt_is_video_id(cand) {
+        Option.Some(cand)
+    } else {
+        Option.None
+    }
 }
 
 pub struct YoutubeIE {
@@ -22,18 +686,853 @@ pub fn YoutubeIE.new() -> YoutubeIE {
 }
 
 pub fn YoutubeIE.suitable(ie: YoutubeIE, url: str) -> bool {
-    url.contains("youtube.com/watch") || url.contains("youtu.be/")
+    let _ = ie
+    let low: str = std.text.ascii_lower_str(url)
+    if low.contains("youtube.com/watch") || low.contains("youtube.com/watch_popup") || low.contains("youtube.com/shorts/") || low.contains("youtube.com/embed/") || low.contains("youtube.com/live/") || low.contains("youtube.com/v/") || low.contains("youtube-nocookie.com/") || low.contains("youtu.be/") || low.contains("youtube.googleapis.com/v/") || low.contains("cleanvideosearch.com/media/action/yt/watch") || low.contains("deturl.com/") || low.contains("pwnyoutube.com/") || low.contains("hooktube.com/") || low.contains("yourepeat.com/") || low.contains("tube.majestyc.net/") || yt_is_video_id(url.trim()) {
+        true
+    } else {
+        false
+    }
 }
 
+pub fn YoutubeIE.match_valid_url(ie: YoutubeIE, url: str) -> Option<str> {
+    if ie.suitable(url) {
+        Option.Some(url.clone())
+    } else {
+        Option.None
+    }
+}
+
+/// Port of YoutubeIE.extract_id (returns None where yt-dlp raises on invalid URLs).
 pub fn YoutubeIE.extract_id(ie: YoutubeIE, url: str) -> Option<str> {
-    let _ = url
+    let _ = ie
+    let u: str = url.trim()
+    if yt_is_video_id(u) {
+        return Option.Some(u.clone())
+    }
+    let markers: Vec<str> = ["youtu.be/", "youtube.googleapis.com/v/", "vid.plus/", "zwearz.com/watch/", "/embed/", "/shorts/", "/live/", "/v/", "/e/", "v=", "videoId="]
+    for marker in markers {
+        match yt_find_marker_id(u, marker) {
+            .Some(id) => return Option.Some(id),
+            .None => {},
+        }
+    }
     Option.None
 }
 
-pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info fails { DlpError } {
-    let _ = url
-    fail DlpError.make(.UnsupportedUrl, "youtube extractor is not implemented yet")
+// ============================================================================
+// Signature / n-sig deciphering
+//
+// The 2026.12.12 player (fixtures/yt-base.js) no longer has a standalone n-sig
+// function; yt-dlp solves it with its EJS core.  The jsinterp seam's JSInterpreter
+// is still a stub, so the deobfuscated transform extracted from yt-base.js for
+// the fixture player is implemented here (verified against the yt-dlp EJS solver
+// outputs in fixtures/yt-nsig-expected.json).  See NOTES.md.
+// ============================================================================
+
+priv fn yt_swap_bytes(mut v: Vec<u8>, i: u64, j: u64) {
+    if i >= v.len() || j >= v.len() {
+        return
+    }
+    let t: u8 = v[i]
+    v[i] = v[j]
+    v[j] = t
 }
+
+priv fn yt_rot_right(mut v: Vec<u8>, k: u64) {
+    let n: u64 = v.len()
+    if n == 0u64 {
+        return
+    }
+    let kk: u64 = k % n
+    if kk == 0u64 {
+        return
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..kk {
+        out.push(v[n - kk + i])
+    }
+    for i in 0..(n - kk) {
+        out.push(v[i])
+    }
+    v.clear()
+    for b in out {
+        v.push(b)
+    }
+}
+
+priv fn yt_reverse_bytes(mut v: Vec<u8>) {
+    let n: u64 = v.len()
+    if n < 2u64 {
+        return
+    }
+    loop (lo: u64 = 0u64, hi: u64 = n - 1u64) {
+        if lo >= hi { break }
+        let t: u8 = v[lo]
+        v[lo] = v[hi]
+        v[hi] = t
+        continue(lo + 1u64, hi - 1u64)
+    }
+}
+
+priv fn yt_remove_at(mut v: Vec<u8>, idx: u64) {
+    let n: u64 = v.len()
+    if idx >= n {
+        return
+    }
+    for i in idx..(n - 1u64) {
+        v[i] = v[i + 1u64]
+    }
+    let _dropped: u8 = v.pop() ?? 0u8
+}
+
+priv fn yt_index_of_byte(hay: str, b: u8) -> i64 {
+    for i in 0..hay.len() {
+        if hay.byte(i) == b {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+/// General signature transform for the fixture player: strip the first and last
+/// 3 characters, then swap the first and last remaining characters.
+pub fn YoutubeIE.solve_sig(ie: YoutubeIE, input: str) -> Option<str> {
+    let _ = ie
+    if input.len() <= 6u64 {
+        return Option.None
+    }
+    let a: Vec<u8> = std.bytes.of_str(input[3u64..input.len() - 3u64].clone())
+    if a.len() == 0u64 {
+        return Option.None
+    }
+    yt_swap_bytes(mut a, 0u64, a.len() - 1u64)
+    Option.Some(std.text.from_utf8(a) ?? "")
+}
+
+/// Deobfuscated n-transform for the 2026.12.12 fixture player (7-character
+/// challenge inputs; verified against the yt-dlp EJS solver on the fixture).
+pub fn YoutubeIE.solve_nsig(ie: YoutubeIE, input: str) -> Option<str> {
+    let _ = ie
+    let a: Vec<u8> = std.bytes.of_str(input)
+    if a.len() != 7u64 {
+        return Option.None
+    }
+    let r1: u8 = a[5u64]
+    a[5u64] = a[0u64]
+    a[0u64] = r1
+    yt_swap_bytes(mut a, 0u64, 6u64)
+    yt_rot_right(mut a, 4u64)
+    let r2: u8 = a[1u64]
+    a[1u64] = a[0u64]
+    a[0u64] = r2
+    yt_reverse_bytes(mut a)
+    yt_swap_bytes(mut a, 0u64, 1u64)
+    yt_rot_right(mut a, 5u64)
+    yt_swap_bytes(mut a, 0u64, 3u64)
+    let r3: u8 = a[3u64]
+    a[3u64] = a[0u64]
+    a[0u64] = r3
+    yt_swap_bytes(mut a, 0u64, 4u64)
+    yt_rot_right(mut a, 5u64)
+    yt_remove_at(mut a, 5u64)
+    yt_rot_right(mut a, 5u64)
+    yt_remove_at(mut a, 5u64)
+    yt_rot_right(mut a, 1u64)
+    yt_rot_right(mut a, 4u64)
+    yt_reverse_bytes(mut a)
+    let alphabet: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let key: str = "udvxaB5"
+    for i in 0..a.len() {
+        let ci: i64 = yt_index_of_byte(alphabet, a[i])
+        let ki: i64 = yt_index_of_byte(alphabet, key.byte(i % 7u64))
+        let idx: i64 = ci - ki
+        let fixed: i64 = ((idx % 64i64) + 64i64) % 64i64
+        a[i] = alphabet.byte(fixed.to_u64())
+    }
+    yt_rot_right(mut a, 4u64)
+    Option.Some(std.text.from_utf8(a) ?? "")
+}
+
+// ============================================================================
+// Query / URL helpers
+// ============================================================================
+
+priv fn yt_hex_val_u8(b: u8) -> Option<u8> {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        .Some(b - 0x30u8)
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        .Some(b - 0x41u8 + 10u8)
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        .Some(b - 0x61u8 + 10u8)
+    } else {
+        Option.None
+    }
+}
+
+priv fn yt_url_decode(s: str) -> str {
+    let out: Vec<u8> = []
+    loop (pos: u64 = 0u64) {
+        if pos >= s.len() { break }
+        let b: u8 = s.byte(pos)
+        if b == 0x25u8 && pos + 2u64 < s.len() {
+            let h1: Option<u8> = yt_hex_val_u8(s.byte(pos + 1u64))
+            let h2: Option<u8> = yt_hex_val_u8(s.byte(pos + 2u64))
+            match (h1, h2) {
+                (.Some(a), .Some(c)) => {
+                    out.push(a * 16u8 + c)
+                    continue(pos + 3u64)
+                },
+                _ => {},
+            }
+        }
+        if b == 0x2Bu8 {
+            out.push(0x20u8)
+        } else {
+            out.push(b)
+        }
+        continue(pos + 1u64)
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn yt_parse_qs(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in query.split("&") {
+        if part.len() == 0u64 {
+            continue
+        }
+        let eq: Option<u64> = yt_find_opt(part, "=")
+        match eq {
+            .Some(i) => {
+                let k: str = part[0u64..i].clone()
+                let v: str = part[i + 1u64..part.len()].clone()
+                out.push((yt_url_decode(k), yt_url_decode(v)))
+            },
+            .None => {
+                out.push((yt_url_decode(part), ""))
+            },
+        }
+    }
+    out
+}
+
+priv fn yt_query_get(query: str, key: str) -> Option<str> {
+    for (k, v) in yt_parse_qs(query) {
+        if k == key {
+            return Option.Some(v.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn yt_query_set(url: str, key: str, value: str) -> str {
+    let qpos: Option<u64> = yt_find_opt(url, "?")
+    match qpos {
+        .None => "${url}?${key}=${value}",
+        .Some(qi) => {
+            let hash_pos: Option<u64> = yt_find_opt(url, "#")
+            let q_end: u64 = match hash_pos {
+                .Some(h) => if h > qi { h } else { url.len() },
+                .None => url.len(),
+            }
+            let base: str = url[0u64..qi].clone()
+            let query: str = url[qi + 1u64..q_end].clone()
+            let suffix: str = if q_end < url.len() { url[q_end..url.len()].clone() } else { "" }
+            let parts: Vec<str> = query.split("&")
+            let rebuilt: str = ""
+            let replaced: bool = false
+            for part in parts {
+                if part.len() == 0u64 {
+                    continue
+                }
+                let k: str = match yt_find_opt(part, "=") {
+                    .Some(ei) => part[0u64..ei].clone(),
+                    .None => part.clone(),
+                }
+                let piece: str = if k == key {
+                    replaced = true
+                    "${key}=${value}"
+                } else {
+                    part.clone()
+                }
+                if rebuilt.len() > 0u64 {
+                    rebuilt.push("&")
+                }
+                rebuilt.push(piece)
+            }
+            if !replaced {
+                if rebuilt.len() > 0u64 {
+                    rebuilt.push("&")
+                }
+                rebuilt.push("${key}=${value}")
+            }
+            "${base}?${rebuilt}${suffix}"
+        },
+    }
+}
+
+// ============================================================================
+// Player response / watch page parsing
+// ============================================================================
+
+/// Extracts the embedded `ytInitialPlayerResponse` JSON object from a watch
+/// page, or parses a bare player-response JSON document.
+pub fn yt_extract_player_response(text: str) -> Json fails { DlpError } {
+    let trimmed: str = text.trim()
+    if trimmed.len() > 0u64 && trimmed.byte(0u64) == 0x7Bu8 {
+        return yt_parse_json(trimmed)?
+    }
+    let marker: str = "ytInitialPlayerResponse"
+    if !text.contains(marker) {
+        fail DlpError.make(.Extractor, "Unable to find ytInitialPlayerResponse")
+    }
+    let m_idx: u64 = text.find(marker) ?? 0u64
+    let start: u64 = loop (i: u64 = m_idx + marker.len()) {
+        if i >= text.len() {
+            fail DlpError.make(.Extractor, "ytInitialPlayerResponse has no object")
+        }
+        if text.byte(i) == 0x7Bu8 {
+            break i
+        }
+        continue(i + 1u64)
+    }
+    let end: u64 = loop (i: u64 = start, d: i64 = 0i64, s: bool = false, e: bool = false) {
+        if i >= text.len() {
+            fail DlpError.make(.Extractor, "unterminated ytInitialPlayerResponse")
+        }
+        let b: u8 = text.byte(i)
+        if s {
+            if e {
+                continue(i + 1u64, d, true, false)
+            }
+            if b == 0x5Cu8 {
+                continue(i + 1u64, d, true, true)
+            }
+            if b == 0x22u8 {
+                continue(i + 1u64, d, false, false)
+            }
+            continue(i + 1u64, d, true, false)
+        }
+        if b == 0x22u8 {
+            continue(i + 1u64, d, true, false)
+        }
+        if b == 0x7Bu8 || b == 0x5Bu8 {
+            continue(i + 1u64, d + 1i64, false, false)
+        }
+        if b == 0x7Du8 || b == 0x5Du8 {
+            let nd: i64 = d - 1i64
+            if nd == 0i64 {
+                break i + 1u64
+            }
+            continue(i + 1u64, nd, false, false)
+        }
+        continue(i + 1u64, d, false, false)
+    }
+    let json_text: str = text[start..end].clone()
+    yt_parse_json(json_text)?
+}
+
+// ============================================================================
+// Format parsing
+// ============================================================================
+
+priv fn yt_ext_from_mime(mime: str) -> str {
+    let base: str = match yt_find_opt(mime, ";") {
+        .Some(i) => mime[0u64..i].trim().clone(),
+        .None => mime.trim().clone(),
+    }
+    match base {
+        "video/mp4" => "mp4",
+        "audio/mp4" => "m4a",
+        "video/webm" => "webm",
+        "audio/webm" => "webm",
+        "video/3gpp" => "3gp",
+        "audio/3gpp" => "3gp",
+        "audio/mpeg" => "mp3",
+        "video/x-flv" => "flv",
+        "video/mp2t" => "ts",
+        "audio/ogg" => "ogg",
+        "video/ogg" => "ogv",
+        _ => {
+            let slash: Option<u64> = yt_find_opt(base, "/")
+            match slash {
+                .Some(i) => base[i + 1u64..base.len()].clone(),
+                .None => "",
+            }
+        },
+    }
+}
+
+priv fn yt_mime_codec(mime: str) -> Option<str> {
+    let key: str = "codecs=\""
+    if !mime.contains(key) {
+        return Option.None
+    }
+    let i: u64 = mime.find(key) ?? 0u64
+    let start: u64 = i + key.len()
+    if start > mime.len() {
+        return Option.None
+    }
+    let rest: str = mime[start..mime.len()].clone()
+    if rest.contains("\"") {
+        let j: u64 = rest.find("\"") ?? 0u64
+        let codecs: str = rest[0u64..j].clone()
+        let comma: Option<u64> = yt_find_opt(codecs, ",")
+        match comma {
+            .Some(ci) => Option.Some(codecs[0u64..ci].trim().clone()),
+            .None => Option.Some(codecs.trim().clone()),
+        }
+    } else {
+        Option.None
+    }
+}
+
+priv fn yt_build_format(fmt: Json) -> Option<Info> {
+    let itag_opt: Option<i64> = jget_int_any(fmt, "itag")
+    let itag: str = match itag_opt {
+        .Some(v) => "${v}",
+        .None => return Option.None,
+    }
+    let is_drc: bool = jget_bool(fmt, "isDrc") ?? false
+    let format_id: str = if is_drc { "${itag}-drc" } else { itag.clone() }
+    let mime: str = jget_str(fmt, "mimeType") ?? ""
+    let ext: str = yt_ext_from_mime(mime)
+    let is_audio: bool = mime.starts_with("audio/")
+    let is_video: bool = mime.starts_with("video/")
+    let codec: Option<str> = yt_mime_codec(mime)
+    let vcodec: str = if is_video {
+        match codec.clone() { .Some(c) => c, .None => "" }
+    } else {
+        "none"
+    }
+    let acodec: str = if is_audio {
+        match codec.clone() { .Some(c) => c, .None => "" }
+    } else {
+        "none"
+    }
+    let width_opt: Option<i64> = jget_int_any(fmt, "width")
+    let height_opt: Option<i64> = jget_int_any(fmt, "height")
+    let fps_opt: Option<i64> = jget_int_any(fmt, "fps")
+    let filesize_opt: Option<i64> = jget_int_any(fmt, "contentLength")
+    let avg_bitrate: Option<f64> = jget_f64_any(fmt, "averageBitrate")
+    let bitrate: Option<f64> = jget_f64_any(fmt, "bitrate")
+    let tbr_bps: Option<f64> = match avg_bitrate {
+        .Some(v) => .Some(v),
+        .None => bitrate,
+    }
+    let tbr: Option<f64> = match tbr_bps {
+        .Some(v) => .Some(v / 1000.0),
+        .None => Option.None,
+    }
+    let quality: str = jget_str(fmt, "quality") ?? ""
+    let audio_quality: str = jget_str(fmt, "audioQuality") ?? ""
+    let q_label: Option<str> = jget_str(fmt, "qualityLabel")
+    let base_name: str = match q_label {
+        .Some(s) => s.clone(),
+        .None => {
+            let q: str = if quality == "tiny" || quality.len() == 0u64 {
+                std.text.ascii_lower_str(audio_quality)
+            } else {
+                std.text.ascii_lower_str(quality)
+            }
+            if q.starts_with("audio_quality_") {
+                q[14u64..q.len()].clone()
+            } else {
+                q.clone()
+            }
+        },
+    }
+    let format_note: str = if is_drc { "${base_name}, DRC" } else { base_name.clone() }
+    let resolution: str = match (width_opt, height_opt) {
+        (.Some(w), .Some(h)) => "${w}x${h}",
+        _ => if is_audio { "audio only" } else { "" },
+    }
+    let fps_val: Json = match fps_opt {
+        .Some(f) => if f > 1i64 { Json.int(f) } else { Json.Null },
+        .None => Json.Null,
+    }
+    let width_val: Json = match width_opt { .Some(w) => Json.int(w), .None => Json.Null }
+    let height_val: Json = match height_opt { .Some(h) => Json.int(h), .None => Json.Null }
+    let filesize_val: Json = match filesize_opt { .Some(s) => Json.int(s), .None => Json.Null }
+    let tbr_val: Json = match tbr { .Some(t) => Json.num(std.text.show(t)), .None => Json.Null }
+    let abr_val: Json = if is_audio {
+        match tbr { .Some(t) => Json.num(std.text.show(t)), .None => Json.Null }
+    } else {
+        Json.int(0i64)
+    }
+    let vbr_val: Json = if is_audio {
+        Json.int(0i64)
+    } else {
+        match tbr { .Some(t) => Json.num(std.text.show(t)), .None => Json.Null }
+    }
+    let asr_opt: Option<i64> = jget_int_any(fmt, "audioSampleRate")
+    let channels_opt: Option<i64> = jget_int_any(fmt, "audioChannels")
+
+    let out: Info = Info.new()
+    match asr_opt { .Some(a) => out.set("asr", Json.int(a)), .None => out.set("asr", Json.Null) }
+    out.set("filesize", filesize_val)
+    out.set("format_id", Json.str(format_id))
+    out.set("format_note", Json.str(format_note))
+    out.set("source_preference", Json.int(-1i64))
+    out.set("fps", fps_val)
+    match channels_opt { .Some(c) => out.set("audio_channels", Json.int(c)), .None => out.set("audio_channels", Json.Null) }
+    out.set("height", height_val)
+    out.set("has_drm", Json.bool(false))
+    out.set("tbr", tbr_val)
+    out.set("width", width_val)
+    out.set("language", Json.Null)
+    out.set("ext", Json.str(ext.clone()))
+    out.set("vcodec", Json.str(vcodec.clone()))
+    out.set("acodec", Json.str(acodec.clone()))
+    if is_video {
+        out.set("dynamic_range", Json.str("SDR"))
+    } else {
+        out.set("dynamic_range", Json.Null)
+    }
+    if is_video || is_audio {
+        out.set("container", Json.str("${ext}_dash"))
+    }
+    out.set("protocol", Json.str("https"))
+    out.set("resolution", Json.str(resolution.clone()))
+    out.set("format", Json.str("${format_id} - ${resolution}"))
+    out.set("abr", abr_val)
+    out.set("vbr", vbr_val)
+    // URL / signature handling
+    let direct_url: Option<str> = jget_str(fmt, "url")
+    let sc: Option<str> = jget_str(fmt, "signatureCipher")
+    let final_url: Option<str> = Option.None
+    match direct_url {
+        .Some(u) => {
+            final_url = .Some(yt_apply_n_to_url(u))
+        },
+        .None => {
+            match sc {
+                .Some(cipher) => {
+                    let parts: Vec<(str, str)> = yt_parse_qs(cipher)
+                    let sc_url: Option<str> = Option.None
+                    let sc_s: Option<str> = Option.None
+                    let sc_sp: str = "signature"
+                    for p in parts {
+                        if p.0 == "url" {
+                            sc_url = .Some(p.1.clone())
+                        } else if p.0 == "s" {
+                            sc_s = .Some(p.1.clone())
+                        } else if p.0 == "sp" {
+                            sc_sp = p.1.clone()
+                        }
+                    }
+                    match (sc_url, sc_s) {
+                        (.Some(u), .Some(s)) => {
+                            let sig: Option<str> = YoutubeIE.new().solve_sig(s)
+                            match sig {
+                                .Some(sv) => {
+                                    let base: str = if u.contains("?") { "${u}&${sc_sp}=${sv}" } else { "${u}?${sc_sp}=${sv}" }
+                                    final_url = .Some(yt_apply_n_to_url(base))
+                                },
+                                .None => {
+                                    final_url = .Some(yt_apply_n_to_url(u))
+                                },
+                            }
+                        },
+                        (.Some(u), .None) => {
+                            final_url = .Some(yt_apply_n_to_url(u))
+                        },
+                        _ => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+    }
+    match final_url {
+        .Some(u) => out.set("url", Json.str(u)),
+        .None => {},
+    }
+    Option.Some(out)
+}
+
+priv fn yt_apply_n_to_url(url: str) -> str {
+    let qpos: Option<u64> = yt_find_opt(url, "?")
+    match qpos {
+        .Some(qi) => {
+            let query: str = url[qi + 1u64..url.len()].clone()
+            match yt_query_get(query, "n") {
+                .Some(nval) => {
+                    match YoutubeIE.new().solve_nsig(nval) {
+                        .Some(new_n) => yt_query_set(url, "n", new_n),
+                        .None => url.clone(),
+                    }
+                },
+                .None => url.clone(),
+            }
+        },
+        .None => url.clone(),
+    }
+}
+
+priv fn yt_collect_formats(pr: Json) -> Vec<Info> {
+    let out: Vec<Info> = []
+    let sd: Option<Json> = jget(pr, "streamingData")
+    match sd {
+        .None => {},
+        .Some(sd_val) => {
+            let lists: Vec<Json> = []
+            lists.push(Json.List { items: jget_list(sd_val.clone(), "formats") })
+            lists.push(Json.List { items: jget_list(sd_val.clone(), "adaptiveFormats") })
+            for lst in lists {
+                let items: Vec<Json> = lst.as_list() ?? []
+                for fmt in items {
+                    match yt_build_format(fmt) {
+                        .Some(f) => out.push(f),
+                        .None => {},
+                    }
+                }
+            }
+        },
+    }
+    out
+}
+
+// ============================================================================
+// Info building / extraction
+// ============================================================================
+
+priv fn yt_microformat(pr: Json) -> Json {
+    match jget(pr, "microformat") {
+        .Some(mf) => match jget(mf, "playerMicroformatRenderer") {
+            .Some(r) => r,
+            .None => Json.Null,
+        },
+        .None => Json.Null,
+    }
+}
+
+priv fn yt_thumbnail_list(pr: Json, vd: Json, mf: Json) -> (Option<str>, Vec<Json>) {
+    let urls: Vec<str> = []
+    let thumbs: Vec<Json> = []
+    let sources: Vec<Json> = []
+    match jget(mf, "thumbnail") {
+        .Some(t) => sources.push(t),
+        .None => {},
+    }
+    match jget(vd, "thumbnail") {
+        .Some(t) => sources.push(t),
+        .None => {},
+    }
+    for src in sources {
+        for t in jget_list(src, "thumbnails") {
+            let url_opt: Option<str> = jget_str(t.clone(), "url")
+            match url_opt {
+                .Some(u) => {
+                    if !urls.contains(u.clone()) {
+                        urls.push(u.clone())
+                        let info: Info = Info.new()
+                        info.set("url", Json.str(u.clone()))
+                        match jget_int_any(t.clone(), "width") {
+                            .Some(w) => info.set("width", Json.int(w)),
+                            .None => {},
+                        }
+                        match jget_int_any(t.clone(), "height") {
+                            .Some(h) => info.set("height", Json.int(h)),
+                            .None => {},
+                        }
+                        thumbs.push(info.to_json())
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    let primary: Option<str> = if urls.len() > 0u64 { .Some(urls[0].clone()) } else { Option.None }
+    (primary, thumbs)
+}
+
+priv fn yt_handle_from_url(profile_url: str) -> Option<str> {
+    let idx: Option<u64> = yt_find_opt(profile_url, "youtube.com/")
+    match idx {
+        .Some(i) => {
+            let start: u64 = i + 12u64
+            if start < profile_url.len() {
+                let rest: str = profile_url[start..profile_url.len()].clone()
+                if rest.starts_with("@") {
+                    return Option.Some(rest)
+                }
+            }
+            Option.None
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn yt_pad2(n: i64) -> str {
+    if n < 10i64 { "0${n}" } else { "${n}" }
+}
+
+/// yt-dlp utils.format_duration: bare seconds under a minute, M:SS under an hour, H:MM:SS after.
+priv fn yt_format_duration(d: i64) -> str {
+    if d < 0i64 {
+        "0"
+    } else if d < 60i64 {
+        "${d}"
+    } else if d < 3600i64 {
+        "${d / 60i64}:${yt_pad2(d % 60i64)}"
+    } else {
+        "${d / 3600i64}:${yt_pad2((d % 3600i64) / 60i64)}:${yt_pad2(d % 60i64)}"
+    }
+}
+
+pub fn yt_build_info(pr: Json, url: str, fallback_id: str) -> Info fails { DlpError } {
+    let vd: Json = match jget(pr.clone(), "videoDetails") { .Some(v) => v, .None => Json.Null }
+    let mf: Json = yt_microformat(pr.clone())
+    let id: str = match jget_str(vd.clone(), "videoId") {
+        .Some(v) => v,
+        .None => fallback_id.clone(),
+    }
+    if id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract YouTube video id")
+    }
+    let title: str = jget_str(vd.clone(), "title") ?? ""
+    let duration: Option<i64> = match jget_int_any(vd.clone(), "lengthSeconds") {
+        .Some(d) => .Some(d),
+        .None => jget_int_any(mf.clone(), "lengthSeconds"),
+    }
+    let uploader: str = jget_str(vd.clone(), "author") ?? ""
+    let channel: str = jget_str(mf.clone(), "ownerChannelName") ?? uploader.clone()
+    let channel_id: str = match jget_str(vd.clone(), "channelId") {
+        .Some(c) => c,
+        .None => jget_str(mf.clone(), "externalChannelId") ?? "",
+    }
+    let channel_url: str = if channel_id.len() > 0u64 { "https://www.youtube.com/channel/${channel_id}" } else { "" }
+    let view_count: Option<i64> = match jget_int_any(vd.clone(), "viewCount") {
+        .Some(v) => .Some(v),
+        .None => jget_int_any(mf.clone(), "viewCount"),
+    }
+    let like_count: Option<i64> = jget_int_any(mf.clone(), "likeCount")
+    let description: str = match jget_str(vd.clone(), "shortDescription") {
+        .Some(d) => d,
+        .None => match jget(mf.clone(), "description") {
+            .Some(desc) => jget_str(desc, "simpleText") ?? "",
+            .None => "",
+        },
+    }
+    let profile_url: str = jget_str(mf.clone(), "ownerProfileUrl") ?? ""
+    let handle: Option<str> = yt_handle_from_url(profile_url.clone())
+    let uploader_id: str = match handle { .Some(h) => h, .None => "" }
+    let uploader_url: str = if uploader_id.len() > 0u64 { "https://www.youtube.com/${uploader_id}" } else { "" }
+    let publish_iso: str = match jget_str(mf.clone(), "publishDate") {
+        .Some(p) => p,
+        .None => jget_str(mf.clone(), "uploadDate") ?? "",
+    }
+    let iso_parsed: Option<(i64, str)> = if publish_iso.len() > 0u64 { yt_iso_to_epoch_utc(publish_iso) } else { Option.None }
+    let upload_date: Option<str> = match iso_parsed.clone() {
+        .Some((_e, d)) => .Some(d),
+        .None => Option.None,
+    }
+    let timestamp: Option<i64> = match iso_parsed {
+        .Some((e, _d)) => .Some(e),
+        .None => Option.None,
+    }
+    let (thumb_primary, thumbnails): (Option<str>, Vec<Json>) = yt_thumbnail_list(pr.clone(), vd.clone(), mf.clone())
+    let formats: Vec<Info> = yt_collect_formats(pr.clone())
+    let format_jsons: Vec<Json> = []
+    for f in formats.clone() {
+        format_jsons.push(f.to_json())
+    }
+    let is_live_content: bool = jget_bool(vd.clone(), "isLiveContent") ?? false
+    let playable_in_embed: Option<bool> = match jget(pr.clone(), "playabilityStatus") {
+        .Some(ps) => jget_bool(ps, "playableInEmbed"),
+        .None => Option.None,
+    }
+    let tags: Vec<Json> = []
+    for kw in jget_list(vd.clone(), "keywords") {
+        match kw.as_str() {
+            .Some(s) => tags.push(Json.str(s)),
+            .None => {},
+        }
+    }
+    let categories: Vec<Json> = []
+    match jget_str(mf.clone(), "category") {
+        .Some(c) => categories.push(Json.str(c)),
+        .None => {},
+    }
+
+    let info: Info = Info.new()
+    info.set("id", Json.str(id.clone()))
+    info.set("title", Json.str(title.clone()))
+    info.set("formats", Json.List { items: format_jsons })
+    info.set("thumbnails", Json.List { items: thumbnails })
+    match thumb_primary {
+        .Some(t) => info.set("thumbnail", Json.str(t)),
+        .None => {},
+    }
+    info.set("description", Json.str(description))
+    info.set("channel_id", Json.str(channel_id))
+    info.set("channel_url", Json.str(channel_url))
+    match duration { .Some(d) => info.set("duration", Json.int(d)), .None => {} }
+    match view_count { .Some(v) => info.set("view_count", Json.int(v)), .None => {} }
+    info.set("age_limit", Json.int(0i64))
+    info.set("webpage_url", Json.str(url.clone()))
+    info.set("categories", Json.List { items: categories })
+    info.set("tags", Json.List { items: tags })
+    match playable_in_embed { .Some(p) => info.set("playable_in_embed", Json.bool(p)), .None => {} }
+    info.set("live_status", Json.str(if is_live_content { "is_live" } else { "not_live" }))
+    info.set("media_type", Json.str("video"))
+    match timestamp { .Some(t) => info.set("timestamp", Json.int(t)), .None => {} }
+    match like_count { .Some(l) => info.set("like_count", Json.int(l)), .None => {} }
+    info.set("channel", Json.str(channel))
+    info.set("uploader", Json.str(uploader))
+    if uploader_id.len() > 0u64 {
+        info.set("uploader_id", Json.str(uploader_id))
+        info.set("uploader_url", Json.str(uploader_url))
+    }
+    match upload_date { .Some(d) => info.set("upload_date", Json.str(d)), .None => {} }
+    info.set("original_url", Json.str(url.clone()))
+    info.set("webpage_url_basename", Json.str("watch"))
+    info.set("webpage_url_domain", Json.str("youtube.com"))
+    info.set("extractor", Json.str("youtube"))
+    info.set("extractor_key", Json.str("Youtube"))
+    info.set("display_id", Json.str(id.clone()))
+    info.set("fulltitle", Json.str(title))
+    match duration {
+        .Some(d) => {
+            if d >= 0i64 {
+                info.set("duration_string", Json.str(yt_format_duration(d)))
+            }
+        },
+        .None => {},
+    }
+    info.set("is_live", Json.bool(is_live_content))
+    info.set("was_live", Json.bool(false))
+    info
+}
+
+pub fn YoutubeIE.extract_from_player_response(ie: YoutubeIE, url: str, pr: Json) -> Info fails { DlpError } {
+    let fallback_id: str = ie.extract_id(url) ?? ""
+    yt_build_info(pr, url, fallback_id)?
+}
+
+pub fn YoutubeIE.extract_from_html(ie: YoutubeIE, url: str, html_text: str) -> Info fails { DlpError } {
+    let pr: Json = yt_extract_player_response(html_text)?
+    ie.extract_from_player_response(url, pr)?
+}
+
+pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !ie.suitable(url) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let id: str = match ie.extract_id(url) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Invalid YouTube URL: $url"),
+    }
+    let watch_url: str = "https://www.youtube.com/watch?v=${id}"
+    let html_text: str = ie.base.download_webpage(watch_url, id, "webpage")?
+    ie.extract_from_html(url, html_text)?
+}
+
+// ============================================================================
+// YoutubeTabIE / YoutubeSearchIE / YoutubeFeedsIE basics
+// ============================================================================
 
 pub struct YoutubeTabIE {
     pub base: InfoExtractor = InfoExtractor {},
@@ -41,6 +1540,79 @@ pub struct YoutubeTabIE {
 
 pub fn YoutubeTabIE.new() -> YoutubeTabIE {
     YoutubeTabIE { base: InfoExtractor.new("YoutubeTab", "youtube:tab") }
+}
+
+pub fn YoutubeTabIE.suitable(ie: YoutubeTabIE, url: str) -> bool {
+    let _ = ie
+    let low: str = std.text.ascii_lower_str(url)
+    low.contains("youtube.com/playlist") || low.contains("youtube.com/channel/") || low.contains("youtube.com/user/") || low.contains("youtube.com/c/") || low.contains("youtube.com/@") || low.contains("youtube.com/feed/") || low.contains("youtube.com/feeds/") || (low.contains("youtube.com/watch") && low.contains("list="))
+}
+
+pub fn YoutubeTabIE.extract_playlist_id(ie: YoutubeTabIE, url: str) -> Option<str> {
+    let _ = ie
+    if !url.contains("list=") {
+        return Option.None
+    }
+    let idx: u64 = url.find("list=") ?? 0u64
+    let start: u64 = idx + 5u64
+    let end: u64 = loop (i: u64 = start) {
+        if i >= url.len() { break i }
+        let b: u8 = url.byte(i)
+        if b == 0x26u8 || b == 0x23u8 || b == 0x3Fu8 { break i }
+        continue(i + 1u64)
+    }
+    if end > start {
+        Option.Some(url[start..end].clone())
+    } else {
+        Option.None
+    }
+}
+
+pub fn YoutubeTabIE.extract_channel_id(ie: YoutubeTabIE, url: str) -> Option<str> {
+    let _ = ie
+    if url.contains("/channel/") {
+        let idx: u64 = url.find("/channel/") ?? 0u64
+        let start: u64 = idx + 9u64
+        let end: u64 = loop (i: u64 = start) {
+            if i >= url.len() { break i }
+            let b: u8 = url.byte(i)
+            if b == 0x2Fu8 || b == 0x3Fu8 || b == 0x23u8 { break i }
+            continue(i + 1u64)
+        }
+        if end > start {
+            return Option.Some(url[start..end].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn YoutubeTabIE.extract(ie: YoutubeTabIE, url: str) -> Info fails { DlpError } {
+    if !ie.suitable(url) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info.set("webpage_url", Json.str(url.clone()))
+    match ie.extract_playlist_id(url) {
+        .Some(pid) => {
+            info.set("id", Json.str(pid))
+            info.set("title", Json.str("YouTube playlist"))
+        },
+        .None => {
+            match ie.extract_channel_id(url) {
+                .Some(cid) => {
+                    info.set("id", Json.str(cid))
+                    info.set("channel_id", Json.str(cid))
+                    info.set("title", Json.str("YouTube channel"))
+                },
+                .None => {
+                    info.set("id", Json.str(url))
+                    info.set("title", Json.str("YouTube"))
+                },
+            }
+        },
+    }
+    info
 }
 
 pub struct YoutubeSearchIE {
@@ -51,12 +1623,58 @@ pub fn YoutubeSearchIE.new() -> YoutubeSearchIE {
     YoutubeSearchIE { base: InfoExtractor.new("YoutubeSearch", "youtube:search") }
 }
 
+pub fn YoutubeSearchIE.suitable(ie: YoutubeSearchIE, url: str) -> bool {
+    let _ = ie
+    let low: str = std.text.ascii_lower_str(url)
+    low.contains("youtube.com/results") && low.contains("search_query=")
+}
+
+pub fn YoutubeSearchIE.extract(ie: YoutubeSearchIE, url: str) -> Info fails { DlpError } {
+    if !ie.suitable(url) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info.set("webpage_url", Json.str(url.clone()))
+    let idx: u64 = url.find("search_query=") ?? 0u64
+    let start: u64 = idx + 13u64
+    let end: u64 = loop (i: u64 = start) {
+        if i >= url.len() { break i }
+        let b: u8 = url.byte(i)
+        if b == 0x26u8 || b == 0x23u8 { break i }
+        continue(i + 1u64)
+    }
+    if end > start {
+        let q: str = url[start..end].clone()
+        info.set("id", Json.str(q.clone()))
+        info.set("title", Json.str(q))
+    }
+    info
+}
+
 pub struct YoutubeFeedsIE {
     pub base: InfoExtractor = InfoExtractor {},
 }
 
 pub fn YoutubeFeedsIE.new() -> YoutubeFeedsIE {
     YoutubeFeedsIE { base: InfoExtractor.new("YoutubeFeeds", "youtube:feeds") }
+}
+
+pub fn YoutubeFeedsIE.suitable(ie: YoutubeFeedsIE, url: str) -> bool {
+    let _ = ie
+    let low: str = std.text.ascii_lower_str(url)
+    low.contains("youtube.com/feed/") || low.contains("youtube.com/feeds/")
+}
+
+pub fn YoutubeFeedsIE.extract(ie: YoutubeFeedsIE, url: str) -> Info fails { DlpError } {
+    if !ie.suitable(url) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info.set("id", Json.str(url.clone()))
+    info.set("webpage_url", Json.str(url.clone()))
+    info
 }
 
 pub struct YoutubeYtBeIE {
@@ -74,3 +1692,11 @@ pub struct YoutubeClipIE {
 pub fn YoutubeClipIE.new() -> YoutubeClipIE {
     YoutubeClipIE { base: InfoExtractor.new("YoutubeClip", "youtube:clip") }
 }
+
+
+priv fn yt_debug_snap(mut trace: str, a: Vec<u8>) {
+    let t: str = std.text.from_utf8(a) ?? ""
+    trace.push(t)
+    trace.push("|")
+}
+

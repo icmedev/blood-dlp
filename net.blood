@@ -1,5 +1,886 @@
 namespace bdlp
 
+// ---------------------------------------------------------------------------
+// Networking seam: HTTP client wrapper over pkg/http + pkg/brotli + cookies,
+// plus ports of yt_dlp/networking utilities and exceptions.
+//
+// TLS gaps (documented, not faked): pkg/tls is TLS 1.3 only, there is no
+// skip-verify / custom CA per request / client certificate / HTTP CONNECT or
+// SOCKS proxy transport. Proxy helpers here are pure selection/option parsing
+// for parity and for callers that implement their own transport.
+// ---------------------------------------------------------------------------
+
+/// Default browser-like User-Agent (yt-dlp `std_headers` shape).
+pub const DEFAULT_USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+
+// ---------------------------------------------------------------------------
+// URL parsing helpers (local; utils_url.blood is owned by the utils seam)
+// ---------------------------------------------------------------------------
+
+pub struct NetUrlParts {
+    pub scheme: str = "",
+    pub host: str = "",
+    pub port: Option<u16> = .None,
+    pub path: str = "",
+    pub query: str = "",
+    pub fragment: str = "",
+    pub userinfo: Option<str> = .None,
+}
+
+priv fn net_find_or_max(s: str, needle: str) -> u64 {
+    s.find(needle) ?? std.u64.MAX
+}
+
+priv fn net_parse_port(s: str) -> Option<u16> {
+    if s.len() == 0 {
+        return Option.None
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return Option.None
+        }
+    }
+    let v: Option<u64> = try std.num.parse_u64(s)
+    match v {
+        .Some(n) => if n <= 65_535u64 { Option.Some(n.to_u16()) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+pub fn net_parse_url_parts(url: str) -> NetUrlParts {
+    let s: str = url.trim()
+    let sep: u64 = net_find_or_max(s, "://")
+    if sep == std.u64.MAX {
+        return NetUrlParts { path: s.clone() }
+    }
+    let scheme: str = s[0..sep].clone().ascii_lower_str()
+    let rest: str = s[sep + 3u64..]
+    let slash: u64 = net_find_or_max(rest, "/")
+    let qpos0: u64 = net_find_or_max(rest, "?")
+    let hpos0: u64 = net_find_or_max(rest, "#")
+    let auth_end: u64 = rest.len()
+    if slash < auth_end { auth_end = slash }
+    if qpos0 < auth_end { auth_end = qpos0 }
+    if hpos0 < auth_end { auth_end = hpos0 }
+    let authority: str = rest[0..auth_end]
+    let tail: str = rest[auth_end..]
+
+    let userinfo: Option<str> = Option.None
+    let hostport: str = authority.clone()
+    let at: u64 = authority.rfind("@") ?? std.u64.MAX
+    if at != std.u64.MAX {
+        userinfo = Option.Some(authority[0..at].clone())
+        hostport = authority[at + 1u64..].clone()
+    }
+
+    let host: str = ""
+    let port: Option<u16> = Option.None
+    if hostport.starts_with("[") {
+        let rb: u64 = net_find_or_max(hostport, "]")
+        if rb != std.u64.MAX {
+            host = hostport[1u64..rb].clone().ascii_lower_str()
+            if rb + 1u64 < hostport.len() && hostport[rb + 1u64..].starts_with(":") {
+                port = net_parse_port(hostport[rb + 2u64..])
+            }
+        } else {
+            host = hostport.ascii_lower_str()
+        }
+    } else {
+        let colon: u64 = hostport.rfind(":") ?? std.u64.MAX
+        if colon != std.u64.MAX {
+            host = hostport[0..colon].clone().ascii_lower_str()
+            port = net_parse_port(hostport[colon + 1u64..])
+        } else {
+            host = hostport.ascii_lower_str()
+        }
+    }
+
+    let path: str = ""
+    let query: str = ""
+    let fragment: str = ""
+    let tail_rest: str = tail.clone()
+    let hash_pos: u64 = net_find_or_max(tail_rest, "#")
+    if hash_pos != std.u64.MAX {
+        fragment = tail_rest[hash_pos + 1u64..].clone()
+        tail_rest = tail_rest[0..hash_pos].clone()
+    }
+    let qpos: u64 = net_find_or_max(tail_rest, "?")
+    if qpos != std.u64.MAX {
+        query = tail_rest[qpos + 1u64..].clone()
+        path = tail_rest[0..qpos].clone()
+    } else {
+        path = tail_rest.clone()
+    }
+
+    NetUrlParts { scheme, host, port, path, query, fragment, userinfo }
+}
+
+priv fn net_default_port(scheme: str) -> Option<u16> {
+    if scheme == "http" {
+        Option.Some(80u16)
+    } else if scheme == "https" {
+        Option.Some(443u16)
+    } else {
+        Option.None
+    }
+}
+
+priv fn net_effective_port(parts: NetUrlParts) -> Option<u16> {
+    match parts.port {
+        .Some(p) => Option.Some(p),
+        .None => net_default_port(parts.scheme),
+    }
+}
+
+priv fn net_percent_decode(s: str) -> str {
+    let bytes: Vec<u8> = match (try std.enc.percent_decode_bytes(s)) {
+        .Ok(v) => move v,
+        .Err(_) => std.bytes.of_str(s),
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn net_remove_dot_segments(path: str) -> str {
+    let out: Vec<str> = []
+    let segs: Vec<str> = path.split("/")
+    for i in 0..segs.len() {
+        let s: str = segs[i].clone()
+        if s == "." {
+            continue
+        }
+        if s == ".." {
+            if out.len() > 0 {
+                let _ = out.pop() ?? ""
+            }
+            continue
+        }
+        out.push(s)
+    }
+    std.text.join(out, "/")
+}
+
+/// RFC 3986-ish reference resolution for `Location` redirects (http/https).
+pub fn net_resolve_url(base_url: str, location: str) -> str {
+    let loc: str = location.trim()
+    if loc.len() == 0 {
+        return base_url.clone()
+    }
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return loc.clone()
+    }
+    let base: NetUrlParts = net_parse_url_parts(base_url)
+    let origin: str = "${base.scheme}://${base.host}"
+    if base.port is .Some(p) {
+        origin.push(":$p")
+    }
+    if loc.starts_with("//") {
+        return "${base.scheme}:$loc"
+    }
+    let base_path: str = if base.path.len() == 0 { "/" } else { base.path.clone() }
+    if loc.starts_with("/") {
+        return "$origin$loc"
+    }
+    if loc.starts_with("?") {
+        return "$origin$base_path$loc"
+    }
+    if loc.starts_with("#") {
+        let u: str = "$origin$base_path"
+        if base.query.len() > 0 {
+            u.push("?${base.query}")
+        }
+        u.push(loc)
+        return u
+    }
+    let last_slash: u64 = base_path.rfind("/") ?? std.u64.MAX
+    let dir: str = if last_slash == std.u64.MAX { "/" } else { base_path[0..last_slash + 1u64].clone() }
+    let joined: str = "$dir$loc"
+    let norm: str = net_remove_dot_segments(joined)
+    "$origin$norm"
+}
+
+// ---------------------------------------------------------------------------
+// HTTPHeaderDict (port of yt_dlp.utils.networking.HTTPHeaderDict)
+// ---------------------------------------------------------------------------
+
+/// Case-insensitive header mapping that retains the latest original key casing
+/// (`sensitive()`), stores values stripped, and iterates in insertion order.
+pub struct HTTPHeaderDict {
+    priv entries: Vec<(str, str)> = [],
+    priv sensitive_keys: Vec<(str, str)> = [],
+}
+
+/// Python `str.title()` for ASCII header names.
+priv fn net_py_title(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let prev_alpha: bool = false
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let is_upper: bool = b >= 65u8 && b <= 90u8
+        let is_lower: bool = b >= 97u8 && b <= 122u8
+        if is_upper || is_lower {
+            let c: u8 = b
+            if prev_alpha {
+                if is_upper {
+                    c = b + 32u8
+                }
+            } else {
+                if is_lower {
+                    c = b - 32u8
+                }
+            }
+            out.push_byte(c)
+            prev_alpha = true
+        } else {
+            out.push_byte(b)
+            prev_alpha = false
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn HTTPHeaderDict.new() -> HTTPHeaderDict {
+    HTTPHeaderDict {}
+}
+
+pub fn HTTPHeaderDict.from_pairs(pairs: Vec<(str, str)>) -> HTTPHeaderDict {
+    let out: HTTPHeaderDict = HTTPHeaderDict.new()
+    out.update_pairs(pairs)
+    out
+}
+
+priv fn HTTPHeaderDict.find_key(h: HTTPHeaderDict, title_key: str) -> Option<u64> {
+    for i in 0..h.entries.len() {
+        if h.entries[i].0 == title_key {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+pub fn HTTPHeaderDict.set(mut h: HTTPHeaderDict, key: str, value: str) {
+    let tkey: str = net_py_title(key)
+    let v: str = value.trim()
+    match h.find_key(tkey) {
+        .Some(i) => {
+            h.entries[i].1 = v
+            match h.find_sensitive(tkey) {
+                .Some(j) => { h.sensitive_keys[j].1 = key.clone() },
+                .None => { h.sensitive_keys.push((tkey, key.clone())) },
+            }
+        },
+        .None => {
+            h.entries.push((tkey.clone(), v))
+            h.sensitive_keys.push((tkey, key.clone()))
+        },
+    }
+}
+
+priv fn HTTPHeaderDict.find_sensitive(h: HTTPHeaderDict, title_key: str) -> Option<u64> {
+    for i in 0..h.sensitive_keys.len() {
+        if h.sensitive_keys[i].0 == title_key {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+pub fn HTTPHeaderDict.get(h: HTTPHeaderDict, key: str) -> Option<str> {
+    let tkey: str = net_py_title(key)
+    match h.find_key(tkey) {
+        .Some(i) => Option.Some(h.entries[i].1.clone()),
+        .None => Option.None,
+    }
+}
+
+pub fn HTTPHeaderDict.get_or(h: HTTPHeaderDict, key: str, default: str) -> str {
+    match h.get(key) {
+        .Some(v) => v,
+        .None => default.clone(),
+    }
+}
+
+pub fn HTTPHeaderDict.contains(h: HTTPHeaderDict, key: str) -> bool {
+    h.find_key(net_py_title(key)).is_some()
+}
+
+pub fn HTTPHeaderDict.remove(mut h: HTTPHeaderDict, key: str) -> Option<str> {
+    let tkey: str = net_py_title(key)
+    match h.find_key(tkey) {
+        .Some(i) => {
+            let removed: Option<(str, str)> = try h.entries.remove(i)
+            match h.find_sensitive(tkey) {
+                .Some(j) => { let _removed: Option<(str, str)> = try h.sensitive_keys.remove(j) },
+                .None => (),
+            }
+            match removed {
+                .Some(pair) => Option.Some(pair.1),
+                .None => Option.None,
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn HTTPHeaderDict.setdefault(mut h: HTTPHeaderDict, key: str, default: str) -> str {
+    if h.contains(key) {
+        return h.get(key) ?? ""
+    }
+    h.set(key, default)
+    h.get(key) ?? ""
+}
+
+pub fn HTTPHeaderDict.update_pairs(mut h: HTTPHeaderDict, pairs: Vec<(str, str)>) {
+    for i in 0..pairs.len() {
+        h.set(pairs[i].0, pairs[i].1)
+    }
+}
+
+pub fn HTTPHeaderDict.update(mut h: HTTPHeaderDict, other: HTTPHeaderDict) {
+    let pairs: Vec<(str, str)> = other.sensitive()
+    h.update_pairs(pairs)
+}
+
+pub fn HTTPHeaderDict.items(h: HTTPHeaderDict) -> Vec<(str, str)> {
+    h.entries.clone()
+}
+
+pub fn HTTPHeaderDict.keys(h: HTTPHeaderDict) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..h.entries.len() {
+        out.push(h.entries[i].0.clone())
+    }
+    out
+}
+
+pub fn HTTPHeaderDict.values(h: HTTPHeaderDict) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..h.entries.len() {
+        out.push(h.entries[i].1.clone())
+    }
+    out
+}
+
+pub fn HTTPHeaderDict.len(h: HTTPHeaderDict) -> u64 {
+    h.entries.len()
+}
+
+pub fn HTTPHeaderDict.sensitive(h: HTTPHeaderDict) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..h.entries.len() {
+        let tkey: str = h.entries[i].0.clone()
+        let orig: str = tkey.clone()
+        match h.find_sensitive(tkey) {
+            .Some(j) => { orig = h.sensitive_keys[j].1.clone() },
+            .None => (),
+        }
+        out.push((orig, h.entries[i].1.clone()))
+    }
+    out
+}
+
+pub fn HTTPHeaderDict.duplicate(h: HTTPHeaderDict) -> HTTPHeaderDict {
+    let out: HTTPHeaderDict = HTTPHeaderDict.new()
+    let pairs: Vec<(str, str)> = h.sensitive()
+    out.update_pairs(pairs)
+    out
+}
+
+pub fn HTTPHeaderDict.clear(mut h: HTTPHeaderDict) {
+    h.entries.clear()
+    h.sensitive_keys.clear()
+}
+
+pub fn HTTPHeaderDict.equals(a: HTTPHeaderDict, b: HTTPHeaderDict) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.entries.len() {
+        match b.get(a.entries[i].0) {
+            .Some(v) => if v != a.entries[i].1 { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+impl std.Eq for HTTPHeaderDict {
+    fn eq(a: Self, b: Self) -> bool {
+        HTTPHeaderDict.equals(a, b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Proxy helpers (yt_dlp.networking._helper / utils.networking)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ProxyType {
+    Socks4,
+    Socks4a,
+    Socks5,
+}
+
+@derive(Eq)
+pub struct ProxyOpts {
+    pub proxytype: ProxyType = .Socks5,
+    pub addr: str = "",
+    pub port: u16 = 1080,
+    pub rdns: bool = false,
+    pub username: Option<str> = .None,
+    pub password: Option<str> = .None,
+}
+
+/// Port of `yt_dlp.networking._helper.make_socks_proxy_opts`.
+pub fn make_socks_proxy_opts(socks_proxy: str) -> ProxyOpts fails { DlpError } {
+    let parts: NetUrlParts = net_parse_url_parts(socks_proxy)
+    let scheme: str = parts.scheme.clone()
+    let proxytype: ProxyType = ProxyType.Socks5
+    let rdns: bool = false
+    if scheme == "socks5" {
+        proxytype = ProxyType.Socks5
+        rdns = false
+    } else if scheme == "socks5h" {
+        proxytype = ProxyType.Socks5
+        rdns = true
+    } else if scheme == "socks4" {
+        proxytype = ProxyType.Socks4
+        rdns = false
+    } else if scheme == "socks4a" {
+        proxytype = ProxyType.Socks4a
+        rdns = true
+    } else {
+        fail DlpError.make(.Download, "Unknown SOCKS proxy version: $scheme")
+    }
+
+    let username: Option<str> = Option.None
+    let password: Option<str> = Option.None
+    if parts.userinfo is .Some(ui) {
+        let colon: u64 = ui.find(":") ?? std.u64.MAX
+        if colon != std.u64.MAX {
+            username = Option.Some(net_percent_decode(ui[0..colon]))
+            password = Option.Some(net_percent_decode(ui[colon + 1u64..]))
+        } else {
+            username = Option.Some(net_percent_decode(ui))
+        }
+    }
+    let port: u16 = parts.port ?? 1080u16
+    ProxyOpts { proxytype, addr: parts.host.clone(), port, rdns, username, password }
+}
+
+priv fn net_proxy_bypass(host: str, port: Option<u16>, no_proxy: str) -> bool {
+    let entries: Vec<str> = no_proxy.split(",")
+    let host_l: str = host.ascii_lower_str()
+    for i in 0..entries.len() {
+        let entry: str = entries[i].trim().ascii_lower_str()
+        if entry.len() == 0 {
+            continue
+        }
+        if entry == "*" {
+            return true
+        }
+        let name: str = entry.clone()
+        let entry_port: Option<u16> = Option.None
+        let colon: u64 = entry.rfind(":") ?? std.u64.MAX
+        if colon != std.u64.MAX && !entry.starts_with("[") {
+            let p: Option<u16> = net_parse_port(entry[colon + 1u64..])
+            if p is .Some(_) {
+                entry_port = p
+                name = entry[0..colon].clone()
+            }
+        }
+        if entry_port is .Some(ep) {
+            if port is .Some(hp) {
+                if ep != hp {
+                    continue
+                }
+            } else {
+                continue
+            }
+        }
+        if name.starts_with(".") {
+            name = name[1u64..].clone()
+        }
+        if host_l == name || host_l.ends_with(".$name") {
+            return true
+        }
+    }
+    false
+}
+
+/// Port of `yt_dlp.utils.networking.select_proxy` (`proxies` is a list of
+/// key/value pairs mirroring the Python dict; keys `all`, `no`, and schemes).
+pub fn select_proxy(url: str, proxies: Vec<(str, str)>) -> Option<str> {
+    let parts: NetUrlParts = net_parse_url_parts(url)
+    for i in 0..proxies.len() {
+        if proxies[i].0 == "no" {
+            if net_proxy_bypass(parts.host, parts.port, proxies[i].1) {
+                return Option.None
+            }
+        }
+    }
+    let scheme: str = if parts.scheme.len() == 0 { "http" } else { parts.scheme.clone() }
+    for i in 0..proxies.len() {
+        if proxies[i].0 == scheme && proxies[i].1.len() > 0 {
+            return Option.Some(proxies[i].1.clone())
+        }
+    }
+    for i in 0..proxies.len() {
+        if proxies[i].0 == "all" && proxies[i].1.len() > 0 {
+            return Option.Some(proxies[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Redirect / header utilities (yt_dlp.networking._helper)
+// ---------------------------------------------------------------------------
+
+/// Port of `get_redirect_method`.
+pub fn get_redirect_method(method: str, status: u16) -> str {
+    let m: str = method.clone()
+    if status == 303u16 && m != "HEAD" {
+        m = "GET"
+    }
+    if (status == 301u16 || status == 302u16) && m == "POST" {
+        m = "GET"
+    }
+    m
+}
+
+/// Port of `add_accept_encoding_header`.
+pub fn add_accept_encoding_header(mut headers: HTTPHeaderDict, supported_encodings: Vec<str>) {
+    if !headers.contains("Accept-Encoding") {
+        let value: str = if supported_encodings.len() == 0 { "identity" } else { std.text.join(supported_encodings, ", ") }
+        headers.set("Accept-Encoding", value)
+    }
+}
+
+/// Port of `yt_dlp.utils.networking._should_strip_sensitive_headers`
+/// (public name drops the leading underscore per project convention).
+pub fn should_strip_sensitive_headers(old_url: str, new_url: str) -> bool {
+    let old_p: NetUrlParts = net_parse_url_parts(old_url)
+    let new_p: NetUrlParts = net_parse_url_parts(new_url)
+    let old_port: Option<u16> = net_effective_port(old_p)
+    let new_port: Option<u16> = net_effective_port(new_p)
+    if old_p.host != new_p.host {
+        return true
+    }
+    if old_p.scheme != new_p.scheme && !(old_p.scheme == "http" && new_p.scheme == "https") {
+        return true
+    }
+    if old_port != new_port && !(old_port == Option.Some(80u16) && new_port == Option.Some(443u16)) {
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// InstanceStoreMixin (port of yt_dlp.networking._helper.InstanceStoreMixin)
+// ---------------------------------------------------------------------------
+
+/// Hashable argument value for `InstanceStore.get_instance` keys.
+pub enum InstanceArg {
+    Int { v: i64 },
+    Str { v: str },
+    List { items: Vec<i64> },
+    Set { items: Vec<InstanceArg> },
+    Nested { entries: Vec<(str, InstanceArg)> },
+    Jar { id: u64 },
+}
+
+priv fn net_instance_arg_key(arg: InstanceArg) -> str {
+    match arg {
+        InstanceArg.Int { v } => "int:$v",
+        InstanceArg.Str { v } => "str:${v.len()}:$v",
+        InstanceArg.List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                parts.push("${items[i]}")
+            }
+            "list:[${std.text.join(parts, ",")}]"
+        },
+        InstanceArg.Set { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                parts.push(net_instance_arg_key(items[i].clone()))
+            }
+            parts.sort()
+            "set:{${std.text.join(parts, ",")}}"
+        },
+        InstanceArg.Nested { entries } => {
+            let parts: Vec<str> = []
+            for i in 0..entries.len() {
+                let ek: str = net_instance_arg_key(entries[i].1.clone())
+                parts.push("${entries[i].0}=$ek")
+            }
+            parts.sort()
+            "dict:{${std.text.join(parts, ",")}}"
+        },
+        InstanceArg.Jar { id } => "jar:$id",
+    }
+}
+
+priv fn net_instance_kwargs_key(kwargs: Vec<(str, InstanceArg)>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..kwargs.len() {
+        let vk: str = net_instance_arg_key(kwargs[i].1.clone())
+        parts.push("${kwargs[i].0}=$vk")
+    }
+    parts.sort()
+    std.text.join(parts, ";")
+}
+
+/// Port of `InstanceStoreMixin`: caches one minted instance id per kwargs set.
+pub struct InstanceStore {
+    priv keys: Vec<str> = [],
+    priv values: Vec<u64> = [],
+    priv next_id: u64 = 1,
+    pub closed: Vec<u64> = [],
+}
+
+pub fn InstanceStore.new() -> InstanceStore {
+    InstanceStore {}
+}
+
+pub fn InstanceStore.get_instance(mut store: InstanceStore, kwargs: Vec<(str, InstanceArg)>) -> u64 {
+    let key: str = net_instance_kwargs_key(kwargs)
+    for i in 0..store.keys.len() {
+        if store.keys[i] == key {
+            return store.values[i]
+        }
+    }
+    let id: u64 = store.next_id
+    store.next_id += 1u64
+    store.keys.push(key)
+    store.values.push(id)
+    id
+}
+
+pub fn InstanceStore.close_instance(mut store: InstanceStore, instance: u64) {
+    store.closed.push(instance)
+}
+
+pub fn InstanceStore.clear_instances(mut store: InstanceStore) {
+    for i in 0..store.values.len() {
+        store.closed.push(store.values[i])
+    }
+    store.keys.clear()
+    store.values.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Response / HTTPError / IncompleteRead (yt_dlp.networking.exceptions + common)
+// ---------------------------------------------------------------------------
+
+pub fn http_reason_phrase(status: u16) -> str {
+    match status {
+        100u16 => "Continue",
+        101u16 => "Switching Protocols",
+        200u16 => "OK",
+        201u16 => "Created",
+        202u16 => "Accepted",
+        203u16 => "Non-Authoritative Information",
+        204u16 => "No Content",
+        205u16 => "Reset Content",
+        206u16 => "Partial Content",
+        300u16 => "Multiple Choices",
+        301u16 => "Moved Permanently",
+        302u16 => "Found",
+        303u16 => "See Other",
+        304u16 => "Not Modified",
+        305u16 => "Use Proxy",
+        307u16 => "Temporary Redirect",
+        308u16 => "Permanent Redirect",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        402u16 => "Payment Required",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        406u16 => "Not Acceptable",
+        407u16 => "Proxy Authentication Required",
+        408u16 => "Request Timeout",
+        409u16 => "Conflict",
+        410u16 => "Gone",
+        411u16 => "Length Required",
+        412u16 => "Precondition Failed",
+        413u16 => "Content Too Large",
+        414u16 => "URI Too Long",
+        415u16 => "Unsupported Media Type",
+        416u16 => "Range Not Satisfiable",
+        417u16 => "Expectation Failed",
+        418u16 => "I'm a Teapot",
+        421u16 => "Misdirected Request",
+        422u16 => "Unprocessable Content",
+        426u16 => "Upgrade Required",
+        428u16 => "Precondition Required",
+        429u16 => "Too Many Requests",
+        431u16 => "Request Header Fields Too Large",
+        451u16 => "Unavailable For Legal Reasons",
+        500u16 => "Internal Server Error",
+        501u16 => "Not Implemented",
+        502u16 => "Bad Gateway",
+        503u16 => "Service Unavailable",
+        504u16 => "Gateway Timeout",
+        505u16 => "HTTP Version Not Supported",
+        511u16 => "Network Authentication Required",
+        _ => "Unknown",
+    }
+}
+
+/// Port of `yt_dlp.networking.Response` (buffered in-memory response base).
+pub struct Response {
+    pub status: u16 = 200,
+    pub reason: str = "",
+    pub url: str = "",
+    pub headers: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+    pub read_pos: u64 = 0,
+    pub extensions: Vec<(str, str)> = [],
+}
+
+pub fn Response.new(status: u16, url: str, headers: Vec<(str, str)>, body: Vec<u8>) -> Response {
+    Response { status: status, reason: http_reason_phrase(status), url: url.clone(), headers: headers.clone(), body: body.clone(), read_pos: 0u64, extensions: [] }
+}
+
+pub fn Response.get_header(resp: Response, name: str) -> Option<str> {
+    let found: Vec<str> = []
+    for i in 0..resp.headers.len() {
+        if resp.headers[i].0.eq_ignore_ascii_case(name) {
+            found.push(resp.headers[i].1.clone())
+        }
+    }
+    if found.len() == 0 {
+        return Option.None
+    }
+    if name.eq_ignore_ascii_case("Set-Cookie") {
+        return Option.Some(found[0].clone())
+    }
+    Option.Some(std.text.join(found, ", "))
+}
+
+pub fn Response.readable(resp: Response) -> bool {
+    let _ = resp
+    true
+}
+
+pub fn Response.read(mut resp: Response, amt: Option<u64>) -> Vec<u8> {
+    let start: u64 = resp.read_pos
+    let total: u64 = resp.body.len()
+    let end: u64 = match amt {
+        .None => total,
+        .Some(n) => if start + n < total { start + n } else { total },
+    }
+    let out: Vec<u8> = if start >= end { [] } else { resp.body[start..end].to_vec() }
+    resp.read_pos = end
+    out
+}
+
+pub fn Response.close(mut resp: Response) {
+    resp.read_pos = resp.body.len()
+}
+
+/// Port of `HTTPError(response, redirect_loop=False)`.
+pub struct HTTPError {
+    pub response: Response,
+    pub status: u16 = 0,
+    pub reason: str = "",
+    pub msg: str = "",
+    pub redirect_loop: bool = false,
+}
+
+pub fn HTTPError.new(response: Response) -> HTTPError {
+    HTTPError.new_redirect(response, false)
+}
+
+pub fn HTTPError.new_redirect(response: Response, redirect_loop: bool) -> HTTPError {
+    let status: u16 = response.status
+    let reason: str = response.reason.clone()
+    let msg: str = "HTTP Error $status: $reason"
+    if redirect_loop {
+        msg.push(" (redirect loop detected)")
+    }
+    HTTPError { response: response.clone(), status: status, reason: reason, msg: msg, redirect_loop: redirect_loop }
+}
+
+impl std.Show for HTTPError {
+    fn show(x: Self, mut s: str) {
+        s.push(x.msg)
+    }
+}
+
+pub fn HTTPError.repr(err: HTTPError) -> str {
+    "<HTTPError ${err.status}: ${err.reason}>"
+}
+
+pub fn HTTPError.close(mut err: HTTPError) {
+    err.response.close()
+}
+
+/// Port of `IncompleteRead(partial, expected=None, **kwargs)`.
+pub struct IncompleteRead {
+    pub partial: u64 = 0,
+    pub expected: Option<u64> = .None,
+    pub msg: str = "",
+    pub cause: Option<str> = .None,
+}
+
+pub fn IncompleteRead.new(partial: u64, expected: Option<u64>, cause: Option<str>) -> IncompleteRead {
+    let msg: str = "${partial} bytes read"
+    if expected is .Some(exp) {
+        msg.push(", $exp more expected")
+    }
+    IncompleteRead { partial: partial, expected: expected, msg: msg, cause: cause.clone() }
+}
+
+impl std.Show for IncompleteRead {
+    fn show(x: Self, mut s: str) {
+        s.push(x.msg)
+    }
+}
+
+pub fn IncompleteRead.repr(err: IncompleteRead) -> str {
+    "<IncompleteRead: ${err.msg}>"
+}
+
+// ---------------------------------------------------------------------------
+// ssl_load_certs (parity shim over std.sys.TlsRoots / pkg/tls)
+// ---------------------------------------------------------------------------
+
+/// Blood stand-in for Python's `ssl.SSLContext` cert-loading state.
+/// pkg/tls loads system roots via `std.sys.TlsRoots`; certifi is not bundled,
+/// so `use_certifi=true` falls back to system roots (documented gap).
+pub struct SslCertContext {
+    pub verify: bool = true,
+    pub use_certifi: bool = false,
+    pub source: str = "",
+    pub ca_file: Option<str> = .None,
+    pub loaded: bool = false,
+}
+
+pub fn SslCertContext.new() -> SslCertContext {
+    SslCertContext {}
+}
+
+/// Port of `ssl_load_certs(context, use_certifi=True)` (see TLS gaps above).
+pub fn ssl_load_certs(mut context: SslCertContext, use_certifi: bool) {
+    context.use_certifi = use_certifi
+    context.loaded = true
+    context.source = if use_certifi { "certifi-unavailable-system-roots" } else { "system-roots" }
+}
+
+pub fn SslCertContext.get_ca_certs(context: SslCertContext) -> Vec<str> {
+    let _ = context
+    let out: Vec<str> = []
+    out
+}
+
+// ---------------------------------------------------------------------------
+// HttpRequest / HttpResponse / HttpStream / HttpClient
+// ---------------------------------------------------------------------------
+
 /// Request description passed to the `HttpClient` service.
 pub struct HttpRequest {
     pub url: str,
@@ -8,16 +889,127 @@ pub struct HttpRequest {
     pub body: Option<Vec<u8>> = .None,
     pub timeout_ms: u64 = 20_000,
     pub max_bytes: u64 = 33_554_432,
+    pub follow_redirects: bool = true,
+    pub max_redirects: u32 = 10,
+    pub basic_auth: Option<(str, str)> = .None,
+    pub use_cookies: bool = true,
+    pub decode_content: bool = true,
+    pub allow_error_status: bool = false,
 }
 
 pub fn HttpRequest.get(url: str) -> HttpRequest {
     HttpRequest { url: url.clone() }
 }
 
+pub fn HttpRequest.new(method: str, url: str) -> HttpRequest {
+    HttpRequest { url: url.clone(), method: method.clone() }
+}
+
+pub fn HttpRequest.post(url: str) -> HttpRequest {
+    HttpRequest { url: url.clone(), method: "POST" }
+}
+
+pub fn HttpRequest.put(url: str) -> HttpRequest {
+    HttpRequest { url: url.clone(), method: "PUT" }
+}
+
+pub fn HttpRequest.patch(url: str) -> HttpRequest {
+    HttpRequest { url: url.clone(), method: "PATCH" }
+}
+
+pub fn HttpRequest.delete(url: str) -> HttpRequest {
+    HttpRequest { url: url.clone(), method: "DELETE" }
+}
+
+pub fn HttpRequest.head(url: str) -> HttpRequest {
+    HttpRequest { url: url.clone(), method: "HEAD" }
+}
+
+pub fn HttpRequest.with_method(req: HttpRequest, method: str) -> HttpRequest {
+    let out: HttpRequest = req.clone()
+    out.method = method.clone()
+    out
+}
+
 pub fn HttpRequest.with_header(req: HttpRequest, name: str, value: str) -> HttpRequest {
     let out: HttpRequest = req.clone()
     out.headers.push((name.clone(), value.clone()))
     out
+}
+
+pub fn HttpRequest.with_added_header(req: HttpRequest, name: str, value: str) -> HttpRequest {
+    req.with_header(name, value)
+}
+
+pub fn HttpRequest.with_body(req: HttpRequest, body: Vec<u8>) -> HttpRequest {
+    let out: HttpRequest = req.clone()
+    out.body = Option.Some(body.clone())
+    out
+}
+
+pub fn HttpRequest.with_text_body(req: HttpRequest, text: str) -> HttpRequest {
+    req.with_body(std.bytes.of_str(text))
+}
+
+pub fn HttpRequest.with_timeout_ms(req: HttpRequest, ms: u64) -> HttpRequest {
+    let out: HttpRequest = req.clone()
+    out.timeout_ms = ms
+    out
+}
+
+pub fn HttpRequest.with_max_bytes(req: HttpRequest, max_bytes: u64) -> HttpRequest {
+    let out: HttpRequest = req.clone()
+    out.max_bytes = max_bytes
+    out
+}
+
+pub fn HttpRequest.with_basic_auth(req: HttpRequest, user: str, pass: str) -> HttpRequest {
+    let out: HttpRequest = req.clone()
+    out.basic_auth = Option.Some((user.clone(), pass.clone()))
+    out
+}
+
+pub fn HttpRequest.with_cookies(req: HttpRequest, enabled: bool) -> HttpRequest {
+    let out: HttpRequest = req.clone()
+    out.use_cookies = enabled
+    out
+}
+
+pub fn HttpRequest.with_follow_redirects(req: HttpRequest, follow: bool) -> HttpRequest {
+    let out: HttpRequest = req.clone()
+    out.follow_redirects = follow
+    out
+}
+
+pub fn HttpRequest.with_max_redirects(req: HttpRequest, max_redirects: u32) -> HttpRequest {
+    let out: HttpRequest = req.clone()
+    out.max_redirects = max_redirects
+    out
+}
+
+pub fn HttpRequest.with_allow_error_status(req: HttpRequest, allow: bool) -> HttpRequest {
+    let out: HttpRequest = req.clone()
+    out.allow_error_status = allow
+    out
+}
+
+pub fn HttpRequest.header(req: HttpRequest, name: str) -> Option<str> {
+    for i in 0..req.headers.len() {
+        if req.headers[i].0.eq_ignore_ascii_case(name) {
+            return Option.Some(req.headers[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn HttpRequest.set_header(mut req: HttpRequest, name: str, value: str) {
+    for i in 0..req.headers.len() {
+        if req.headers[i].0.eq_ignore_ascii_case(name) {
+            req.headers[i].1 = value.clone()
+            return
+        }
+    }
+    req.headers.push((name.clone(), value.clone()))
 }
 
 /// Buffered HTTP response; `url` is the requested URL, `final_url` after redirects.
@@ -27,39 +1019,897 @@ pub struct HttpResponse {
     pub body: Vec<u8> = [],
     pub url: str = "",
     pub final_url: str = "",
+    pub reason: str = "",
 }
 
 pub fn HttpResponse.header(resp: HttpResponse, name: str) -> Option<str> {
-    for h in resp.headers {
-        if h.0.eq_ignore_ascii_case(name) {
-            return .Some(h.1.clone())
+    for i in 0..resp.headers.len() {
+        if resp.headers[i].0.eq_ignore_ascii_case(name) {
+            return Option.Some(resp.headers[i].1.clone())
         }
     }
     Option.None
 }
 
-pub fn HttpResponse.text(resp: HttpResponse) -> str fails { DlpError } {
-    std.text.from_utf8(resp.body.clone()) ?? ""
+pub fn HttpResponse.headers_all(resp: HttpResponse, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..resp.headers.len() {
+        if resp.headers[i].0.eq_ignore_ascii_case(name) {
+            out.push(resp.headers[i].1.clone())
+        }
+    }
+    out
 }
 
-/// Shareable HTTP client service over pkg/http (cookies, decompression, redirects, retries).
+/// yt-dlp `Response.get_header`: joins multiple values with ", " except
+/// `Set-Cookie`, which returns only the first value.
+pub fn HttpResponse.get_header(resp: HttpResponse, name: str) -> Option<str> {
+    let found: Vec<str> = resp.headers_all(name)
+    if found.len() == 0 {
+        return Option.None
+    }
+    if name.eq_ignore_ascii_case("Set-Cookie") {
+        return Option.Some(found[0].clone())
+    }
+    Option.Some(std.text.join(found, ", "))
+}
+
+pub fn HttpResponse.is_ok(resp: HttpResponse) -> bool {
+    resp.status >= 200u16 && resp.status < 300u16
+}
+
+pub fn HttpResponse.filter_status_ok(resp: HttpResponse) -> HttpResponse fails { DlpError } {
+    if resp.is_ok() {
+        resp.clone()
+    } else {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: ${resp.reason}")
+    }
+}
+
+pub fn HttpResponse.text(resp: HttpResponse) -> str fails { DlpError } {
+    std.text.from_utf8_lossy(resp.body.view_of())
+}
+
+pub fn HttpResponse.json(resp: HttpResponse) -> Json fails { DlpError } {
+    let text: str = resp.text()?
+    parse_json(text, false)?
+}
+
+/// One chunk yielded by `HttpClient.read_stream`.
+pub struct StreamChunk {
+    pub data: Vec<u8> = [],
+    pub done: bool = false,
+}
+
+/// Streaming response handle; consume with `HttpClient.close_stream`.
+pub linear struct HttpStream {
+    pub status: u16 = 0,
+    pub headers: Vec<(str, str)> = [],
+    pub url: str = "",
+    pub final_url: str = "",
+    priv body: http.BodyHandle,
+    priv max_bytes: u64 = 0,
+    priv seen: u64 = 0,
+    priv done: bool = false,
+    priv encoding: str = "",
+    priv buffered: Vec<u8> = [],
+    priv buffered_pos: u64 = 0,
+    priv buffered_ready: bool = false,
+}
+
+/// Client configuration for `HttpClient.Configured`.
+pub struct HttpClientConfig {
+    pub user_agent: str = DEFAULT_USER_AGENT,
+    pub default_headers: Vec<(str, str)> = [],
+    pub timeout_ms: u64 = 20_000,
+    pub max_bytes: u64 = 33_554_432,
+    pub max_redirects: u32 = 10,
+    pub accept_encoding: Vec<str> = [],
+    pub cookie_jar: Option<YoutubeDLCookieJar> = .None,
+    pub use_cookies: bool = true,
+    pub verify: bool = true,
+    pub use_certifi: bool = true,
+    pub allow_https_downgrade: bool = false,
+    pub fail_on_http_error: bool = true,
+    pub retries: u32 = 0,
+}
+
+pub fn HttpClientConfig.default() -> HttpClientConfig {
+    HttpClientConfig {
+        default_headers: [
+            ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+            ("Accept-Language", "en-us,en;q=0.5"),
+            ("Sec-Fetch-Mode", "navigate"),
+        ],
+        accept_encoding: ["gzip", "deflate", "zstd", "br"],
+    }
+}
+
+/// Shareable HTTP client service over pkg/http (cookies, decompression, redirects).
 pub shareable service HttpClient {
     fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError };
     fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError };
     fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError };
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError };
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError };
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError };
+    fn close_stream(move stream: HttpStream) fails { DlpError };
 }
 
-/// Live layer (stub; net seam wires pkg/http + cookies + brotli here).
-pub layer HttpClient.Live: HttpClient needs { http.Client } {
+// ---------------------------------------------------------------------------
+// Core implementation (needs { http.Client })
+// ---------------------------------------------------------------------------
+
+priv struct PreparedRequest {
+    method: str = "",
+    url: str = "",
+    headers: Vec<(str, str)> = [],
+    body: Option<Vec<u8>> = .None,
+    timeout: http.ClientTimeout = http.ClientTimeout {},
+    buffered_cap: u64 = 33_554_432,
+    max_bytes: u64 = 0,
+    follow_redirects: bool = true,
+    max_redirects: u32 = 10,
+    decode_content: bool = true,
+    use_cookies: bool = true,
+    allow_error_status: bool = false,
+}
+
+priv fn net_basic_auth_value(user: str, pass: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str("$user:$pass")
+    let b64: str = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+    "Basic $b64"
+}
+
+/// Port of `yt_dlp.utils.extract_basic_auth`: strips URL userinfo and returns
+/// the `Authorization` header value.
+pub fn net_extract_basic_auth(url: str) -> (str, Option<str>) {
+    let parts: NetUrlParts = net_parse_url_parts(url)
+    match parts.userinfo {
+        .None => (url.clone(), Option.None),
+        .Some(ui) => {
+            let colon: u64 = ui.find(":") ?? std.u64.MAX
+            let user: str = if colon == std.u64.MAX { ui.clone() } else { ui[0..colon].clone() }
+            let pass: str = if colon == std.u64.MAX { "" } else { ui[colon + 1u64..].clone() }
+            let hostport: str = parts.host.clone()
+            if parts.port is .Some(p) {
+                hostport.push(":$p")
+            }
+            let new_url: str = "${parts.scheme}://$hostport${parts.path}"
+            if parts.query.len() > 0 {
+                new_url.push("?${parts.query}")
+            }
+            if parts.fragment.len() > 0 {
+                new_url.push("#${parts.fragment}")
+            }
+            (new_url, Option.Some(net_basic_auth_value(user, pass)))
+        },
+    }
+}
+
+priv fn net_first_header(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..headers.len() {
+        if headers[i].0.eq_ignore_ascii_case(name) {
+            return Option.Some(headers[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn net_cookie_domain_match(host: str, domain: str) -> bool {
+    let d: str = domain.trim().ascii_lower_str()
+    if d.len() == 0 {
+        return true
+    }
+    let dom: str = d
+    if dom.starts_with(".") {
+        dom = dom[1u64..].clone()
+    }
+    let h: str = host.ascii_lower_str()
+    h == dom || h.ends_with(".$dom")
+}
+
+priv fn net_cookie_path_match(req_path: str, cookie_path: str) -> bool {
+    if cookie_path.len() == 0 {
+        return true
+    }
+    if req_path == cookie_path {
+        return true
+    }
+    if req_path.starts_with(cookie_path) {
+        if cookie_path.ends_with("/") {
+            return true
+        }
+        if cookie_path.len() < req_path.len() {
+            if req_path.byte(cookie_path.len()) == 47u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn net_default_cookie_path(req_path: str) -> str {
+    if req_path.len() == 0 || !req_path.starts_with("/") {
+        return "/"
+    }
+    let last: u64 = req_path.rfind("/") ?? 0u64
+    if last == 0u64 {
+        "/"
+    } else {
+        req_path[0..last].clone()
+    }
+}
+
+/// Outgoing Cookie header: uses `YoutubeDLCookieJar.get_cookie_header` first,
+/// with a local fallback over `jar.cookies` until the cookies seam lands.
+pub fn net_cookie_header_for_url(jar: YoutubeDLCookieJar, url: str) -> Option<str> needs { std.sys.Clock } {
+    match jar.get_cookie_header(url) {
+        .Some(h) => return Option.Some(h),
+        .None => (),
+    }
+    let parts: NetUrlParts = net_parse_url_parts(url)
+    let path: str = if parts.path.len() == 0 { "/" } else { parts.path.clone() }
+    let is_https: bool = parts.scheme == "https"
+    let out: Vec<str> = []
+    for i in 0..jar.cookies.len() {
+        let c: Cookie = jar.cookies[i].clone()
+        if c.secure && !is_https {
+            continue
+        }
+        if !net_cookie_domain_match(parts.host, c.domain) {
+            continue
+        }
+        let cpath: str = if c.path.len() == 0 { "/" } else { c.path.clone() }
+        if !net_cookie_path_match(path, cpath) {
+            continue
+        }
+        out.push("${c.name}=${c.value}")
+    }
+    if out.len() == 0 {
+        Option.None
+    } else {
+        Option.Some(std.text.join(out, "; "))
+    }
+}
+
+/// Local Set-Cookie parser/store into `YoutubeDLCookieJar.cookies` (until the
+/// cookies seam exposes `set_cookie`; Max-Age/Expires are left session).
+pub fn net_store_set_cookie(mut jar: YoutubeDLCookieJar, url: str, header: str) {
+    let parts: NetUrlParts = net_parse_url_parts(url)
+    let segs: Vec<str> = header.split(";")
+    if segs.len() == 0 {
+        return
+    }
+    let first: str = segs[0].trim()
+    let eq: u64 = first.find("=") ?? std.u64.MAX
+    if eq == std.u64.MAX {
+        return
+    }
+    let name: str = first[0..eq].trim().clone()
+    if name.len() == 0 {
+        return
+    }
+    let value: str = first[eq + 1u64..].trim().clone()
+    let domain: str = parts.host.clone()
+    let path: str = net_default_cookie_path(parts.path)
+    let secure: bool = false
+    let http_only: bool = false
+    for i in 1..segs.len() {
+        let attr: str = segs[i].trim()
+        if attr.len() == 0 {
+            continue
+        }
+        let aeq: u64 = attr.find("=") ?? std.u64.MAX
+        let akey: str = if aeq == std.u64.MAX { attr.ascii_lower_str() } else { attr[0..aeq].trim().ascii_lower_str() }
+        let aval: str = if aeq == std.u64.MAX { "" } else { attr[aeq + 1u64..].trim().clone() }
+        if akey == "domain" && aval.len() > 0 {
+            domain = aval.ascii_lower_str()
+        } else if akey == "path" && aval.len() > 0 {
+            path = aval
+        } else if akey == "secure" {
+            secure = true
+        } else if akey == "httponly" {
+            http_only = true
+        }
+    }
+    for i in 0..jar.cookies.len() {
+        if jar.cookies[i].name == name && jar.cookies[i].domain == domain && jar.cookies[i].path == path {
+            jar.cookies[i].value = value
+            jar.cookies[i].secure = secure
+            jar.cookies[i].http_only = http_only
+            return
+        }
+    }
+    jar.cookies.push(Cookie { name: name, value: value, domain: domain, path: path, secure: secure, http_only: http_only, expires: Option.None, session: true })
+}
+
+priv fn net_store_response_cookies(jar: view std.sync.Mutex<YoutubeDLCookieJar>, url: str, headers: Vec<(str, str)>) {
+    let has_any: bool = false
+    for i in 0..headers.len() {
+        if headers[i].0.eq_ignore_ascii_case("Set-Cookie") {
+            has_any = true
+        }
+    }
+    if !has_any {
+        return
+    }
+    std.sync.Mutex.with<YoutubeDLCookieJar, ()>(jar, { mut j: YoutubeDLCookieJar => {
+        for i in 0..headers.len() {
+            if headers[i].0.eq_ignore_ascii_case("Set-Cookie") {
+                net_store_set_cookie(mut j, url.clone(), headers[i].1.clone())
+            }
+        }
+    } })
+}
+
+priv fn net_cookie_for_url(jar: view std.sync.Mutex<YoutubeDLCookieJar>, url: str) -> Option<str> needs { std.sys.Clock } {
+    std.sync.Mutex.with<YoutubeDLCookieJar, Option<str>>(jar, { mut j: YoutubeDLCookieJar => net_cookie_header_for_url(j, url.clone()) })
+}
+
+priv fn net_headers_from_client(headers: http.ClientHeaders) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let entries = headers.entries()
+    for i in 0..entries.len() {
+        out.push((entries[i].name.clone(), std.text.from_utf8_lossy(entries[i].value.view_of())))
+    }
+    out
+}
+
+priv fn net_map_response_error(err: http.ResponseError) -> DlpError {
+    match err {
+        http.ResponseError.Status => DlpError.make(.Download, "HTTP status error"),
+        http.ResponseError.BodyTooLarge { seen, max } => DlpError.make(.Download, "response body too large ($seen > $max bytes)"),
+        http.ResponseError.Decode { detail } => DlpError.make(.Download, "content decode error: $detail"),
+        http.ResponseError.Malformed { detail } => DlpError.make(.Download, "malformed HTTP response: $detail"),
+    }
+}
+
+/// Map a pkg/http `ClientError` to a `DlpError` (kind `.Download`).
+pub fn net_map_client_error(err: http.ClientError) -> DlpError {
+    match err {
+        http.ClientError.Request { method: _, url, kind } => match kind {
+            http.RequestError.InvalidUrl { detail } => DlpError.make(.Download, "invalid URL: $detail"),
+            http.RequestError.InvalidHeader { .. } => DlpError.make(.Download, "invalid HTTP header (url: $url)"),
+            http.RequestError.Insecure => DlpError.make(.Download, "cleartext http:// is not allowed by the http.Client configuration (url: $url)"),
+            http.RequestError.PrivateAddress { host, addr } => DlpError.make(.Download, "refusing private address $addr for $host (url: $url)"),
+            http.RequestError.Downgrade { target } => DlpError.make(.Download, "refusing https -> http redirect to $target"),
+            http.RequestError.BadRedirect { detail } => DlpError.make(.Download, "bad redirect: $detail"),
+            http.RequestError.TooManyRedirects { max } => DlpError.make(.Download, "too many redirects (max $max)"),
+            http.RequestError.Connect { detail } => DlpError.make(.Download, "connection failed: $detail"),
+            http.RequestError.Dns { host, detail } => DlpError.make(.Download, "DNS lookup failed for $host: $detail"),
+            http.RequestError.Tls { kind: _, detail } => DlpError.make(.Download, "TLS error: $detail"),
+            http.RequestError.Timeout { phase } => DlpError.make(.Download, "request timed out (${std.text.show(phase)}): $url"),
+            http.RequestError.Cancelled => DlpError.make(.Download, "request cancelled: $url"),
+            http.RequestError.Transport { detail } => DlpError.make(.Download, "transport error: $detail"),
+            http.RequestError.BodyRead { detail } => DlpError.make(.Download, "body read error: $detail"),
+        },
+        http.ClientError.Response { method: _, url, status, headers: _, body: _, kind } => match kind {
+            http.ResponseError.Status => DlpError.make(.Download, "HTTP Error $status: ${http_reason_phrase(status)}"),
+            http.ResponseError.BodyTooLarge { seen, max } => DlpError.make(.Download, "response body too large ($seen > $max bytes): $url"),
+            http.ResponseError.Decode { detail } => DlpError.make(.Download, "content decode error: $detail"),
+            http.ResponseError.Malformed { detail } => DlpError.make(.Download, "malformed HTTP response: $detail"),
+        },
+    }
+}
+
+priv fn net_method_from_str(m: str) -> http.Method fails { DlpError } {
+    match m.ascii_upper_str() {
+        "GET" => http.Method.Get,
+        "HEAD" => http.Method.Head,
+        "POST" => http.Method.Post,
+        "PUT" => http.Method.Put,
+        "DELETE" => http.Method.Delete,
+        "CONNECT" => http.Method.Connect,
+        "OPTIONS" => http.Method.Options,
+        "TRACE" => http.Method.Trace,
+        "PATCH" => http.Method.Patch,
+        "QUERY" => http.Method.Query,
+        other => fail DlpError.make(.Usage, "unsupported HTTP method: $other"),
+    }
+}
+
+priv fn net_build_client_request(
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: Option<Vec<u8>>,
+    timeout: http.ClientTimeout,
+    max_response_bytes: u64,
+) -> http.ClientRequest fails { DlpError } {
+    let m: http.Method = net_method_from_str(method)?
+    let cr: http.ClientRequest = http.ClientRequest.new(m, url).with_timeout(timeout).with_max_response_bytes(max_response_bytes)
+    for i in 0..headers.len() {
+        match (try cr.with_header(headers[i].0, headers[i].1)) {
+            .Ok(next) => { cr = next },
+            .Err(_) => fail DlpError.make(.Download, "invalid HTTP header: ${headers[i].0}"),
+        }
+    }
+    let owned_body: Option<Vec<u8>> = body.clone()
+    match owned_body {
+        .Some(bytes) => { cr = cr.with_bytes_body(bytes) },
+        .None => (),
+    }
+    cr
+}
+
+priv fn http_prepare_request(
+    config: HttpClientConfig,
+    jar: view std.sync.Mutex<YoutubeDLCookieJar>,
+    req: HttpRequest,
+    streaming: bool,
+) -> PreparedRequest needs { std.sys.Clock } fails { DlpError } {
+    let (clean_url, url_auth): (str, Option<str>) = net_extract_basic_auth(req.url)
+    let headers: HTTPHeaderDict = HTTPHeaderDict.new()
+    headers.update_pairs(config.default_headers)
+    headers.update_pairs(req.headers)
+    if config.user_agent.len() > 0 && !headers.contains("User-Agent") {
+        headers.set("User-Agent", config.user_agent)
+    }
+    let auth_opt: Option<str> = match req.basic_auth {
+        .Some((u, p)) => Option.Some(net_basic_auth_value(u, p)),
+        .None => url_auth,
+    }
+    if auth_opt is .Some(auth_val) {
+        if !headers.contains("Authorization") {
+            headers.set("Authorization", auth_val)
+        }
+    }
+    if req.body is .Some(_) && !headers.contains("Content-Type") {
+        headers.set("Content-Type", "application/x-www-form-urlencoded")
+    }
+    if !headers.contains("Accept-Encoding") {
+        if streaming {
+            headers.set("Accept-Encoding", "identity")
+        } else {
+            let encs: Vec<str> = config.accept_encoding.clone()
+            add_accept_encoding_header(mut headers, encs)
+        }
+    }
+    if req.use_cookies && config.use_cookies && !headers.contains("Cookie") {
+        let cookie_opt: Option<str> = net_cookie_for_url(jar, clean_url)
+        if cookie_opt is .Some(ch) {
+            headers.set("Cookie", ch)
+        }
+    }
+    let method_raw: str = if req.method.len() == 0 {
+        if req.body is .Some(_) { "POST" } else { "GET" }
+    } else {
+        req.method.ascii_upper_str()
+    }
+    let t: u64 = if req.timeout_ms == 0 { config.timeout_ms } else { req.timeout_ms }
+    let effective_timeout: u64 = if t == 0 { 20_000u64 } else { t }
+    let req_cap: u64 = if req.max_bytes == 0 { 0u64 } else { req.max_bytes }
+    let effective_max: u64 = if req_cap == 0 {
+        0u64
+    } else if config.max_bytes > 0 && config.max_bytes < req_cap {
+        config.max_bytes
+    } else {
+        req_cap
+    }
+    let buffered_cap: u64 = if effective_max == 0 { std.u64.MAX } else { effective_max }
+    let connect_ms: u64 = if effective_timeout < 10_000u64 { effective_timeout } else { 10_000u64 }
+    let timeout: http.ClientTimeout = http.ClientTimeout { connect_ms: connect_ms, headers_ms: effective_timeout, total_ms: effective_timeout, idle_ms: effective_timeout }
+    let max_redirects: u32 = if req.max_redirects == 0 { config.max_redirects } else { req.max_redirects }
+    PreparedRequest {
+        method: method_raw,
+        url: clean_url,
+        headers: headers.sensitive(),
+        body: req.body.clone(),
+        timeout: timeout,
+        buffered_cap: buffered_cap,
+        max_bytes: effective_max,
+        follow_redirects: req.follow_redirects,
+        max_redirects: max_redirects,
+        decode_content: req.decode_content,
+        use_cookies: req.use_cookies && config.use_cookies,
+        allow_error_status: req.allow_error_status,
+    }
+}
+
+priv fn net_decode_body(encoding_header: str, data: Vec<u8>, max_bytes: u64) -> Vec<u8> fails { DlpError } {
+    let raw_enc: str = encoding_header.trim()
+    if raw_enc.len() == 0 {
+        return data.clone()
+    }
+    let parts: Vec<str> = raw_enc.split(",")
+    let out: Vec<u8> = data.clone()
+    let idx: u64 = parts.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let coding: str = parts[idx].trim().ascii_lower_str()
+        if coding.len() == 0 || coding == "identity" {
+            continue
+        }
+        if coding == "gzip" || coding == "x-gzip" {
+            let next: Vec<u8> = match (try http.decode_content("gzip", out.view_of(), max_bytes)) {
+                .Ok(v) => move v,
+                .Err(err) => fail net_map_response_error(err),
+            }
+            out = move next
+        } else if coding == "deflate" {
+            let next: Vec<u8> = match (try http.decode_content("deflate", out.view_of(), max_bytes)) {
+                .Ok(v) => move v,
+                .Err(err) => fail net_map_response_error(err),
+            }
+            out = move next
+        } else if coding == "zstd" {
+            let next: Vec<u8> = match (try http.decode_content("zstd", out.view_of(), max_bytes)) {
+                .Ok(v) => move v,
+                .Err(err) => fail net_map_response_error(err),
+            }
+            out = move next
+        } else if coding == "br" {
+            let next: Vec<u8> = match (try brotli.decompress(out.view_of(), max_bytes)) {
+                .Ok(v) => move v,
+                .Err(err) => fail DlpError.make(.Download, "brotli decode failed: ${std.text.show(err)}"),
+            }
+            out = move next
+        } else {
+            fail DlpError.make(.Download, "unsupported content-encoding: $coding")
+        }
+    }
+    out
+}
+
+priv fn http_client_fetch_core(
+    config: HttpClientConfig,
+    jar: view std.sync.Mutex<YoutubeDLCookieJar>,
+    req: HttpRequest,
+) -> HttpResponse needs { http.Client, std.sys.Clock } fails { DlpError } {
+    let prepared: PreparedRequest = http_prepare_request(config, jar, req, false)?
+    let original_url: str = prepared.url.clone()
+    let follow: bool = prepared.follow_redirects
+    let max_redirects: u32 = prepared.max_redirects
+    let decode_content: bool = prepared.decode_content
+    let max_bytes: u64 = prepared.buffered_cap
+    let allow_error: bool = req.allow_error_status
+    let fail_on_err: bool = config.fail_on_http_error
+    let allow_downgrade: bool = config.allow_https_downgrade
+    let jar_enabled: bool = prepared.use_cookies
+    let cr: http.ClientRequest = net_build_client_request(prepared.method, prepared.url, prepared.headers, prepared.body, prepared.timeout, prepared.buffered_cap)?
+    let resp: http.ClientResponse = if follow {
+        match (try http.execute_with_redirects(cr, http.RedirectConfig { max_redirects: max_redirects, strip_sensitive_cross_origin: true, allow_https_downgrade: allow_downgrade })) {
+            .Ok(r) => move r,
+            .Err(err) => fail net_map_client_error(err),
+        }
+    } else {
+        match (try http.Client.execute(cr)) {
+            .Ok(r) => move r,
+            .Err(err) => fail net_map_client_error(err),
+        }
+    }
+    let status: u16 = resp.status
+    let final_url: str = resp.url.clone()
+    let raw_headers: Vec<(str, str)> = net_headers_from_client(resp.headers)
+    let raw_body: Vec<u8> = resp.body.clone()
+    let reason: str = http_reason_phrase(status)
+    if jar_enabled {
+        net_store_response_cookies(jar, final_url, raw_headers)
+    }
+    if fail_on_err && !allow_error && !(status >= 200u16 && status < 300u16) {
+        fail DlpError.make(.Download, "HTTP Error $status: $reason")
+    }
+    let encoding: str = net_first_header(raw_headers, "Content-Encoding") ?? ""
+    let body: Vec<u8> = if decode_content {
+        net_decode_body(encoding, raw_body, max_bytes)?
+    } else {
+        raw_body
+    }
+    HttpResponse { status: status, headers: raw_headers, body: body, url: original_url, final_url: final_url, reason: reason }
+}
+
+priv fn net_fetch_text_core(
+    config: HttpClientConfig,
+    jar: view std.sync.Mutex<YoutubeDLCookieJar>,
+    req: HttpRequest,
+) -> (HttpResponse, str) needs { http.Client, std.sys.Clock } fails { DlpError } {
+    let resp: HttpResponse = http_client_fetch_core(config, jar, req)?
+    if !resp.is_ok() {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: ${resp.reason}")
+    }
+    let text: str = resp.text()?
+    (resp, text)
+}
+
+priv fn net_fetch_json_core(
+    config: HttpClientConfig,
+    jar: view std.sync.Mutex<YoutubeDLCookieJar>,
+    req: HttpRequest,
+) -> (HttpResponse, Json) needs { http.Client, std.sys.Clock } fails { DlpError } {
+    let (resp, text): (HttpResponse, str) = net_fetch_text_core(config, jar, req)?
+    let parsed: Json = parse_json(text, false)?
+    (resp, parsed)
+}
+
+priv fn net_remove_header_pairs(headers: Vec<(str, str)>, names: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..headers.len() {
+        let drop_it: bool = false
+        for j in 0..names.len() {
+            if headers[i].0.eq_ignore_ascii_case(names[j]) {
+                drop_it = true
+            }
+        }
+        if !drop_it {
+            out.push((headers[i].0.clone(), headers[i].1.clone()))
+        }
+    }
+    out
+}
+
+priv fn http_client_open_core(
+    config: HttpClientConfig,
+    jar: view std.sync.Mutex<YoutubeDLCookieJar>,
+    req: HttpRequest,
+) -> HttpStream needs { http.Client, std.sys.Clock } fails { DlpError } {
+    let prepared: PreparedRequest = http_prepare_request(config, jar, req, true)?
+    let original_url: str = prepared.url.clone()
+    let timeout: http.ClientTimeout = prepared.timeout
+    let buffered_cap: u64 = prepared.buffered_cap
+    let max_bytes: u64 = prepared.max_bytes
+    let follow: bool = prepared.follow_redirects
+    let max_redirects: u32 = prepared.max_redirects
+    let decode_content: bool = prepared.decode_content
+    let use_cookies: bool = prepared.use_cookies
+    loop (
+        cur_url: str = prepared.url.clone(),
+        cur_method: str = prepared.method.clone(),
+        cur_headers: Vec<(str, str)> = prepared.headers.clone(),
+        cur_body: Option<Vec<u8>> = prepared.body.clone(),
+        hops: u32 = 0u32,
+    ) {
+        let cr: http.ClientRequest = net_build_client_request(cur_method, cur_url, cur_headers, cur_body, timeout, buffered_cap)?
+        let opened: http.OpenedResponse = match (try http.Client.open(cr)) {
+            .Ok(o) => move o,
+            .Err(err) => fail net_map_client_error(err),
+        }
+        let (status, ch_headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+        let raw_headers: Vec<(str, str)> = net_headers_from_client(ch_headers)
+        if use_cookies {
+            net_store_response_cookies(jar, cur_url, raw_headers)
+        }
+        let is_redirect: bool = follow && (status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16)
+        if is_redirect {
+            match net_first_header(raw_headers, "Location") {
+                .Some(loc) => {
+                    if hops >= max_redirects {
+                        http.Client.close_body_quiet(move body)
+                        fail DlpError.make(.Download, "too many redirects (max $max_redirects)")
+                    }
+                    http.Client.close_body_quiet(move body)
+                    let next_url: str = net_resolve_url(cur_url, loc)
+                    let next_method: str = get_redirect_method(cur_method, status)
+                    let next_headers: Vec<(str, str)> = cur_headers.clone()
+                    if next_method != cur_method && next_method == "GET" {
+                        next_headers = net_remove_header_pairs(next_headers, ["Content-Type", "Content-Length", "Transfer-Encoding"])
+                    }
+                    if should_strip_sensitive_headers(cur_url, next_url) {
+                        next_headers = net_remove_header_pairs(next_headers, ["Authorization", "Cookie", "Proxy-Authorization"])
+                    }
+                    if use_cookies {
+                        if net_first_header(next_headers, "Cookie") is .None {
+                            let copt: Option<str> = net_cookie_for_url(jar, next_url)
+                            if copt is .Some(ch) {
+                                next_headers.push(("Cookie", ch))
+                            }
+                        }
+                    }
+                    let next_body: Option<Vec<u8>> = if next_method == cur_method { cur_body.clone() } else { Option.None }
+                    continue(next_url, next_method, next_headers, next_body, hops + 1u32)
+                },
+                .None => (),
+            }
+        }
+        let enc: str = if decode_content { net_first_header(raw_headers, "Content-Encoding") ?? "" } else { "" }
+        return HttpStream {
+            status: status,
+            headers: raw_headers,
+            url: original_url,
+            final_url: cur_url,
+            body: move body,
+            max_bytes: max_bytes,
+            seen: 0u64,
+            done: false,
+            encoding: enc,
+            buffered: [],
+            buffered_pos: 0u64,
+            buffered_ready: false,
+        }
+    }
+}
+
+priv fn net_is_identity_encoding(enc: str) -> bool {
+    let e: str = enc.trim().ascii_lower_str()
+    e.len() == 0 || e == "identity"
+}
+
+priv fn net_stream_read(mut stream: HttpStream, max_bytes: u64) -> StreamChunk needs { http.Client } fails { DlpError } {
+    if !stream.buffered_ready && !net_is_identity_encoding(stream.encoding) {
+        let raw: Vec<u8> = []
+        let raw_cap: u64 = if stream.max_bytes == 0 {
+            std.u64.MAX
+        } else if stream.max_bytes > std.u64.MAX - 1_048_576u64 {
+            std.u64.MAX
+        } else {
+            stream.max_bytes + 1_048_576u64
+        }
+        loop {
+            let chunk: http.ClientBodyChunk = match (try http.Client.read_body(mut stream.body, 65_536u64)) {
+                .Ok(c) => move c,
+                .Err(err) => fail net_map_client_error(err),
+            }
+            let data: Vec<u8> = chunk.data.clone()
+            let chunk_done: bool = chunk.done
+            if data.len() > 0 {
+                raw.push_bytes(data.view_of())
+            }
+            if raw.len() > raw_cap {
+                fail DlpError.make(.Download, "response body exceeds limit while decoding")
+            }
+            if chunk_done {
+                break
+            }
+            if data.len() == 0 {
+                break
+            }
+        }
+        let decoded: Vec<u8> = net_decode_body(stream.encoding, raw, stream.max_bytes)?
+        stream.buffered = decoded
+        stream.buffered_ready = true
+        stream.buffered_pos = 0u64
+        stream.done = true
+    }
+    if stream.buffered_ready {
+        let total: u64 = stream.buffered.len()
+        let pos: u64 = stream.buffered_pos
+        if pos >= total {
+            return StreamChunk { data: [], done: true }
+        }
+        let want: u64 = if max_bytes == 0 { 65_536u64 } else { max_bytes }
+        let end: u64 = if total - pos < want { total } else { pos + want }
+        let out: Vec<u8> = stream.buffered[pos..end].to_vec()
+        stream.buffered_pos = end
+        let is_done: bool = end >= total
+        return StreamChunk { data: move out, done: is_done }
+    }
+    if stream.done {
+        return StreamChunk { data: [], done: true }
+    }
+    let want: u64 = if max_bytes == 0 { 65_536u64 } else { max_bytes }
+    let ask: u64 = if stream.max_bytes == 0 {
+        want
+    } else {
+        let rem: u64 = stream.max_bytes - stream.seen
+        if rem == 0u64 {
+            1u64
+        } else if rem < want {
+            rem + 1u64
+        } else {
+            want
+        }
+    }
+    let chunk: http.ClientBodyChunk = match (try http.Client.read_body(mut stream.body, ask)) {
+        .Ok(c) => move c,
+        .Err(err) => fail net_map_client_error(err),
+    }
+    let data: Vec<u8> = chunk.data.clone()
+    let chunk_done: bool = chunk.done
+    let n: u64 = data.len()
+    if stream.max_bytes != 0 {
+        let rem: u64 = stream.max_bytes - stream.seen
+        if n > rem {
+            fail DlpError.make(.Download, "response body exceeds max_bytes (${stream.max_bytes})")
+        }
+    }
+    stream.seen += n
+    stream.done = chunk_done
+    StreamChunk { data: move data, done: chunk_done }
+}
+
+priv fn net_stream_read_all(mut stream: HttpStream) -> Vec<u8> needs { http.Client } fails { DlpError } {
+    let out: Vec<u8> = []
+    loop {
+        let chunk: StreamChunk = net_stream_read(mut stream, 65_536u64)?
+        if chunk.data.len() > 0 {
+            out.push_bytes(chunk.data.view_of())
+        }
+        if chunk.done {
+            break
+        }
+    }
+    out
+}
+
+priv fn net_stream_close(move stream: HttpStream) needs { http.Client } {
+    let HttpStream { status: _, headers: _, url: _, final_url: _, body, max_bytes: _, seen: _, done: _, encoding: _, buffered: _, buffered_pos: _, buffered_ready: _ } = move stream
+    http.Client.close_body_quiet(move body)
+}
+
+priv fn net_initial_jar(config: HttpClientConfig) -> YoutubeDLCookieJar {
+    match config.cookie_jar {
+        .Some(j) => j.clone(),
+        .None => YoutubeDLCookieJar.new(),
+    }
+}
+
+priv fn net_jar_new(config: HttpClientConfig) -> std.sync.Mutex<YoutubeDLCookieJar> {
+    std.sync.Mutex.new<YoutubeDLCookieJar>(net_initial_jar(config))
+}
+
+priv fn net_jar_close(move m: std.sync.Mutex<YoutubeDLCookieJar>) {
+    let _jar: YoutubeDLCookieJar = std.sync.Mutex.into_inner<YoutubeDLCookieJar>(move m)
+}
+
+// ---------------------------------------------------------------------------
+// Layers
+// ---------------------------------------------------------------------------
+
+/// Zero-argument live layer (default yt-dlp-like headers, cookies, decompression).
+pub layer HttpClient.Live: HttpClient needs { http.Client, std.sys.Clock } {
+    let config: HttpClientConfig = HttpClientConfig.default()
+    let jar: std.sync.Mutex<YoutubeDLCookieJar> = net_jar_new(config)
+    defer net_jar_close(move jar)
+
     fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
-        fail DlpError.make(.Download, "net.HttpClient.Live.fetch is not implemented yet")
+        http_client_fetch_core(config, jar, req)?
     }
 
     fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
-        fail DlpError.make(.Download, "net.HttpClient.Live.fetch_text is not implemented yet")
+        net_fetch_text_core(config, jar, req)?
     }
 
     fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
-        fail DlpError.make(.Download, "net.HttpClient.Live.fetch_json is not implemented yet")
+        net_fetch_json_core(config, jar, req)?
+    }
+
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        http_client_open_core(config, jar, req)?
+    }
+
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        net_stream_read(mut stream, max_bytes)?
+    }
+
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        net_stream_read_all(mut stream)?
+    }
+
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        net_stream_close(move stream)
+    }
+}
+
+/// Parameterized layer: `provide { http.Client.Stub(...), HttpClient.Configured(config) }`.
+pub layer HttpClient.Configured(config: HttpClientConfig): HttpClient needs { http.Client, std.sys.Clock } {
+    let jar: std.sync.Mutex<YoutubeDLCookieJar> = net_jar_new(config)
+    defer net_jar_close(move jar)
+
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        http_client_fetch_core(config, jar, req)?
+    }
+
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        net_fetch_text_core(config, jar, req)?
+    }
+
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        net_fetch_json_core(config, jar, req)?
+    }
+
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        http_client_open_core(config, jar, req)?
+    }
+
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        net_stream_read(mut stream, max_bytes)?
+    }
+
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        net_stream_read_all(mut stream)?
+    }
+
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        net_stream_close(move stream)
     }
 }

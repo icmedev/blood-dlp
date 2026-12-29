@@ -6,13 +6,23 @@ pub struct ExtractorDef {
     pub name: str,
 }
 
-/// Extractor registry (stub: the ported YouTube and generic extractors; seam grows this).
+pub const YOUTUBE_TAB_PATTERN: str = "(?i)^https?://(?!consent\\.)(?:\\w+\\.)?(?:youtube(?:kids)?\\.com|youtube-nocookie\\.com)/(?:(?:channel|c|user|browse|feed|hashtag)/|(?:playlist|watch)\\?.*?\\blist=|@)|(?i)^https?://(?:www\\.)?youtube\\.com/(?!watch|playlist|results|feed|hashtag|channel|c/|user/|browse|embed|shorts|live|v/|e/|@|clip/|account|signin|logout|redirect|attribution_link|premium|oembed|get_video_info|iframe_api|storefront|oops|index|about|upload|movies|search|shared|trending|explore|feeds|watch_popup|w/|s/player|source|t/terms)[A-Za-z0-9_.-]+/?(?:\\?.*)?$"
+pub const YOUTUBE_SEARCH_PATTERN: str = "^ytsearch(?:url)?(?:[1-9][0-9]*|all)?:.+$"
+pub const YOUTUBE_FEEDS_PATTERN: str = "(?i)^:yt(?:subs|subscriptions|history|watch_later|favorites)$"
+pub const YOUTUBE_YTBE_PATTERN: str = "^https?://youtu\\.be/[0-9A-Za-z_-]{11}/*?.*?\\blist=(?:(?:PL|LL|EC|UU|FL|RD|UL|TL|PU|OLAK5uy_)[0-9A-Za-z-_]{10,}|RDMM|WL|LL|LM)"
+pub const YOUTUBE_CLIP_PATTERN: str = "(?i)^https?://(?:www\\.)?youtube\\.com/clip/[^/?#]+"
+pub const TESTURL_PATTERN: str = "^test(?:url)?:"
+
+/// Extractor registry: the ported YouTube and generic extractors plus the test URL helper.
 pub fn gen_extractors() -> Vec<ExtractorDef> {
     let out: Vec<ExtractorDef> = []
     out.push(ExtractorDef { ie_key: "Youtube", name: "youtube" })
     out.push(ExtractorDef { ie_key: "YoutubeTab", name: "youtube:tab" })
     out.push(ExtractorDef { ie_key: "YoutubeSearch", name: "youtube:search" })
     out.push(ExtractorDef { ie_key: "YoutubeFeeds", name: "youtube:feeds" })
+    out.push(ExtractorDef { ie_key: "YoutubeYtBe", name: "youtube:ytbe" })
+    out.push(ExtractorDef { ie_key: "YoutubeClip", name: "youtube:clip" })
+    out.push(ExtractorDef { ie_key: "TestURL", name: "testurl" })
     out.push(ExtractorDef { ie_key: "Generic", name: "generic" })
     out
 }
@@ -27,13 +37,608 @@ pub fn get_info_extractor(ie_key: str) -> Option<ExtractorDef> {
     Option.None
 }
 
-/// Whether `ie_key` claims `url` (stub: only Generic claims everything).
+pub fn find_extractor_by_name(name: str) -> Option<ExtractorDef> {
+    let defs: Vec<ExtractorDef> = gen_extractors()
+    for def in defs {
+        if def.name == name {
+            return .Some(ExtractorDef { ie_key: def.ie_key.clone(), name: def.name.clone() })
+        }
+    }
+    Option.None
+}
+
+priv fn regex_match(pattern: str, text: str) -> bool {
+    match try regex.Matcher.compile(pattern, regex.CompileOptions {}) {
+        .Ok(re) => regex.is_match(re, text),
+        .Err(_) => match try regex.compile_pcre(pattern) {
+            .Ok(pre) => pre.is_match(std.bytes.of_str(text)),
+            .Err(_) => false,
+        },
+    }
+}
+
+/// Whether `ie_key` claims `url`.
 pub fn extractor_suitable(ie_key: str, url: str) -> bool {
     if ie_key == "Generic" {
-        true
-    } else if url.len() == 0 {
-        false
-    } else {
-        false
+        return true
     }
+    if ie_key == "Youtube" {
+        return YoutubeIE.new().suitable(url)
+    }
+    if ie_key == "YoutubeTab" {
+        return regex_match(YOUTUBE_TAB_PATTERN, url)
+    }
+    if ie_key == "YoutubeSearch" {
+        return regex_match(YOUTUBE_SEARCH_PATTERN, url)
+    }
+    if ie_key == "YoutubeFeeds" {
+        return regex_match(YOUTUBE_FEEDS_PATTERN, url)
+    }
+    if ie_key == "YoutubeYtBe" {
+        return regex_match(YOUTUBE_YTBE_PATTERN, url)
+    }
+    if ie_key == "YoutubeClip" {
+        return regex_match(YOUTUBE_CLIP_PATTERN, url)
+    }
+    if ie_key == "TestURL" {
+        return regex_match(TESTURL_PATTERN, url)
+    }
+    false
+}
+
+/// First registered extractor that claims `url` (registry order; Generic last).
+pub fn suitable_extractor(url: str) -> Option<ExtractorDef> {
+    let defs: Vec<ExtractorDef> = gen_extractors()
+    for def in defs {
+        if extractor_suitable(def.ie_key.clone(), url) {
+            return .Some(ExtractorDef { ie_key: def.ie_key.clone(), name: def.name.clone() })
+        }
+    }
+    Option.None
+}
+
+/// Dispatches extraction for a registered `ie_key` (TestURL is built in; YouTube/generic delegate).
+pub fn extract_with(ie_key: str, url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if ie_key == "TestURL" {
+        if !extractor_suitable("TestURL", url) {
+            fail DlpError.make(.UnsupportedUrl, "Unsupported test URL: $url")
+        }
+        let info: Info = Info.new()
+        info.set("id", Json.str(":test"))
+        info.set("title", Json.str(""))
+        info.set("url", Json.str(url))
+        return info
+    }
+    if ie_key == "Youtube" {
+        return YoutubeIE.new().extract(url)?
+    }
+    if ie_key == "Generic" {
+        return GenericIE.new().extract(url)?
+    }
+    fail DlpError.make(.UnsupportedUrl, "extractor $ie_key is not implemented")
+}
+
+/// One plugin class discovered by the metadata scanner (Blood cannot import Python plugins).
+pub struct PluginClass {
+    pub name: str,
+    pub module: str,
+    pub suffix: str,
+    pub valid_url: str = "",
+    pub plugin_name: Option<str> = .None,
+    pub replaced: Option<bool> = .None,
+    pub fields: Vec<(str, str)> = [],
+}
+
+/// Plugin kind spec: module directory (`extractor`/`postprocessor`), class suffix and destinations.
+@derive(Eq)
+pub struct PluginSpec {
+    pub module_name: str,
+    pub suffix: str,
+    pub destination: str,
+    pub plugin_destination: str,
+}
+
+pub const PLUGIN_PACKAGE_NAME: str = "yt_dlp_plugins"
+pub const PLUGIN_COMPAT_PACKAGE_NAME: str = "ytdlp_plugins"
+
+pub fn extractor_plugin_spec() -> PluginSpec {
+    PluginSpec { module_name: "extractor", suffix: "IE", destination: "extractors", plugin_destination: "plugin_ies" }
+}
+
+pub fn postprocessor_plugin_spec() -> PluginSpec {
+    PluginSpec { module_name: "postprocessor", suffix: "PP", destination: "postprocessors", plugin_destination: "plugin_pps" }
+}
+
+/// Extractor override accumulated from classes with `plugin_name=...`.
+pub struct PluginOverride {
+    pub base: str,
+    pub plugin_names: Vec<str>,
+    pub fields: Vec<(str, str)>,
+}
+
+/// Plugin subsystem state (mirrors yt-dlp's `globals.py` Indirect holders, passed explicitly).
+pub struct PluginState {
+    pub plugin_dirs: Vec<str> = ["default"],
+    pub search_paths: Vec<str> = ["fixtures/yt_dlp_testdata"],
+    pub plugin_ies: Vec<PluginClass> = [],
+    pub plugin_pps: Vec<PluginClass> = [],
+    pub extractors: Vec<PluginClass> = [],
+    pub postprocessors: Vec<PluginClass> = [],
+    pub all_plugins_loaded: bool = false,
+    pub plugin_specs: Vec<(str, PluginSpec)> = [],
+    pub overrides: Vec<PluginOverride> = [],
+}
+
+pub fn PluginState.new() -> PluginState {
+    PluginState {}
+}
+
+pub fn PluginState.set_plugin_dirs(mut state: PluginState, dirs: Vec<str>) {
+    state.plugin_dirs = dirs.clone()
+}
+
+pub fn PluginState.append_plugin_dir(mut state: PluginState, dir: str) {
+    state.plugin_dirs.push(dir.clone())
+}
+
+pub fn PluginState.set_search_paths(mut state: PluginState, paths: Vec<str>) {
+    state.search_paths = paths.clone()
+}
+
+pub fn PluginState.register_plugin_spec(mut state: PluginState, spec: PluginSpec) {
+    if state.get_plugin_spec(spec.module_name.clone()).is_none() {
+        state.plugin_specs.push((spec.module_name.clone(), spec.clone()))
+    }
+}
+
+pub fn PluginState.get_plugin_spec(state: PluginState, module_name: str) -> Option<PluginSpec> {
+    for i in 0..state.plugin_specs.len() {
+        if state.plugin_specs[i].0 == module_name {
+            return .Some(state.plugin_specs[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn plugin_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn plugin_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => match st.kind {
+            std.sys.FileKind.Dir => true,
+            _ => false,
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn plugin_list_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+    names
+}
+
+/// Directories that hold a `yt_dlp_plugins` package (yt-dlp `plugins.directories()`).
+pub fn PluginState.directories(state: PluginState) -> Vec<str> needs { std.sys.Fs } fails { DlpError } {
+    let out: Vec<str> = []
+    for i in 0..state.plugin_dirs.len() {
+        let dir: str = state.plugin_dirs[i].clone()
+        let roots: Vec<str> = state.plugin_roots(dir)?
+        for root in roots {
+            let pkg: str = std.path.join(root.clone(), PLUGIN_PACKAGE_NAME)
+            if plugin_exists(pkg.clone()) {
+                out.push(pkg)
+            }
+        }
+    }
+    out
+}
+
+priv fn PluginState.plugin_roots(state: PluginState, dir: str) -> Vec<str> needs { std.sys.Fs } fails { DlpError } {
+    let roots: Vec<str> = []
+    if dir == "default" {
+        for i in 0..state.search_paths.len() {
+            roots.push(state.search_paths[i].clone())
+        }
+        return roots
+    }
+    if !plugin_exists(dir.clone()) {
+        fail DlpError.make(.Usage, "Invalid plugin directory: $dir")
+    }
+    if plugin_exists(std.path.join(dir.clone(), PLUGIN_PACKAGE_NAME)) {
+        roots.push(dir.clone())
+        return roots
+    }
+    let children: Vec<str> = plugin_list_names(dir.clone())
+    for i in 0..children.len() {
+        let child: str = std.path.join(dir, children[i])
+        if plugin_is_dir(child.clone()) && plugin_exists(std.path.join(child.clone(), PLUGIN_PACKAGE_NAME)) {
+            roots.push(child)
+        }
+    }
+    roots
+}
+
+priv struct ParsedClass {
+    name: str,
+    base: str,
+    plugin_name: Option<str>,
+    fields: Vec<(str, str)>,
+}
+
+priv struct ParsedModule {
+    classes: Vec<ParsedClass>,
+    has_all: bool,
+    all: Vec<str>,
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let n: u64 = s.len()
+    if n >= 2u64 {
+        let first: u8 = s.byte(0u64)
+        let last: u8 = s.byte(n - 1u64)
+        if (first == 39u8 && last == 39u8) || (first == 34u8 && last == 34u8) {
+            return s[1u64..n - 1u64].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn parse_py_literal(raw: str) -> str {
+    strip_quotes(raw.trim())
+}
+
+priv fn parse_all_list(trimmed: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !trimmed.contains("[") || !trimmed.contains("]") {
+        return out
+    }
+    let open: u64 = trimmed.find("[") ?? 0u64
+    let close: u64 = trimmed.rfind("]") ?? 0u64
+    if close <= open {
+        return out
+    }
+    let inside: str = trimmed[open + 1u64..close].clone()
+    for part in inside.split(",") {
+        let p: str = strip_quotes(part.trim())
+        if p.len() > 0u64 {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn first_base(bases: str) -> str {
+    let parts: Vec<str> = bases.split(",")
+    if parts.len() == 0u64 {
+        return ""
+    }
+    let b: str = parts[0].trim()
+    if b.contains("=") {
+        return ""
+    }
+    b
+}
+
+priv fn extract_kwarg(bases: str, key: str) -> Option<str> {
+    let needle: str = "$key="
+    if !bases.contains(needle) {
+        return Option.None
+    }
+    let idx: u64 = bases.find(needle) ?? 0u64
+    let start: u64 = idx + needle.len()
+    let rest: str = bases[start..bases.len()].clone()
+    let end: u64 = if rest.contains(",") {
+        rest.find(",") ?? rest.len()
+    } else {
+        rest.len()
+    }
+    let val: str = rest[0u64..end].trim()
+    .Some(strip_quotes(val))
+}
+
+priv fn parse_plugin_module(text: str, stem: str, module_name: str) -> ParsedModule {
+    let _ = stem
+    let _ = module_name
+    let classes: Vec<ParsedClass> = []
+    let has_all: bool = false
+    let all: Vec<str> = []
+    for raw_line in text.lines() {
+        let line: str = raw_line.clone()
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        if line.starts_with("class ") {
+            let rest: str = trimmed[6u64..trimmed.len()].clone()
+            let open: u64 = if rest.contains("(") {
+                rest.find("(") ?? 0u64
+            } else {
+                rest.len()
+            }
+            let close: u64 = if open < rest.len() && rest.contains(")") {
+                rest.rfind(")") ?? rest.len()
+            } else {
+                rest.len()
+            }
+            let name: str = rest[0u64..open].trim()
+            let bases: str = if open < close {
+                rest[open + 1u64..close].trim().clone()
+            } else {
+                ""
+            }
+            let base: str = first_base(bases.clone())
+            let plugin_name: Option<str> = extract_kwarg(bases.clone(), "plugin_name")
+            classes.push(ParsedClass { name: name, base: base, plugin_name: plugin_name, fields: [] })
+            continue
+        }
+        let indented: bool = line.starts_with(" ") || line.starts_with("\t")
+        if !indented {
+            if trimmed.starts_with("__all__") && trimmed.contains("=") {
+                has_all = true
+                all = parse_all_list(trimmed.clone())
+            }
+            continue
+        }
+        if classes.len() > 0u64 && trimmed.contains(" = ") {
+            let eq: u64 = trimmed.find(" = ") ?? 0u64
+            let key: str = trimmed[0u64..eq].trim().clone()
+            let raw: str = trimmed[eq + 3u64..trimmed.len()].trim().clone()
+            let val: str = parse_py_literal(raw)
+            classes[classes.len() - 1u64].fields.push((key, val))
+        }
+    }
+    ParsedModule { classes: classes, has_all: has_all, all: all }
+}
+
+priv fn field_value(fields: Vec<(str, str)>, key: str) -> Option<str> {
+    for i in 0..fields.len() {
+        if fields[i].0 == key {
+            return .Some(fields[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn parse_replaced(fields: Vec<(str, str)>) -> Option<bool> {
+    match field_value(fields, "REPLACED") {
+        .Some(v) => {
+            if v == "True" {
+                .Some(true)
+            } else if v == "False" {
+                .Some(false)
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn find_field_index(fields: Vec<(str, str)>, key: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].0 == key {
+            return .Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn set_override_field(move fields: Vec<(str, str)>, key: str, value: str) -> Vec<(str, str)> {
+    match find_field_index(fields, key.clone()) {
+        .Some(i) => {
+            fields[i] = (key.clone(), value.clone())
+        },
+        .None => {
+            fields.push((key.clone(), value.clone()))
+        },
+    }
+    fields
+}
+
+priv fn apply_override(mut state: PluginState, base: str, plugin_name: str, fields: Vec<(str, str)>) {
+    for i in 0..state.overrides.len() {
+        if state.overrides[i].base == base {
+            let names: Vec<str> = state.overrides[i].plugin_names.clone()
+            if !names.contains(plugin_name.clone()) {
+                names.push(plugin_name.clone())
+            }
+            let merged: Vec<(str, str)> = state.overrides[i].fields.clone()
+            for j in 0..fields.len() {
+                merged = set_override_field(move merged, fields[j].0.clone(), fields[j].1.clone())
+            }
+            let updated: PluginOverride = PluginOverride { base: base.clone(), plugin_names: names, fields: merged }
+            state.overrides[i] = updated
+            return
+        }
+    }
+    let names: Vec<str> = []
+    names.push(plugin_name.clone())
+    let merged: Vec<(str, str)> = []
+    for j in 0..fields.len() {
+        merged = set_override_field(move merged, fields[j].0.clone(), fields[j].1.clone())
+    }
+    state.overrides.push(PluginOverride { base: base.clone(), plugin_names: names, fields: merged })
+}
+
+pub fn PluginState.merge_extractor(mut state: PluginState, cls: PluginClass) {
+    for i in 0..state.extractors.len() {
+        if state.extractors[i].name == cls.name {
+            state.extractors[i] = cls.clone()
+            return
+        }
+    }
+    state.extractors.push(cls.clone())
+}
+
+pub fn PluginState.merge_postprocessor(mut state: PluginState, cls: PluginClass) {
+    for i in 0..state.postprocessors.len() {
+        if state.postprocessors[i].name == cls.name {
+            state.postprocessors[i] = cls.clone()
+            return
+        }
+    }
+    state.postprocessors.push(cls.clone())
+}
+
+/// Scans plugin directories for `yt_dlp_plugins.<module_name>` modules and registers metadata.
+pub fn PluginState.load_plugins(mut state: PluginState, spec: PluginSpec) -> Vec<PluginClass> needs { std.sys.Fs } fails { DlpError } {
+    let regular: Vec<PluginClass> = []
+    if state.plugin_dirs.len() == 0u64 {
+        return regular
+    }
+    let module_name: str = spec.module_name.clone()
+    let suffix: str = spec.suffix.clone()
+    for di in 0..state.plugin_dirs.len() {
+        let dir: str = state.plugin_dirs[di].clone()
+        let roots: Vec<str> = state.plugin_roots(dir)?
+        for ri in 0..roots.len() {
+            let root: str = roots[ri].clone()
+            let mod_dir: str = std.path.join(std.path.join(root, PLUGIN_PACKAGE_NAME), module_name)
+            if !plugin_exists(mod_dir.clone()) {
+                continue
+            }
+            let names: Vec<str> = plugin_list_names(mod_dir.clone())
+            for fi in 0..names.len() {
+                let fname: str = names[fi].clone()
+                if !fname.ends_with(".py") || fname.starts_with("_") {
+                    continue
+                }
+                let stem: str = fname[0u64..fname.len() - 3u64].clone()
+                let path: str = std.path.join(mod_dir, fname)
+                let text: str = std.sys.Fs.read_text(path) ?? ""
+                let parsed: ParsedModule = parse_plugin_module(text, stem, module_name)
+                let full_module: str = "$PLUGIN_PACKAGE_NAME.${module_name}.${stem}"
+                for ci in 0..parsed.classes.len() {
+                    let pc: ParsedClass = parsed.classes[ci].clone()
+                    match pc.plugin_name.clone() {
+                        .Some(pn) => {
+                            if pc.base.len() > 0u64 {
+                                apply_override(mut state, pc.base.clone(), pn, pc.fields.clone())
+                            }
+                        },
+                        .None => {
+                            if !pc.name.ends_with(suffix) {
+                                continue
+                            }
+                            if pc.name.starts_with("_") {
+                                continue
+                            }
+                            if parsed.has_all && !parsed.all.contains(pc.name.clone()) {
+                                continue
+                            }
+                            let cls: PluginClass = PluginClass {
+                                name: pc.name.clone(),
+                                module: full_module.clone(),
+                                suffix: spec.suffix.clone(),
+                                valid_url: field_value(pc.fields.clone(), "_VALID_URL") ?? "",
+                                plugin_name: .None,
+                                replaced: parse_replaced(pc.fields.clone()),
+                                fields: pc.fields.clone(),
+                            }
+                            regular.push(cls)
+                        },
+                    }
+                }
+            }
+        }
+    }
+    if spec.module_name == "extractor" {
+        state.plugin_ies = regular.clone()
+        for i in 0..regular.len() {
+            state.merge_extractor(regular[i].clone())
+        }
+    } else if spec.module_name == "postprocessor" {
+        state.plugin_pps = regular.clone()
+        for i in 0..regular.len() {
+            state.merge_postprocessor(regular[i].clone())
+        }
+    }
+    regular
+}
+
+pub fn PluginState.load_all_plugins(mut state: PluginState) needs { std.sys.Fs } fails { DlpError } {
+    let specs: Vec<PluginSpec> = []
+    for i in 0..state.plugin_specs.len() {
+        specs.push(state.plugin_specs[i].1.clone())
+    }
+    for i in 0..specs.len() {
+        let _loaded: Vec<PluginClass> = state.load_plugins(specs[i].clone())?
+    }
+    state.all_plugins_loaded = true
+}
+
+priv fn find_plugin_class(items: Vec<PluginClass>, name: str) -> Option<PluginClass> {
+    for i in 0..items.len() {
+        if items[i].name == name {
+            return .Some(items[i].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn PluginState.find_plugin_ie(state: PluginState, name: str) -> Option<PluginClass> {
+    find_plugin_class(state.plugin_ies.clone(), name)
+}
+
+pub fn PluginState.find_plugin_pp(state: PluginState, name: str) -> Option<PluginClass> {
+    find_plugin_class(state.plugin_pps.clone(), name)
+}
+
+pub fn PluginState.find_extractor_plugin(state: PluginState, name: str) -> Option<PluginClass> {
+    find_plugin_class(state.extractors.clone(), name)
+}
+
+pub fn PluginState.find_postprocessor_plugin(state: PluginState, name: str) -> Option<PluginClass> {
+    find_plugin_class(state.postprocessors.clone(), name)
+}
+
+pub fn PluginState.has_plugin_ie(state: PluginState, name: str) -> bool {
+    state.find_plugin_ie(name).is_some()
+}
+
+pub fn PluginState.has_plugin_pp(state: PluginState, name: str) -> bool {
+    state.find_plugin_pp(name).is_some()
+}
+
+pub fn PluginState.has_extractor_plugin(state: PluginState, name: str) -> bool {
+    state.find_extractor_plugin(name).is_some()
+}
+
+pub fn PluginState.has_postprocessor_plugin(state: PluginState, name: str) -> bool {
+    state.find_postprocessor_plugin(name).is_some()
+}
+
+pub fn PluginState.override_field(state: PluginState, base: str, field: str) -> Option<str> {
+    for i in 0..state.overrides.len() {
+        if state.overrides[i].base == base {
+            return field_value(state.overrides[i].fields.clone(), field)
+        }
+    }
+    Option.None
+}
+
+/// IE_NAME for `ie_key` with any `+plugin_name` override suffixes applied (idempotent).
+pub fn PluginState.ie_name_with_overrides(state: PluginState, ie_key: str) -> str {
+    let base_name: str = match get_info_extractor(ie_key.clone()) {
+        .Some(def) => def.name,
+        .None => ie_key.clone(),
+    }
+    let base_class: str = "${ie_key}IE"
+    for i in 0..state.overrides.len() {
+        if state.overrides[i].base == base_class {
+            let names: Vec<str> = state.overrides[i].plugin_names.clone()
+            if names.len() == 0u64 {
+                return base_name
+            }
+            return "${base_name}+${std.text.join(names, "+")}"
+        }
+    }
+    base_name
 }

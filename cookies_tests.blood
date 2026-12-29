@@ -1,6 +1,369 @@
 namespace bdlp
 
-test "LenientSimpleCookie parse stub yields no items" {
-    let cookie: LenientSimpleCookie = LenientSimpleCookie.parse("a=1")
-    assert cookie.items().len() == 0
+// Ports of yt-dlp `test/test_cookies.py` (13 cases, 1-1 names/inputs/assertions).
+
+priv struct LscExpect {
+    key: str,
+    value: str,
+    attrs: Vec<(str, CookieAttributeValue)> = [],
+}
+
+priv struct LscCase {
+    raw: str,
+    expected: Vec<LscExpect>,
+}
+
+priv fn e(key: str, value: str) -> LscExpect {
+    LscExpect { key: key.clone(), value: value.clone() }
+}
+
+priv fn ea(key: str, value: str, attrs: Vec<(str, CookieAttributeValue)>) -> LscExpect {
+    LscExpect { key: key.clone(), value: value.clone(), attrs: attrs.clone() }
+}
+
+priv fn empty_bytes() -> Vec<u8> {
+    let out: Vec<u8> = []
+    out
+}
+
+priv fn flag(name: str) -> (str, CookieAttributeValue) {
+    (name.clone(), CookieAttributeValue.Flag)
+}
+
+priv fn av(name: str, v: str) -> (str, CookieAttributeValue) {
+    (name.clone(), CookieAttributeValue.Value { v: v.clone() })
+}
+
+priv fn run_lsc_cases(cases: Vec<LscCase>) {
+    for case in cases {
+        let cookie: LenientSimpleCookie = LenientSimpleCookie.parse(case.raw)
+        let keys: Vec<str> = cookie.keys()
+        assert keys.len() == case.expected.len()
+        for i in 0..case.expected.len() {
+            assert keys[i] == case.expected[i].key
+            let m: CookieMorsel = cookie.get_morsel(keys[i]) ?? CookieMorsel { key: "", value: "" }
+            assert m.value == case.expected[i].value
+            let attrs: Vec<(str, CookieAttributeValue)> = case.expected[i].attrs.clone()
+            assert m.attributes.len() == attrs.len()
+            for (ak, ev) in attrs {
+                assert m.attribute(ak) == .Some(ev.clone())
+            }
+        }
+    }
+}
+
+test "test_get_desktop_environment" {
+    let empty_env: Vec<(str, str)> = []
+    let cases: Vec<(Vec<(str, str)>, LinuxDesktopEnvironment)> = [
+        (empty_env, LinuxDesktopEnvironment.Other),
+        ([("DESKTOP_SESSION", "my_custom_de")].to_vec(), LinuxDesktopEnvironment.Other),
+        ([("XDG_CURRENT_DESKTOP", "my_custom_de")].to_vec(), LinuxDesktopEnvironment.Other),
+        ([("DESKTOP_SESSION", "gnome")].to_vec(), LinuxDesktopEnvironment.Gnome),
+        ([("DESKTOP_SESSION", "mate")].to_vec(), LinuxDesktopEnvironment.Gnome),
+        ([("DESKTOP_SESSION", "kde4")].to_vec(), LinuxDesktopEnvironment.Kde4),
+        ([("DESKTOP_SESSION", "kde")].to_vec(), LinuxDesktopEnvironment.Kde3),
+        ([("DESKTOP_SESSION", "xfce")].to_vec(), LinuxDesktopEnvironment.Xfce),
+        ([("XDG_CURRENT_DESKTOP", "my_custom_de"), ("DESKTOP_SESSION", "gnome")].to_vec(), LinuxDesktopEnvironment.Gnome),
+        ([("XDG_CURRENT_DESKTOP", "my_custom_de"), ("DESKTOP_SESSION", "mate")].to_vec(), LinuxDesktopEnvironment.Gnome),
+        ([("XDG_CURRENT_DESKTOP", "my_custom_de"), ("DESKTOP_SESSION", "kde4")].to_vec(), LinuxDesktopEnvironment.Kde4),
+        ([("XDG_CURRENT_DESKTOP", "my_custom_de"), ("DESKTOP_SESSION", "kde")].to_vec(), LinuxDesktopEnvironment.Kde3),
+        ([("XDG_CURRENT_DESKTOP", "my_custom_de"), ("DESKTOP_SESSION", "xfce")].to_vec(), LinuxDesktopEnvironment.Xfce),
+        ([("XDG_CURRENT_DESKTOP", "my_custom_de"), ("DESKTOP_SESSION", "my_custom_de"), ("GNOME_DESKTOP_SESSION_ID", "1")].to_vec(), LinuxDesktopEnvironment.Gnome),
+        ([("GNOME_DESKTOP_SESSION_ID", "1")].to_vec(), LinuxDesktopEnvironment.Gnome),
+        ([("KDE_FULL_SESSION", "1")].to_vec(), LinuxDesktopEnvironment.Kde3),
+        ([("KDE_FULL_SESSION", "1"), ("DESKTOP_SESSION", "kde4")].to_vec(), LinuxDesktopEnvironment.Kde4),
+        ([("XDG_CURRENT_DESKTOP", "X-Cinnamon")].to_vec(), LinuxDesktopEnvironment.Cinnamon),
+        ([("XDG_CURRENT_DESKTOP", "Deepin")].to_vec(), LinuxDesktopEnvironment.Deepin),
+        ([("XDG_CURRENT_DESKTOP", "GNOME")].to_vec(), LinuxDesktopEnvironment.Gnome),
+        ([("XDG_CURRENT_DESKTOP", "GNOME:GNOME-Classic")].to_vec(), LinuxDesktopEnvironment.Gnome),
+        ([("XDG_CURRENT_DESKTOP", "GNOME : GNOME-Classic")].to_vec(), LinuxDesktopEnvironment.Gnome),
+        ([("XDG_CURRENT_DESKTOP", "ubuntu:GNOME")].to_vec(), LinuxDesktopEnvironment.Gnome),
+        ([("XDG_CURRENT_DESKTOP", "Unity"), ("DESKTOP_SESSION", "gnome-fallback")].to_vec(), LinuxDesktopEnvironment.Gnome),
+        ([("XDG_CURRENT_DESKTOP", "KDE"), ("KDE_SESSION_VERSION", "5")].to_vec(), LinuxDesktopEnvironment.Kde5),
+        ([("XDG_CURRENT_DESKTOP", "KDE"), ("KDE_SESSION_VERSION", "6")].to_vec(), LinuxDesktopEnvironment.Kde6),
+        ([("XDG_CURRENT_DESKTOP", "KDE")].to_vec(), LinuxDesktopEnvironment.Kde4),
+        ([("XDG_CURRENT_DESKTOP", "Pantheon")].to_vec(), LinuxDesktopEnvironment.Pantheon),
+        ([("XDG_CURRENT_DESKTOP", "UKUI")].to_vec(), LinuxDesktopEnvironment.Ukui),
+        ([("XDG_CURRENT_DESKTOP", "Unity")].to_vec(), LinuxDesktopEnvironment.Unity),
+        ([("XDG_CURRENT_DESKTOP", "Unity:Unity7")].to_vec(), LinuxDesktopEnvironment.Unity),
+        ([("XDG_CURRENT_DESKTOP", "Unity:Unity8")].to_vec(), LinuxDesktopEnvironment.Unity),
+    ]
+    for (env, expected) in cases {
+        assert get_linux_desktop_environment(env) == expected
+    }
+}
+
+test "test_chrome_cookie_decryptor_linux_derive_key" {
+    let key: Vec<u8> = ChromeCookieDecryptor.linux_derive_key("abc")
+    let expected: Vec<u8> = [
+        0x37, 0xa1, 0xec, 0xd4, 0x6d, 0xfc, 0x41, 0xc7,
+        0xb1, 0x39, 0x5a, 0xd0, 0x19, 0xdc, 0x4d, 0x17,
+    ]
+    assert key == expected
+}
+
+test "test_chrome_cookie_decryptor_mac_derive_key" {
+    let key: Vec<u8> = ChromeCookieDecryptor.mac_derive_key("abc", 1003)
+    let expected: Vec<u8> = [
+        0x59, 0xe2, 0xc0, 0xd0, 0x50, 0xf6, 0xf4, 0xe1,
+        0x6c, 0xc1, 0x8c, 0x51, 0xcb, 0x7c, 0xcd, 0x59,
+    ]
+    assert key == expected
+}
+
+test "test_chrome_cookie_decryptor_linux_v10" {
+    let encrypted_value: Vec<u8> = [
+        0x76, 0x31, 0x30, 0xcc, 0x57, 0x25, 0xcd, 0xe6, 0xe6, 0x9f, 0x4d, 0x22,
+        0x20, 0xa7, 0xb0, 0xca, 0xe4, 0x07, 0xd6,
+    ]
+    let decryptor: ChromeCookieDecryptor = ChromeCookieDecryptor.linux(empty_bytes(), Option.None)
+    let value: Option<str> = decryptor.decrypt(encrypted_value)
+    assert value == .Some("USD")
+}
+
+test "test_chrome_cookie_decryptor_linux_v11" {
+    let encrypted_value: Vec<u8> = [
+        0x76, 0x31, 0x31, 0x23, 0x81, 0x10, 0x3e, 0x60, 0x77, 0x8f, 0x29, 0xc0,
+        0xb2, 0xc1, 0x0d, 0xf4, 0x1a, 0x6c, 0xdd, 0x93, 0xfd, 0xf8, 0xf8, 0x4e,
+        0xf2, 0xa9, 0x83, 0xf1, 0xe9, 0x6f, 0x0e, 0x6c, 0x56, 0x51, 0x64,
+    ]
+    let decryptor: ChromeCookieDecryptor = ChromeCookieDecryptor.linux(empty_bytes(), Option.None)
+    let value: Option<str> = decryptor.decrypt(encrypted_value)
+    assert value == .Some("tz=Europe.London")
+}
+
+test "test_chrome_cookie_decryptor_linux_v10_meta24" {
+    let encrypted_value: Vec<u8> = [
+        0x76, 0x31, 0x30, 0x1f, 0xe4, 0x0e, 0x5b, 0x83, 0x0c, 0xcc, 0x2a, 0x6b,
+        0x50, 0x69, 0x20, 0xce, 0x8d, 0x1d, 0xbb, 0x80, 0x0d, 0x11, 0x09, 0xbb,
+        0x9e, 0x5e, 0x48, 0x79, 0x94, 0xf4, 0x96, 0x33, 0x9f, 0x82, 0xba, 0xfe,
+        0xa1, 0xed, 0xb9, 0xf1, 0x29, 0x00, 0x37, 0x31, 0x30, 0x92, 0xc8, 0x2f,
+        0x3c, 0x96, 0x42,
+    ]
+    let decryptor: ChromeCookieDecryptor = ChromeCookieDecryptor.linux(empty_bytes(), .Some(24))
+    let value: Option<str> = decryptor.decrypt(encrypted_value)
+    assert value == .Some("DE")
+}
+
+test "test_chrome_cookie_decryptor_windows_v10" {
+    let key: Vec<u8> = [
+        0x59, 0xef, 0xad, 0xad, 0xee, 0x72, 0x70, 0xf0, 0x59, 0xe6, 0x9b, 0x12,
+        0xc2, 0x3c, 0x7a, 0x16, 0x5d, 0x0a, 0xbb, 0xb8, 0xcb, 0xd7, 0x9b, 0x41,
+        0xc3, 0x14, 0x65, 0x99, 0x7b, 0xd6, 0xf4, 0x26,
+    ]
+    let encrypted_value: Vec<u8> = [
+        0x76, 0x31, 0x30, 0x54, 0xb8, 0xf3, 0xb8, 0x01, 0xa7, 0x54, 0x74, 0x63,
+        0x56, 0xfc, 0x88, 0xb8, 0xb8, 0xef, 0x05, 0xb5, 0xfd, 0x18, 0xc9, 0x30,
+        0x00, 0x39, 0xab, 0xb1, 0x89, 0x33, 0x85, 0x29, 0x87, 0xe1, 0xa9, 0x2d,
+        0xa3, 0xad, 0x3d,
+    ]
+    let decryptor: ChromeCookieDecryptor = ChromeCookieDecryptor.windows(key, Option.None)
+    let value: Option<str> = decryptor.decrypt(encrypted_value)
+    assert value == .Some("32101439")
+}
+
+test "test_chrome_cookie_decryptor_windows_v10_meta24" {
+    let key: Vec<u8> = [
+        0xea, 0x8b, 0x02, 0xc3, 0xc6, 0xc5, 0x99, 0xc3, 0xa3, 0x5b, 0x20, 0x6a,
+        0xfa, 0xf6, 0xfc, 0x55, 0xac, 0x13, 0x75, 0xdc, 0x0c, 0x0e, 0xf1, 0x03,
+        0x90, 0xb6, 0xdf, 0xbb, 0x8f, 0x4c, 0xb1, 0xb2,
+    ]
+    let encrypted_value: Vec<u8> = [
+        0x76, 0x31, 0x30, 0x64, 0x4e, 0xe1, 0xac, 0x79, 0x84, 0x5e, 0xe1, 0x49,
+        0xac, 0x74, 0x03, 0x72, 0xfb, 0xe2, 0xce, 0x7b, 0x5e, 0x0e, 0x3c, 0x28,
+        0xb0, 0x79, 0xeb, 0x01, 0xfb, 0x40, 0x22, 0x9e, 0x8c, 0xa5, 0x33, 0x7e,
+        0xdb, 0x2a, 0x8f, 0xac, 0x8b, 0xe3, 0xfd, 0x33, 0x06, 0xe5, 0x93, 0x19,
+        0x4f, 0x79, 0x4f, 0x47, 0xb2, 0xfb, 0x1d, 0x24, 0xc0, 0xda, 0x13, 0x6a,
+        0x9e, 0xfe, 0xc5, 0xa3, 0xa8, 0xfe, 0xd9,
+    ]
+    let decryptor: ChromeCookieDecryptor = ChromeCookieDecryptor.windows(key, .Some(24))
+    let value: Option<str> = decryptor.decrypt(encrypted_value)
+    assert value == .Some("1234")
+}
+
+test "test_chrome_cookie_decryptor_mac_v10" {
+    let encrypted_value: Vec<u8> = [
+        0x76, 0x31, 0x30, 0xb3, 0xbe, 0xad, 0xa1, 0x5b, 0x9f, 0x43, 0xa1, 0x98,
+        0xe0, 0x9a, 0x01, 0xd9, 0xcf, 0xbf, 0x63,
+    ]
+    let password: Vec<u8> = std.bytes.of_str("6eIDUdtKAacvlHwBVwvg/Q==")
+    let decryptor: ChromeCookieDecryptor = ChromeCookieDecryptor.mac_with_password(.Some(password), Option.None)
+    let value: Option<str> = decryptor.decrypt(encrypted_value)
+    assert value == .Some("2021-06-01-22")
+}
+
+test "test_safari_cookie_parsing" {
+    let raw: Vec<u8> = [
+        0x63, 0x6f, 0x6f, 0x6b, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x69,
+        0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x59, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00,
+        0x42, 0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00, 0x48, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x03,
+        0xa5, 0x3e, 0xc3, 0x41, 0x00, 0x00, 0x80, 0xc3, 0x07, 0x3a, 0xc3, 0x41,
+        0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x68, 0x6f, 0x73, 0x74, 0x00, 0x66, 0x6f,
+        0x6f, 0x00, 0x2f, 0x00, 0x74, 0x65, 0x73, 0x74, 0x25, 0x32, 0x30, 0x25,
+        0x33, 0x42, 0x63, 0x6f, 0x6f, 0x6b, 0x69, 0x65, 0x00, 0x00, 0x00, 0x05,
+        0x34, 0x07, 0x17, 0x20, 0x05, 0x00, 0x00, 0x00, 0x4b, 0x62, 0x70, 0x6c,
+        0x69, 0x73, 0x74, 0x30, 0x30, 0xd1, 0x01, 0x02, 0x5f, 0x10, 0x18, 0x4e,
+        0x53, 0x48, 0x54, 0x54, 0x50, 0x43, 0x6f, 0x6f, 0x6b, 0x69, 0x65, 0x41,
+        0x63, 0x63, 0x65, 0x70, 0x74, 0x50, 0x6f, 0x6c, 0x69, 0x63, 0x79, 0x10,
+        0x02, 0x08, 0x0b, 0x26, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28,
+    ]
+    let jar: Vec<Cookie> = safari_cookie_parse(raw)
+    assert jar.len() == 1
+    let cookie: Cookie = jar[0].clone()
+    assert cookie.domain == "localhost"
+    assert cookie.port.is_none()
+    assert cookie.path == "/"
+    assert cookie.name == "foo"
+    assert cookie.value == "test%20%3Bcookie"
+    assert !cookie.secure
+    let expected_expiration: u64 = 1624052359
+    assert cookie.expires == .Some(expected_expiration)
+}
+
+test "test_pbkdf2_sha1" {
+    let salt: Vec<u8> = Vec.filled(16u64, 0x20)
+    let key: Vec<u8> = pbkdf2_sha1("peanuts", salt, 1, 16)?
+    let expected: Vec<u8> = [
+        0x67, 0xe1, 0x8e, 0x0f, 0x51, 0x1c, 0x9b, 0xf3,
+        0xc9, 0x60, 0x21, 0xaa, 0x90, 0xd9, 0xd3, 0x34,
+    ]
+    assert key == expected
+}
+
+test "test_parsing" {
+    let cases: Vec<LscCase> = [
+        LscCase {
+            raw: "chips=ahoy; vienna=finger",
+            expected: [e("chips", "ahoy"), e("vienna", "finger")].to_vec(),
+        },
+        LscCase {
+            raw: "keebler=\"E=mc2; L=\\\"Loves\\\"; fudge=;\"",
+            expected: [e("keebler", "E=mc2; L=\"Loves\"; fudge=;")].to_vec(),
+        },
+        LscCase {
+            raw: "keebler=E=mc2",
+            expected: [e("keebler", "E=mc2")].to_vec(),
+        },
+        LscCase {
+            raw: "key:term=value:term",
+            expected: [e("key:term", "value:term")].to_vec(),
+        },
+        LscCase {
+            raw: "a=b; c=[; d=r; f=h",
+            expected: [e("a", "b"), e("c", "["), e("d", "r"), e("f", "h")].to_vec(),
+        },
+        LscCase {
+            raw: "Customer=\"WILE_E_COYOTE\"; Version=1; Path=/acme",
+            expected: [ea("Customer", "WILE_E_COYOTE", [av("version", "1"), av("path", "/acme")].to_vec())].to_vec(),
+        },
+        LscCase {
+            raw: "Customer=\"WILE_E_COYOTE\"; HttpOnly; Secure",
+            expected: [ea("Customer", "WILE_E_COYOTE", [flag("httponly"), flag("secure")].to_vec())].to_vec(),
+        },
+        LscCase {
+            raw: "eggs=scrambled; httponly=foo; secure=bar; Path=/bacon",
+            expected: [ea("eggs", "scrambled", [av("httponly", "foo"), av("secure", "bar"), av("path", "/bacon")].to_vec())].to_vec(),
+        },
+        LscCase {
+            raw: "Customer=\"W\"; expires=Wed, 01 Jan 2010 00:00:00 GMT",
+            expected: [ea("Customer", "W", [av("expires", "Wed, 01 Jan 2010 00:00:00 GMT")].to_vec())].to_vec(),
+        },
+        LscCase {
+            raw: "Customer=\"W\"; expires=Wed, 01 Jan 98 00:00:00 GMT",
+            expected: [ea("Customer", "W", [av("expires", "Wed, 01 Jan 98 00:00:00 GMT")].to_vec())].to_vec(),
+        },
+        LscCase {
+            raw: "eggs  =  scrambled  ;  secure  ;  path  =  bar   ; foo=foo   ",
+            expected: [ea("eggs", "scrambled", [flag("secure"), av("path", "bar")].to_vec()), e("foo", "foo")].to_vec(),
+        },
+        LscCase {
+            raw: "Customer=\"WILE_E_COYOTE\"; Version=\"1\"; Path=\"/acme\"",
+            expected: [ea("Customer", "WILE_E_COYOTE", [av("version", "1"), av("path", "/acme")].to_vec())].to_vec(),
+        },
+        LscCase {
+            raw: "chips=\"a;hoy\"; vienna=finger",
+            expected: [e("chips", "a;hoy"), e("vienna", "finger")].to_vec(),
+        },
+        LscCase {
+            raw: "a=c; a=b",
+            expected: [e("a", "b")].to_vec(),
+        },
+    ]
+    run_lsc_cases(cases)
+}
+
+test "test_lenient_parsing" {
+    let no_expect: Vec<LscExpect> = []
+    let cases: Vec<LscCase> = [
+        LscCase {
+            raw: "chips={\"ahoy;\": 1}; vienna=\"finger;\"",
+            expected: [e("vienna", "finger;")].to_vec(),
+        },
+        LscCase {
+            raw: "a=b; unnamed; c=d",
+            expected: [e("a", "b"), e("c", "d")].to_vec(),
+        },
+        LscCase {
+            raw: "a=b; \"; c=d",
+            expected: [e("a", "b"), e("c", "d")].to_vec(),
+        },
+        LscCase {
+            raw: "x a=b c=d x; e=f",
+            expected: [e("a", "b"), e("c", "d"), e("e", "f")].to_vec(),
+        },
+        LscCase {
+            raw: "x a=b; data={\"complex\": \"json\", \"with\": \"key=value\"}; x c=d x",
+            expected: [e("a", "b"), e("c", "d")].to_vec(),
+        },
+        LscCase {
+            raw: "a=b; invalid=\"; c=d",
+            expected: [e("a", "b"), e("c", "d")].to_vec(),
+        },
+        LscCase {
+            raw: "a=b; invalid; Version=1; c=d",
+            expected: [e("a", "b"), e("c", "d")].to_vec(),
+        },
+        LscCase {
+            raw: "a=b; $$invalid; $$Version=1; c=d",
+            expected: [e("a", "b"), e("c", "d")].to_vec(),
+        },
+        LscCase {
+            raw: "a=b; path; Version=1; c=d",
+            expected: [e("a", "b"), e("c", "d")].to_vec(),
+        },
+        LscCase {
+            raw: "Customer=\"WILE_E_COYOTE\"; $$Version=1; $$Secure; $$Path=/acme",
+            expected: [ea("Customer", "WILE_E_COYOTE", [av("version", "1"), flag("secure"), av("path", "/acme")].to_vec())].to_vec(),
+        },
+        LscCase {
+            raw: "Key=Value; [Invalid]=Value; Another=Value",
+            expected: [e("Key", "Value"), e("Another", "Value")].to_vec(),
+        },
+        LscCase {
+            raw: "foo\n=bar;",
+            expected: no_expect.clone(),
+        },
+        LscCase {
+            raw: "foo\rbaz=bar",
+            expected: no_expect.clone(),
+        },
+        LscCase {
+            raw: "foo\r=bar; x=y;",
+            expected: [e("x", "y")].to_vec(),
+        },
+        LscCase {
+            raw: "keebler=\"E=mc2; L=\\\"Loves\\\"; fudge=\\012;\"",
+            expected: no_expect.clone(),
+        },
+        LscCase {
+            raw: "Customer=\"WILE_E_COYOTE\"; Version=\"1\\012\"; Path=\"/acme\"",
+            expected: no_expect.clone(),
+        },
+    ]
+    run_lsc_cases(cases)
 }

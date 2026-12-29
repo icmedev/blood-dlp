@@ -1,5 +1,2124 @@
 namespace bdlp
 
+// ============================================================================
+// traversal.blood — port of yt_dlp/utils/traversal.py (1-1 semantics)
+//
+// Blood is statically typed, so Python's dynamic path values are represented
+// as `Key` values inside a path (`Vec<Key>`), and Python's arbitrary values are
+// represented by `Tv` (traversal value). `traverse_json` / `traverse_json_paths`
+// adapt `Json`/`Info` to the engine.
+// ============================================================================
+
+// ---------- Value model ----------
+
+pub struct ReMatch {
+    pub text: str,
+    pub groups: Vec<Option<str>>,
+    pub names: Vec<(str, u64)>,
+}
+
+/// Build a traversal match value from a `regex` crate match.
+pub fn rematch_from_regex(hay: str, re: regex.Matcher, caps: regex.Captures) -> ReMatch {
+    let groups: Vec<Option<str>> = []
+    let n: u64 = caps.len()
+    let i: u64 = 1
+    while i < n {
+        match caps.text(hay, i) {
+            .Some(s) => groups.push(.Some(s)),
+            .None => groups.push(Option.None),
+        }
+        i += 1
+    }
+    let names: Vec<(str, u64)> = []
+    let cnames: [str] = re.capture_names()
+    for name in cnames {
+        if name.len() > 0 {
+            match re.capture_index(name.clone()) {
+                .Some(idx) => names.push((name.clone(), idx)),
+                .None => {}
+            }
+        }
+    }
+    ReMatch {
+        text: caps.text(hay, 0) ?? "",
+        groups: groups,
+        names: names,
+    }
+}
+
+pub struct XmlElem {
+    pub tag: str,
+    pub attrib: Vec<(str, str)>,
+    pub text: Option<str>,
+    pub children: Vec<XmlElem>,
+}
+
+pub struct Morsel {
+    pub attrs: Vec<(str, str)>,
+    pub key: str,
+    pub value: str,
+    pub coded_value: str,
+}
+
+pub fn Morsel.new() -> Morsel {
+    Morsel {
+        attrs: [
+            ("expires", ""),
+            ("path", ""),
+            ("comment", ""),
+            ("domain", ""),
+            ("max-age", ""),
+            ("secure", ""),
+            ("httponly", ""),
+            ("version", ""),
+            ("samesite", ""),
+            ("partitioned", ""),
+        ],
+        key: "",
+        value: "",
+        coded_value: "",
+    }
+}
+
+pub fn Morsel.set(mut m: Morsel, key: str, value: str, coded_value: str) {
+    m.key = key.clone()
+    m.value = value.clone()
+    m.coded_value = coded_value.clone()
+}
+
+pub fn Morsel.set_attr(mut m: Morsel, key: str, value: str) {
+    let i: u64 = 0
+    let found: bool = false
+    while i < m.attrs.len() && !found {
+        if m.attrs[i].0 == key {
+            m.attrs[i].1 = value.clone()
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        m.attrs.push((key.clone(), value.clone()))
+    }
+}
+
+pub fn Morsel.update(mut m: Morsel, values: Vec<(str, str)>) {
+    for (k, v) in values {
+        m.set_attr(k, v)
+    }
+}
+
+pub fn Morsel.get(m: Morsel, key: str) -> Option<str> {
+    if key == "key" {
+        return .Some(m.key.clone())
+    }
+    if key == "value" {
+        return .Some(m.value.clone())
+    }
+    for (k, v) in m.attrs {
+        if k == key {
+            return .Some(v.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn morsel_entries(m: Morsel) -> Vec<(Tv, Tv)> {
+    let out: Vec<(Tv, Tv)> = []
+    for (k, v) in m.attrs {
+        out.push((Tv.Str { v: k.clone() }, Tv.Str { v: v.clone() }))
+    }
+    out.push((Tv.Str { v: "key" }, Tv.Str { v: m.key.clone() }))
+    out.push((Tv.Str { v: "value" }, Tv.Str { v: m.value.clone() }))
+    out
+}
+
+pub enum Tv {
+    Null,
+    Bool { v: bool },
+    Int { v: i64 },
+    Float { v: f64 },
+    Str { v: str },
+    List { items: Vec<Tv> },
+    Tuple { items: Vec<Tv> },
+    Dict { entries: Vec<(Tv, Tv)> },
+    Ellipsis,
+    ReMatch { m: ReMatch },
+    Xml { el: XmlElem },
+    Morsel { m: Morsel },
+}
+
+pub fn Tv.null() -> Tv {
+    Tv.Null
+}
+
+pub fn Tv.bool(v: bool) -> Tv {
+    Tv.Bool { v: v }
+}
+
+pub fn Tv.int(v: i64) -> Tv {
+    Tv.Int { v: v }
+}
+
+pub fn Tv.float(v: f64) -> Tv {
+    Tv.Float { v: v }
+}
+
+pub fn Tv.str(v: str) -> Tv {
+    Tv.Str { v: v.clone() }
+}
+
+pub fn Tv.list(items: Vec<Tv>) -> Tv {
+    Tv.List { items: items.clone() }
+}
+
+pub fn Tv.tuple(items: Vec<Tv>) -> Tv {
+    Tv.Tuple { items: items.clone() }
+}
+
+pub fn Tv.dict(entries: Vec<(Tv, Tv)>) -> Tv {
+    Tv.Dict { entries: entries.clone() }
+}
+
+pub fn Tv.ellipsis() -> Tv {
+    Tv.Ellipsis
+}
+
+// ---------- Key model ----------
+
+@derive(Copy, Eq)
+pub enum TvType {
+    Str,
+    Int,
+    Float,
+    Bool,
+    Dict,
+    List,
+    Tuple,
+    Null,
+    Ellipsis,
+}
+
+pub enum ExpectedType {
+    Str,
+    Int,
+    Float,
+    Bool,
+    Dict,
+    List,
+    Tuple,
+    Null,
+    Ellipsis,
+    Func { f: fn(Tv) -> Option<Tv> },
+}
+
+pub fn et(t: TvType) -> ExpectedType {
+    match t {
+        TvType.Str => ExpectedType.Str,
+        TvType.Int => ExpectedType.Int,
+        TvType.Float => ExpectedType.Float,
+        TvType.Bool => ExpectedType.Bool,
+        TvType.Dict => ExpectedType.Dict,
+        TvType.List => ExpectedType.List,
+        TvType.Tuple => ExpectedType.Tuple,
+        TvType.Null => ExpectedType.Null,
+        TvType.Ellipsis => ExpectedType.Ellipsis,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum UnpackKind {
+    JoinNonempty,
+    Concat,
+}
+
+pub enum SetItem {
+    Type { t: TvType },
+    Func { f: fn(Tv) -> Option<Tv> },
+    Require { name: str, expected: bool },
+    Const { v: Tv },
+    SubsToDict { lang: Option<str>, ext: Option<str> },
+    Unpack { kind: UnpackKind, delim: str },
+}
+
+pub enum Key {
+    NoneKey,
+    Str { s: str },
+    Int { v: i64 },
+    Float { v: f64 },
+    Bool { v: bool },
+    Ellipsis,
+    Slice { start: Option<i64>, stop: Option<i64>, step: Option<i64> },
+    Branch { branches: Vec<Vec<Key>> },
+    Dict { entries: Vec<(Tv, Vec<Key>)> },
+    All,
+    Any,
+    Filter,
+    Func { f: fn(Tv, Tv) -> bool },
+    Set { items: Vec<SetItem> },
+}
+
+pub fn key_none() -> Key {
+    Key.NoneKey
+}
+
+pub fn key_str(s: str) -> Key {
+    Key.Str { s: s.clone() }
+}
+
+pub fn key_int(v: i64) -> Key {
+    Key.Int { v: v }
+}
+
+pub fn key_float(v: f64) -> Key {
+    Key.Float { v: v }
+}
+
+pub fn key_bool(v: bool) -> Key {
+    Key.Bool { v: v }
+}
+
+pub fn key_ellipsis() -> Key {
+    Key.Ellipsis
+}
+
+pub fn key_slice(start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> Key {
+    Key.Slice { start: start, stop: stop, step: step }
+}
+
+pub fn key_branch(branches: Vec<Vec<Key>>) -> Key {
+    Key.Branch { branches: branches.clone() }
+}
+
+pub fn key_dict(entries: Vec<(Tv, Vec<Key>)>) -> Key {
+    Key.Dict { entries: entries.clone() }
+}
+
+pub fn key_all() -> Key {
+    Key.All
+}
+
+pub fn key_any() -> Key {
+    Key.Any
+}
+
+pub fn key_filter() -> Key {
+    Key.Filter
+}
+
+pub fn key_func(f: fn(Tv, Tv) -> bool) -> Key {
+    Key.Func { f: f }
+}
+
+pub fn key_set(items: Vec<SetItem>) -> Key {
+    Key.Set { items: items.clone() }
+}
+
+pub fn set_type(t: TvType) -> SetItem {
+    SetItem.Type { t: t }
+}
+
+pub fn set_func(f: fn(Tv) -> Option<Tv>) -> SetItem {
+    SetItem.Func { f: f }
+}
+
+pub fn require_item(name: str, expected: bool) -> SetItem {
+    SetItem.Require { name: name.clone(), expected: expected }
+}
+
+pub fn value(v: Tv) -> SetItem {
+    SetItem.Const { v: v.clone() }
+}
+
+pub fn subs_item(lang: Option<str>, ext: Option<str>) -> SetItem {
+    SetItem.SubsToDict { lang: lang.clone(), ext: ext.clone() }
+}
+
+pub fn unpack_item(kind: UnpackKind, delim: str) -> SetItem {
+    SetItem.Unpack { kind: kind, delim: delim.clone() }
+}
+
+pub struct TraverseOpts {
+    pub default: Option<Tv> = .None,
+    pub expected_type: Option<ExpectedType> = .None,
+    pub get_all: bool = true,
+    pub casesense: bool = true,
+    pub traverse_string: bool = false,
+}
+
+pub fn TraverseOpts.new() -> TraverseOpts {
+    TraverseOpts {
+        default: .None,
+        expected_type: .None,
+        get_all: true,
+        casesense: true,
+        traverse_string: false,
+    }
+}
+
+priv enum TravError {
+    Required { name: str },
+    Invalid { msg: str },
+}
+
+// ---------- Value predicates / helpers ----------
+
+pub fn tv_is_null(v: Tv) -> bool {
+    match v {
+        Tv.Null => true,
+        _ => false,
+    }
+}
+
+pub fn tv_truthy(v: Tv) -> bool {
+    match v {
+        Tv.Null => false,
+        Tv.Bool { v } => v,
+        Tv.Int { v } => v != 0i64,
+        Tv.Float { v } => v != 0.0f64,
+        Tv.Str { v } => v.len() > 0,
+        Tv.List { items } => items.len() > 0,
+        Tv.Tuple { items } => items.len() > 0,
+        Tv.Dict { entries } => entries.len() > 0,
+        Tv.Ellipsis => true,
+        Tv.ReMatch { .. } => true,
+        Tv.Xml { .. } => true,
+        Tv.Morsel { .. } => true,
+    }
+}
+
+priv fn tv_is_discarded(v: Tv) -> bool {
+    match v {
+        Tv.Null => true,
+        Tv.Dict { entries } => entries.len() == 0,
+        _ => false,
+    }
+}
+
+priv fn tv_matches_type(v: Tv, t: TvType) -> bool {
+    match t {
+        TvType.Str => match v { Tv.Str { .. } => true, _ => false },
+        TvType.Int => match v { Tv.Int { .. } | Tv.Bool { .. } => true, _ => false },
+        TvType.Float => match v { Tv.Float { .. } => true, _ => false },
+        TvType.Bool => match v { Tv.Bool { .. } => true, _ => false },
+        TvType.Dict => match v { Tv.Dict { .. } => true, _ => false },
+        TvType.List => match v { Tv.List { .. } => true, _ => false },
+        TvType.Tuple => match v { Tv.Tuple { .. } => true, _ => false },
+        TvType.Null => match v { Tv.Null => true, _ => false },
+        TvType.Ellipsis => match v { Tv.Ellipsis => true, _ => false },
+    }
+}
+
+priv fn tv_opt_str(o: Option<str>) -> Tv {
+    match o {
+        .Some(s) => Tv.Str { v: s.clone() },
+        .None => Tv.Null,
+    }
+}
+
+priv fn num_as_f64(v: Tv) -> Option<f64> {
+    match v {
+        Tv.Bool { v: b } => if b { .Some(1.0f64) } else { .Some(0.0f64) },
+        Tv.Int { v: i } => .Some(i.to_f64()),
+        Tv.Float { v: f } => .Some(f),
+        _ => Option.None,
+    }
+}
+
+priv fn num_as_i64(v: Tv) -> Option<i64> {
+    match v {
+        Tv.Bool { v: b } => if b { .Some(1i64) } else { .Some(0i64) },
+        Tv.Int { v: i } => .Some(i),
+        Tv.Float { v: f } => {
+            if f == f {
+                .Some(f.to_i64())
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Python `==` semantics for traversal values (dicts compare order-insensitively).
+pub fn tv_eq(a: Tv, b: Tv) -> bool {
+    if tv_is_num(a.clone()) && tv_is_num(b.clone()) {
+        match (num_as_f64(a.clone()), num_as_f64(b.clone())) {
+            (.Some(x), .Some(y)) => return x == y,
+            _ => return false,
+        }
+    }
+    match (a.clone(), b.clone()) {
+        (Tv.Null, Tv.Null) => true,
+        (Tv.Ellipsis, Tv.Ellipsis) => true,
+        (Tv.Str { v: x }, Tv.Str { v: y }) => x == y,
+        (Tv.List { items: xs }, Tv.List { items: ys }) => tv_seq_eq(xs, ys),
+        (Tv.Tuple { items: xs }, Tv.Tuple { items: ys }) => tv_seq_eq(xs, ys),
+        (Tv.Dict { entries: xs }, Tv.Dict { entries: ys }) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            let i: u64 = 0
+            let ok: bool = true
+            while i < xs.len() && ok {
+                let j: u64 = 0
+                let found: bool = false
+                while j < ys.len() && !found {
+                    if tv_eq(xs[i].0.clone(), ys[j].0.clone()) {
+                        found = true
+                        if !tv_eq(xs[i].1.clone(), ys[j].1.clone()) {
+                            ok = false
+                        }
+                    }
+                    j += 1
+                }
+                if !found {
+                    ok = false
+                }
+                i += 1
+            }
+            ok
+        },
+        (Tv.ReMatch { m: x }, Tv.ReMatch { m: y }) => {
+            if x.text != y.text || x.groups.len() != y.groups.len() || x.names.len() != y.names.len() {
+                return false
+            }
+            let i: u64 = 0
+            while i < x.groups.len() {
+                let same: bool = false
+                match (x.groups[i].clone(), y.groups[i].clone()) {
+                    (.None, .None) => same = true,
+                    (.Some(p), .Some(q)) => same = p == q,
+                    _ => {}
+                }
+                if !same {
+                    return false
+                }
+                i += 1
+            }
+            let k: u64 = 0
+            while k < x.names.len() {
+                if x.names[k].0 != y.names[k].0 || x.names[k].1 != y.names[k].1 {
+                    return false
+                }
+                k += 1
+            }
+            true
+        },
+        (Tv.Xml { el: x }, Tv.Xml { el: y }) => xml_eq(x, y),
+        (Tv.Morsel { m: x }, Tv.Morsel { m: y }) => {
+            if x.key != y.key || x.value != y.value || x.coded_value != y.coded_value || x.attrs.len() != y.attrs.len() {
+                return false
+            }
+            let i: u64 = 0
+            while i < x.attrs.len() {
+                if x.attrs[i].0 != y.attrs[i].0 || x.attrs[i].1 != y.attrs[i].1 {
+                    return false
+                }
+                i += 1
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn tv_is_num(v: Tv) -> bool {
+    match v {
+        Tv.Bool { .. } => true,
+        Tv.Int { .. } => true,
+        Tv.Float { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn tv_seq_eq(xs: Vec<Tv>, ys: Vec<Tv>) -> bool {
+    if xs.len() != ys.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < xs.len() {
+        if !tv_eq(xs[i].clone(), ys[i].clone()) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn xml_eq(x: XmlElem, y: XmlElem) -> bool {
+    if x.tag != y.tag || x.attrib.len() != y.attrib.len() || x.children.len() != y.children.len() {
+        return false
+    }
+    let t_same: bool = false
+    match (x.text.clone(), y.text.clone()) {
+        (.None, .None) => t_same = true,
+        (.Some(p), .Some(q)) => t_same = p == q,
+        _ => {}
+    }
+    if !t_same {
+        return false
+    }
+    let i: u64 = 0
+    while i < x.attrib.len() {
+        if x.attrib[i].0 != y.attrib[i].0 || x.attrib[i].1 != y.attrib[i].1 {
+            return false
+        }
+        i += 1
+    }
+    let k: u64 = 0
+    while k < x.children.len() {
+        if !xml_eq(x.children[k].clone(), y.children[k].clone()) {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if u >= 97u32 && u <= 122u32 {
+            out.push_byte((u - 32u32).to_u8())
+        } else {
+            out.push(std.text.from_scalar(u))
+        }
+    }
+    out
+}
+
+priv fn str_chars(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in s.chars() {
+        let u: u32 = c
+        out.push(std.text.from_scalar(u))
+    }
+    out
+}
+
+priv fn quote_py_str(s: str) -> str {
+    let out: str = "'"
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 92u32 {
+            out.push("\\\\")
+        } else if u == 39u32 {
+            out.push("\\'")
+        } else if u == 10u32 {
+            out.push("\\n")
+        } else if u == 13u32 {
+            out.push("\\r")
+        } else if u == 9u32 {
+            out.push("\\t")
+        } else {
+            out.push(std.text.from_scalar(u))
+        }
+    }
+    out.push("'")
+    out
+}
+
+/// Python `repr(v)` for traversal values.
+pub fn tv_py_repr(v: Tv) -> str {
+    match v {
+        Tv.Null => "None",
+        Tv.Ellipsis => "Ellipsis",
+        Tv.Bool { v: b } => if b { "True" } else { "False" },
+        Tv.Int { v: i } => std.text.show(i),
+        Tv.Float { v: f } => std.text.show(f),
+        Tv.Str { v: s } => quote_py_str(s),
+        Tv.List { items } => {
+            let parts: Vec<str> = []
+            for it in items {
+                parts.push(tv_py_repr(it))
+            }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        Tv.Tuple { items } => {
+            let parts: Vec<str> = []
+            for it in items {
+                parts.push(tv_py_repr(it))
+            }
+            if parts.len() == 1 {
+                "(${parts[0]},)"
+            } else {
+                "(${std.text.join(parts, ", ")})"
+            }
+        },
+        Tv.Dict { entries } => {
+            let parts: Vec<str> = []
+            for (k, val) in entries {
+                parts.push("${tv_py_repr(k)}: ${tv_py_repr(val)}")
+            }
+            "{${std.text.join(parts, ", ")}}"
+        },
+        Tv.ReMatch { m } => m.text.clone(),
+        Tv.Xml { el } => "<Element '${el.tag}'>",
+        Tv.Morsel { m } => {
+            let parts: Vec<str> = []
+            for (k, val) in m.attrs {
+                parts.push("$k=$val")
+            }
+            "Morsel(${std.text.join(parts, "; ")}; key=${m.key}; value=${m.value})"
+        },
+    }
+}
+
+/// Python `str(v)` for traversal values.
+pub fn tv_py_str(v: Tv) -> str {
+    match v {
+        Tv.Str { v: s } => s.clone(),
+        other => tv_py_repr(other),
+    }
+}
+
+/// Transform for `{str_or_none}` in traversal paths: `None` stays `None`, else `str(v)`.
+pub fn tv_str_or_none(v: Tv) -> Option<Tv> {
+    match v {
+        Tv.Null => Option.None,
+        other => .Some(Tv.Str { v: tv_py_str(other) }),
+    }
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    let x: i64 = try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            return Option.None
+        },
+    }
+    .Some(x)
+}
+
+/// Transform for `{int_or_none}` in traversal paths: Python `int(v)` with `None` on failure.
+pub fn tv_int_or_none(v: Tv) -> Option<Tv> {
+    match v {
+        Tv.Null => Option.None,
+        Tv.Bool { v: b } => .Some(Tv.Int { v: if b { 1i64 } else { 0i64 } }),
+        Tv.Int { v: i } => .Some(Tv.Int { v: i }),
+        Tv.Float { v: f } => {
+            if f != f {
+                Option.None
+            } else {
+                .Some(Tv.Int { v: f.to_i64() })
+            }
+        },
+        Tv.Str { v: s } => {
+            let t: str = s.trim()
+            if t.len() == 0 {
+                return Option.None
+            }
+            let cleaned: str = t.clone()
+            if cleaned.starts_with("+") {
+                cleaned = cleaned[1..].clone()
+            }
+            match parse_i64_opt(cleaned) {
+                .Some(n) => .Some(Tv.Int { v: n }),
+                .None => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Transform for `{str.upper}` in traversal paths.
+pub fn tv_upper(v: Tv) -> Option<Tv> {
+    match v {
+        Tv.Str { v: s } => .Some(Tv.Str { v: ascii_upper(s) }),
+        _ => Option.None,
+    }
+}
+
+pub fn tv_determine_ext(v: Tv, default_ext: Option<str>) -> Option<Tv> {
+    match v {
+        Tv.Str { v: s } => {
+            let url: str = s.clone()
+            for i in 0..url.len() {
+                if url.byte(i) == 63u8 {
+                    url = url[0..i].clone()
+                    break
+                }
+            }
+            let dot: Option<u64> = Option.None
+            for i in 0..url.len() {
+                if url.byte(i) == 46u8 {
+                    dot = .Some(i)
+                }
+            }
+            match dot {
+                .Some(i) => {
+                    let guess: str = url[i + 1..].clone()
+                    if guess.len() > 0 {
+                        let ok: bool = true
+                        for j in 0..guess.len() {
+                            let b: u8 = guess.byte(j)
+                            let is_alnum: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+                            if !is_alnum {
+                                ok = false
+                            }
+                        }
+                        if ok {
+                            return .Some(Tv.Str { v: guess })
+                        }
+                    }
+                    match default_ext {
+                        .Some(d) => .Some(Tv.Str { v: d.clone() }),
+                        .None => Option.None,
+                    }
+                },
+                .None => match default_ext {
+                    .Some(d) => .Some(Tv.Str { v: d.clone() }),
+                    .None => Option.None,
+                },
+            }
+        },
+        _ => match default_ext {
+            .Some(d) => .Some(Tv.Str { v: d.clone() }),
+            .None => Option.None,
+        },
+    }
+}
+
+// ---------- Traversal engine ----------
+
+priv fn apply_expected_type(v: Tv, opts: TraverseOpts) -> Tv {
+    match opts.expected_type {
+        .None => v.clone(),
+        .Some(etv) => match etv {
+            ExpectedType.Func { f } => match f(v.clone()) {
+                .Some(x) => x.clone(),
+                .None => Tv.Null,
+            },
+            ExpectedType.Str => if tv_matches_type(v, TvType.Str) { v.clone() } else { Tv.Null },
+            ExpectedType.Int => if tv_matches_type(v, TvType.Int) { v.clone() } else { Tv.Null },
+            ExpectedType.Float => if tv_matches_type(v, TvType.Float) { v.clone() } else { Tv.Null },
+            ExpectedType.Bool => if tv_matches_type(v, TvType.Bool) { v.clone() } else { Tv.Null },
+            ExpectedType.Dict => if tv_matches_type(v, TvType.Dict) { v.clone() } else { Tv.Null },
+            ExpectedType.List => if tv_matches_type(v, TvType.List) { v.clone() } else { Tv.Null },
+            ExpectedType.Tuple => if tv_matches_type(v, TvType.Tuple) { v.clone() } else { Tv.Null },
+            ExpectedType.Null => if tv_matches_type(v, TvType.Null) { v.clone() } else { Tv.Null },
+            ExpectedType.Ellipsis => if tv_matches_type(v, TvType.Ellipsis) { v.clone() } else { Tv.Null },
+        },
+    }
+}
+
+priv fn dict_lookup_tv(entries: Vec<(Tv, Tv)>, key: Tv) -> Tv {
+    for (k, v) in entries {
+        if tv_eq(k, key) {
+            return v.clone()
+        }
+    }
+    Tv.Null
+}
+
+priv fn key_to_tv(key: Key) -> Option<Tv> {
+    match key {
+        Key.Str { s } => .Some(Tv.Str { v: s.clone() }),
+        Key.Int { v } => .Some(Tv.Int { v: v }),
+        Key.Float { v } => .Some(Tv.Float { v: v }),
+        Key.Bool { v } => .Some(Tv.Bool { v: v }),
+        _ => Option.None,
+    }
+}
+
+priv fn mapping_get(obj: Tv, key: Key, casesense: bool) -> Tv {
+    let entries: Vec<(Tv, Tv)> = match obj.clone() {
+        Tv.Dict { entries } => entries,
+        Tv.Morsel { m } => morsel_entries(m),
+        _ => [],
+    }
+    let k_opt: Option<Tv> = key_to_tv(key.clone())
+    match k_opt {
+        .None => return Tv.Null,
+        .Some(k) => {
+            for (ek, ev) in entries.clone() {
+                if tv_eq(ek, k) {
+                    return ev.clone()
+                }
+            }
+            if !casesense {
+                match key {
+                    Key.Str { s } => {
+                        let target: str = std.text.lower(s)
+                        for (ek, ev) in entries {
+                            match ek {
+                                Tv.Str { v: es } => {
+                                    if std.text.lower(es) == target {
+                                        return ev.clone()
+                                    }
+                                },
+                                _ => {}
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            Tv.Null
+        },
+    }
+}
+
+priv fn rematch_group(m: ReMatch, n: i64) -> Tv {
+    if n == 0 {
+        return Tv.Str { v: m.text.clone() }
+    }
+    if n > 0 {
+        let idx: i64 = n - 1
+        if idx.to_u64() < m.groups.len() {
+            return match m.groups[idx.to_u64()].clone() {
+                .Some(s) => Tv.Str { v: s },
+                .None => Tv.Null,
+            }
+        }
+    }
+    Tv.Null
+}
+
+priv fn rematch_named(m: ReMatch, name: str) -> Tv {
+    for (n, num) in m.names {
+        if n == name {
+            return rematch_group(m.clone(), num.to_i64())
+        }
+    }
+    Tv.Null
+}
+
+priv fn rematch_get(m: ReMatch, key: Key, casesense: bool) -> Tv {
+    match key {
+        Key.Int { v } => rematch_group(m, v),
+        Key.Bool { v: b } => rematch_group(m, if b { 1i64 } else { 0i64 }),
+        Key.Str { s } => {
+            if casesense {
+                rematch_named(m, s)
+            } else {
+                let target: str = std.text.lower(s)
+                for (name, num) in m.names {
+                    if std.text.lower(name) == target {
+                        return rematch_group(m.clone(), num.to_i64())
+                    }
+                }
+                Tv.Null
+            }
+        },
+        _ => Tv.Null,
+    }
+}
+
+priv fn slice_indices(n: u64, start_o: Option<i64>, stop_o: Option<i64>, step_o: Option<i64>) -> Vec<u64> fails { TravError } {
+    let step: i64 = match step_o {
+        .Some(v) => v,
+        .None => 1i64,
+    }
+    if step == 0i64 {
+        fail TravError.Invalid { msg: "slice step cannot be zero" }
+    }
+    let n_i: i64 = n.to_i64()
+    let out: Vec<u64> = []
+    if step > 0i64 {
+        let start: i64 = match start_o {
+            .Some(v) => v,
+            .None => 0i64,
+        }
+        let stop: i64 = match stop_o {
+            .Some(v) => v,
+            .None => n_i,
+        }
+        if start < 0i64 {
+            start += n_i
+        }
+        if start < 0i64 {
+            start = 0i64
+        }
+        if start > n_i {
+            start = n_i
+        }
+        if stop < 0i64 {
+            stop += n_i
+        }
+        if stop < 0i64 {
+            stop = 0i64
+        }
+        if stop > n_i {
+            stop = n_i
+        }
+        let i: i64 = start
+        while i < stop {
+            out.push(i.to_u64())
+            i += step
+        }
+    } else {
+        let start: i64 = match start_o {
+            .Some(v) => v,
+            .None => n_i - 1i64,
+        }
+        let stop: i64 = match stop_o {
+            .Some(v) => v,
+            .None => -1i64,
+        }
+        if start < 0i64 {
+            start += n_i
+        }
+        if start < -1i64 {
+            start = -1i64
+        }
+        if start >= n_i {
+            start = n_i - 1i64
+        }
+        if stop < 0i64 {
+            stop += n_i
+        }
+        if stop < -1i64 {
+            stop = -1i64
+        }
+        if stop >= n_i {
+            stop = n_i - 1i64
+        }
+        let i: i64 = start
+        while i > stop {
+            out.push(i.to_u64())
+            i += step
+        }
+    }
+    out
+}
+
+priv fn str_index(s: str, i: i64) -> Tv {
+    let chars: Vec<str> = str_chars(s)
+    let idx: i64 = i
+    if idx < 0i64 {
+        idx += chars.len().to_i64()
+    }
+    if idx < 0i64 || idx.to_u64() >= chars.len() {
+        return Tv.Null
+    }
+    Tv.Str { v: chars[idx.to_u64()].clone() }
+}
+
+priv fn str_slice(s: str, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> Tv fails { TravError } {
+    let chars: Vec<str> = str_chars(s)
+    let idxs: Vec<u64> = slice_indices(chars.len(), start, stop, step)?
+    let out: str = ""
+    for i in idxs {
+        out.push(chars[i].clone())
+    }
+    Tv.Str { v: out }
+}
+
+priv fn seq_index(obj: Tv, v: i64, opts: TraverseOpts) -> (bool, Vec<Tv>) {
+    match obj.clone() {
+        Tv.List { items } => {
+            let idx: i64 = v
+            if idx < 0i64 {
+                idx += items.len().to_i64()
+            }
+            if idx >= 0i64 && idx.to_u64() < items.len() {
+                return (false, [items[idx.to_u64()].clone()])
+            }
+            (false, [Tv.Null])
+        },
+        Tv.Tuple { items } => {
+            let idx: i64 = v
+            if idx < 0i64 {
+                idx += items.len().to_i64()
+            }
+            if idx >= 0i64 && idx.to_u64() < items.len() {
+                return (false, [items[idx.to_u64()].clone()])
+            }
+            (false, [Tv.Null])
+        },
+        Tv.Xml { el } => {
+            let idx: i64 = v
+            if idx < 0i64 {
+                idx += el.children.len().to_i64()
+            }
+            if idx >= 0i64 && idx.to_u64() < el.children.len() {
+                return (false, [Tv.Xml { el: el.children[idx.to_u64()].clone() }])
+            }
+            (false, [Tv.Null])
+        },
+        _ => {
+            if opts.traverse_string {
+                return (false, [str_index(tv_py_str(obj), v)])
+            }
+            (false, [Tv.Null])
+        },
+    }
+}
+
+priv fn seq_slice(obj: Tv, start: Option<i64>, stop: Option<i64>, step: Option<i64>, opts: TraverseOpts) -> (bool, Vec<Tv>) fails { TravError } {
+    match obj.clone() {
+        Tv.List { items } => {
+            let idxs: Vec<u64> = slice_indices(items.len(), start, stop, step)?
+            let out: Vec<Tv> = []
+            for i in idxs {
+                out.push(items[i].clone())
+            }
+            (true, out)
+        },
+        Tv.Tuple { items } => {
+            let idxs: Vec<u64> = slice_indices(items.len(), start, stop, step)?
+            let out: Vec<Tv> = []
+            for i in idxs {
+                out.push(items[i].clone())
+            }
+            (true, out)
+        },
+        Tv.Xml { el } => {
+            let idxs: Vec<u64> = slice_indices(el.children.len(), start, stop, step)?
+            let out: Vec<Tv> = []
+            for i in idxs {
+                out.push(Tv.Xml { el: el.children[i].clone() })
+            }
+            (true, out)
+        },
+        _ => {
+            if opts.traverse_string {
+                let sv: Tv = str_slice(tv_py_str(obj), start, stop, step)?
+                return (false, [sv])
+            }
+            (false, [Tv.Null])
+        },
+    }
+}
+
+// ---------- XPath / XML ----------
+
+priv fn is_xml_ws(b: u8) -> bool {
+    b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8
+}
+
+priv fn is_xml_name_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 58u8 || b == 95u8 || b == 45u8 || b == 46u8
+}
+
+priv struct XmlParser {
+    s: str,
+    pos: u64,
+}
+
+priv fn xml_skip_misc(mut p: XmlParser) {
+    let going: bool = true
+    while going {
+        while p.pos < p.s.len() && is_xml_ws(p.s.byte(p.pos)) {
+            p.pos += 1
+        }
+        let advanced: bool = false
+        if p.pos + 1 < p.s.len() && p.s.byte(p.pos) == 60u8 && p.s.byte(p.pos + 1) == 63u8 {
+            let i: u64 = p.pos + 2
+            let found: bool = false
+            while i + 1 < p.s.len() && !found {
+                if p.s.byte(i) == 63u8 && p.s.byte(i + 1) == 62u8 {
+                    found = true
+                } else {
+                    i += 1
+                }
+            }
+            p.pos = if found { i + 2 } else { p.s.len() }
+            advanced = true
+        } else if p.pos + 3 < p.s.len() && p.s.byte(p.pos) == 60u8 && p.s.byte(p.pos + 1) == 33u8 && p.s.byte(p.pos + 2) == 45u8 && p.s.byte(p.pos + 3) == 45u8 {
+            let i: u64 = p.pos + 4
+            let found: bool = false
+            while i + 2 < p.s.len() && !found {
+                if p.s.byte(i) == 45u8 && p.s.byte(i + 1) == 45u8 && p.s.byte(i + 2) == 62u8 {
+                    found = true
+                } else {
+                    i += 1
+                }
+            }
+            p.pos = if found { i + 3 } else { p.s.len() }
+            advanced = true
+        } else if p.pos + 1 < p.s.len() && p.s.byte(p.pos) == 60u8 && p.s.byte(p.pos + 1) == 33u8 {
+            let i: u64 = p.pos + 2
+            let found: bool = false
+            while i < p.s.len() && !found {
+                if p.s.byte(i) == 62u8 {
+                    found = true
+                } else {
+                    i += 1
+                }
+            }
+            p.pos = if found { i + 1 } else { p.s.len() }
+            advanced = true
+        }
+        if !advanced {
+            going = false
+        }
+    }
+}
+
+priv fn XmlParser.parse_elem(mut p: XmlParser) -> Option<XmlElem> {
+    if p.pos >= p.s.len() || p.s.byte(p.pos) != 60u8 {
+        return Option.None
+    }
+    p.pos += 1
+    let tag_start: u64 = p.pos
+    while p.pos < p.s.len() && is_xml_name_byte(p.s.byte(p.pos)) {
+        p.pos += 1
+    }
+    if p.pos == tag_start {
+        return Option.None
+    }
+    let tag: str = p.s[tag_start..p.pos].clone()
+    let attrib: Vec<(str, str)> = []
+    let self_closing: bool = false
+    let attr_done: bool = false
+    while !attr_done {
+        while p.pos < p.s.len() && is_xml_ws(p.s.byte(p.pos)) {
+            p.pos += 1
+        }
+        if p.pos >= p.s.len() {
+            return Option.None
+        }
+        let b: u8 = p.s.byte(p.pos)
+        if b == 62u8 {
+            p.pos += 1
+            attr_done = true
+        } else if b == 47u8 {
+            p.pos += 1
+            if p.pos < p.s.len() && p.s.byte(p.pos) == 62u8 {
+                p.pos += 1
+                self_closing = true
+                attr_done = true
+            } else {
+                return Option.None
+            }
+        } else {
+            let name_start: u64 = p.pos
+            while p.pos < p.s.len() && is_xml_name_byte(p.s.byte(p.pos)) {
+                p.pos += 1
+            }
+            if p.pos == name_start {
+                return Option.None
+            }
+            let aname: str = p.s[name_start..p.pos].clone()
+            while p.pos < p.s.len() && is_xml_ws(p.s.byte(p.pos)) {
+                p.pos += 1
+            }
+            let aval: str = ""
+            if p.pos < p.s.len() && p.s.byte(p.pos) == 61u8 {
+                p.pos += 1
+                while p.pos < p.s.len() && is_xml_ws(p.s.byte(p.pos)) {
+                    p.pos += 1
+                }
+                if p.pos >= p.s.len() {
+                    return Option.None
+                }
+                let q: u8 = p.s.byte(p.pos)
+                if q == 34u8 || q == 39u8 {
+                    p.pos += 1
+                    let vstart: u64 = p.pos
+                    while p.pos < p.s.len() && p.s.byte(p.pos) != q {
+                        p.pos += 1
+                    }
+                    if p.pos >= p.s.len() {
+                        return Option.None
+                    }
+                    aval = html.decode_entities(p.s[vstart..p.pos].clone())
+                    p.pos += 1
+                } else {
+                    let vstart: u64 = p.pos
+                    while p.pos < p.s.len() && !is_xml_ws(p.s.byte(p.pos)) && p.s.byte(p.pos) != 62u8 && p.s.byte(p.pos) != 47u8 {
+                        p.pos += 1
+                    }
+                    aval = html.decode_entities(p.s[vstart..p.pos].clone())
+                }
+            }
+            attrib.push((aname, aval))
+        }
+    }
+    if self_closing {
+        return .Some(XmlElem { tag: tag, attrib: attrib, text: Option.None, children: [] })
+    }
+    let children: Vec<XmlElem> = []
+    let text_val: Option<str> = Option.None
+    let have_text: bool = false
+    let elem_done: bool = false
+    let elem_failed: bool = false
+    while !elem_done && !elem_failed {
+        let text_start: u64 = p.pos
+        while p.pos < p.s.len() && p.s.byte(p.pos) != 60u8 {
+            p.pos += 1
+        }
+        let chunk: str = p.s[text_start..p.pos].clone()
+        if !have_text && chunk.len() > 0 {
+            text_val = .Some(html.decode_entities(chunk))
+            have_text = true
+        }
+        if p.pos >= p.s.len() {
+            elem_failed = true
+        } else if p.pos + 1 < p.s.len() && p.s.byte(p.pos + 1) == 47u8 {
+            p.pos += 2
+            let cstart: u64 = p.pos
+            while p.pos < p.s.len() && is_xml_name_byte(p.s.byte(p.pos)) {
+                p.pos += 1
+            }
+            let ctag: str = p.s[cstart..p.pos].clone()
+            while p.pos < p.s.len() && p.s.byte(p.pos) != 62u8 {
+                p.pos += 1
+            }
+            if p.pos < p.s.len() {
+                p.pos += 1
+            }
+            if ctag == tag {
+                elem_done = true
+            } else {
+                elem_failed = true
+            }
+        } else {
+            xml_skip_misc(mut p)
+            if p.pos < p.s.len() && p.s.byte(p.pos) == 60u8 && p.pos + 1 < p.s.len() && p.s.byte(p.pos + 1) != 47u8 {
+                match p.parse_elem() {
+                    .Some(child) => children.push(child),
+                    .None => {
+                        elem_failed = true
+                    },
+                }
+            } else {
+                elem_failed = true
+            }
+        }
+    }
+    if elem_failed {
+        return Option.None
+    }
+    .Some(XmlElem { tag: tag, attrib: attrib, text: text_val, children: children })
+}
+
+/// Parse a simple XML document into an element tree (enough for traversal xpath use).
+pub fn xml_parse(s: str) -> Option<XmlElem> {
+    let p: XmlParser = XmlParser { s: s.clone(), pos: 0u64 }
+    xml_skip_misc(mut p)
+    p.parse_elem()
+}
+
+priv fn xml_descendants(el: XmlElem, mut out: Vec<XmlElem>) {
+    for c in el.children {
+        out.push(c.clone())
+        xml_descendants(c, mut out)
+    }
+}
+
+priv fn xml_attrib_get(el: XmlElem, name: str) -> Option<str> {
+    for (k, v) in el.attrib {
+        if k == name {
+            return .Some(v.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn xml_all_digits(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let ok: bool = true
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn xml_step_matches(el: XmlElem, step: str) -> bool {
+    let tag_end: u64 = 0
+    let stop: bool = false
+    while tag_end < step.len() && !stop {
+        if step.byte(tag_end) == 91u8 {
+            stop = true
+        } else {
+            tag_end += 1
+        }
+    }
+    let tag: str = step[0..tag_end].clone()
+    let tag_ok: bool = tag == "*" || tag == el.tag
+    if !tag_ok {
+        return false
+    }
+    let predicates: Vec<str> = []
+    let i: u64 = tag_end
+    while i < step.len() {
+        if step.byte(i) == 91u8 {
+            let pstart: u64 = i + 1
+            let j: u64 = pstart
+            let found: bool = false
+            while j < step.len() && !found {
+                if step.byte(j) == 93u8 {
+                    found = true
+                } else {
+                    j += 1
+                }
+            }
+            if found {
+                predicates.push(step[pstart..j].clone())
+                i = j + 1
+            } else {
+                i = step.len()
+            }
+        } else {
+            i += 1
+        }
+    }
+    if predicates.len() == 0 {
+        return true
+    }
+    let ok: bool = true
+    for pred in predicates {
+        if pred.len() > 0 && pred.byte(0) == 64u8 {
+            let body: str = pred[1..].clone()
+            let eq_pos: Option<u64> = Option.None
+            for k in 0..body.len() {
+                if body.byte(k) == 61u8 {
+                    eq_pos = .Some(k)
+                }
+            }
+            match eq_pos {
+                .Some(k) => {
+                    let aname: str = body[0..k].trim().clone()
+                    let aval: str = body[k + 1..].trim().clone()
+                    if aval.len() >= 2 {
+                        let f: u8 = aval.byte(0)
+                        let l: u8 = aval.byte(aval.len() - 1)
+                        if (f == 34u8 && l == 34u8) || (f == 39u8 && l == 39u8) {
+                            aval = aval[1..aval.len() - 1].clone()
+                        }
+                    }
+                    match xml_attrib_get(el, aname) {
+                        .Some(v) => {
+                            if v != aval {
+                                ok = false
+                            }
+                        },
+                        .None => {
+                            ok = false
+                        },
+                    }
+                },
+                .None => {
+                    let aname: str = body.trim().clone()
+                    if xml_attrib_get(el, aname).is_none() {
+                        ok = false
+                    }
+                },
+            }
+        }
+    }
+    if !ok {
+        return false
+    }
+    // Numeric predicates are applied by the caller (needs sibling position); handled there.
+    true
+}
+
+priv fn xml_find(el: XmlElem, xpath: str) -> Vec<XmlElem> {
+    let xp: str = xpath.clone()
+    let descendant: bool = false
+    if xp.starts_with(".//") {
+        descendant = true
+        xp = xp[3..].clone()
+    } else if xp.starts_with("./") {
+        xp = xp[2..].clone()
+    } else if xp == "." {
+        xp = ""
+    } else if xp.starts_with("//") {
+        descendant = true
+        xp = xp[2..].clone()
+    } else if xp.starts_with("/") {
+        xp = xp[1..].clone()
+    }
+    if xp.len() == 0 {
+        return []
+    }
+    let steps: Vec<str> = xp.split("/")
+    let nodes: Vec<XmlElem> = []
+    let first: bool = true
+    for step in steps {
+        if step.len() == 0 {
+            // skip empty step
+        } else {
+            let candidates: Vec<XmlElem> = []
+            if first {
+                if descendant {
+                    xml_descendants(el, mut candidates)
+                } else {
+                    let kids: Vec<XmlElem> = el.children.clone()
+                    for c in move kids {
+                        candidates.push(c)
+                    }
+                }
+            } else {
+                for n in nodes {
+                    for c in n.children {
+                        candidates.push(c.clone())
+                    }
+                }
+            }
+            let matched: Vec<XmlElem> = []
+            // numeric predicate support
+            let num_idx: Option<u64> = Option.None
+            for k in 0..step.len() {
+                if step.byte(k) == 91u8 {
+                    let pstart: u64 = k + 1
+                    let j: u64 = pstart
+                    let found: bool = false
+                    while j < step.len() && !found {
+                        if step.byte(j) == 93u8 {
+                            found = true
+                        } else {
+                            j += 1
+                        }
+                    }
+                    if found {
+                        let pred: str = step[pstart..j].clone()
+                        if xml_all_digits(pred) {
+                            num_idx = .Some(std.num.parse_u64(pred) ?? 0u64)
+                        }
+                    }
+                }
+            }
+            for c in move candidates {
+                if xml_step_matches(c, step) {
+                    matched.push(c)
+                }
+            }
+            match num_idx {
+                .Some(n) => {
+                    let picked: Vec<XmlElem> = []
+                    if n >= 1 && n <= matched.len() {
+                        picked.push(matched[n - 1].clone())
+                    }
+                    matched = picked
+                },
+                .None => {}
+            }
+            nodes = matched
+            first = false
+        }
+    }
+    nodes
+}
+
+priv fn xml_apply_special(el: XmlElem, special: Option<str>) -> Tv fails { TravError } {
+    match special {
+        .None => Tv.Xml { el: el.clone() },
+        .Some(sp) => {
+            if sp == "@" {
+                let entries: Vec<(Tv, Tv)> = []
+                for (k, v) in el.attrib {
+                    entries.push((Tv.Str { v: k.clone() }, Tv.Str { v: v.clone() }))
+                }
+                Tv.Dict { entries: entries }
+            } else if sp.starts_with("@") {
+                let name: str = sp[1..].clone()
+                match xml_attrib_get(el, name) {
+                    .Some(v) => Tv.Str { v: v.clone() },
+                    .None => Tv.Null,
+                }
+            } else if sp == "text()" {
+                match el.text.clone() {
+                    .Some(t) => Tv.Str { v: t.clone() },
+                    .None => Tv.Null,
+                }
+            } else {
+                fail TravError.Invalid { msg: "apply_specials is missing case for $sp" }
+            }
+        },
+    }
+}
+
+priv fn xml_key_lookup(el: XmlElem, s: str) -> Vec<Tv> fails { TravError } {
+    // rpartition('/')
+    let slash: Option<u64> = Option.None
+    for i in 0..s.len() {
+        if s.byte(i) == 47u8 {
+            slash = .Some(i)
+        }
+    }
+    let xpath0: str = match slash {
+        .Some(i) => s[0..i].clone(),
+        .None => "",
+    }
+    let special0: str = match slash {
+        .Some(i) => s[i + 1..].clone(),
+        .None => s.clone(),
+    }
+    let xpath: str = xpath0.clone()
+    let special: Option<str> = .Some(special0.clone())
+    if !special0.starts_with("@") && !special0.ends_with("()") {
+        xpath = s.clone()
+        special = Option.None
+    }
+    if xpath.starts_with("/") {
+        xpath = ".${xpath}"
+    } else if xpath.len() > 0 && !xpath.starts_with("./") {
+        xpath = "./${xpath}"
+    }
+    if xpath.len() > 0 {
+        let nodes: Vec<XmlElem> = xml_find(el, xpath)
+        let out: Vec<Tv> = []
+        for n in nodes {
+            out.push(xml_apply_special(n, special.clone())?)
+        }
+        [Tv.List { items: out }]
+    } else {
+        let v: Tv = xml_apply_special(el, special.clone())?
+        [v]
+    }
+}
+
+// ---------- apply_key ----------
+
+priv fn apply_key(key: Key, obj: Tv, is_last: bool, opts: TraverseOpts) -> (bool, Vec<Tv>) fails { TravError } {
+    if tv_is_null(obj) && opts.traverse_string {
+        match key {
+            Key.Ellipsis => return (true, []),
+            Key.Func { .. } => return (true, []),
+            Key.Slice { .. } => return (true, []),
+            _ => return (false, [Tv.Null]),
+        }
+    }
+    match key.clone() {
+        Key.NoneKey => {
+            return (false, [obj.clone()])
+        },
+        Key.Set { items } => {
+            if items.len() == 0 {
+                fail TravError.Invalid { msg: "set must contain at least one type or function" }
+            }
+            let first_is_type: bool = match items[0] {
+                SetItem.Type { .. } => true,
+                _ => false,
+            }
+            if items.len() > 1 || first_is_type {
+                let types: Vec<TvType> = []
+                for it in items {
+                    match it {
+                        SetItem.Type { t } => types.push(t),
+                        _ => fail TravError.Invalid { msg: "set must contain only types" },
+                    }
+                }
+                for t in types {
+                    if tv_matches_type(obj, t) {
+                        return (false, [obj.clone()])
+                    }
+                }
+                return (false, [Tv.Null])
+            }
+            match items[0].clone() {
+                SetItem.Func { f } => {
+                    return match f(obj) {
+                        .Some(v) => (false, [v.clone()]),
+                        .None => (false, [Tv.Null]),
+                    }
+                },
+                SetItem.Require { name, expected: _ } => {
+                    if tv_is_null(obj) {
+                        fail TravError.Required { name: name }
+                    }
+                    return (false, [obj.clone()])
+                },
+                SetItem.Const { v } => {
+                    return (false, [v])
+                },
+                SetItem.SubsToDict { lang, ext } => {
+                    return (false, [subs_list_core(obj, lang, ext)])
+                },
+                SetItem.Unpack { kind, delim } => {
+                    return (false, [unpack_apply(kind, delim, obj)])
+                },
+                SetItem.Type { t } => {
+                    if tv_matches_type(obj.clone(), t) {
+                        return (false, [obj.clone()])
+                    }
+                    return (false, [Tv.Null])
+                },
+            }
+        },
+        Key.Branch { branches } => {
+            let out: Vec<Tv> = []
+            for branch in branches {
+                let pr: PathResult = apply_path(obj, branch.clone(), is_last, opts)?
+                for o in pr.objs {
+                    out.push(o.clone())
+                }
+            }
+            return (true, out)
+        },
+        Key.Ellipsis => {
+            match obj.clone() {
+                Tv.Dict { entries } => {
+                    let out: Vec<Tv> = []
+                    for (_, v) in entries {
+                        out.push(v.clone())
+                    }
+                    return (true, out)
+                },
+                Tv.Morsel { m } => {
+                    let out: Vec<Tv> = []
+                    for (_, v) in morsel_entries(m) {
+                        out.push(v.clone())
+                    }
+                    return (true, out)
+                },
+                Tv.List { items } => {
+                    return (true, items)
+                },
+                Tv.Tuple { items } => {
+                    return (true, items)
+                },
+                Tv.Xml { el } => {
+                    let out: Vec<Tv> = []
+                    for c in el.children {
+                        out.push(Tv.Xml { el: c.clone() })
+                    }
+                    return (true, out)
+                },
+                Tv.ReMatch { m } => {
+                    let out: Vec<Tv> = []
+                    for g in m.groups {
+                        out.push(tv_opt_str(g.clone()))
+                    }
+                    return (true, out)
+                },
+                _ => {
+                    if opts.traverse_string {
+                        return (false, [Tv.Str { v: tv_py_str(obj) }])
+                    }
+                    return (true, [])
+                },
+            }
+        },
+        Key.Func { f } => {
+            let selected: Vec<Tv> = []
+            match obj.clone() {
+                Tv.Dict { entries } => {
+                    for (k, v) in entries {
+                        if f(k.clone(), v.clone()) {
+                            selected.push(v.clone())
+                        }
+                    }
+                },
+                Tv.Morsel { m } => {
+                    for (k, v) in morsel_entries(m) {
+                        if f(k.clone(), v.clone()) {
+                            selected.push(v.clone())
+                        }
+                    }
+                },
+                Tv.List { items } => {
+                    for i in 0..items.len() {
+                        let k: Tv = Tv.Int { v: i.to_i64() }
+                        if f(k, items[i].clone()) {
+                            selected.push(items[i].clone())
+                        }
+                    }
+                },
+                Tv.Tuple { items } => {
+                    for i in 0..items.len() {
+                        let k: Tv = Tv.Int { v: i.to_i64() }
+                        if f(k, items[i].clone()) {
+                            selected.push(items[i].clone())
+                        }
+                    }
+                },
+                Tv.Xml { el } => {
+                    for i in 0..el.children.len() {
+                        let k: Tv = Tv.Int { v: i.to_i64() }
+                        let v: Tv = Tv.Xml { el: el.children[i].clone() }
+                        if f(k, v.clone()) {
+                            selected.push(v)
+                        }
+                    }
+                },
+                Tv.ReMatch { m } => {
+                    let pairs: Vec<(Tv, Tv)> = []
+                    pairs.push((Tv.Int { v: 0i64 }, Tv.Str { v: m.text.clone() }))
+                    for i in 0..m.groups.len() {
+                        pairs.push((Tv.Int { v: (i + 1).to_i64() }, tv_opt_str(m.groups[i].clone())))
+                    }
+                    for (name, num) in m.names {
+                        let gv: Tv = rematch_group(m, num.to_i64())
+                        pairs.push((Tv.Str { v: name.clone() }, gv))
+                    }
+                    for (k, v) in pairs {
+                        if f(k.clone(), v.clone()) {
+                            selected.push(v.clone())
+                        }
+                    }
+                },
+                _ => {
+                    if opts.traverse_string {
+                        let chars: Vec<str> = str_chars(tv_py_str(obj))
+                        let out_s: str = ""
+                        for i in 0..chars.len() {
+                            let k: Tv = Tv.Int { v: i.to_i64() }
+                            let v: Tv = Tv.Str { v: chars[i].clone() }
+                            if f(k, v) {
+                                out_s.push(chars[i].clone())
+                            }
+                        }
+                        return (false, [Tv.Str { v: out_s }])
+                    }
+                    return (true, [])
+                },
+            }
+            return (true, selected)
+        },
+        Key.Dict { entries } => {
+            let out_entries: Vec<(Tv, Tv)> = []
+            for (k, subpath) in entries {
+                let v: Tv = traverse_inner(obj, subpath.clone(), false, is_last, opts)?
+                if !tv_is_null(v) {
+                    out_entries.push((k.clone(), v))
+                } else {
+                    match opts.default {
+                        .Some(d) => {
+                            out_entries.push((k.clone(), d.clone()))
+                        },
+                        .None => {}
+                    }
+                }
+            }
+            if out_entries.len() == 0 {
+                return (false, [Tv.Null])
+            }
+            return (false, [Tv.Dict { entries: out_entries }])
+        },
+        _ => {}
+    }
+    // Mapping / ReMatch / sequence / XML string lookup for remaining key kinds
+    let obj_is_mapping: bool = match obj {
+        Tv.Dict { .. } | Tv.Morsel { .. } => true,
+        _ => false,
+    }
+    if obj_is_mapping {
+        let v: Tv = mapping_get(obj.clone(), key.clone(), opts.casesense)
+        return (false, [v])
+    }
+    let obj_is_match: bool = match obj {
+        Tv.ReMatch { .. } => true,
+        _ => false,
+    }
+    if obj_is_match {
+        match obj.clone() {
+            Tv.ReMatch { m } => {
+                let v: Tv = rematch_get(m, key.clone(), opts.casesense)
+                return (false, [v])
+            },
+            _ => {}
+        }
+    }
+    match key.clone() {
+        Key.Int { v } => {
+            return seq_index(obj.clone(), v, opts)
+        },
+        Key.Bool { v: b } => {
+            return seq_index(obj.clone(), if b { 1i64 } else { 0i64 }, opts)
+        },
+        Key.Slice { start, stop, step } => {
+            return seq_slice(obj.clone(), start, stop, step, opts)?
+        },
+        Key.Str { s } => {
+            match obj.clone() {
+                Tv.Xml { el } => {
+                    let vals: Vec<Tv> = xml_key_lookup(el, s)?
+                    if vals.len() == 1 {
+                        return (false, vals)
+                    }
+                    return (false, vals)
+                },
+                _ => {
+                    if opts.traverse_string {
+                        return (false, [Tv.Null])
+                    }
+                    return (false, [Tv.Null])
+                },
+            }
+        },
+        _ => {}
+    }
+    (false, [Tv.Null])
+}
+
+priv struct PathResult {
+    objs: Vec<Tv>,
+    has_branched: bool,
+    is_dict: bool,
+}
+
+priv fn apply_path(start_obj: Tv, path: Vec<Key>, test_type: bool, opts: TraverseOpts) -> PathResult fails { TravError } {
+    let objs: Vec<Tv> = [start_obj.clone()]
+    let has_branched: bool = false
+    let last_kind: u64 = 0u64
+    for i in 0..path.len() {
+        let is_last: bool = i + 1 == path.len()
+        let raw_key: Key = path[i].clone()
+        let key: Key = if !opts.casesense {
+            match raw_key {
+                Key.Str { s } => Key.Str { s: std.text.lower(s) },
+                other => other,
+            }
+        } else {
+            raw_key
+        }
+        let handled: bool = false
+        match key.clone() {
+            Key.All => {
+                has_branched = false
+                let filtered: Vec<Tv> = []
+                for o in objs {
+                    if !tv_is_discarded(o.clone()) {
+                        filtered.push(o.clone())
+                    }
+                }
+                objs = [Tv.List { items: filtered }]
+                handled = true
+                last_kind = 0u64
+            },
+            Key.Any => {
+                has_branched = false
+                let first: Tv = Tv.Null
+                let found: bool = false
+                for o in objs {
+                    if !found && !tv_is_discarded(o.clone()) {
+                        first = o.clone()
+                        found = true
+                    }
+                }
+                objs = [first]
+                handled = true
+                last_kind = 0u64
+            },
+            Key.Filter => {
+                let kept: Vec<Tv> = []
+                for o in objs {
+                    if tv_truthy(o.clone()) {
+                        kept.push(o.clone())
+                    }
+                }
+                objs = kept
+                handled = true
+                last_kind = 0u64
+            },
+            _ => {}
+        }
+        if !handled {
+            let new_objs: Vec<Tv> = []
+            for o in objs {
+                let (branching, results) = apply_key(key, o.clone(), is_last, opts)?
+                if branching {
+                    has_branched = true
+                }
+                for r in results {
+                    new_objs.push(r.clone())
+                }
+            }
+            objs = new_objs
+            last_kind = match key {
+                Key.Dict { .. } => 1u64,
+                Key.Branch { .. } => 2u64,
+                _ => 0u64,
+            }
+        }
+    }
+    let is_dict: bool = last_kind == 1u64
+    if test_type && last_kind == 0u64 {
+        let tested: Vec<Tv> = []
+        for o in objs {
+            tested.push(apply_expected_type(o, opts))
+        }
+        objs = tested
+    }
+    PathResult { objs: objs, has_branched: has_branched, is_dict: is_dict }
+}
+
+priv fn traverse_inner(obj: Tv, path: Vec<Key>, allow_empty: bool, test_type: bool, opts: TraverseOpts) -> Tv fails { TravError } {
+    let pr: PathResult = apply_path(obj, path, test_type, opts)?
+    let results: Vec<Tv> = []
+    for o in pr.objs {
+        if !tv_is_discarded(o.clone()) {
+            results.push(o.clone())
+        }
+    }
+    if opts.get_all && pr.has_branched {
+        if results.len() > 0 {
+            return Tv.List { items: results }
+        }
+        if allow_empty {
+            return match opts.default {
+                .Some(d) => d.clone(),
+                .None => Tv.List { items: [] },
+            }
+        }
+        return Tv.Null
+    }
+    if results.len() > 0 {
+        return results[0].clone()
+    }
+    if allow_empty && pr.is_dict {
+        return Tv.Dict { entries: [] }
+    }
+    Tv.Null
+}
+
+/// yt-dlp `traverse_obj(obj, *paths, ...)`: try each path in order, first non-None result wins.
+pub fn traverse_paths(obj: Tv, paths: Vec<Vec<Key>>, opts: TraverseOpts) -> Option<Tv> fails { DlpError } {
+    for i in 0..paths.len() {
+        let is_last: bool = i + 1 == paths.len()
+        let r: Result<Tv, TravError> = try traverse_inner(obj, paths[i].clone(), is_last, true, opts)
+        match r {
+            .Ok(v) => {
+                if !tv_is_null(v) {
+                    return .Some(v)
+                }
+            },
+            .Err(e) => {
+                match e {
+                    TravError.Required { name } => {
+                        if is_last {
+                            return fail DlpError.make(.Extractor, "Unable to extract $name")
+                        }
+                    },
+                    TravError.Invalid { msg } => {
+                        return fail DlpError.make(.Extractor, msg)
+                    },
+                }
+            },
+        }
+    }
+    match opts.default {
+        .Some(d) => if tv_is_null(d.clone()) { Option.None } else { .Some(d.clone()) },
+        .None => Option.None,
+    }
+}
+
+/// Single-path convenience wrapper around `traverse_paths`.
+pub fn traverse_obj(obj: Tv, path: Vec<Key>, opts: TraverseOpts) -> Option<Tv> fails { DlpError } {
+    let paths: Vec<Vec<Key>> = [path.clone()]
+    traverse_paths(obj, paths, opts)?
+}
+
+/// `get_first(obj, *paths, **kwargs)` from traversal.py.
+pub fn get_first(obj: Tv, paths: Vec<Vec<Key>>, opts: TraverseOpts) -> Option<Tv> fails { DlpError } {
+    let new_paths: Vec<Vec<Key>> = []
+    for p in paths {
+        let np: Vec<Key> = [key_ellipsis()]
+        for k in p {
+            np.push(k.clone())
+        }
+        new_paths.push(np)
+    }
+    let o: TraverseOpts = TraverseOpts {
+        default: opts.default.clone(),
+        expected_type: opts.expected_type.clone(),
+        get_all: false,
+        casesense: opts.casesense,
+        traverse_string: opts.traverse_string,
+    }
+    traverse_paths(obj, new_paths, o)?
+}
+
+// ---------- Json adapters ----------
+
+pub fn tv_from_json(v: Json) -> Tv {
+    match v.clone() {
+        Json.Null => Tv.Null,
+        Json.Bool { v: b } => Tv.Bool { v: b },
+        Json.Num { text, is_int } => {
+            if is_int {
+                match parse_i64_opt(text.clone()) {
+                    .Some(n) => Tv.Int { v: n },
+                    .None => Tv.Float { v: std.num.parse_f64(text) ?? 0.0f64 },
+                }
+            } else {
+                match try std.num.parse_f64(text) {
+                    .Ok(f) => Tv.Float { v: f },
+                    .Err(_) => Tv.Null,
+                }
+            }
+        },
+        Json.Str { v: s } => Tv.Str { v: s },
+        Json.List { items } => {
+            let out: Vec<Tv> = []
+            for it in items {
+                out.push(tv_from_json(it))
+            }
+            Tv.List { items: out }
+        },
+        Json.Object { keys, values } => {
+            let entries: Vec<(Tv, Tv)> = []
+            for i in 0..keys.len() {
+                entries.push((Tv.Str { v: keys[i].clone() }, tv_from_json(values[i].clone())))
+            }
+            Tv.Dict { entries: entries }
+        },
+    }
+}
+
+pub fn tv_to_json(v: Tv) -> Json {
+    match v.clone() {
+        Tv.Null => Json.Null,
+        Tv.Bool { v: b } => Json.Bool { v: b },
+        Tv.Int { v: i } => Json.Num { text: std.text.show(i), is_int: true },
+        Tv.Float { v: f } => Json.Num { text: py_float_repr(f), is_int: false },
+        Tv.Str { v: s } => Json.Str { v: s },
+        Tv.List { items } | Tv.Tuple { items } => {
+            let out: Vec<Json> = []
+            for it in items {
+                out.push(tv_to_json(it))
+            }
+            Json.List { items: out }
+        },
+        Tv.Dict { entries } => {
+            let keys: Vec<str> = []
+            let values: Vec<Json> = []
+            for (k, val) in entries {
+                let ks: str = match k {
+                    Tv.Str { v: s } => s.clone(),
+                    other => tv_py_str(other),
+                }
+                keys.push(ks)
+                values.push(tv_to_json(val))
+            }
+            Json.Object { keys: keys, values: values }
+        },
+        Tv.Ellipsis => Json.Null,
+        Tv.ReMatch { m } => Json.Str { v: m.text },
+        Tv.Xml { el } => Json.Str { v: el.tag },
+        Tv.Morsel { m } => {
+            let keys: Vec<str> = []
+            let values: Vec<Json> = []
+            for (k, val) in morsel_entries(m) {
+                keys.push(tv_py_str(k))
+                values.push(tv_to_json(val))
+            }
+            Json.Object { keys: keys, values: values }
+        },
+    }
+}
+
+pub fn traverse_json(obj: Json, path: Vec<Key>, opts: TraverseOpts) -> Option<Json> fails { DlpError } {
+    let tv: Tv = tv_from_json(obj)
+    match traverse_obj(tv, path, opts)? {
+        .Some(v) => .Some(tv_to_json(v)),
+        .None => Option.None,
+    }
+}
+
+pub fn traverse_json_paths(obj: Json, paths: Vec<Vec<Key>>, opts: TraverseOpts) -> Option<Json> fails { DlpError } {
+    let tv: Tv = tv_from_json(obj)
+    match traverse_paths(tv, paths, opts)? {
+        .Some(v) => .Some(tv_to_json(v)),
+        .None => Option.None,
+    }
+}
+
+// ---------- Helpers ported from traversal.py ----------
+
 /// Shallow-merge `b` into a copy of `a`, preserving key order (yt-dlp `merge_dicts`).
 pub fn merge_dicts(a: Info, b: Info) -> Info {
     let out: Info = a.clone()
@@ -8,15 +2127,6 @@ pub fn merge_dicts(a: Info, b: Info) -> Info {
         out.set(entries[i].0.clone(), entries[i].1.clone())
     }
     out
-}
-
-/// Stub of yt-dlp `traverse_obj`: returns the object for the empty path, else None.
-pub fn traverse_obj(obj: Json, path: str) -> Option<Json> {
-    if path.len() == 0 {
-        .Some(obj.clone())
-    } else {
-        Option.None
-    }
 }
 
 pub fn T(key: str) -> str {
@@ -38,4 +2148,1248 @@ pub fn require(obj: Option<Json>, msg: str) -> Json fails { DlpError } {
         .Some(v) => v,
         .None => fail DlpError.make(.Extractor, msg),
     }
+}
+
+pub fn require_json(obj: Option<Json>, name: str) -> Json fails { DlpError } {
+    match obj.clone() {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract $name"),
+    }
+}
+
+pub struct SubsOpts {
+    pub lang: Option<str> = .Some("und"),
+    pub ext: Option<str> = .None,
+}
+
+pub fn SubsOpts.new() -> SubsOpts {
+    SubsOpts { lang: .Some("und"), ext: .None }
+}
+
+fn is_url_or_none_str(s: str) -> bool {
+    let t: str = s.trim()
+    if t.len() == 0 {
+        return false
+    }
+    if t.starts_with("//") {
+        return true
+    }
+    let colon: Option<u64> = Option.None
+    for i in 0..t.len() {
+        if t.byte(i) == 58u8 {
+            colon = .Some(i)
+            break
+        }
+    }
+    match colon {
+        .Some(i) => {
+            if i + 2 >= t.len() {
+                return false
+            }
+            if !(t.byte(i + 1) == 47u8 && t.byte(i + 2) == 47u8) {
+                return false
+            }
+            let scheme: str = std.text.lower(t[0..i].clone())
+            scheme == "http" || scheme == "https" || scheme == "rtmp" || scheme == "rtsp" || scheme == "rtmpe" || scheme == "rtmps" || scheme == "rtmpt" || scheme == "rtmpte" || scheme == "rtmpts" || scheme == "rtmfp" || scheme == "ftp" || scheme == "ftps" || scheme == "ws" || scheme == "wss"
+        },
+        .None => false,
+    }
+}
+
+pub fn tv_url_or_none(v: Tv) -> Option<Tv> {
+    match v {
+        Tv.Str { v: s } => {
+            if is_url_or_none_str(s.clone()) {
+                .Some(Tv.Str { v: s.trim().clone() })
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn subs_add_one(sub: Tv, lang: Option<str>, ext: Option<str>, mut group_ids: Vec<str>, mut group_subs: Vec<Vec<Tv>>) {
+    let entries: Vec<(Tv, Tv)> = match sub {
+        Tv.Dict { entries } => entries,
+        _ => return,
+    }
+    let url_val: Tv = dict_lookup_tv(entries.clone(), Tv.Str { v: "url" })
+    let data_val: Tv = dict_lookup_tv(entries.clone(), Tv.Str { v: "data" })
+    let url_ok: bool = match url_val.clone() {
+        Tv.Str { v: s } => is_url_or_none_str(s),
+        _ => false,
+    }
+    let data_ok: bool = tv_truthy(data_val)
+    if !(url_ok || data_ok) {
+        return
+    }
+    let new_entries: Vec<(Tv, Tv)> = []
+    let id_val: Tv = Tv.Null
+    for i in 0..entries.len() {
+        let k: Tv = entries[i].0.clone()
+        let v: Tv = entries[i].1.clone()
+        let is_id: bool = false
+        match k.clone() {
+            Tv.Str { v: ks } => {
+                if ks == "id" {
+                    is_id = true
+                }
+            },
+            _ => {}
+        }
+        if is_id {
+            id_val = v
+        } else {
+            new_entries.push((k, v))
+        }
+    }
+    let sub_id: str = ""
+    let have_id: bool = false
+    match id_val {
+        Tv.Str { v: s } => {
+            if s.len() > 0 {
+                sub_id = s
+                have_id = true
+            }
+        },
+        _ => {}
+    }
+    if !have_id {
+        match lang.clone() {
+            .Some(l) => {
+                if l.len() > 0 {
+                    sub_id = l
+                    have_id = true
+                }
+            },
+            .None => {}
+        }
+    }
+    if !have_id {
+        return
+    }
+    let ext_idx: Option<u64> = Option.None
+    let ext_val: Tv = Tv.Null
+    for i in 0..new_entries.len() {
+        let is_ext: bool = false
+        match new_entries[i].0.clone() {
+            Tv.Str { v: ks } => {
+                if ks == "ext" {
+                    is_ext = true
+                }
+            },
+            _ => {}
+        }
+        if is_ext {
+            ext_idx = .Some(i)
+            ext_val = new_entries[i].1.clone()
+        }
+    }
+    let valid_ext: bool = false
+    match ext_val {
+        Tv.Str { v: s } => {
+            if s.len() > 0 {
+                valid_ext = true
+            }
+        },
+        _ => {}
+    }
+    if !valid_ext {
+        let use_default: bool = false
+        let def_ext: str = ""
+        match ext.clone() {
+            .Some(e) => {
+                if e.len() > 0 {
+                    use_default = true
+                    def_ext = e
+                }
+            },
+            .None => {}
+        }
+        if use_default {
+            match ext_idx {
+                .Some(i) => {
+                    new_entries[i].1 = Tv.Str { v: def_ext }
+                },
+                .None => {
+                    new_entries.push((Tv.Str { v: "ext" }, Tv.Str { v: def_ext }))
+                },
+            }
+        } else {
+            match ext_idx {
+                .Some(i) => {
+                    let _removed: (Tv, Tv) = new_entries.remove(i) ?? (Tv.Null, Tv.Null)
+                },
+                .None => {}
+            }
+        }
+    }
+    let sub_tv: Tv = Tv.Dict { entries: new_entries }
+    let gi: u64 = 0
+    let found_g: bool = false
+    while gi < group_ids.len() && !found_g {
+        if group_ids[gi] == sub_id {
+            group_subs[gi].push(sub_tv.clone())
+            found_g = true
+        }
+        gi += 1
+    }
+    if !found_g {
+        group_ids.push(sub_id.clone())
+        let new_group: Vec<Tv> = [sub_tv]
+        group_subs.push(new_group)
+    }
+}
+
+priv fn subs_list_core(subs: Tv, lang: Option<str>, ext: Option<str>) -> Tv {
+    let items: Vec<Tv> = match subs.clone() {
+        Tv.List { items } => items,
+        Tv.Tuple { items } => items,
+        _ => return Tv.Null,
+    }
+    let group_ids: Vec<str> = []
+    let group_subs: Vec<Vec<Tv>> = []
+    for sub in items {
+        subs_add_one(sub, lang, ext, mut group_ids, mut group_subs)
+    }
+    for gi in 0..group_subs.len() {
+        let group: Vec<Tv> = group_subs[gi].clone()
+        let keys: Vec<i64> = []
+        let cleaned: Vec<Tv> = []
+        for si in 0..group.len() {
+            let entries: Vec<(Tv, Tv)> = match group[si].clone() {
+                Tv.Dict { entries } => entries,
+                _ => [],
+            }
+            let q_val: Tv = Tv.Null
+            let kept: Vec<(Tv, Tv)> = []
+            for i in 0..entries.len() {
+                let k: Tv = entries[i].0.clone()
+                let v: Tv = entries[i].1.clone()
+                let is_q: bool = false
+                match k.clone() {
+                    Tv.Str { v: ks } => {
+                        if ks == "quality" {
+                            is_q = true
+                        }
+                    },
+                    _ => {}
+                }
+                if is_q {
+                    q_val = v
+                } else {
+                    kept.push((k, v))
+                }
+            }
+            let q_num: i64 = if tv_truthy(q_val.clone()) {
+                match num_as_i64(q_val) {
+                    .Some(n) => n,
+                    .None => 0i64,
+                }
+            } else {
+                0i64
+            }
+            keys.push(q_num)
+            cleaned.push(Tv.Dict { entries: kept })
+        }
+        let i: u64 = 1
+        while i < cleaned.len() {
+            let cur: Tv = cleaned[i].clone()
+            let ck: i64 = keys[i]
+            let j: u64 = i
+            let moving: bool = true
+            while j > 0 && moving {
+                if keys[j - 1] > ck {
+                    let prev: Tv = cleaned[j - 1].clone()
+                    let prev_k: i64 = keys[j - 1]
+                    let _old1: Tv = std.Vec.replace(mut cleaned, j, prev) ?? Tv.Null
+                    let _old2: i64 = std.Vec.replace(mut keys, j, prev_k) ?? 0i64
+                    j -= 1
+                } else {
+                    moving = false
+                }
+            }
+            let _old3: Tv = std.Vec.replace(mut cleaned, j, cur) ?? Tv.Null
+            let _old4: i64 = std.Vec.replace(mut keys, j, ck) ?? 0i64
+            i += 1
+        }
+        group_subs[gi] = cleaned
+    }
+    let out_entries: Vec<(Tv, Tv)> = []
+    for gi in 0..group_ids.len() {
+        out_entries.push((Tv.Str { v: group_ids[gi].clone() }, Tv.List { items: group_subs[gi].clone() }))
+    }
+    Tv.Dict { entries: out_entries }
+}
+
+/// Convert subtitles from a traversal into a subtitle dict (`subs_list_to_dict`).
+pub fn subs_list_to_dict(subs: Tv, opts: SubsOpts) -> Option<Tv> {
+    let r: Tv = subs_list_core(subs, opts.lang, opts.ext)
+    if tv_is_null(r.clone()) {
+        Option.None
+    } else {
+        .Some(r)
+    }
+}
+
+pub fn subs_list_to_dict_with(subs: Tv, lang: Option<str>, ext: Option<str>) -> Option<Tv> {
+    let r: Tv = subs_list_core(subs, lang, ext)
+    if tv_is_null(r.clone()) {
+        Option.None
+    } else {
+        .Some(r)
+    }
+}
+
+// ---------- trim_str / unpack ----------
+
+pub struct TrimStr {
+    pub start: Option<str>,
+    pub end: Option<str>,
+}
+
+pub fn trim_str(start: Option<str>, end: Option<str>) -> TrimStr {
+    TrimStr { start: start.clone(), end: end.clone() }
+}
+
+pub fn TrimStr.apply(t: TrimStr, s: Option<str>) -> Option<str> {
+    match s {
+        .None => Option.None,
+        .Some(text) => {
+            let start_idx: u64 = 0u64
+            let has_start: bool = false
+            match t.start.clone() {
+                .Some(st) => {
+                    if st.len() > 0 && text.starts_with(st.clone()) {
+                        start_idx = st.len()
+                        has_start = true
+                    }
+                },
+                .None => {}
+            }
+            let _ = has_start
+            let has_end: bool = false
+            let end_len: u64 = 0u64
+            match t.end.clone() {
+                .Some(en) => {
+                    if en.len() > 0 && text.ends_with(en.clone()) {
+                        has_end = true
+                        end_len = en.len()
+                    }
+                },
+                .None => {}
+            }
+            if has_end {
+                let stop: u64 = if text.len() >= end_len { text.len() - end_len } else { 0u64 }
+                if start_idx >= stop {
+                    return .Some("")
+                }
+                return .Some(text[start_idx..stop].clone())
+            }
+            if start_idx >= text.len() {
+                return .Some("")
+            }
+            .Some(text[start_idx..].clone())
+        },
+    }
+}
+
+pub struct Unpacker {
+    pub kind: UnpackKind,
+    pub delim: str,
+}
+
+pub fn unpack(kind: UnpackKind, delim: str) -> Unpacker {
+    Unpacker { kind: kind, delim: delim.clone() }
+}
+
+priv fn unpack_apply(kind: UnpackKind, delim: str, items: Tv) -> Tv {
+    let seq: Vec<Tv> = match items {
+        Tv.List { items } => items,
+        Tv.Tuple { items } => items,
+        _ => return Tv.Null,
+    }
+    let out: str = ""
+    let first: bool = true
+    for it in seq {
+        match kind {
+            UnpackKind.JoinNonempty => {
+                if !tv_truthy(it.clone()) {
+                    // skip falsy
+                } else {
+                    if !first {
+                        out.push(delim)
+                    }
+                    out.push(tv_py_str(it))
+                    first = false
+                }
+            },
+            UnpackKind.Concat => {
+                out.push(tv_py_str(it))
+            },
+        }
+    }
+    Tv.Str { v: out }
+}
+
+pub fn Unpacker.apply(u: Unpacker, items: Tv) -> Option<Tv> {
+    let seq: Vec<Tv> = match items.clone() {
+        Tv.List { items } => items,
+        Tv.Tuple { items } => items,
+        _ => return Option.None,
+    }
+    let _ = seq
+    let r: Tv = unpack_apply(u.kind, u.delim, items)
+    if tv_is_null(r.clone()) {
+        Option.None
+    } else {
+        .Some(r)
+    }
+}
+
+pub fn unpack_join_nonempty(items: Tv, delim: str) -> Option<Tv> {
+    Unpacker.apply(Unpacker { kind: UnpackKind.JoinNonempty, delim: delim.clone() }, items)
+}
+
+pub fn unpack_concat(items: Tv) -> Option<Tv> {
+    Unpacker.apply(Unpacker { kind: UnpackKind.Concat, delim: "" }, items)
+}
+
+// ---------- dict_get ----------
+
+priv fn json_truthy(v: Json) -> bool {
+    match v {
+        Json.Null => false,
+        Json.Bool { v: b } => b,
+        Json.Num { text, .. } => {
+            let f: f64 = std.num.parse_f64(text) ?? 1.0f64
+            f != 0.0f64
+        },
+        Json.Str { v: s } => s.len() > 0,
+        Json.List { items } => items.len() > 0,
+        Json.Object { keys, .. } => keys.len() > 0,
+    }
+}
+
+/// yt-dlp `dict_get(d, key_or_keys, default=None, skip_false_values=True)`.
+pub fn dict_get(d: Info, keys: Vec<str>, default: Option<Json>, skip_false_values: bool) -> Option<Json> {
+    for k in keys {
+        match d.get(k) {
+            .Some(val) => {
+                let is_null: bool = match val {
+                    Json.Null => true,
+                    _ => false,
+                }
+                if !is_null && (json_truthy(val.clone()) || !skip_false_values) {
+                    return .Some(val.clone())
+                }
+            },
+            .None => {}
+        }
+    }
+    match default {
+        .Some(dv) => {
+            let is_null: bool = match dv {
+                Json.Null => true,
+                _ => false,
+            }
+            if is_null {
+                Option.None
+            } else {
+                .Some(dv.clone())
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+// ---------- HTML element helpers (private; utils.blood owns canonical copies) ----------
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn html_tag_name_end(s: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 58u8 || b == 95u8 || b == 45u8 || b == 46u8
+        if ok {
+            i += 1
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+priv fn html_find_tag_end(s: str, from: u64) -> Option<u64> {
+    // returns index just past the '>' that ends the tag starting at `from` ('<')
+    let i: u64 = from + 1
+    let quote: u8 = 0u8
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if quote != 0u8 {
+            if b == quote {
+                quote = 0u8
+            }
+        } else if b == 34u8 || b == 39u8 {
+            quote = b
+        } else if b == 62u8 {
+            return .Some(i + 1)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn html_parse_attrs(s: str, tag_start: u64, tag_end: u64, mut out: Vec<(str, str)>) {
+    // tag_start points at '<', tag_end just past '>'
+    let i: u64 = tag_start + 1
+    while i < tag_end && html_tag_name_end(s, i) > i {
+        i = html_tag_name_end(s, i)
+    }
+    let limit: u64 = if tag_end > 0 { tag_end - 1 } else { 0 }
+    while i < limit {
+        while i < limit && is_xml_ws(s.byte(i)) {
+            i += 1
+        }
+        if i >= limit {
+            return
+        }
+        if s.byte(i) == 47u8 {
+            i += 1
+        } else {
+            let nstart: u64 = i
+            while i < limit && !is_xml_ws(s.byte(i)) && s.byte(i) != 61u8 && s.byte(i) != 47u8 && s.byte(i) != 62u8 {
+                i += 1
+            }
+            if i == nstart {
+                i += 1
+            } else {
+                let name: str = s[nstart..i].clone()
+                while i < limit && is_xml_ws(s.byte(i)) {
+                    i += 1
+                }
+                let val: str = ""
+                if i < limit && s.byte(i) == 61u8 {
+                    i += 1
+                    while i < limit && is_xml_ws(s.byte(i)) {
+                        i += 1
+                    }
+                    if i < limit {
+                        let q: u8 = s.byte(i)
+                        if q == 34u8 || q == 39u8 {
+                            i += 1
+                            let vstart: u64 = i
+                            while i < limit && s.byte(i) != q {
+                                i += 1
+                            }
+                            val = s[vstart..i].clone()
+                            if i < limit {
+                                i += 1
+                            }
+                        } else {
+                            let vstart: u64 = i
+                            while i < limit && !is_xml_ws(s.byte(i)) && s.byte(i) != 62u8 {
+                                i += 1
+                            }
+                            val = s[vstart..i].clone()
+                        }
+                    }
+                }
+                out.push((name, val))
+            }
+        }
+    }
+}
+
+priv fn html_attr_matches(val: str, target: str, escape_value: bool) -> bool {
+    if escape_value {
+        val == target
+    } else {
+        match try regex.Matcher.compile(target, regex.CompileOptions {}) {
+            .Ok(m) => m.matches(val),
+            .Err(_) => false,
+        }
+    }
+}
+
+priv fn html_attr_lookup(attrs: Vec<(str, str)>, name: str) -> Option<str> {
+    for (k, v) in attrs {
+        if k == name {
+            return .Some(v.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn html_attr_lookup_ci(attrs: Vec<(str, str)>, name: str) -> Option<str> {
+    let target: str = std.text.lower(name)
+    for (k, v) in attrs {
+        if std.text.lower(k) == target {
+            return .Some(v.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn html_class_matches(val: str, cls: str) -> bool {
+    for tok in val.split(" ") {
+        if tok == cls {
+            return true
+        }
+    }
+    false
+}
+
+priv fn html_get_text_html_by_tag_at(tag: str, html_text: str, start: u64) -> Option<(str, str)> {
+    let target: str = std.text.lower(tag)
+    // verify opening tag at start
+    if start >= html_text.len() || html_text.byte(start) != 60u8 {
+        return Option.None
+    }
+    let nstart: u64 = start + 1
+    let nend: u64 = html_tag_name_end(html_text, nstart)
+    if nend == nstart {
+        return Option.None
+    }
+    let open_name: str = std.text.lower(html_text[nstart..nend].clone())
+    if open_name != target {
+        return Option.None
+    }
+    let open_end: u64 = html_find_tag_end(html_text, start)?
+    // self closing?
+    let k: u64 = open_end - 2
+    while k > start && is_xml_ws(html_text.byte(k)) {
+        k -= 1
+    }
+    if html_text.byte(k) == 47u8 {
+        return .Some(("", html_text[start..open_end].clone()))
+    }
+    let content_start: u64 = open_end
+    let depth: u64 = 1u64
+    let i: u64 = content_start
+    while i < html_text.len() {
+        if html_text.byte(i) == 60u8 {
+            if i + 3 < html_text.len() && html_text.byte(i + 1) == 33u8 && html_text.byte(i + 2) == 45u8 && html_text.byte(i + 3) == 45u8 {
+                // comment
+                let j: u64 = i + 4
+                let found: bool = false
+                while j + 2 < html_text.len() && !found {
+                    if html_text.byte(j) == 45u8 && html_text.byte(j + 1) == 45u8 && html_text.byte(j + 2) == 62u8 {
+                        found = true
+                    } else {
+                        j += 1
+                    }
+                }
+                i = if found { j + 3 } else { html_text.len() }
+            } else if i + 1 < html_text.len() && html_text.byte(i + 1) == 47u8 {
+                let cstart: u64 = i + 2
+                let cend: u64 = html_tag_name_end(html_text, cstart)
+                let cname: str = std.text.lower(html_text[cstart..cend].clone())
+                let ctag_end: u64 = html_find_tag_end(html_text, i) ?? html_text.len()
+                if cname == target {
+                    depth -= 1
+                    if depth == 0 {
+                        let content: str = html_text[content_start..i].clone()
+                        let whole: str = html_text[start..ctag_end].clone()
+                        return .Some((content, whole))
+                    }
+                }
+                i = ctag_end
+            } else {
+                let ostart: u64 = i + 1
+                let oend: u64 = html_tag_name_end(html_text, ostart)
+                let oname: str = std.text.lower(html_text[ostart..oend].clone())
+                let otag_end: u64 = html_find_tag_end(html_text, i) ?? html_text.len()
+                let self_close: bool = false
+                if otag_end >= 2 {
+                    let q: u64 = otag_end - 2
+                    while q > i && is_xml_ws(html_text.byte(q)) {
+                        q -= 1
+                    }
+                    if html_text.byte(q) == 47u8 {
+                        self_close = true
+                    }
+                }
+                if oname == target && !self_close {
+                    depth += 1
+                }
+                i = otag_end
+            }
+        } else {
+            i += 1
+        }
+    }
+    Option.None
+}
+
+priv fn html_get_text_html_by_tag(tag: str, html_text: str) -> Option<(str, str)> {
+    let target: str = std.text.lower(tag)
+    let i: u64 = 0
+    while i < html_text.len() {
+        if html_text.byte(i) == 60u8 && i + 1 < html_text.len() && html_text.byte(i + 1) != 47u8 && html_text.byte(i + 1) != 33u8 && html_text.byte(i + 1) != 63u8 {
+            let nstart: u64 = i + 1
+            let nend: u64 = html_tag_name_end(html_text, nstart)
+            let nm: str = std.text.lower(html_text[nstart..nend].clone())
+            if nm == target {
+                return html_get_text_html_by_tag_at(tag, html_text, i)
+            }
+            i = nend
+        } else {
+            i += 1
+        }
+    }
+    Option.None
+}
+
+priv fn html_strip_quotes(content: str) -> str {
+    if content.len() >= 2 {
+        let f: u8 = content.byte(0)
+        let l: u8 = content.byte(content.len() - 1)
+        if (f == 34u8 && l == 34u8) || (f == 39u8 && l == 39u8) {
+            return content[1..content.len() - 1].clone()
+        }
+    }
+    content.clone()
+}
+
+priv fn html_get_elements_text_html_by_attribute(attribute: str, value: str, html_text: str, tag_pattern: str, escape_value: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let tag_re: Option<regex.Matcher> = match try regex.Matcher.compile(tag_pattern, regex.CompileOptions {}) {
+        .Ok(m) => .Some(m),
+        .Err(_) => Option.None,
+    }
+    let i: u64 = 0
+    while i < html_text.len() {
+        if html_text.byte(i) == 60u8 && i + 1 < html_text.len() {
+            let nstart: u64 = i + 1
+            let nend: u64 = html_tag_name_end(html_text, nstart)
+            if nend > nstart {
+                let name: str = html_text[nstart..nend].clone()
+                let tag_ok: bool = false
+                if tag_re is .Some(m) {
+                    tag_ok = m.matches(name)
+                } else {
+                    tag_ok = name == tag_pattern
+                }
+                if tag_ok {
+                    match html_find_tag_end(html_text, i) {
+                        .Some(tend) => {
+                            let attrs: Vec<(str, str)> = []
+                            html_parse_attrs(html_text, i, tend, mut attrs)
+                            let val_opt: Option<str> = html_attr_lookup_ci(attrs, attribute)
+                            let matched: bool = false
+                            match val_opt {
+                                .Some(v) => matched = html_attr_matches(v, value, escape_value),
+                                .None => {}
+                            }
+                            if matched {
+                                match html_get_text_html_by_tag_at(name, html_text, i) {
+                                    .Some((content, whole)) => {
+                                        let c: str = html_strip_quotes(content)
+                                        let decoded: str = html.decode_entities(c)
+                                        out.push((decoded, whole))
+                                    },
+                                    .None => {}
+                                }
+                            }
+                            i = tend
+                        },
+                        .None => {
+                            i = html_text.len()
+                        },
+                    }
+                } else {
+                    i = nend
+                }
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn html_get_elements_by_class(cls: str, html_text: str, want_html: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < html_text.len() {
+        if html_text.byte(i) == 60u8 && i + 1 < html_text.len() {
+            let nstart: u64 = i + 1
+            let nend: u64 = html_tag_name_end(html_text, nstart)
+            if nend > nstart {
+                let name: str = html_text[nstart..nend].clone()
+                match html_find_tag_end(html_text, i) {
+                    .Some(tend) => {
+                        let attrs: Vec<(str, str)> = []
+                        html_parse_attrs(html_text, i, tend, mut attrs)
+                        let val_opt: Option<str> = html_attr_lookup_ci(attrs, "class")
+                        let matched: bool = false
+                        match val_opt {
+                            .Some(v) => matched = html_class_matches(v, cls),
+                            .None => {}
+                        }
+                        if matched {
+                            match html_get_text_html_by_tag_at(name, html_text, i) {
+                                .Some((content, whole)) => {
+                                    if want_html {
+                                        out.push(whole)
+                                    } else {
+                                        let c: str = html_strip_quotes(content)
+                                        out.push(html.decode_entities(c))
+                                    }
+                                },
+                                .None => {}
+                            }
+                        }
+                        i = tend
+                    },
+                    .None => {
+                        i = html_text.len()
+                    },
+                }
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+pub struct FindSpec {
+    pub tag: Option<str> = .None,
+    pub id: Option<str> = .None,
+    pub cls: Option<str> = .None,
+    pub attr: Option<str> = .None,
+    pub value: Option<str> = .None,
+    pub html: bool = false,
+    pub regex: bool = false,
+}
+
+pub fn FindSpec.new() -> FindSpec {
+    FindSpec {
+        tag: .None,
+        id: .None,
+        cls: .None,
+        attr: .None,
+        value: .None,
+        html: false,
+        regex: false,
+    }
+}
+
+pub struct ElementFinder {
+    pub mode: u64,
+    pub tag: str,
+    pub attr: str,
+    pub value: str,
+    pub html: bool,
+    pub escape_value: bool,
+}
+
+priv fn any_tag() -> str {
+    "[\\w:.-]+"
+}
+
+priv fn opt_nonempty(o: Option<str>) -> bool {
+    match o {
+        .Some(s) => s.len() > 0,
+        .None => false,
+    }
+}
+
+/// yt-dlp `find_element(*, tag=None, id=None, cls=None, attr=None, value=None, html=False, regex=False)`.
+pub fn find_element(spec: FindSpec) -> ElementFinder fails { DlpError } {
+    let has_tag: bool = opt_nonempty(spec.tag.clone())
+    let has_id: bool = opt_nonempty(spec.id.clone())
+    let has_cls: bool = opt_nonempty(spec.cls.clone())
+    let has_attr: bool = opt_nonempty(spec.attr.clone())
+    let has_value: bool = opt_nonempty(spec.value.clone())
+    if !(has_tag || has_id || has_cls || (has_attr && has_value)) {
+        fail DlpError.make(.Usage, "One of tag, id, cls or (attr AND value) is required")
+    }
+    if has_attr && has_value {
+        if has_cls {
+            fail DlpError.make(.Usage, "Cannot match both attr and cls")
+        }
+        if has_id {
+            fail DlpError.make(.Usage, "Cannot match both attr and id")
+        }
+        let tag_s: str = match spec.tag.clone() {
+            .Some(t) => if t.len() > 0 { t } else { any_tag() },
+            .None => any_tag(),
+        }
+        return ElementFinder {
+            mode: 1u64,
+            tag: tag_s,
+            attr: spec.attr.clone() ?? "",
+            value: spec.value.clone() ?? "",
+            html: spec.html,
+            escape_value: !spec.regex,
+        }
+    }
+    if has_cls {
+        if has_id {
+            fail DlpError.make(.Usage, "Cannot match both cls and id")
+        }
+        let tag_is_some: bool = match spec.tag {
+            .Some(_) => true,
+            .None => false,
+        }
+        if tag_is_some {
+            fail DlpError.make(.Usage, "Cannot match both cls and tag")
+        }
+        if spec.regex {
+            fail DlpError.make(.Usage, "Cannot use regex with cls")
+        }
+        return ElementFinder {
+            mode: 2u64,
+            tag: "",
+            attr: "class",
+            value: spec.cls.clone() ?? "",
+            html: spec.html,
+            escape_value: true,
+        }
+    }
+    if has_id {
+        let tag_s: str = match spec.tag.clone() {
+            .Some(t) => if t.len() > 0 { t } else { any_tag() },
+            .None => any_tag(),
+        }
+        return ElementFinder {
+            mode: 1u64,
+            tag: tag_s,
+            attr: "id",
+            value: spec.id.clone() ?? "",
+            html: spec.html,
+            escape_value: !spec.regex,
+        }
+    }
+    // tag-only
+    ElementFinder {
+        mode: 3u64,
+        tag: spec.tag.clone() ?? "",
+        attr: "",
+        value: "",
+        html: spec.html,
+        escape_value: true,
+    }
+}
+
+pub fn ElementFinder.apply(f: ElementFinder, html_text: str) -> Option<str> {
+    if f.mode == 3u64 {
+        match html_get_text_html_by_tag(f.tag.clone(), html_text) {
+            .Some((content, whole)) => {
+                if f.html {
+                    .Some(whole)
+                } else {
+                    .Some(html.decode_entities(html_strip_quotes(content)))
+                }
+            },
+            .None => Option.None,
+        }
+    } else if f.mode == 2u64 {
+        let items: Vec<str> = html_get_elements_by_class(f.value.clone(), html_text, f.html)
+        if items.len() > 0 {
+            .Some(items[0].clone())
+        } else {
+            Option.None
+        }
+    } else {
+        let items: Vec<(str, str)> = html_get_elements_text_html_by_attribute(f.attr.clone(), f.value.clone(), html_text, f.tag.clone(), f.escape_value)
+        if items.len() == 0 {
+            return Option.None
+        }
+        if f.html {
+            .Some(items[0].1.clone())
+        } else {
+            .Some(items[0].0.clone())
+        }
+    }
+}
+
+pub struct ElementsFinder {
+    pub mode: u64,
+    pub tag: str,
+    pub attr: str,
+    pub value: str,
+    pub html: bool,
+    pub escape_value: bool,
+}
+
+/// yt-dlp `find_elements(*, tag=None, cls=None, attr=None, value=None, html=False, regex=False)`.
+pub fn find_elements(spec: FindSpec) -> ElementsFinder fails { DlpError } {
+    let id_is_some: bool = match spec.id {
+        .Some(_) => true,
+        .None => false,
+    }
+    if id_is_some {
+        fail DlpError.make(.Usage, "find_elements does not accept id")
+    }
+    let has_cls: bool = opt_nonempty(spec.cls.clone())
+    let has_attr: bool = opt_nonempty(spec.attr.clone())
+    let has_value: bool = opt_nonempty(spec.value.clone())
+    if !(has_cls || (has_attr && has_value)) {
+        fail DlpError.make(.Usage, "One of cls or (attr AND value) is required")
+    }
+    if has_attr && has_value {
+        if has_cls {
+            fail DlpError.make(.Usage, "Cannot match both attr and cls")
+        }
+        let tag_s: str = match spec.tag.clone() {
+            .Some(t) => if t.len() > 0 { t } else { any_tag() },
+            .None => any_tag(),
+        }
+        return ElementsFinder {
+            mode: 1u64,
+            tag: tag_s,
+            attr: spec.attr.clone() ?? "",
+            value: spec.value.clone() ?? "",
+            html: spec.html,
+            escape_value: !spec.regex,
+        }
+    }
+    if opt_nonempty(spec.tag.clone()) {
+        fail DlpError.make(.Usage, "Cannot match both cls and tag")
+    }
+    if spec.regex {
+        fail DlpError.make(.Usage, "Cannot use regex with cls")
+    }
+    ElementsFinder {
+        mode: 2u64,
+        tag: "",
+        attr: "class",
+        value: spec.cls.clone() ?? "",
+        html: spec.html,
+        escape_value: true,
+    }
+}
+
+pub fn ElementsFinder.apply(f: ElementsFinder, html_text: str) -> Vec<str> {
+    if f.mode == 2u64 {
+        return html_get_elements_by_class(f.value.clone(), html_text, f.html)
+    }
+    let items: Vec<(str, str)> = html_get_elements_text_html_by_attribute(f.attr.clone(), f.value.clone(), html_text, f.tag.clone(), f.escape_value)
+    let out: Vec<str> = []
+    if f.html {
+        for (_, whole) in items {
+            out.push(whole.clone())
+        }
+    } else {
+        for (content, _) in items {
+            out.push(content.clone())
+        }
+    }
+    out
+}
+
+// ---------- compat helpers (test/test_compat.py) ----------
+
+/// yt-dlp `compat_expanduser` (POSIX behavior: expands `~` using HOME).
+pub fn compat_expanduser(path: str) -> str needs { std.sys.Env } {
+    let home: Option<str> = std.sys.Env.var_non_empty("HOME")
+    if path.len() == 0 || path.byte(0) != 126u8 {
+        return path.clone()
+    }
+    if path == "~" {
+        return match home {
+            .Some(h) => h,
+            .None => path.clone(),
+        }
+    }
+    if path.starts_with("~/") {
+        return match home {
+            .Some(h) => "$h${path[1..].clone()}",
+            .None => path.clone(),
+        }
+    }
+    path.clone()
+}
+
+/// `struct.unpack(format, data)` for unsigned integer formats (`B H I L Q`).
+pub fn compat_struct_unpack(format: str, data: [u8]) -> Option<Vec<u64>> {
+    let big_endian: bool = true
+    let i: u64 = 0
+    if format.len() > 0 {
+        let b0: u8 = format.byte(0)
+        if b0 == 33u8 || b0 == 62u8 {
+            big_endian = true
+            i = 1
+        } else if b0 == 60u8 || b0 == 61u8 {
+            big_endian = false
+            i = 1
+        }
+    }
+    let out: Vec<u64> = []
+    let pos: u64 = 0
+    while i < format.len() {
+        let count: u64 = 0
+        let have_count: bool = false
+        while i < format.len() {
+            let b: u8 = format.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                count = count * 10u64 + (b - 48u8).to_u64()
+                have_count = true
+                i += 1
+            } else {
+                break
+            }
+        }
+        if !have_count {
+            count = 1u64
+        }
+        if i >= format.len() {
+            break
+        }
+        let c: u8 = format.byte(i)
+        i += 1
+        let size: u64 = if c == 66u8 {
+            1u64
+        } else if c == 72u8 {
+            2u64
+        } else if c == 73u8 || c == 76u8 {
+            4u64
+        } else if c == 81u8 {
+            8u64
+        } else {
+            return Option.None
+        }
+        let r: u64 = 0
+        while r < count {
+            if pos + size > data.len() {
+                return Option.None
+            }
+            let val: u64 = 0u64
+            if big_endian {
+                let j: u64 = 0
+                while j < size {
+                    val = val * 256u64 + data[pos + j].to_u64()
+                    j += 1
+                }
+            } else {
+                let j: u64 = 0
+                while j < size {
+                    let mult: u64 = 1u64
+                    let k: u64 = 0
+                    while k < j {
+                        mult = mult * 256u64
+                        k += 1
+                    }
+                    val += data[pos + j].to_u64() * mult
+                    j += 1
+                }
+            }
+            out.push(val)
+            pos += size
+            r += 1
+        }
+    }
+    if pos != data.len() {
+        return Option.None
+    }
+    .Some(out)
+}
+
+@derive(Eq, Show)
+pub struct CompatDateTime {
+    pub year: i64,
+    pub month: u64,
+    pub day: u64,
+    pub hour: u64,
+    pub minute: u64,
+    pub second: u64,
+    pub microsecond: u64,
+}
+
+priv fn civil_from_days(days_in: i64) -> (i64, u64, u64) {
+    let z: i64 = days_in + 719468i64
+    let era: i64 = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    if m <= 2i64 {
+        y += 1i64
+    }
+    (y, m.to_u64(), d.to_u64())
+}
+
+priv fn round_half_even(x: f64) -> i64 {
+    let fl: i64 = x.to_i64()
+    let flf: f64 = fl.to_f64()
+    let frac: f64 = x - flf
+    if frac > 0.5f64 {
+        fl + 1i64
+    } else if frac < 0.5f64 {
+        fl
+    } else if fl - (fl / 2i64) * 2i64 == 0i64 {
+        fl
+    } else {
+        fl + 1i64
+    }
+}
+
+/// yt-dlp `compat_datetime_from_timestamp`: UTC datetime from a Unix timestamp.
+pub fn compat_datetime_from_timestamp(timestamp: f64) -> CompatDateTime {
+    let secs: i64 = timestamp.to_i64()
+    if timestamp < 0.0f64 && secs.to_f64() != timestamp {
+        secs -= 1i64
+    }
+    let frac: f64 = timestamp - secs.to_f64()
+    let micro: i64 = round_half_even(frac * 1000000.0f64)
+    if micro >= 1000000i64 {
+        micro -= 1000000i64
+        secs += 1i64
+    }
+    if micro < 0i64 {
+        micro = 0i64
+    }
+    let days: i64 = secs / 86400i64
+    let rem: i64 = secs - days * 86400i64
+    if rem < 0i64 {
+        rem += 86400i64
+        days -= 1i64
+    }
+    let (y, mo, d) = civil_from_days(days)
+    let hour: i64 = rem / 3600i64
+    let rem2: i64 = rem - hour * 3600i64
+    let minute: i64 = rem2 / 60i64
+    let second: i64 = rem2 - minute * 60i64
+    CompatDateTime {
+        year: y,
+        month: mo,
+        day: d,
+        hour: hour.to_u64(),
+        minute: minute.to_u64(),
+        second: second.to_u64(),
+        microsecond: micro.to_u64(),
+    }
+}
+
+/// Deprecated compat passthrough (`yt_dlp.compat.compat_basestring` etc.): appends a
+/// DeprecationWarning-shaped message and returns the legacy attribute value.
+pub fn compat_legacy_attr(attr: str, mut warnings: Vec<str>) -> Option<str> {
+    if attr == "compat_basestring" {
+        warnings.push("yt_dlp.compat._deprecated.compat_basestring is deprecated")
+        return .Some("str")
+    }
+    if attr == "compat_pycrypto_AES" {
+        warnings.push("yt_dlp.compat._deprecated.compat_pycrypto_AES is deprecated")
+        return .Some("AES")
+    }
+    Option.None
 }

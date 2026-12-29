@@ -1,5 +1,7 @@
 namespace bdlp
 
+pub const PROG_NAME: str = "blood-dlp"
+
 priv fn print_out(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out("${line}\n") ?? ()
 }
@@ -8,51 +10,206 @@ priv fn print_err(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(line)
 }
 
+pub fn prog_name() -> str {
+    PROG_NAME
+}
+
+pub fn usage_line() -> str {
+    "Usage: blood-dlp [OPTIONS] URL [URL...]"
+}
+
 priv fn usage_error(msg: str) -> u8 needs { std.sys.Stdio } {
-    print_err("Usage: blood-dlp [OPTIONS] URL [URL...]")
+    print_err("")
+    print_err(usage_line())
     print_err("")
     print_err("blood-dlp: error: $msg")
     2u8
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
-    if args.len() == 0 {
-        return usage_error("You must provide at least one URL.")
+pub fn no_url_message() -> str {
+    "You must provide at least one URL.\nType blood-dlp --help to see a list of all options."
+}
+
+priv fn is_private_opt(opt: str) -> bool {
+    match opt {
+        "-p" | "--password" | "-u" | "--username" | "--video-password" | "--ap-password" | "--ap-username" => true,
+        _ => false,
     }
+}
+
+priv fn scrub_eq(arg: str) -> str {
+    if !arg.contains("=") {
+        return arg.clone()
+    }
+    let idx: u64 = arg.find("=") ?? 0u64
+    let key: str = arg[0u64..idx].clone()
+    let val_len: u64 = arg.len() - idx - 1u64
+    if val_len == 0u64 {
+        return arg.clone()
+    }
+    if is_private_opt(key.clone()) {
+        "${key}=PRIVATE"
+    } else {
+        arg.clone()
+    }
+}
+
+/// yt-dlp `Config.hide_login_info`: scrubs `--username`/`-u`/`--password`/`-p`/`--video-password`/
+/// `--ap-username`/`--ap-password` values (both `=value` and separate-argument forms).
+pub fn hide_login_info(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args {
+        out.push(scrub_eq(a))
+    }
+    let i: u64 = 0u64
+    while i < out.len() {
+        if is_private_opt(out[i].clone()) && i + 1u64 < out.len() {
+            out[i + 1u64] = "PRIVATE"
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn py_quote(s: str) -> str {
+    let quote: str = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out: str = quote.clone()
+    for c in s.chars() {
+        let cp: u32 = c
+        if cp == 92u32 {
+            out.push("\\\\")
+        } else if cp == 39u32 && quote == "'" {
+            out.push("\\'")
+        } else if cp == 34u32 && quote == "\"" {
+            out.push("\\\"")
+        } else if cp == 10u32 {
+            out.push("\\n")
+        } else if cp == 13u32 {
+            out.push("\\r")
+        } else if cp == 9u32 {
+            out.push("\\t")
+        } else if cp < 32u32 || cp == 127u32 {
+            out.push("\\x")
+            let d1: u32 = (cp >> 4u32) & 15u32
+            let d2: u32 = cp & 15u32
+            let hex: str = "0123456789abcdef"
+            std.text.push_byte(mut out, hex.byte(d1.to_u64()) & 127u8)
+            std.text.push_byte(mut out, hex.byte(d2.to_u64()) & 127u8)
+        } else {
+            std.text.push_scalar(mut out, cp)
+        }
+    }
+    out.push(quote)
+    out
+}
+
+/// Python list repr of the command-line args with login secrets scrubbed, for `-v` debug output.
+pub fn format_command_line_config(args: Vec<str>) -> str {
+    let redacted: Vec<str> = hide_login_info(args)
+    let parts: Vec<str> = []
+    for a in redacted {
+        parts.push(py_quote(a))
+    }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+priv fn has_verbose(args: Vec<str>) -> bool {
+    for a in args {
+        if a == "--" {
+            break
+        }
+        if a == "-v" || a == "--verbose" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn print_extractor_names() needs { std.sys.Stdio } {
+    let defs: Vec<ExtractorDef> = gen_extractors()
+    for d in defs {
+        if d.name == "testurl" {
+            continue
+        }
+        print_out(d.name)
+    }
+}
+
+priv fn early_exit(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio } {
     for a in args {
         if a == "--" {
             break
         }
         if a == "--version" {
             print_out(version_line())
-            return 0
+            return .Some(0u8)
         }
         if a == "--help" || a == "-h" {
             print_out(help_text())
-            return 0
+            return .Some(0u8)
         }
+        if a == "--list-extractors" {
+            print_extractor_names()
+            return .Some(0u8)
+        }
+    }
+    Option.None
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    match early_exit(args.clone()) {
+        .Some(code) => return code,
+        .None => (),
+    }
+    if has_verbose(args.clone()) {
+        print_err("[debug] Command-line config: ${format_command_line_config(args.clone())}")
     }
     let parsed: Result<ParseOutcome, DlpError> = try parse_args(args.view_of())
     match parsed {
+        .Err(err) => {
+            match err.kind {
+                DlpErrorKind.Usage => usage_error(err.msg),
+                _ => {
+                    print_err("ERROR: ${err.msg}")
+                    1u8
+                },
+            }
+        },
         .Ok(outcome) => {
             if outcome.early_exit is .Some(code) {
                 return code
             }
-            if outcome.urls.len() == 0 {
-                return usage_error("You must provide at least one URL.")
+            let options: Options = outcome.options.clone()
+            if options.list_extractors {
+                print_extractor_names()
+                return 0u8
             }
-            print_err("ERROR: blood-dlp is a work in progress; extraction and downloading are not implemented yet")
-            1u8
-        },
-        .Err(err) => {
-            print_err("ERROR: $err")
-            1u8
+            if outcome.urls.len() == 0u64 {
+                return usage_error(no_url_message())
+            }
+            let limits: Limits = Limits.from_options(options.clone())
+            let _ = limits
+            let ydl: YoutubeDL = YoutubeDL.new(options.clone())
+            let download: bool = !options.simulate && !options.skip_download
+            for url in outcome.urls {
+                let res: Result<Info, DlpError> = try ydl.extract_info(url.clone(), download)
+                match res {
+                    .Ok(_info) => (),
+                    .Err(err) => {
+                        print_err("ERROR: ${err.msg}")
+                        if !options.ignoreerrors {
+                            return 1u8
+                        }
+                    },
+                }
+            }
+            0u8
         },
     }
 }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host } {
+    provide { http.Client.Host, HttpClient.Live } {
         let args: Vec<str> = std.os.args()
         run_cli(args)
     }

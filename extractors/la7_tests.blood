@@ -1,0 +1,52 @@
+namespace bdlp
+
+// Offline tests for the LA7 extractor (fixture: fixtures/extractors/la7/).
+
+priv const LA7_URL: str = "https://www.la7play.it/dream-bike-20-09-2026-393369"
+
+test "la7: URL matching" {
+    assert la7_suitable(LA7_URL)
+    assert la7_suitable("https://www.la7play.it/bellidentrobellifuori/rivedila7/belli-dentro-belli-fuori-puntata-del-932024-09-03-2024-530432")
+    assert la7_suitable("https://www.la7play.it/mercanti-dellanima-lai-e-il-nostro-futuro/episodi/st-1-episodio-2-395896")
+    assert la7_suitable("https://www.la7play.it/in-onda/video/crisi-in-venezuela-lintervista-a-luciana-castellina-05-01-2026-626950")
+    assert !la7_suitable("https://example.com/dream-bike-20-09-2026-393369")
+}
+
+test "la7: API URL builder matches captured endpoint" {
+    assert la7_api_url("cf87a75d078158e9", "/dream-bike-20-09-2026-393369") == "https://www.la7play.it/api/gql/cf87a75d078158e9/eyJwYXRoIjogIi9kcmVhbS1iaWtlLTIwLTA5LTIwMjYtMzkzMzY5In0="
+}
+
+test "la7: extract via fixture replay layer and registry dispatch" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/la7") } {
+        let info: Info = la7_extract(LA7_URL)?
+        assert info.get_str("id") == .Some("dream-bike-20-09-2026-393369")
+        assert info.get_str("title") == .Some("Puntata del 23/9/2026")
+        assert info.get_i64("duration") == .Some(1782i64)
+        assert info.get_i64("season_number") == .Some(1i64)
+        assert info.get_i64("episode_number") == .Some(1i64)
+        assert info.get_i64("timestamp") == .Some(1789858785i64)
+        assert info.get_i64("modified_timestamp") == .Some(1793618784i64)
+        assert info.get_str("thumbnail") == .Some("https://images.la7play.it/video/0/397/0_c4lgs673_0_zzscdbmp_2/puntata-del-23-9-2026/scena-854x480.webp")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("dash-v1-x3")
+                assert f0.get_str("vcodec") == .Some("avc1.64001f")
+                assert f0.get_str("protocol") == .Some("http_dash_segments")
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f1.get_str("format_id") == .Some("dash-a1-x3")
+                assert f1.get_str("ext") == .Some("m4a")
+                let f2: Info = Info.from_json(items[2].clone()) ?? Info.new()
+                assert f2.get_str("format_id") == .Some("hls-1326")
+                assert f2.get_str("protocol") == .Some("m3u8_native")
+                assert f2.get_i64("height") == .Some(720i64)
+            },
+            _ => assert false,
+        }
+        match suitable_extractor(LA7_URL) {
+            .Some(d) => assert d.ie_key == "LA7",
+            .None => assert false,
+        }
+    }
+}

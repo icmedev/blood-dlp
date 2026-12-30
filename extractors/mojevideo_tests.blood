@@ -1,0 +1,65 @@
+namespace bdlp
+
+// Offline tests for the Mojevideo extractor (fixture: fixtures/extractors/mojevideo/).
+
+priv const MOJEVIDEO_URL: str = "https://www.mojevideo.sk/video/3d17c/chlapci_dobetonovali_sme_mame_hotovo.html"
+
+priv fn mojevideo_fixture_html() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/mojevideo/req-01.html")?
+}
+
+test "mojevideo: URL matching" {
+    assert mojevideo_suitable(MOJEVIDEO_URL)
+    assert mojevideo_suitable("https://www.mojevideo.sk/video/14677/den_blbec.html")
+    assert mojevideo_suitable("https://www.mojevideo.sk/video/2feb2/band_maid_onset_(instrumental)_live_zepp_tokyo_(full_hd).html")
+    assert mojevideo_suitable("https://www.mojevideo.sk/video/352ee/amd_rx_6800_xt_vs_nvidia_rtx_3080_(test_v_9_hrach).html")
+    assert !mojevideo_suitable("https://www.mojevideo.sk/video/3d17c/")
+    assert !mojevideo_suitable("https://example.com/video/3d17c/x.html")
+}
+
+test "mojevideo: extract_from_html against captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = mojevideo_fixture_html()?
+        let info: Info = mojevideo_extract_from_html(MOJEVIDEO_URL, html)?
+        assert info.get_str("id") == .Some("3d17c")
+        assert info.get_str("display_id") == .Some("chlapci_dobetonovali_sme_mame_hotovo")
+        assert info.get_str("title") == .Some("Chlapci dobetónovali sme, máme hotovo!")
+        assert info.get_str("description") == .Some("Celodenná práca bola za pár sekúnd fuč. Betón stiekol k susedovi, kam aj zrútil celý plot, ktorý polámal aj tuje. Chlapom zostali iba oči pre plač.")
+        assert info.get_str("uploader") == .Some("luda")
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 20.9 && d < 21.1,
+            .None => assert false,
+        }
+        assert info.get_i64("timestamp") == .Some(1695129706i64)
+        assert info.get_i64("view_count") == .Some(19803i64)
+        assert info.get_i64("like_count") == .Some(31i64)
+        assert info.get_i64("dislike_count") == .Some(5i64)
+        assert info.get_i64("comment_count") == .Some(68i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("mp4-1")
+                assert f0.get_str("format_note") == .Some("normálna kvalita")
+                assert f0.get_str("url") == .Some("https://cache01.mojevideo.sk/securevideos69/250236.mp4?md5=k2VNrd20gYgKGcsywzEa4Q&expires=1798623300")
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f1.get_str("format_id") == .Some("mp4-0")
+                assert f1.get_str("format_note") == .Some("nízka kvalita")
+                assert f1.get_str("url") == .Some("https://cache01.mojevideo.sk/securevideos69/250236_lq.mp4?md5=TLdCESQoWEz3OzawU_7twg&expires=1798623300")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "mojevideo: extract via fixture replay layer and registry dispatch" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/mojevideo") } {
+        let info: Info = mojevideo_extract(MOJEVIDEO_URL)?
+        assert info.get_str("id") == .Some("3d17c")
+        assert info.get_str("title") == .Some("Chlapci dobetónovali sme, máme hotovo!")
+        match suitable_extractor(MOJEVIDEO_URL) {
+            .Some(d) => assert d.ie_key == "Mojevideo",
+            .None => assert false,
+        }
+    }
+}

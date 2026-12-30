@@ -1,0 +1,188 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="N1InfoI" name="N1Info:article" suitable="n1_suitable" extract="n1_extract" valid_url="https?://(?:(?:\\w+\\.)?n1info\\.\\w+|nova\\.rs)/(?:[^/?#]+/){1,2}(?P<id>[^/?#]+)"
+//
+// Port of yt_dlp/extractor/n1.py (N1InfoIIE, N1Info:article).
+// Upstream test: https://n1info.si/novice/svet/v-srbiji-samo-ta-konec-tedna-vec-kot-200-pozarov/
+// Emits a playlist of Brid/TargetVideo plugin entries (m3u8 formats inline), legacy <video>
+// url_transparent entries (N1InfoAsset) and YouTube/Reddit/Facebook iframe url entries.
+
+pub const N1_IE_KEY: str = "N1InfoI"
+pub const N1_IE_NAME: str = "N1Info:article"
+pub const N1_VALID_URL: str = "https?://(?:(?:\\w+\\.)?n1info\\.\\w+|nova\\.rs)/(?:[^/?#]+/){1,2}(?P<id>[^/?#]+)"
+pub const N1_PLUGIN_RE: str = "\\$$bp\\(\"(?:Brid|TargetVideo)_\\d+\",\\s(.+?)\\);"
+
+pub fn n1_suitable(url: str) -> bool {
+    re_is_match(N1_VALID_URL, url)
+}
+
+priv fn n1_attr_opt(attrs: Vec<(str, Option<str>)>, name: str) -> Option<str> {
+    for a in attrs {
+        if a.0 == name {
+            return match a.1 {
+                .Some(v) => .Some(v.clone()),
+                .None => Option.None,
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn n1_hostname(url: str) -> str {
+    let p: UrlParts = parse_url(url)
+    let hostport: str = p.netloc
+    let at: u64 = hostport.rfind("@") ?? std.u64.MAX
+    let h: str = if at == std.u64.MAX { hostport.clone() } else { hostport[at + 1u64..].clone() }
+    let colon: u64 = h.find(":") ?? std.u64.MAX
+    let name: str = if colon == std.u64.MAX { h.clone() } else { h[0..colon].clone() }
+    std.text.ascii_lower_str(name)
+}
+
+priv fn n1_brid_formats(ie: InfoExtractor, m3u8_url: str, video_id: str) -> Vec<Info> needs { HttpClient } fails { DlpError } {
+    let out: Vec<Info> = []
+    let fetched: Option<(str, HttpResponse)> = ie.download_webpage_handle_opts(m3u8_url.clone(), video_id.clone(), "Downloading m3u8 information", .None, false)?
+    let (content, resp) = match fetched {
+        .Some(pair) => pair,
+        .None => return out,
+    }
+    if !content.starts_with("#EXTM3U") {
+        return out
+    }
+    let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { m3u8_url.clone() }
+    let pair: (Vec<Info>, Info) = ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, video_id, .Some("mp4"), "m3u8_native", false, .None)?
+    for f in pair.0 {
+        out.push(f.clone())
+    }
+    out
+}
+
+// Pure extraction from a captured page; `n1_extract` wraps it with the HTTP fetch.
+pub fn n1_extract_from_html(url: str, webpage: str) -> Info needs { HttpClient } fails { DlpError } {
+    let video_id: str = re_text_named(N1_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(N1_IE_KEY, N1_IE_NAME)
+    let title_opt: Option<str> = match ie.og_search_title(webpage.clone(), .None, false)? {
+        .Some(t) => .Some(t),
+        .None => ie.html_extract_title(webpage.clone()),
+    }
+    let title: str = title_opt ?? ""
+    let ts_str: Option<str> = match ie.og_search_property("published_time", webpage.clone(), .None, false)? {
+        .Some(v) => .Some(v),
+        .None => ie.html_search_meta("article:published_time", webpage.clone(), .None, false)?,
+    }
+    let timestamp: Option<i64> = match ts_str {
+        .Some(s) => unified_timestamp_local(.Some(s)),
+        .None => Option.None,
+    }
+    let plugin_data: Vec<str> = re_find_all_group1(N1_PLUGIN_RE, webpage.clone())
+    let entries: Vec<Json> = []
+    let last_video_id: str = video_id.clone()
+    if plugin_data.len() > 0u64 {
+        let site_id_opt: Option<str> = ie.html_search_regex("site:(\\d+)", webpage.clone(), "site id", .None, false)?
+        let site_id: str = match site_id_opt {
+            .Some(s) => s,
+            .None => {
+                let content_url: str = ie.html_search_meta("contentUrl", webpage.clone(), .None, true)? ?? ""
+                ie.search_regex("partners/(\\d+)", content_url, "site ID", .None, true)? ?? ""
+            },
+        }
+        let thumbnail_opt: Option<str> = ie.html_search_meta("thumbnailURL", webpage.clone(), .None, false)?
+        for video_data in plugin_data {
+            let parsed: Result<Json, DlpError> = try { parse_json_local(video_data, true, true)? }
+            let vd: Json = match parsed {
+                .Ok(v) => v,
+                .Err(_) => fail DlpError.make(.Extractor, "Unable to parse plugin JSON"),
+            }
+            let vid: str = ec_jget_str(vd, "video") ?? ""
+            if vid.len() == 0u64 {
+                continue
+            }
+            let m3u8_url: str = "https://cdn-uc.brid.tv/live/partners/$site_id/streaming/$vid/$vid.m3u8"
+            let fmts: Vec<Info> = n1_brid_formats(ie, m3u8_url, vid.clone())?
+            let fmts_json: Vec<Json> = []
+            for f in fmts {
+                fmts_json.push(f.to_json())
+            }
+            let e: Info = Info.new()
+            info_set_str(mut e, "id", vid.clone())
+            info_set_str(mut e, "title", title.clone())
+            info_set_opt_int(mut e, "timestamp", timestamp)
+            info_set_opt_str(mut e, "thumbnail", thumbnail_opt.clone())
+            e.set("formats", Json.list(fmts_json))
+            entries.push(e.to_json())
+            last_video_id = vid.clone()
+        }
+    } else {
+        let videos: Vec<str> = re_find_all_group1("(?m)(<video[^>]+>)", webpage.clone())
+        for video in videos {
+            let attrs: Vec<(str, Option<str>)> = extract_attributes(video)
+            let v_url: Option<str> = n1_attr_opt(attrs.clone(), "data-url")
+            let v_id: Option<str> = n1_attr_opt(attrs.clone(), "id")
+            let thumb_a: Option<str> = n1_attr_opt(attrs.clone(), "data-thumbnail")
+            let thumb_b: Option<str> = n1_attr_opt(attrs, "data-default_thumbnail")
+            let thumb_opt: Option<str> = match thumb_a {
+                .Some(t) => url_or_none_local(.Some(t)),
+                .None => match thumb_b {
+                    .Some(t) => url_or_none_local(.Some(t)),
+                    .None => Option.None,
+                },
+            }
+            let e: Info = Info.new()
+            e.set("_type", Json.str("url_transparent"))
+            match v_url {
+                .Some(u) => e.set("url", Json.str(u)),
+                .None => {},
+            }
+            match v_id {
+                .Some(i) => e.set("id", Json.str(i)),
+                .None => {},
+            }
+            e.set("title", Json.str(title.clone()))
+            info_set_opt_str(mut e, "thumbnail", thumb_opt)
+            info_set_opt_int(mut e, "timestamp", timestamp)
+            e.set("ie_key", Json.str("N1InfoAsset"))
+            entries.push(e.to_json())
+        }
+    }
+    let embedded_videos: Vec<str> = re_find_all_group1("(<iframe[^>]+>)", webpage.clone())
+    for embedded in embedded_videos {
+        let attrs: Vec<(str, Option<str>)> = extract_attributes(embedded)
+        let src: str = n1_attr_opt(attrs, "src") ?? ""
+        let hostname: str = n1_hostname(src.clone())
+        let ie_key: str = if hostname == "www.youtube.com" {
+            "Youtube"
+        } else if hostname == "www.redditmedia.com" {
+            "Reddit"
+        } else if hostname == "www.facebook.com" && src.contains("plugins/video") {
+            "FacebookPluginsVideo"
+        } else {
+            ""
+        }
+        if ie_key.len() > 0u64 {
+            let e: Info = Info.new()
+            e.set("_type", Json.str("url"))
+            e.set("url", Json.str(src.clone()))
+            e.set("ie_key", Json.str(ie_key))
+            entries.push(e.to_json())
+        }
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", last_video_id)
+    info_set_str(mut info, "title", title)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn n1_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !n1_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(N1_IE_KEY, N1_IE_NAME)
+    let video_id: str = re_text_named(N1_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), video_id, "webpage")?
+    n1_extract_from_html(url, webpage)?
+}

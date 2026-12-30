@@ -1,0 +1,42 @@
+namespace bdlp
+
+// Offline tests for the Zype companion extractor (requests recorded in fixtures/extractors/americastestkitchen/).
+
+priv const ZYPE_TEST_URL: str = "https://player.zype.com/embed/5b400b9ee338f922cb06450c.js?api_key=jZ9GUhRmxcPvX7M3SlfejB6Hle9jyHTdk2jVxG7wOHPLODgncEKVdPYBhuz9iWXQ"
+
+test "zype: URL matching" {
+    assert zype_suitable(ZYPE_TEST_URL)
+    assert zype_suitable("https://player.zype.com/embed/5b400b834b32992a310622b9.js?api_key=abc&autoplay=false")
+    assert zype_suitable("https://player.zype.com/embed/5b400b834b32992a310622b9.json?access_token=tok")
+    assert !zype_suitable("https://player.zype.com/embed/5b400b834b32992a310622b9.js")
+    assert !zype_suitable("https://example.com/embed/abc.js?api_key=x")
+}
+
+test "zype: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/americastestkitchen") } {
+        let info: Info = zype_extract(ZYPE_TEST_URL)?
+        assert info.get_str("id") == .Some("5b400b9ee338f922cb06450c")
+        assert info.get_str("title") == .Some("Weeknight Japanese Suppers")
+        assert info.get_str("display_id") == .Some("weeknight-japanese-suppers")
+        assert info.get_i64("duration") == .Some(1376i64)
+        assert info.get_i64("timestamp") == .Some(1523678400i64)
+        assert info.get_i64("average_rating") == .Some(0i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 4u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("hls-360")
+                assert f0.get_str("ext") == .Some("mp4")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+            },
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, .. }) => {
+                assert keys.len() == 1u64
+                assert keys.contains("en")
+            },
+            _ => assert false,
+        }
+    }
+}

@@ -1,0 +1,229 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Zype" name="Zype" suitable="zype_suitable" extract="zype_extract" valid_url="https?://player\\.zype\\.com/embed/(?P<id>[\\da-fA-F]+)\\.(?:js|json|html)\\?.*?(?:access_token|(?:ap[ip]|player)_key)="
+//
+// Port of yt_dlp/extractor/zype.py (ZypeIE). Companion dependency of AmericasTestKitchen:
+// its result is a url_transparent pointing at player.zype.com, resolved through this extractor.
+// Upstream test: https://player.zype.com/embed/5b400b834b32992a310622b9.js?api_key=...
+
+pub const ZYPE_IE_KEY: str = "Zype"
+pub const ZYPE_IE_NAME: str = "Zype"
+pub const ZYPE_VALID_URL: str = "https?://player\\.zype\\.com/embed/(?P<id>[\\da-fA-F]+)\\.(?:js|json|html)\\?.*?(?:access_token|(?:ap[ip]|player)_key)="
+
+pub fn zype_suitable(url: str) -> bool {
+    re_is_match(ZYPE_VALID_URL, url)
+}
+
+priv fn zype_m3u8_formats(ie: InfoExtractor, m3u8_url: str, video_id: str, fatal: bool) -> (Vec<Info>, Info) needs { HttpClient } fails { DlpError } {
+    let empty_f: Vec<Info> = []
+    let empty_s: Info = Info.new()
+    if m3u8_url.len() == 0u64 {
+        if fatal {
+            fail DlpError.make(.Extractor, "Failed to obtain m3u8 URL")
+        }
+        return (empty_f, empty_s)
+    }
+    let fetched: Option<(str, HttpResponse)> = ie.download_webpage_handle_opts(m3u8_url.clone(), video_id.clone(), "Downloading m3u8 information", .None, fatal)?
+    let (content, resp) = match fetched {
+        .Some(pair) => pair,
+        .None => return (empty_f, empty_s),
+    }
+    if !content.starts_with("#EXTM3U") {
+        if fatal {
+            fail DlpError.make(.Extractor, "Response data has no m3u header")
+        }
+        return (empty_f, empty_s)
+    }
+    let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { m3u8_url.clone() }
+    let parsed: (Vec<Info>, Info) = ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, video_id, .Some("mp4"), "m3u8_native", false, .Some("hls"))?
+    parsed
+}
+
+pub fn zype_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    let video_id: str = re_text_named(ZYPE_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ZYPE_IE_KEY, ZYPE_IE_NAME)
+    let json_url: str = re_replace_all("\\.(?:js|html)\\?", url.clone(), ".json?")
+    let data: Json = ie.download_json(json_url, video_id.clone(), "JSON metadata", Option.None)?
+    let response: Json = match j_obj_get(data, "response") { .Some(v) => v, .None => Json.Null }
+    let body: Json = match j_obj_get(response.clone(), "body") { .Some(v) => v, .None => Json.Null }
+    let video: Json = match j_obj_get(response, "video") { .Some(v) => v, .None => Json.Null }
+    let title: str = ec_jget_str(video.clone(), "title") ?? ""
+    let formats: Vec<Info> = []
+    let subtitles: Info = Info.new()
+    let text_tracks: Vec<Json> = []
+    match body.clone() {
+        Json.Object { .. } => {
+            let outputs: Vec<Json> = match j_obj_get(body.clone(), "outputs") { .Some(v) => j_as_list(v) ?? [], .None => [] }
+            for output in outputs {
+                let output_url: str = ec_jget_str(output.clone(), "url") ?? ""
+                if output_url.len() == 0u64 {
+                    continue
+                }
+                let name: str = ec_jget_str(output.clone(), "name") ?? ""
+                if name == "m3u8" {
+                    let pair: (Vec<Info>, Info) = zype_m3u8_formats(ie, output_url.clone(), video_id.clone(), false)?
+                    formats = pair.0
+                    subtitles = pair.1
+                } else {
+                    let f: Info = Info.new()
+                    f.set("format_id", Json.str(name.clone()))
+                    match jget_i64(output.clone(), "bitrate") {
+                        .Some(b) => f.set("tbr", Json.int(b)),
+                        .None => {},
+                    }
+                    f.set("url", Json.str(output_url.clone()))
+                    if name == "m4a" || name == "mp3" {
+                        f.set("vcodec", Json.str("none"))
+                    } else {
+                        match jget_i64(output.clone(), "height") {
+                            .Some(h) => f.set("height", Json.int(h)),
+                            .None => {},
+                        }
+                        match jget_i64(output.clone(), "width") {
+                            .Some(w) => f.set("width", Json.int(w)),
+                            .None => {},
+                        }
+                    }
+                    formats.push(f)
+                }
+            }
+            match j_obj_get(body.clone(), "subtitles") {
+                .Some(v) => if !j_is_null(v.clone()) { text_tracks = j_as_list(v) ?? [] },
+                .None => {},
+            }
+        },
+        _ => {
+            let body_str: str = match body.clone() {
+                Json.Str { v } => v,
+                _ => "",
+            }
+            let m3u8_url: str = re_first_group("[\"']([^\"']+\\.m3u8[^\"']*)[\"']", body_str.clone()) ?? ""
+            if m3u8_url.len() == 0u64 {
+                let source: str = ie.search_regex("(?s)sources\\s*:\\s*\\[\\s*({.+?})\\s*\\]", body_str.clone(), "source", .None, true)? ?? ""
+                let integration: str = ie.search_regex("\\bintegration\\s*:\\s*['\"]([^'\"]+)['\"]", source.clone(), "integration", .None, true)? ?? ""
+                if integration == "verizon-media" {
+                    let up_id: str = ie.search_regex("\\bid\\s*:\\s*['\"]([^'\"]+)['\"]", source, "id", .None, true)? ?? ""
+                    m3u8_url = "https://content.uplynk.com/$up_id.m3u8"
+                }
+            }
+            let pair: (Vec<Info>, Info) = zype_m3u8_formats(ie, m3u8_url, video_id.clone(), true)?
+            formats = pair.0
+            subtitles = pair.1
+            match ie.search_regex("textTracks\\s*:\\s*(\\[[^]]+\\])", body_str, "text tracks", .None, false)? {
+                .Some(tt) => {
+                    let converted: str = js_to_json_local(tt)
+                    let parsed: Json = parse_json_local(converted, true, true)?
+                    text_tracks = j_as_list(parsed) ?? []
+                },
+                .None => {},
+            }
+        },
+    }
+    for track in text_tracks {
+        let tt_url: str = match ec_jget_str(track.clone(), "file") {
+            .Some(u) => u,
+            .None => ec_jget_str(track.clone(), "src") ?? "",
+        }
+        if tt_url.len() == 0u64 {
+            continue
+        }
+        let label: str = match ec_jget_str(track.clone(), "label") {
+            .Some(l) => if l.len() > 0u64 { l } else { "English".clone() },
+            .None => "English",
+        }
+        let sub_entry: Info = Info.new()
+        sub_entry.set("url", Json.str(tt_url.clone()))
+        let existing: Vec<Json> = match subtitles.get(label.clone()) {
+            .Some(Json.List { items }) => items,
+            _ => [],
+        }
+        existing.push(sub_entry.to_json())
+        subtitles.set(label.clone(), Json.list(existing))
+    }
+    let thumbnails: Vec<Json> = []
+    match j_obj_get(video.clone(), "thumbnails") {
+        .Some(v) => {
+            for t in j_as_list(v) ?? [] {
+                let u: str = ec_jget_str(t.clone(), "url") ?? ""
+                if u.len() == 0u64 {
+                    continue
+                }
+                let tinfo: Info = Info.new()
+                tinfo.set("url", Json.str(u))
+                match jget_i64(t.clone(), "width") {
+                    .Some(w) => tinfo.set("width", Json.int(w)),
+                    .None => {},
+                }
+                match jget_i64(t.clone(), "height") {
+                    .Some(h) => tinfo.set("height", Json.int(h)),
+                    .None => {},
+                }
+                thumbnails.push(tinfo.to_json())
+            }
+        },
+        .None => {},
+    }
+    let desc: str = ""
+    match ec_jget_str(video.clone(), "description") {
+        .Some(d) => if d.len() > 0u64 { desc = d },
+        .None => {},
+    }
+    if desc.len() == 0u64 {
+        match ec_jget_str(video.clone(), "ott_description") {
+            .Some(d) => if d.len() > 0u64 { desc = d },
+            .None => {},
+        }
+    }
+    if desc.len() == 0u64 {
+        match ec_jget_str(video.clone(), "short_description") {
+            .Some(d) => if d.len() > 0u64 { desc = d },
+            .None => {},
+        }
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    match ec_jget_str(video.clone(), "friendly_title") {
+        .Some(ft) => info_set_str(mut info, "display_id", ft),
+        .None => {},
+    }
+    info_set_str(mut info, "title", title)
+    info.set("thumbnails", Json.list(thumbnails))
+    info_set_str(mut info, "description", desc)
+    match ec_jget_str(video.clone(), "published_at") {
+        .Some(pa) => match parse_iso8601_local(pa) {
+            .Some(epoch) => info_set_int(mut info, "timestamp", epoch),
+            .None => {},
+        },
+        .None => {},
+    }
+    match jget_i64(video.clone(), "duration") {
+        .Some(d) => info_set_int(mut info, "duration", d),
+        .None => {},
+    }
+    match jget_i64(video.clone(), "request_count") {
+        .Some(c) => info_set_int(mut info, "view_count", c),
+        .None => {},
+    }
+    match jget_i64(video.clone(), "rating") {
+        .Some(r) => info_set_int(mut info, "average_rating", r),
+        .None => {},
+    }
+    match jget_i64(video.clone(), "season") {
+        .Some(s) => info_set_int(mut info, "season_number", s),
+        .None => {},
+    }
+    match jget_i64(video.clone(), "episode") {
+        .Some(e) => info_set_int(mut info, "episode_number", e),
+        .None => {},
+    }
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    info.set("formats", Json.list(formats_json))
+    info.set("subtitles", subtitles.to_json())
+    info
+}

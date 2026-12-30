@@ -1,0 +1,281 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Globo" name="Globo" suitable="globo_suitable" extract="globo_extract" valid_url="(?:globo:|https?://[^/?#]+?\\.globo\\.com/(?:[^/?#]+/))(?P<id>\\d{7,})"
+// @bdlp-extractor ie_key="GloboArticle" name="GloboArticle" suitable="globo_article_suitable" extract="globo_article_extract" valid_url="https?://[^/?#]+\\.globo\\.com/(?:[^/?#]+/)*(?P<id>[^/?#.]+)(?:\\.html)?"
+//
+// Port of yt_dlp/extractor/globo.py (GloboIE + GloboArticleIE).
+// GloboArticle emits `globo:<id>` url entries resolved by the companion Globo extractor
+// in this same module (required for the article playlist to extract).
+// Upstream tests: https://globoplay.globo.com/v/3607726/ (Globo),
+//                 https://redeglobo.globo.com/rpc/meuparana/noticia/a-producao-de-chocolates-no-parana.ghtml (GloboArticle)
+
+pub const GLOBO_IE_KEY: str = "Globo"
+pub const GLOBO_IE_NAME: str = "Globo"
+pub const GLOBO_VALID_URL: str = "(?:globo:|https?://[^/?#]+?\\.globo\\.com/(?:[^/?#]+/))(?P<id>\\d{7,})"
+pub const GLOBO_ARTICLE_IE_KEY: str = "GloboArticle"
+pub const GLOBO_ARTICLE_IE_NAME: str = "GloboArticle"
+// Regex crate has no lookahead: the upstream `(?!globoplay)` exclusion is done in globo_article_suitable.
+pub const GLOBO_ARTICLE_VALID_URL: str = "https?://[^/?#]+\\.globo\\.com/(?:[^/?#]+/)*(?P<id>[^/?#.]+)(?:\\.html)?"
+pub const GLOBO_VIDEO_VIEW: str = "\n    query getVideoView($$videoId: ID!) {\n        video(id: $$videoId) {\n            duration\n            description\n            relatedEpisodeNumber\n            relatedSeasonNumber\n            headline\n            title {\n                originProgramId\n                headline\n            }\n        }\n    }\n    "
+
+pub fn globo_suitable(url: str) -> bool {
+    re_is_match(GLOBO_VALID_URL, url)
+}
+
+pub fn globo_article_suitable(url: str) -> bool {
+    if !re_is_match(GLOBO_ARTICLE_VALID_URL, url) {
+        return false
+    }
+    !re_is_match("^https?://globoplay\\.globo\\.com", url)
+}
+
+priv fn globo_str_or_none(v: Json) -> Option<str> {
+    match v.clone() {
+        Json.Str { v } => .Some(v),
+        Json.Num { text, .. } => .Some(text),
+        _ => Option.None,
+    }
+}
+
+priv fn globo_graphql_url(video_id: str) -> str {
+    let variables: str = "{\"videoId\": \"$video_id\"}"
+    let query: str = urlencode_pairs([
+        ("operationName", "getVideoView"),
+        ("variables", variables),
+        ("query", GLOBO_VIDEO_VIEW),
+    ])
+    "https://cloud-jarvis.globo.com/graphql?$query"
+}
+
+priv fn globo_video_session_body(video_id: str) -> str {
+    let vsid: str = "00000000-0000-4000-8000-000000000000"
+    "{\"player_type\": \"mirakulo_8k_hdr\", \"video_id\": \"$video_id\", \"quality\": \"max\", \"content_protection\": \"widevine\", \"vsid\": \"$vsid\", \"consumption\": \"streaming\", \"capabilities\": {\"low_latency\": true}, \"tz\": \"-03:00\", \"version\": 1}"
+}
+
+priv fn globo_mpd_formats(ie: InfoExtractor, mpd_url: str, video_id: str) -> (Vec<Info>, Info) needs { HttpClient } fails { DlpError } {
+    let doc_opt: Option<str> = ie.download_webpage_opts(mpd_url.clone(), video_id.clone(), "Downloading MPD manifest", .None, true)?
+    let doc: str = match doc_opt {
+        .Some(d) => d,
+        .None => fail DlpError.make(.Download, "Unable to download MPD manifest"),
+    }
+    let node: EcXmlNode = match parse_xml_doc(doc) {
+        .Some(n) => n,
+        .None => fail DlpError.make(.Extractor, "Unable to parse MPD manifest"),
+    }
+    let base: str = base_url_local(mpd_url.clone())
+    provide { std.sys.Stdio.Null } {
+        let pair: (Vec<Info>, Info) = ie.parse_mpd_formats_and_subtitles_node(node, mpd_url, video_id, .Some(base), .Some("dash"))?
+        return pair
+    }
+}
+
+pub fn globo_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    let video_id: str = re_text_named(GLOBO_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(GLOBO_IE_KEY, GLOBO_IE_NAME)
+    let gql_req: HttpRequest = HttpRequest.get(globo_graphql_url(video_id.clone()))
+        .with_header("content-type", "application/json")
+        .with_header("x-platform-id", "web")
+        .with_header("x-device-id", "desktop")
+        .with_header("x-client-version", "2024.12-5")
+    let gql_resp: HttpResponse = HttpClient.fetch(gql_req)?
+    let gql_text: str = std.text.from_utf8_lossy(gql_resp.body.view_of())
+    let gql_json: Json = parse_json_local(gql_text, true, true)?
+    let info_json: Json = match j_obj_get(gql_json, "data") {
+        .Some(d) => match j_obj_get(d, "video") {
+            .Some(v) => v,
+            .None => Json.Null,
+        },
+        .None => Json.Null,
+    }
+    let session_req: HttpRequest = HttpRequest.post("https://playback.video.globo.com/v4/video-session")
+        .with_header("Content-Type", "application/json")
+        .with_text_body(globo_video_session_body(video_id.clone()))
+    let session_resp: HttpResponse = HttpClient.fetch(session_req)?
+    let session_text: str = std.text.from_utf8_lossy(session_resp.body.view_of())
+    let session_json: Json = parse_json_local(session_text, true, true)?
+    match j_obj_get(session_json.clone(), "resource") {
+        .Some(resource) => match ec_jget_bool(resource, "drm_protection_enabled") {
+            .Some(true) => fail DlpError.make(.Extractor, "This video is DRM protected"),
+            _ => {},
+        },
+        .None => {},
+    }
+    let sources: Vec<Json> = match j_obj_get(session_json.clone(), "sources") { .Some(v) => j_as_list(v) ?? [], .None => [] }
+    if sources.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract video sources")
+    }
+    let main_source: Json = sources[0].clone()
+    let main_url: str = ec_jget_str(main_source.clone(), "url") ?? ""
+    let formats: Vec<Info> = []
+    let subtitles: Info = Info.new()
+    if determine_ext_local(main_url.clone()) == "mpd" {
+        let pair: (Vec<Info>, Info) = globo_mpd_formats(ie, main_url.clone(), video_id.clone())?
+        for f in pair.0 {
+            formats.push(f.clone())
+        }
+        match j_as_object(pair.1.to_json()) {
+            .Some(subs_obj) => {
+                for e in subs_obj.entries() {
+                    subtitles.set(e.0.clone(), e.1.clone())
+                }
+            },
+            .None => {},
+        }
+    } else if main_url.len() > 0u64 {
+        let fetched: Option<(str, HttpResponse)> = ie.download_webpage_handle_opts(main_url.clone(), video_id.clone(), "Downloading m3u8 information", .None, true)?
+        let (content, resp) = match fetched {
+            .Some(pair) => pair,
+            .None => fail DlpError.make(.Download, "Failed to download m3u8 information"),
+        }
+        if !content.starts_with("#EXTM3U") {
+            fail DlpError.make(.Extractor, "Response data has no m3u header")
+        }
+        let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { main_url.clone() }
+        let pair: (Vec<Info>, Info) = ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, video_id.clone(), .Some("mp4"), "m3u8_native", false, .Some("hls"))?
+        for f in pair.0 {
+            formats.push(f.clone())
+        }
+        match j_as_object(pair.1.to_json()) {
+            .Some(subs_obj) => {
+                for e in subs_obj.entries() {
+                    subtitles.set(e.0.clone(), e.1.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    // merge main_source.text[].caption/subtitle[].srt.url as pt-BR subtitles
+    match j_obj_get(main_source.clone(), "text") {
+        .Some(text_v) => {
+            for t in j_as_list(text_v) ?? [] {
+                for key in ["caption", "subtitle"] {
+                    match j_obj_get(t.clone(), key) {
+                        .Some(list_v) => {
+                            for c in j_as_list(list_v) ?? [] {
+                                let srt_url: str = match j_obj_get(c, "srt") {
+                                    .Some(srt) => ec_jget_str(srt, "url") ?? "",
+                                    .None => "",
+                                }
+                                match url_or_none_local(.Some(srt_url)) {
+                                    .Some(u) => {
+                                        let entry: Info = Info.new()
+                                        entry.set("url", Json.str(u.clone()))
+                                        entry.set("ext", Json.str(determine_ext_local(u)))
+                                        let existing: Vec<Json> = match subtitles.get("pt-BR".clone()) {
+                                            .Some(Json.List { items }) => items,
+                                            _ => [],
+                                        }
+                                        existing.push(entry.to_json())
+                                        subtitles.set("pt-BR".clone(), Json.list(existing))
+                                    },
+                                    .None => {},
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    match ec_jget_str(info_json.clone(), "headline") {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    match jget_f64(info_json.clone(), "duration") {
+        .Some(d) => info_set_f64(mut info, "duration", d / 1000.0),
+        .None => {},
+    }
+    match j_obj_get(info_json.clone(), "title") {
+        .Some(title_obj) => {
+            match ec_jget_str(title_obj.clone(), "headline") {
+                .Some(u) => info_set_str(mut info, "uploader", u),
+                .None => {},
+            }
+            match j_obj_get(title_obj, "originProgramId") {
+                .Some(op) => match globo_str_or_none(op) {
+                    .Some(s) => info_set_str(mut info, "uploader_id", s),
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match j_obj_get(info_json.clone(), "relatedEpisodeNumber") {
+        .Some(v) => match json_int_or_none(v) {
+            .Some(n) => info_set_int(mut info, "episode_number", n),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(info_json.clone(), "relatedSeasonNumber") {
+        .Some(v) => match json_int_or_none(v) {
+            .Some(n) => info_set_int(mut info, "season_number", n),
+            .None => {},
+        },
+        .None => {},
+    }
+    info.set("formats", Json.list(formats_json))
+    info.set("subtitles", subtitles.to_json())
+    info
+}
+
+pub fn globo_article_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !globo_article_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(GLOBO_ARTICLE_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(GLOBO_ARTICLE_IE_KEY, GLOBO_ARTICLE_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id.clone(), "webpage")?
+    let video_ids: Vec<str> = []
+    let regexes: Vec<str> = [
+        "\\bdata-video-id=[\"'](\\d{7,})[\"']",
+        "\\bdata-player-videosids=[\"'](\\d{7,})[\"']",
+        "\\bvideosIDs\\s*:\\s*[\"']?(\\d{7,})",
+        "\\bdata-id=[\"'](\\d{7,})[\"']",
+        "<div[^>]+\\bid=[\"'](\\d{7,})[\"']",
+        "<bs-player[^>]+\\bvideoid=[\"'](\\d{8,})[\"']",
+    ]
+    for pat in regexes {
+        for vid in re_find_all_group1(pat, webpage.clone()) {
+            video_ids.push(vid.clone())
+        }
+    }
+    let unique_ids: Vec<str> = ordered_set_local(video_ids)
+    let entries: Vec<Json> = []
+    // Workaround for a framework gap: core's extract_info_full does not dispatch an explicit
+    // ie_key to registry extractors, so resolve each `globo:<id>` entry via globo_extract here.
+    for vid in unique_ids {
+        let resolved: Info = globo_extract("globo:$vid")?
+        entries.push(resolved.to_json())
+    }
+    let title_opt: Option<str> = ie.og_search_title(webpage.clone(), .None, false)?
+    let title: str = match title_opt {
+        .Some(t) => t.trim().clone(),
+        .None => "",
+    }
+    let description_opt: Option<str> = ie.html_search_meta("description", webpage.clone(), .None, false)?
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", display_id)
+    if title.len() > 0u64 {
+        info_set_str(mut info, "title", title)
+    }
+    match description_opt {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => {},
+    }
+    info.set("entries", Json.list(entries))
+    info
+}

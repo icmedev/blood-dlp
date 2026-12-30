@@ -1,0 +1,209 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Bpb" name="Bpb" suitable="bpb_suitable" extract="bpb_extract" valid_url="https?://(?:www\\.|m\\.)?bpb\\.de/(?:[^/?#]+/)*(?P<id>\\d+)(?:[/?#]|$)"
+//
+// Port of yt_dlp/extractor/bpb.py (BpbIE, Bundeszentrale für politische Bildung).
+// Upstream test: https://www.bpb.de/mediathek/video/522184/krieg-flucht-und-falschmeldungen-wirstattdesinformation-2/
+
+pub const BPB_IE_KEY: str = "Bpb"
+pub const BPB_IE_NAME: str = "Bpb"
+pub const BPB_VALID_URL: str = "https?://(?:www\\.|m\\.)?bpb\\.de/(?:[^/?#]+/)*(?P<id>\\d+)(?:[/?#]|$)"
+
+pub fn bpb_suitable(url: str) -> bool {
+    re_is_match(BPB_VALID_URL, url)
+}
+
+priv fn bpb_meta_list_json(items: Vec<str>) -> Json {
+    let out: Vec<Json> = []
+    for s in items {
+        out.push(Json.str(s.clone()))
+    }
+    Json.list(out)
+}
+
+// Pure extraction from the captured page; `bpb_extract` wraps it with the HTTP fetch.
+pub fn bpb_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let video_id: str = re_text_named(BPB_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(BPB_IE_KEY, BPB_IE_NAME)
+    let title_html: str = get_element_by_class("opening-header__title", webpage.clone()) ?? ""
+    let title_opt: Option<str> = match re_text_named("(?P<title>[^<]*)<[^>]+>(?P<series>[^<]*)", title_html.clone(), "title") {
+        .Some(t) => {
+            let tt: str = t.trim().clone()
+            if tt.len() > 0u64 { .Some(tt) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+    let series_opt: Option<str> = match re_text_named("(?P<title>[^<]*)<[^>]+>(?P<series>[^<]*)", title_html, "series") {
+        .Some(s) => {
+            let ss: str = s.trim().clone()
+            if ss.len() > 0u64 { .Some(ss) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+    let desc_parts: Vec<str> = []
+    match get_element_by_class("opening-intro", webpage.clone()) {
+        .Some(intro_html) => {
+            let cleaned: str = clean_html_local(intro_html)
+            if cleaned.len() > 0u64 {
+                desc_parts.push(cleaned)
+            }
+        },
+        .None => {},
+    }
+    match get_element_text_and_html_by_tag("bpb-accordion-item", webpage.clone()) {
+        .Ok(pair) => {
+            match get_element_by_class("text-content", pair.0) {
+                .Some(tc_html) => {
+                    let cleaned: str = clean_html_local(tc_html)
+                    if cleaned.len() > 0u64 {
+                        desc_parts.push(cleaned)
+                    }
+                },
+                .None => {},
+            }
+        },
+        .Err(_) => {},
+    }
+    let description: str = std.text.join(desc_parts, "\n\n")
+    let author_meta: str = ie.html_search_meta("author", webpage.clone(), .None, false)? ?? ""
+    let creators: Vec<str> = []
+    let author_trim: str = author_meta.trim().clone()
+    if author_trim.len() > 0u64 {
+        creators.push(author_trim)
+    }
+    let uploader_opt: Option<str> = ie.html_search_meta("publisher", webpage.clone(), .None, false)?
+    let release_date: Option<str> = match ie.html_search_meta("date", webpage.clone(), .None, false)? {
+        .Some(d) => unified_strdate(d),
+        .None => Option.None,
+    }
+    let json_lds: Vec<Json> = ie.yield_json_ld(webpage.clone(), video_id.clone())
+    let tags: Vec<str> = []
+    for ld in json_lds {
+        match j_obj_get(ld, "keywords") {
+            .Some(Json.Str { v }) => {
+                for part in v.split(",") {
+                    tags.push(part.clone())
+                }
+            },
+            .Some(Json.List { items }) => {
+                for item in items {
+                    match j_as_str(item) {
+                        .Some(s) => tags.push(s),
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let formats: Vec<Info> = []
+    let thumbnail_opt: Option<str> = .None
+    let player_tags: Vec<str> = scan_tags(webpage.clone(), "bpb-player")
+    if player_tags.len() > 0u64 {
+        let attrs: Vec<(str, str)> = html_attr_parse(player_tags[0].clone())
+        match attrs_get(attrs.clone(), "poster") {
+            .Some(poster) => {
+                let joined: str = urljoin_local(url.clone(), poster)
+                if joined.len() > 0u64 {
+                    thumbnail_opt = .Some(joined)
+                }
+            },
+            .None => {},
+        }
+        match attrs_get(attrs, ":sources") {
+            .Some(sources_js) => {
+                let converted: str = js_to_json_local(sources_js)
+                let parsed: Result<Json, DlpError> = try { parse_json_local(converted, true, true)? }
+                match parsed {
+                    .Ok(sources_json) => {
+                        for source in j_as_list(sources_json) ?? [] {
+                            let src: str = ec_jget_str(source.clone(), "src") ?? ""
+                            let source_url: Option<str> = url_or_none_local(.Some(src))
+                            let source_url_s: str = match source_url {
+                                .Some(u) => u,
+                                .None => continue,
+                            }
+                            let source_type: str = ec_jget_str(source.clone(), "type") ?? ""
+                            let extension: Option<str> = mimetype2ext_local(source_type.clone())
+                            let note: Option<str> = re_first_group("[_-]([a-z]+)\\.[\\da-z]+(?:$|\\?)", source_url_s.clone())
+                            let f: Info = Info.new()
+                            f.set("url", Json.str(source_url_s.clone()))
+                            match extension.clone() {
+                                .Some(e) => f.set("ext", Json.str(e)),
+                                .None => f.set("ext", Json.Null),
+                            }
+                            if source_type.starts_with("video") {
+                                f.set("vcodec", Json.Null)
+                            } else {
+                                f.set("vcodec", Json.str("none"))
+                            }
+                            let quality: i64 = match note.clone() {
+                                .Some(n) => if n == "high" { 10i64 } else { 0i64 },
+                                .None => 0i64,
+                            }
+                            f.set("quality", Json.int(quality))
+                            match note.clone() {
+                                .Some(n) => f.set("format_note", Json.str(n)),
+                                .None => f.set("format_note", Json.Null),
+                            }
+                            let format_id: str = ec_join_nonempty([extension, note], "-")
+                            if format_id.len() > 0u64 {
+                                f.set("format_id", Json.str(format_id))
+                            }
+                            match ec_jget_str(source.clone(), "label") {
+                                .Some(label) => {
+                                    let res: Info = parse_resolution_local(label)
+                                    match info_get_i64(res.clone(), "width") {
+                                        .Some(w) => f.set("width", Json.int(w)),
+                                        .None => {},
+                                    }
+                                    match info_get_i64(res, "height") {
+                                        .Some(h) => f.set("height", Json.int(h)),
+                                        .None => {},
+                                    }
+                                },
+                                .None => {},
+                            }
+                            formats.push(f)
+                        }
+                    },
+                    .Err(_) => fail DlpError.make(.Extractor, "Unable to parse bpb-player :sources"),
+                }
+            },
+            .None => {},
+        }
+    }
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_opt_str(mut info, "title", title_opt)
+    info_set_opt_str(mut info, "series", series_opt)
+    if description.len() > 0u64 {
+        info_set_str(mut info, "description", description)
+    } else {
+        info_set_null(mut info, "description")
+    }
+    info.set("creators", bpb_meta_list_json(creators))
+    info_set_opt_str(mut info, "uploader", uploader_opt)
+    info_set_opt_str(mut info, "release_date", release_date)
+    info.set("tags", bpb_meta_list_json(tags))
+    info_set_opt_str(mut info, "thumbnail", thumbnail_opt)
+    info.set("formats", Json.list(formats_json))
+    info
+}
+
+pub fn bpb_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !bpb_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(BPB_IE_KEY, BPB_IE_NAME)
+    let video_id: str = re_text_named(BPB_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), video_id, "webpage")?
+    bpb_extract_from_html(url, webpage)?
+}

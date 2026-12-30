@@ -1,0 +1,67 @@
+namespace bdlp
+
+// Offline tests for the DetikEmbed extractor (fixture: fixtures/extractors/detik/).
+
+priv const DETIK_URL: str = "https://www.cnnindonesia.com/embed/video/846189"
+
+priv fn detik_fixture_html() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/detik/req-01.html")?
+}
+
+test "detik: URL matching (embed/shortlink shapes from upstream webpage tests)" {
+    assert detik_suitable("https://www.cnnindonesia.com/embed/video/846189")
+    assert detik_suitable("https://20.detik.com/otobuzz/20220704-220704093/mulai-rp-10-jutaan-ini-skema-kredit-mitsubishi-pajero-sport")
+    assert detik_suitable("https://pasangmata.detik.com/contribution/366649")
+    assert detik_suitable("https://www.insertlive.com/embed/video/290482")
+    assert detik_suitable("https://www.beautynesia.id/embed/video/261636")
+    assert detik_suitable("https://www.cnbcindonesia.com/embed/video/371839")
+    assert detik_suitable("https://dtk.id/NkISKr")
+    assert !detik_suitable("https://www.detik.com/berita/d-1234567/artikel-biasa")
+    assert !detik_suitable("https://example.com/embed/video/1")
+}
+
+test "detik: extract_from_html against captured fixture" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/detik") } {
+        let html: str = detik_fixture_html()?
+        let info: Info = detik_extract_from_html(DETIK_URL, html, .Some("Wed, 30 Dec 2026 05:37:49 GMT"))?
+        assert info.get_str("id") == .Some("846189")
+        assert info.get_str("display_id") == .Some("846189")
+        assert info.get_str("title") == .Some("Video CNN Indonesia - VIDEO: Momen Charles Disambut Meriah usai Dilantik jadi Raja Inggris")
+        assert info.get_str("description") == .Some("Raja Charles III menyapa ratusan simpatisan di luar Istana Buckingham setelah secara resmi diproklamasikan sebagai Raja Inggris, pada Sabtu (10/9).")
+        assert info.get_str("uploader") == .Some("REUTERS")
+        assert info.get_str("thumbnail") == .Some("https://akcdn.detik.net.id/visual/2022/09/11/thumbnail-video-1_169.jpeg?a=1&w=600")
+        assert info.get_i64("release_timestamp") == .Some(1662869995i64)
+        assert info.get_i64("timestamp") == .Some(1798609069i64)
+        match info.get("tags") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                assert j_as_str(items[0].clone()) == .Some("")
+            },
+            _ => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("1624")
+                assert f0.get_str("ext") == .Some("mp4")
+                assert f0.get_i64("height") == .Some(720i64)
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "detik: extract via fixture replay layer and registry dispatch" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/detik") } {
+        let info: Info = detik_extract(DETIK_URL)?
+        assert info.get_str("id") == .Some("846189")
+        assert info.get_str("title") == .Some("Video CNN Indonesia - VIDEO: Momen Charles Disambut Meriah usai Dilantik jadi Raja Inggris")
+        assert info.get_i64("timestamp") == .Some(1798609069i64)
+        match suitable_extractor(DETIK_URL) {
+            .Some(d) => assert d.ie_key == "DetikEmbed",
+            .None => assert false,
+        }
+    }
+}

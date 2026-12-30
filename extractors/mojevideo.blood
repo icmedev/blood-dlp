@@ -1,0 +1,115 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Mojevideo" name="Mojevideo" suitable="mojevideo_suitable" extract="mojevideo_extract" valid_url="https?://(?:www\\.)?mojevideo\\.sk/video/(?P<id>\\w+)/(?P<display_id>[\\w()]+?)\\.html"
+//
+// Port of yt_dlp/extractor/mojevideo.py (MojevideoIE, mojevideo.sk).
+// Upstream test: https://www.mojevideo.sk/video/3d17c/chlapci_dobetonovali_sme_mame_hotovo.html
+
+pub const MOJEVIDEO_IE_KEY: str = "Mojevideo"
+pub const MOJEVIDEO_IE_NAME: str = "Mojevideo"
+pub const MOJEVIDEO_VALID_URL: str = "https?://(?:www\\.)?mojevideo\\.sk/video/(?P<id>\\w+)/(?P<display_id>[\\w()]+?)\\.html"
+
+pub fn mojevideo_suitable(url: str) -> bool {
+    re_is_match(MOJEVIDEO_VALID_URL, url)
+}
+
+priv fn mojevideo_hex_to_dec(s: str) -> Option<i64> {
+    if s.len() == 0u64 {
+        return Option.None
+    }
+    let acc: i64 = 0i64
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if !is_ascii_hex(b) {
+            return Option.None
+        }
+        acc = acc * 16i64 + ec_hex_val(b).to_i64()
+    }
+    Option.Some(acc)
+}
+
+priv fn mojevideo_remove_end(s: str, suffix: str) -> str {
+    if s.ends_with(suffix.clone()) {
+        s[0..s.len() - suffix.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+// Pure extraction from a captured page; `mojevideo_extract` wraps it with the HTTP fetch.
+pub fn mojevideo_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let video_id: str = re_text_named(MOJEVIDEO_VALID_URL, url.clone(), "id") ?? ""
+    let display_id: str = re_text_named(MOJEVIDEO_VALID_URL, url.clone(), "display_id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MOJEVIDEO_IE_KEY, MOJEVIDEO_IE_NAME)
+    let video_id_dec: str = match ie.search_regex("\\bvId\\s*=\\s*(\\d+)", webpage.clone(), "video id", .None, false)? {
+        .Some(v) => v,
+        .None => match mojevideo_hex_to_dec(video_id.clone()) {
+            .Some(n) => std.text.show(n),
+            .None => fail DlpError.make(.Extractor, "Unable to convert video id from hex"),
+        },
+    }
+    let video_exp: str = ie.search_regex("\\bvEx\\s*=\\s*[\"'](\\d+)", webpage.clone(), "video expiry", .None, true)? ?? ""
+    let hash_blob: str = re_first_group("\\bvHash\\s*=\\s*\\[([^\\]]*)\\]", webpage.clone()) ?? ""
+    let video_hashes: Vec<str> = re_find_all_group1("['\"]([^'\"]+)['\"]", hash_blob)
+    let suffixes: Vec<str> = ["", "_lq", "_hd", "_fhd", "_2k"]
+    let qualities: Vec<i64> = [1i64, 0i64, 2i64, 3i64, 4i64]
+    let notes: Vec<str> = ["normálna kvalita", "nízka kvalita", "HD-720p", "FULL HD-1080p", "2K-1440p"]
+    let formats: Vec<Info> = []
+    for i in 0..video_hashes.len() {
+        if i >= 5u64 {
+            break
+        }
+        let suffix: str = suffixes[i].clone()
+        let quality: i64 = qualities[i]
+        let format_note: str = notes[i].clone()
+        let base_url: str = "https://cache01.mojevideo.sk/securevideos69/$video_id_dec$suffix.mp4"
+        let url_q: str = update_url_query(base_url, [("md5", video_hashes[i].clone()), ("expires", video_exp.clone())])
+        let f: Info = Info.new()
+        f.set("format_id", Json.str("mp4-$quality"))
+        f.set("quality", Json.int(quality))
+        f.set("format_note", Json.str(format_note))
+        f.set("url", Json.str(url_q))
+        formats.push(f)
+    }
+    let title_opt: Option<str> = match ie.og_search_title(webpage.clone(), .None, false)? {
+        .Some(t) => .Some(t),
+        .None => match ie.html_extract_title(webpage.clone()) {
+            .Some(t) => .Some(mojevideo_remove_end(t, " - Mojevideo")),
+            .None => Option.None,
+        },
+    }
+    let description_opt: Option<str> = ie.og_search_description(webpage.clone(), .None, false)?
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_str(mut info, "display_id", display_id)
+    info.set("formats", Json.list(formats_json))
+    info_set_opt_str(mut info, "title", title_opt)
+    info_set_opt_str(mut info, "description", description_opt)
+    let ld: Json = ie.search_json_ld(webpage.clone(), video_id)
+    match j_as_object(ld) {
+        .Some(ld_obj) => {
+            for e in ld_obj.entries() {
+                info.set(e.0.clone(), e.1.clone())
+            }
+        },
+        .None => {},
+    }
+    info
+}
+
+pub fn mojevideo_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !mojevideo_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MOJEVIDEO_IE_KEY, MOJEVIDEO_IE_NAME)
+    let video_id: str = re_text_named(MOJEVIDEO_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), video_id, "webpage")?
+    mojevideo_extract_from_html(url, webpage)?
+}

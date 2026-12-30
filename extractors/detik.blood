@@ -1,0 +1,193 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="DetikEmbed" name="DetikEmbed" suitable="detik_suitable" extract="detik_extract" valid_url="https?://(?:(?:[\\w-]+\\.)?(?:cnnindonesia|cnbcindonesia|insertlive)\\.com/embed/video/|(?:[\\w-]+\\.)?beautynesia\\.id/embed/video/|(?:20|pasangmata)\\.detik\\.com/[^/?#]+/|dtk\\.id/)[^/?#]+"
+//
+// Port of yt_dlp/extractor/detik.py (DetikEmbedIE). Upstream has _VALID_URL = False and is
+// invoked through Generic's _extract_from_webpage; here `suitable` matches the embed/shortlink
+// URL shapes from the upstream _WEBPAGE_TESTS and extraction reads the page directly.
+// Upstream test: https://www.cnnindonesia.com/embed/video/846189
+
+pub const DETIK_IE_KEY: str = "DetikEmbed"
+pub const DETIK_IE_NAME: str = "DetikEmbed"
+pub const DETIK_VALID_URL: str = "https?://(?:(?:[\\w-]+\\.)?(?:cnnindonesia|cnbcindonesia|insertlive)\\.com/embed/video/|(?:[\\w-]+\\.)?beautynesia\\.id/embed/video/|(?:20|pasangmata)\\.detik\\.com/[^/?#]+/|dtk\\.id/)[^/?#]+"
+pub const DETIK_PLAYER_RE: str = "(?s)<script\\s*[^>]+src=\"https?://(aws)?cdn\\.detik\\.net\\.id/(?P<type>flowplayer|detikVideo)[^>]+>\\s*(?P<video_data>\\{[^}]+\\})"
+
+pub fn detik_suitable(url: str) -> bool {
+    re_is_match(DETIK_VALID_URL, url)
+}
+
+priv fn detik_merge(mut info: Info, key: str, value: Json) {
+    if j_is_null(value.clone()) {
+        return
+    }
+    match info.get(key.clone()) {
+        .Some(existing) => {
+            let is_empty_str: bool = match existing {
+                Json.Str { v } => v.len() == 0u64,
+                _ => false,
+            }
+            if is_empty_str {
+                info.set(key, value)
+            }
+        },
+        .None => info.set(key, value),
+    }
+}
+
+priv fn detik_scale1000(v: Option<str>) -> Option<i64> {
+    match v {
+        .Some(s) => match ec_parse_i64_opt(s.trim()) {
+            .Some(n) => .Some(n / 1000i64),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+// Pure extraction from a captured page; `detik_extract` wraps it with the HTTP fetch.
+// `last_modified` mirrors Generic's info_dict timestamp (unified_timestamp(Last-Modified)).
+pub fn detik_extract_from_html(url: str, webpage: str, last_modified: Option<str>) -> Info needs { HttpClient } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(DETIK_IE_KEY, DETIK_IE_NAME)
+    let display_id: str = url_basename(url.clone())
+    let player_type: str = re_text_named(DETIK_PLAYER_RE, webpage.clone(), "type") ?? ""
+    if player_type.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_data: str = re_text_named(DETIK_PLAYER_RE, webpage.clone(), "video_data") ?? ""
+    let info: Info = Info.new()
+    let ld: Json = ie.search_json_ld(webpage.clone(), display_id.clone())
+    match j_as_object(ld) {
+        .Some(ld_obj) => {
+            for e in ld_obj.entries() {
+                detik_merge(mut info, e.0.clone(), e.1.clone())
+            }
+        },
+        .None => {},
+    }
+    let video_url: str = ""
+    if player_type == "flowplayer" {
+        let fixed: str = video_data.replace("'", "\"")
+        let parsed: Result<Json, DlpError> = try { parse_json_local(fixed, true, true)? }
+        let vj: Json = match parsed {
+            .Ok(v) => v,
+            .Err(_) => fail DlpError.make(.Extractor, "Unable to parse flowplayer video data"),
+        }
+        video_url = ec_jget_str(vj.clone(), "videoUrl") ?? ""
+        match ie.search_regex("identifier\\s*:\\s*'([^']+)", webpage.clone(), "identifier", .None, true)? {
+            .Some(id) => detik_merge(mut info, "id", Json.str(id)),
+            .None => {},
+        }
+        match ec_jget_str(vj, "imageUrl") {
+            .Some(t) => detik_merge(mut info, "thumbnail", Json.str(t)),
+            .None => {},
+        }
+    } else if player_type == "detikVideo" {
+        video_url = ie.search_regex("videoUrl\\s*:\\s*['\"]?([^\"']+)", video_data.clone(), "videoUrl", .None, true)? ?? ""
+        match ie.html_search_meta_any(["video_id".clone(), "dtk:video_id".clone()], webpage.clone(), .None, false)? {
+            .Some(id) => detik_merge(mut info, "id", Json.str(id)),
+            .None => {},
+        }
+        match ie.search_regex("imageUrl\\s*:\\s*['\"]?([^\"']+)", video_data.clone(), "imageUrl", .None, true)? {
+            .Some(t) => detik_merge(mut info, "thumbnail", Json.str(t)),
+            .None => {},
+        }
+        match ie.html_search_meta("duration", webpage.clone(), .None, false)? {
+            .Some(d) => match ec_parse_i64_opt(d.trim()) {
+                .Some(n) => detik_merge(mut info, "duration", Json.int(n)),
+                .None => {},
+            },
+            .None => {},
+        }
+        let pub_raw: Option<str> = ie.html_search_meta("dtk:publishdateunix", webpage.clone(), .None, false)?
+        match detik_scale1000(pub_raw) {
+            .Some(rt) => detik_merge(mut info, "release_timestamp", Json.int(rt)),
+            .None => {},
+        }
+        let created_raw: Option<str> = ie.html_search_meta("dtk:createdateunix", webpage.clone(), .None, false)?
+        match detik_scale1000(created_raw) {
+            .Some(ts) => detik_merge(mut info, "timestamp", Json.int(ts)),
+            .None => {},
+        }
+        let author: str = ie.html_search_meta("dtk:author", webpage.clone(), .Some(""), false)? ?? ""
+        let author_trim: str = author.trim().clone()
+        if author_trim.len() > 0u64 {
+            match ie.search_regex("([^-]+)", author_trim, "uploader", .None, false)? {
+                .Some(u) => detik_merge(mut info, "uploader", Json.str(u)),
+                .None => {},
+            }
+        }
+    }
+    let formats: Vec<Info> = []
+    let subtitles: Info = Info.new()
+    if video_url.len() > 0u64 {
+        let fetched: Option<(str, HttpResponse)> = ie.download_webpage_handle_opts(video_url.clone(), display_id.clone(), "Downloading m3u8 information", .None, true)?
+        let (content, resp) = match fetched {
+            .Some(pair) => pair,
+            .None => fail DlpError.make(.Download, "Failed to download m3u8 information"),
+        }
+        if !content.starts_with("#EXTM3U") {
+            fail DlpError.make(.Extractor, "Response data has no m3u header")
+        }
+        let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { video_url.clone() }
+        let pair: (Vec<Info>, Info) = ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, display_id.clone(), .Some("mp4"), "m3u8_native", false, .None)?
+        for f in pair.0 {
+            formats.push(f.clone())
+        }
+        match j_as_object(pair.1.to_json()) {
+            .Some(subs_obj) => {
+                for e in subs_obj.entries() {
+                    subtitles.set(e.0.clone(), e.1.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    detik_merge(mut info, "display_id", Json.str(display_id.clone()))
+    let title_opt: Option<str> = match ie.html_search_meta_any(["og:title".clone(), "originalTitle".clone()], webpage.clone(), .None, false)? {
+        .Some(t) => .Some(t),
+        .None => ie.html_extract_title(webpage.clone()),
+    }
+    match title_opt {
+        .Some(t) => detik_merge(mut info, "title", Json.str(t)),
+        .None => {},
+    }
+    match ie.html_search_meta_any(["og:description".clone(), "twitter:description".clone(), "description".clone()], webpage.clone(), .None, false)? {
+        .Some(d) => detik_merge(mut info, "description", Json.str(d)),
+        .None => {},
+    }
+    detik_merge(mut info, "formats", Json.list(formats_json))
+    detik_merge(mut info, "subtitles", subtitles.to_json())
+    match ie.html_search_meta_any(["keywords".clone(), "keyword".clone(), "dtk:keywords".clone()], webpage.clone(), .None, false)? {
+        .Some(kw) => {
+            let tag_list: Vec<Json> = []
+            for part in kw.split(",") {
+                tag_list.push(Json.str(part.clone()))
+            }
+            detik_merge(mut info, "tags", Json.list(tag_list))
+        },
+        .None => {},
+    }
+    match last_modified.clone() {
+        .Some(lm) => match unified_timestamp(lm) {
+            .Some(ts) => detik_merge(mut info, "timestamp", Json.int(ts.to_i64())),
+            .None => {},
+        },
+        .None => {},
+    }
+    info
+}
+
+pub fn detik_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !detik_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(DETIK_IE_KEY, DETIK_IE_NAME)
+    let display_id: str = url_basename(url.clone())
+    let (webpage, resp) = ie.download_webpage_handle(url.clone(), display_id, "webpage")?
+    let last_modified: Option<str> = HttpResponse.header(resp, "last-modified")
+    detik_extract_from_html(url, webpage, last_modified)?
+}

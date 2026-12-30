@@ -1,0 +1,215 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="LA7" name="la7play.it" suitable="la7_suitable" extract="la7_extract" valid_url="https?://(?:www\\.)?la7play\\.it(?P<path>/(?:[^/?#]+/)*(?P<id>[^/?#]+))"
+//
+// Port of yt_dlp/extractor/la7.py (LA7IE, la7play.it).
+// Upstream test: https://www.la7play.it/dream-bike-20-09-2026-393369
+// Two GraphQL calls (route typename, then entity data), then DASH + HLS manifests.
+
+pub const LA7_IE_KEY: str = "LA7"
+pub const LA7_IE_NAME: str = "la7play.it"
+pub const LA7_VALID_URL: str = "https?://(?:www\\.)?la7play\\.it(?P<path>/(?:[^/?#]+/)*(?P<id>[^/?#]+))"
+pub const LA7_HOST: str = "https://awsvodpkg.iltrovatore.it"
+
+pub fn la7_suitable(url: str) -> bool {
+    re_is_match(LA7_VALID_URL, url)
+}
+
+pub fn la7_api_url(endpoint_id: str, path: str) -> str {
+    let payload: str = "{\"path\": ${ec_json_escape(path)}}"
+    let b64: str = std.enc.base64_str(std.bytes.of_str(payload).view_of(), std.enc.Base64.Standard)
+    let urlsafe: str = b64.replace("+", "-").replace("/", "_")
+    "https://www.la7play.it/api/gql/$endpoint_id/$urlsafe"
+}
+
+priv fn la7_json_int(v: Json) -> Option<i64> {
+    match v.clone() {
+        Json.Num { .. } => j_as_i64(v),
+        Json.Str { v } => ec_parse_i64_opt(v.trim()),
+        _ => Option.None,
+    }
+}
+
+priv fn la7_get_int(obj: Json, key: str) -> Option<i64> {
+    match j_obj_get(obj, key) {
+        .Some(x) => la7_json_int(x),
+        .None => Option.None,
+    }
+}
+
+priv fn la7_call_api(ie: InfoExtractor, video_id: str, endpoint_desc: str, endpoint_id: str, path: str) -> Json needs { HttpClient } fails { DlpError } {
+    let url: str = la7_api_url(endpoint_id, path)
+    let data: Json = ie.download_json(url, video_id, "Downloading $endpoint_desc", Option.None)?
+    match j_obj_get(data, "data") {
+        .Some(d) => match j_obj_get(d, "route") {
+            .Some(r) => r,
+            .None => Json.Null,
+        },
+        .None => Json.Null,
+    }
+}
+
+priv fn la7_extract_mpd(ie: InfoExtractor, mpd_url: str, video_id: str) -> Vec<Info> needs { HttpClient } fails { DlpError } {
+    let empty: Vec<Info> = []
+    let doc_opt: Option<str> = ie.download_webpage_opts(mpd_url.clone(), video_id.clone(), "Downloading MPD manifest", .None, false)?
+    let doc: str = match doc_opt {
+        .Some(d) => d,
+        .None => return empty,
+    }
+    let node: EcXmlNode = match parse_xml_doc(doc) {
+        .Some(n) => n,
+        .None => return empty,
+    }
+    let base: str = base_url_local(mpd_url.clone())
+    provide { std.sys.Stdio.Null } {
+        let pair: (Vec<Info>, Info) = ie.parse_mpd_formats_and_subtitles_node(node, mpd_url, video_id, .Some(base), .Some("dash"))?
+        return pair.0
+    }
+}
+
+priv fn la7_extract_m3u8(ie: InfoExtractor, m3u8_url: str, video_id: str) -> Vec<Info> needs { HttpClient } fails { DlpError } {
+    let empty: Vec<Info> = []
+    let fetched: Option<(str, HttpResponse)> = ie.download_webpage_handle_opts(m3u8_url.clone(), video_id.clone(), "Downloading m3u8 information", .None, false)?
+    let (content, resp) = match fetched {
+        .Some(pair) => pair,
+        .None => return empty,
+    }
+    if !content.starts_with("#EXTM3U") {
+        return empty
+    }
+    let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { m3u8_url.clone() }
+    let pair: (Vec<Info>, Info) = ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, video_id, .Some("mp4"), "m3u8_native", false, .Some("hls"))?
+    pair.0
+}
+
+priv fn la7_generate_mp4_urls(quality_in: str, m3u8_formats: Vec<Info>) -> Vec<Info> {
+    let out: Vec<Info> = []
+    let quality: str = if quality_in.starts_with("//") { quality_in[1..].clone() } else { quality_in.clone() }
+    for f in m3u8_formats {
+        let vcodec: str = info_get_str(f.clone(), "vcodec") ?? ""
+        let furl: str = info_get_str(f.clone(), "url") ?? ""
+        if vcodec == "none" || !furl.contains(quality.clone()) {
+            continue
+        }
+        let http_f: Info = info_remove(f.clone(), "manifest_url")
+        let raw_id: str = info_get_str(http_f.clone(), "format_id") ?? ""
+        let stripped: str = if raw_id.starts_with("hls-") { raw_id[4..].clone() } else { raw_id.clone() }
+        let new_id: str = if stripped.len() > 0u64 { "https-$stripped" } else { "https".clone() }
+        http_f.set("format_id", Json.str(new_id))
+        http_f.set("url", Json.str("$LA7_HOST$quality.mp4"))
+        http_f.set("protocol", Json.str("https"))
+        out.push(http_f)
+    }
+    out
+}
+
+pub fn la7_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    let video_id: str = re_text_named(LA7_VALID_URL, url.clone(), "id") ?? ""
+    let path: str = re_text_named(LA7_VALID_URL, url.clone(), "path") ?? ""
+    if video_id.len() == 0u64 || path.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(LA7_IE_KEY, LA7_IE_NAME)
+    let type_info: Json = la7_call_api(ie, video_id.clone(), "entity type info", "cf87a75d078158e9", path.clone())?
+    let entity: Json = match j_obj_get(type_info.clone(), "entity") { .Some(e) => e, .None => Json.Null }
+    let type_name: str = ec_jget_str(entity.clone(), "__typename") ?? ""
+    let endpoint_id: str = match type_name.clone() {
+        "NodeVideo" => "9e6877beb0b950cb",
+        "NodeReplica" => "a9448166e3cd0b3d",
+        "NodeEventoSingolo" => "150c651a74b13c6d",
+        "NodeLiveStreaming" => fail DlpError.make(.Extractor, "This video is DRM protected"),
+        "NodePaginaHub" | "NodeGuidaTv" | "NodeAggregatoreTassonomie" | "" => fail DlpError.make(.Extractor, "There is no video for this URL"),
+        _ => fail DlpError.make(.Extractor, "Unsupported entity type \"$type_name\""),
+    }
+    let data_path: str = ec_jget_str(entity.clone(), "path") ?? path.clone()
+    let route: Json = la7_call_api(ie, video_id.clone(), "video data", endpoint_id, data_path)?
+    let data: Json = match j_obj_get(route, "entity") { .Some(e) => e, .None => Json.Null }
+    let upload_video: Json = match j_obj_get(data.clone(), "uploadVideo") { .Some(u) => u, .None => Json.Null }
+    let cf_remote_url: str = ec_jget_str(upload_video.clone(), "cf_remote_url") ?? ""
+    let video_path: str = cf_remote_url.replace(".mp4", "")
+    let formats: Vec<Info> = []
+    let mpd_url: str = "$LA7_HOST/local/dash/,$video_path,.mp4.urlset/manifest.mpd"
+    for f in la7_extract_mpd(ie, mpd_url, video_id.clone())? {
+        formats.push(f.clone())
+    }
+    let m3u8_url: str = "$LA7_HOST/local/hls/,$video_path,.mp4.urlset/master.m3u8"
+    let m3u8_formats: Vec<Info> = la7_extract_m3u8(ie, m3u8_url, video_id.clone())?
+    for f in m3u8_formats.clone() {
+        formats.push(f.clone())
+    }
+    let cf_old_entry_id: str = ec_jget_str(upload_video.clone(), "cf_old_entry_id") ?? ""
+    if cf_old_entry_id.len() > 0u64 {
+        for q in video_path.split(",") {
+            if q.len() == 0u64 {
+                continue
+            }
+            for f in la7_generate_mp4_urls(q.clone(), m3u8_formats.clone()) {
+                formats.push(f.clone())
+            }
+        }
+    }
+    let subtitles: Info = Info.new()
+    match j_obj_get(upload_video.clone(), "subtitles") {
+        .Some(subs_v) => {
+            for sub in j_as_list(subs_v) ?? [] {
+                let lang: str = ec_jget_str(sub.clone(), "lang") ?? ""
+                let sub_url: str = ec_jget_str(sub, "url") ?? ""
+                if lang.len() == 0u64 {
+                    continue
+                }
+                match url_or_none_local(.Some(sub_url.clone())) {
+                    .Some(u) => {
+                        let entry: Info = Info.new()
+                        entry.set("url", Json.str(u))
+                        let existing: Vec<Json> = match subtitles.get(lang.clone()) {
+                            .Some(Json.List { items }) => items,
+                            _ => [],
+                        }
+                        existing.push(entry.to_json())
+                        subtitles.set(lang.clone(), Json.list(existing))
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info.set("formats", Json.list(formats_json))
+    info.set("subtitles", subtitles.to_json())
+    match ec_jget_str(data.clone(), "title") {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    match j_obj_get(data.clone(), "body") {
+        .Some(body) => match ec_jget_str(body, "plainValue") {
+            .Some(d) => info_set_str(mut info, "description", d),
+            .None => {},
+        },
+        .None => {},
+    }
+    info_set_opt_int(mut info, "duration", la7_get_int(upload_video.clone(), "cf_duration"))
+    info_set_opt_int(mut info, "season_number", la7_get_int(upload_video.clone(), "stagione"))
+    info_set_opt_int(mut info, "episode_number", la7_get_int(upload_video.clone(), "episodio"))
+    match j_obj_get(data.clone(), "created") {
+        .Some(created) => info_set_opt_int(mut info, "timestamp", la7_get_int(created, "timestamp")),
+        .None => {},
+    }
+    match j_obj_get(data.clone(), "changed") {
+        .Some(changed) => info_set_opt_int(mut info, "modified_timestamp", la7_get_int(changed, "timestamp")),
+        .None => {},
+    }
+    match ec_jget_str(upload_video.clone(), "cf_thumbnail_url") {
+        .Some(t) => match url_or_none_local(.Some(t)) {
+            .Some(u) => info_set_str(mut info, "thumbnail", u),
+            .None => {},
+        },
+        .None => {},
+    }
+    info
+}

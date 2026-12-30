@@ -1,0 +1,77 @@
+namespace bdlp
+
+// Offline tests for the GloboArticle + Globo extractors (fixture: fixtures/extractors/globo/).
+
+priv const GLOBO_ARTICLE_URL: str = "https://redeglobo.globo.com/rpc/meuparana/noticia/a-producao-de-chocolates-no-parana.ghtml"
+
+test "globo: URL matching (GloboArticle excludes globoplay, Globo claims it)" {
+    assert globo_article_suitable(GLOBO_ARTICLE_URL)
+    assert globo_article_suitable("http://g1.globo.com/jornal-nacional/noticia/2014/09/novidade-na-fiscalizacao-de-bagagem-pela-receita-provoca-discussoes.html")
+    assert globo_article_suitable("http://gq.globo.com/Prazeres/Poder/noticia/2015/10/all-o-desafio-assista-ao-segundo-capitulo-da-serie.html")
+    assert globo_article_suitable("http://gshow.globo.com/programas/tv-xuxa/O-Programa/noticia/2014/01/xuxa-e-junno-namoram-muuuito-em-luau-de-zeze-di-camargo-e-luciano.html")
+    assert globo_article_suitable("http://oglobo.globo.com/rio/a-amizade-entre-um-entregador-de-farmacia-um-piano-19946271")
+    assert globo_article_suitable("https://ge.globo.com/video/ta-na-area-como-foi-assistir-ao-jogo-do-palmeiras-que-a-globo-nao-passou-10287094.ghtml")
+    assert !globo_article_suitable("https://globoplay.globo.com/v/3607726/")
+    assert !globo_article_suitable("https://example.com/noticia/x.ghtml")
+    assert globo_suitable("https://globoplay.globo.com/v/3607726/")
+    assert globo_suitable("globo:3607726")
+    assert globo_suitable("globo:8013907")
+    assert !globo_suitable("globo:123")
+    assert !globo_suitable("https://redeglobo.globo.com/rpc/meuparana/noticia/a-producao-de-chocolates-no-parana.ghtml")
+}
+
+test "globo: article extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/globo") } {
+        let info: Info = globo_article_extract(GLOBO_ARTICLE_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("a-producao-de-chocolates-no-parana")
+        assert info.get_str("title") == .Some("A produção de chocolates no Paraná")
+        assert info.get_str("description") == .Some("Veja histórias de pessoas que trabalham duro na época de Páscoa")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("id") == .Some("10465178")
+                assert e0.get_str("title") == .Some("Produção paranaense de chocolate em tempos de Páscoa (parte 1)")
+                match e0.get("formats") {
+                    .Some(Json.List { items }) => assert items.len() == 4u64,
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        match suitable_extractor(GLOBO_ARTICLE_URL) {
+            .Some(d) => assert d.ie_key == "GloboArticle",
+            .None => assert false,
+        }
+    }
+}
+
+test "globo: Globo extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/globo") } {
+        let info: Info = globo_extract("globo:10465178")?
+        assert info.get_str("id") == .Some("10465178")
+        assert info.get_str("title") == .Some("Produção paranaense de chocolate em tempos de Páscoa (parte 1)")
+        assert info.get_str("uploader") == .Some("Meu Paraná")
+        assert info.get_str("uploader_id") == .Some("5120")
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 1226.4 && d < 1226.5,
+            .None => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 4u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("hls-802")
+                assert f0.get_str("ext") == .Some("mp4")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_i64("height") == .Some(360i64)
+            },
+            _ => assert false,
+        }
+        match suitable_extractor("https://globoplay.globo.com/v/3607726/") {
+            .Some(d) => assert d.ie_key == "Globo",
+            .None => assert false,
+        }
+    }
+}

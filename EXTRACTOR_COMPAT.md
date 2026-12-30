@@ -20,10 +20,10 @@ Status columns:
 | Framework-ready, partial helpers | 267 |
 | Needs base extractor first | 798 |
 | Base classes | 282 |
-| Framework-ready + upstream tests, unported | 659 |
-| Ported (registry) | 27 |
-| Fixtures captured | 20 |
-| Fixtures validated | 18 |
+| Framework-ready + upstream tests, unported | 650 |
+| Ported (registry) | 37 |
+| Fixtures captured | 28 |
+| Fixtures validated | 26 |
 | Supported helper names | 76 |
 
 ## Ported extractors
@@ -31,16 +31,25 @@ Status columns:
 | IE key | IE name | Module | Source file | Fixture | Fixture validated | Notes |
 |---|---|---|---|---|---|---|
 | ABC | abc.net.au | abc | extractors/abc.blood | fixtures/extractors/abc | yes | fixture-validated (36 fields) |
+| AmericasTestKitchen | AmericasTestKitchen | americastestkitchen | extractors/americastestkitchen.blood | - | pending | - |
 | ARDMediathekCollection | ARDMediathekCollection | ard | extractors/ard.blood | fixtures/extractors/ard | pending | fixture captured (not validated yet) |
 | BlackboardCollaborate | BlackboardCollaborate | blackboardcollaborate | extractors/blackboardcollaborate.blood | fixtures/extractors/blackboardcollaborate | yes | fixture-validated (17 fields) |
 | Bluesky | Bluesky | bluesky | extractors/bluesky.blood | fixtures/extractors/bluesky | yes | fixture-validated (47 fields) |
+| Bpb | Bpb | bpb | extractors/bpb.blood | fixtures/extractors/bpb | yes | fixture-validated (47 fields) |
 | BrightcoveLegacy | brightcove:legacy | brightcove | extractors/brightcove.blood | - | pending | - |
 | CCTV | CCTV | cctv | extractors/cctv.blood | fixtures/extractors/cctv | yes | fixture-validated (20 fields) |
+| DetikEmbed | DetikEmbed | detik | extractors/detik.blood | fixtures/extractors/detik | yes | fixture-validated (39 fields) |
 | Dumpert | Dumpert | dumpert | extractors/dumpert.blood | fixtures/extractors/dumpert | yes | fixture-validated (73 fields) |
+| Expressen | Expressen | expressen | extractors/expressen.blood | fixtures/extractors/expressen | yes | fixture-validated (42 fields) |
 | Freesound | Freesound | freesound | extractors/freesound.blood | fixtures/extractors/freesound | yes | fixture-validated (28 fields) |
+| Globo | Globo | globo | extractors/globo.blood | - | pending | missing helpers: _get_cookies, _merge_subtitles |
+| GloboArticle | GloboArticle | globo | extractors/globo.blood | fixtures/extractors/globo | yes | fixture-validated (10 fields) |
 | Ina | Ina | ina | extractors/ina.blood | fixtures/extractors/ina | yes | fixture-validated (9 fields) |
+| LA7 | la7play.it | la7 | extractors/la7.blood | fixtures/extractors/la7 | yes | fixture-validated (45 fields) |
 | LoomFolder | loom:folder | loom | extractors/loom.blood | fixtures/extractors/loom | pending | fixture captured (not validated yet) |
 | MLSSoccer | MLSSoccer | mlssoccer | extractors/mlssoccer.blood | - | pending | - |
+| Mojevideo | Mojevideo | mojevideo | extractors/mojevideo.blood | fixtures/extractors/mojevideo | yes | fixture-validated (28 fields) |
+| N1InfoI | N1Info:article | n1 | extractors/n1.blood | fixtures/extractors/n1 | yes | fixture-validated (17 fields) |
 | NRK | NRK | nrk | extractors/nrk.blood | fixtures/extractors/nrk | yes | base=NRKBaseIE; missing helpers: _call_api, _extract_nrk_formats, _raise_error; fixture-validated (76 fields) |
 | NRKRadioPodkast | NRKRadioPodkast | nrk | extractors/nrk.blood | - | pending | - |
 | NRKTV | NRKTV | nrk | extractors/nrk.blood | - | pending | - |
@@ -58,6 +67,7 @@ Status columns:
 | TMZ | TMZ | tmz | extractors/tmz.blood | fixtures/extractors/tmz | yes | fixture-validated (11 fields) |
 | Vocaroo | Vocaroo | vocaroo | extractors/vocaroo.blood | fixtures/extractors/vocaroo | yes | fixture-validated (8 fields) |
 | Wikimedia | wikimedia.org | wikimedia | extractors/wikimedia.blood | fixtures/extractors/wikimedia | yes | fixture-validated (81 fields) |
+| Zype | Zype | zype | extractors/zype.blood | fixtures/extractors/americastestkitchen | yes | fixture-validated (57 fields) |
 
 ## Candidate shortlist
 
@@ -81,14 +91,6 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | Nova | Nova | nova | 1 | 8 | 0 |
 | RumbleEmbed | RumbleEmbed | rumble | 1 | 8 | 0 |
 | YandexVideo | YandexVideo | yandexvideo | 1 | 8 | 0 |
-| AmericasTestKitchen | AmericasTestKitchen | americastestkitchen | 1 | 7 | 0 |
-| Bpb | Bpb | bpb | 1 | 7 | 0 |
-| DetikEmbed | DetikEmbed | detik | 0 | 7 | 0 |
-| Expressen | Expressen | expressen | 1 | 7 | 0 |
-| GloboArticle | GloboArticle | globo | 1 | 7 | 0 |
-| LA7 | la7play.it | la7 | 1 | 7 | 0 |
-| Mojevideo | Mojevideo | mojevideo | 1 | 7 | 0 |
-| N1InfoI | N1Info:article | n1 | 1 | 7 | 0 |
 | Playtvak | Playtvak | playtvak | 1 | 7 | 0 |
 | RedBull | RedBull | redbulltv | 1 | 7 | 0 |
 | RedBullTV | RedBullTV | redbulltv | 1 | 7 | 0 |
@@ -115,6 +117,14 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | SenateISVP | senate.gov:isvp | senategov | 1 | 6 | 0 |
 | Spiegel | Spiegel | spiegel | 1 | 6 | 0 |
 | SportBox | SportBox | sportbox | 1 | 6 | 0 |
+| TVN24 | TVN24 | tvn24 | 1 | 6 | 0 |
+| TVPlayHome | TVPlayHome | tvplay | 1 | 6 | 0 |
+| VideocampusSachsen | ViMP | videocampus_sachsen | 1 | 6 | 0 |
+| VoxMedia | VoxMedia | voxmedia | 1 | 6 | 0 |
+| VTVGo | VTVGo | vtv | 2 | 6 | 0 |
+| YandexVideoPreview | YandexVideoPreview | yandexvideo | 1 | 6 | 0 |
+| Zapiks | Zapiks | zapiks | 2 | 6 | 0 |
+| APA | APA | apa | 1 | 5 | 0 |
 
 ## Full inventory
 
@@ -179,7 +189,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | AmazonReviews | AmazonReviews | amazon | 1 | 3 | 0 | yes | no | - | - |
 | AmazonStore | AmazonStore | amazon | 1 | 4 | 0 | yes | no | - | - |
 | AMCNetworks | AMCNetworks | amcnetworks | 1 | 9 | 0 | yes | no | - | - |
-| AmericasTestKitchen | AmericasTestKitchen | americastestkitchen | 1 | 7 | 0 | yes | no | - | - |
+| AmericasTestKitchen | AmericasTestKitchen | americastestkitchen | 1 | 7 | 0 | yes | yes | - | - |
 | AmericasTestKitchenSeason | AmericasTestKitchenSeason | americastestkitchen | 1 | 11 | 0 | yes | no | - | - |
 | AmHistoryChannel | AmHistoryChannel | dplay | 1 | 3 | 0 | needs-base | no | - | base=DiscoveryPlusBaseIE |
 | AMP | AMP | amp | 0 | 0 | 0 | partial | no | - | missing helpers: _merge_subtitles, _proto_relative_url |
@@ -321,7 +331,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | BostonGlobe | BostonGlobe | bostonglobe | 1 | 2 | 0 | yes | no | - | - |
 | Box | Box | box | 1 | 3 | 0 | yes | no | - | - |
 | BoxCastVideo | BoxCastVideo | boxcast | 1 | 4 | 0 | yes | no | - | - |
-| Bpb | Bpb | bpb | 1 | 7 | 0 | yes | no | - | - |
+| Bpb | Bpb | bpb | 1 | 7 | 0 | yes | yes | yes | fixture-validated (47 fields) |
 | BR | BR | br | 1 | 5 | 0 | partial | no | - | missing helpers: _download_xml, _proto_relative_url |
 | BrainPOP | BrainPOP | brainpop | 0 | 2 | 0 | needs-base | no | - | base=BrainPOPBaseIE; missing helpers: _extract_adaptive_formats |
 | BrainPOPBase | BrainPOPBase | brainpop | 0 | 0 | 0 | base | no | - | base class |
@@ -484,7 +494,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | DctpTv | DctpTv | dctp | 1 | 2 | 0 | yes | no | - | - |
 | Democracynow | democracynow | democracynow | 1 | 2 | 0 | yes | no | - | - |
 | DestinationAmerica | DestinationAmerica | dplay | 1 | 3 | 0 | needs-base | no | - | base=DiscoveryPlusBaseIE |
-| DetikEmbed | DetikEmbed | detik | 0 | 7 | 0 | yes | no | - | - |
+| DetikEmbed | DetikEmbed | detik | 0 | 7 | 0 | yes | yes | yes | fixture-validated (39 fields) |
 | DeuxM | DeuxM | deuxm | 1 | 2 | 0 | yes | no | - | - |
 | DeuxMNews | DeuxMNews | deuxm | 1 | 2 | 0 | yes | no | - | - |
 | DFB | tv.dfb.de | dfb | 1 | 1 | 0 | partial | no | - | missing helpers: _download_xml, _proto_relative_url |
@@ -579,7 +589,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | EWETVBase | EWETVBase | zattoo | 0 | 0 | 0 | base | no | - | base class |
 | EWETVLive | EWETVLive | zattoo | 1 | 2 | 0 | needs-base | no | - | base=EWETVBaseIE |
 | EWETVRecordings | EWETVRecordings | zattoo | 1 | 2 | 0 | needs-base | no | - | base=EWETVBaseIE |
-| Expressen | Expressen | expressen | 1 | 7 | 0 | yes | no | - | - |
+| Expressen | Expressen | expressen | 1 | 7 | 0 | yes | yes | yes | fixture-validated (42 fields) |
 | Facebook | facebook | facebook | 1 | 37 | 1 | needs-base | no | - | base=FacebookBaseIE; missing helpers: _login_hint, _meta_regex, _og_regexes, _parse_all_data_sjs, _parse_mpd_formats |
 | FacebookAds | facebook:ads | facebook | 1 | 8 | 0 | needs-base | no | - | base=FacebookBaseIE; missing helpers: _parse_all_data_sjs, _webpage_read_content |
 | FacebookBase | FacebookBase | facebook | 0 | 0 | 0 | base | no | - | base class; missing helpers: _get_cookies |
@@ -688,8 +698,8 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | GlobalPlayerLive | GlobalPlayerLive | globalplayer | 1 | 3 | 0 | needs-base | no | - | base=GlobalPlayerBaseIE; missing helpers: _get_page_props, _get_playback_url |
 | GlobalPlayerLivePlaylist | GlobalPlayerLivePlaylist | globalplayer | 1 | 1 | 0 | needs-base | no | - | base=GlobalPlayerBaseIE; missing helpers: _get_page_props |
 | GlobalPlayerVideo | GlobalPlayerVideo | globalplayer | 1 | 1 | 0 | needs-base | no | - | base=GlobalPlayerBaseIE; missing helpers: _get_page_props |
-| Globo | Globo | globo | 1 | 5 | 0 | partial | no | - | missing helpers: _get_cookies, _merge_subtitles |
-| GloboArticle | GloboArticle | globo | 1 | 7 | 0 | yes | no | - | - |
+| Globo | Globo | globo | 1 | 5 | 0 | partial | yes | - | missing helpers: _get_cookies, _merge_subtitles |
+| GloboArticle | GloboArticle | globo | 1 | 7 | 0 | yes | yes | yes | fixture-validated (10 fields) |
 | Glomex | glomex | glomex | 1 | 1 | 0 | needs-base | no | - | base=GlomexBaseIE |
 | GlomexBase | GlomexBase | glomex | 0 | 0 | 0 | base | no | - | base class; missing helpers: _merge_subtitles |
 | GlomexEmbed | glomex:embed | glomex | 1 | 4 | 0 | needs-base | no | - | base=GlomexBaseIE; missing helpers: _download_and_extract_api_data, _unsmuggle_origin_url |
@@ -872,7 +882,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | KuwoChart | kuwo:chart | kuwo | 1 | 1 | 0 | yes | no | - | - |
 | KuwoMv | kuwo:mv | kuwo | 1 | 1 | 0 | needs-base | no | - | base=KuwoBaseIE; missing helpers: _get_formats |
 | KuwoSinger | kuwo:singer | kuwo | 1 | 2 | 0 | yes | no | - | - |
-| LA7 | la7play.it | la7 | 1 | 7 | 0 | yes | no | - | - |
+| LA7 | la7play.it | la7 | 1 | 7 | 0 | yes | yes | yes | fixture-validated (45 fields) |
 | Laracasts | laracasts | laracasts | 1 | 1 | 0 | needs-base | no | - | base=LaracastsBaseIE; missing helpers: _get_prop_data, _parse_episode |
 | LaracastsBase | LaracastsBase | laracasts | 0 | 0 | 0 | base | no | - | base class |
 | LaracastsPlaylist | laracasts:series | laracasts | 1 | 1 | 0 | needs-base | no | - | base=LaracastsBaseIE; missing helpers: _get_prop_data |
@@ -1017,7 +1027,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | MNetTVLive | MNetTVLive | zattoo | 1 | 2 | 0 | needs-base | no | - | base=MNetTVBaseIE |
 | MNetTVRecordings | MNetTVRecordings | zattoo | 1 | 2 | 0 | needs-base | no | - | base=MNetTVBaseIE |
 | MochaVideo | MochaVideo | mocha | 1 | 1 | 0 | partial | no | - | missing helpers: _merge_subtitles |
-| Mojevideo | Mojevideo | mojevideo | 1 | 7 | 0 | yes | no | - | - |
+| Mojevideo | Mojevideo | mojevideo | 1 | 7 | 0 | yes | yes | yes | fixture-validated (28 fields) |
 | Monstercat | Monstercat | monstercat | 1 | 3 | 0 | yes | no | - | - |
 | MonsterSirenHypergryphMusic | monstersiren | hypergryph | 1 | 2 | 0 | yes | no | - | - |
 | Motorsport | Motorsport | motorsport | 1 | 1 | 0 | yes | no | - | - |
@@ -1051,7 +1061,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | MyVidster | MyVidster | myvidster | 1 | 1 | 0 | yes | no | - | - |
 | Mzaalo | Mzaalo | mzaalo | 1 | 4 | 0 | yes | no | - | - |
 | N1InfoAsset | N1InfoAsset | n1 | 1 | 1 | 0 | yes | no | - | - |
-| N1InfoI | N1Info:article | n1 | 1 | 7 | 0 | yes | no | - | - |
+| N1InfoI | N1Info:article | n1 | 1 | 7 | 0 | yes | yes | yes | fixture-validated (17 fields) |
 | NascarClassics | NascarClassics | nascar | 1 | 2 | 0 | yes | no | - | - |
 | Nate | Nate | nate | 1 | 2 | 0 | yes | no | - | - |
 | NateProgram | NateProgram | nate | 1 | 2 | 0 | yes | no | - | - |
@@ -2161,4 +2171,4 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | ZingMp3WeekChart | zingmp3:week-chart | zingmp3 | 1 | 3 | 0 | needs-base | no | - | base=ZingMp3BaseIE; missing helpers: _call_api, _parse_items |
 | Zoom | zoom | zoom | 1 | 4 | 0 | partial | no | - | missing helpers: _form_hidden_inputs |
 | ZoomClips | zoom:clips | zoom | 1 | 1 | 0 | yes | no | - | - |
-| Zype | Zype | zype | 1 | 1 | 0 | yes | no | - | - |
+| Zype | Zype | zype | 1 | 1 | 0 | yes | yes | yes | fixture-validated (57 fields) |

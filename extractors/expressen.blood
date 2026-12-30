@@ -1,0 +1,109 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Expressen" name="Expressen" suitable="expressen_suitable" extract="expressen_extract" valid_url="https?://(?:www\\.)?(?:expressen|di)\\.se/(?:(?:tvspelare/video|video-?player/embed)/)?(?:tv|nyheter)/(?:[^/?#]+/)*(?P<id>[^/?#&]+)"
+//
+// Port of yt_dlp/extractor/expressen.py (ExpressenIE).
+// Upstream test: https://www.expressen.se/tv/ledare/ledarsnack/ledarsnack-om-arbetslosheten-bland-kvinnor-i-speciellt-utsatta-omraden/
+
+pub const EXPRESSEN_IE_KEY: str = "Expressen"
+pub const EXPRESSEN_IE_NAME: str = "Expressen"
+pub const EXPRESSEN_VALID_URL: str = "https?://(?:www\\.)?(?:expressen|di)\\.se/(?:(?:tvspelare/video|video-?player/embed)/)?(?:tv|nyheter)/(?:[^/?#]+/)*(?P<id>[^/?#&]+)"
+
+pub fn expressen_suitable(url: str) -> bool {
+    re_is_match(EXPRESSEN_VALID_URL, url)
+}
+
+priv fn expressen_extract_data(ie: InfoExtractor, name: str, webpage: str) -> Json fails { DlpError } {
+    let pat: str = "data-${name}=[\"']([^\"']+)[\"']"
+    let raw: str = ie.search_regex(pat, webpage, "info", .None, true)? ?? ""
+    let decoded: str = html_decode_entities(raw)
+    let parsed: Result<Json, DlpError> = try { parse_json_local(decoded, true, true)? }
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => fail DlpError.make(.Extractor, "Unable to parse $name JSON"),
+    }
+}
+
+// Pure extraction from a captured page; `expressen_extract` wraps it with the HTTP fetch.
+pub fn expressen_extract_from_html(url: str, webpage: str) -> Info needs { HttpClient } fails { DlpError } {
+    let display_id: str = re_text_named(EXPRESSEN_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(EXPRESSEN_IE_KEY, EXPRESSEN_IE_NAME)
+    let info: Json = expressen_extract_data(ie, "video-tracking-info", webpage.clone())?
+    let video_id: str = ec_jget_str(info.clone(), "contentId") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract contentId")
+    }
+    let data: Json = expressen_extract_data(ie, "article-data", webpage.clone())?
+    let stream: str = ec_jget_str(data.clone(), "stream") ?? ""
+    let formats: Vec<Info> = []
+    if determine_ext_local(stream.clone()) == "m3u8" {
+        let fetched: Option<(str, HttpResponse)> = ie.download_webpage_handle_opts(stream.clone(), display_id.clone(), "Downloading m3u8 information", .None, true)?
+        let (content, resp) = match fetched {
+            .Some(pair) => pair,
+            .None => fail DlpError.make(.Download, "Failed to download m3u8 information"),
+        }
+        if !content.starts_with("#EXTM3U") {
+            fail DlpError.make(.Extractor, "Response data has no m3u header")
+        }
+        let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { stream.clone() }
+        let pair: (Vec<Info>, Info) = ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, display_id.clone(), .Some("mp4"), "m3u8_native", false, .Some("hls"))?
+        for f in pair.0 {
+            formats.push(f.clone())
+        }
+    } else if stream.len() > 0u64 {
+        let f: Info = Info.new()
+        f.set("url", Json.str(stream.clone()))
+        formats.push(f)
+    }
+    let title_raw: str = ec_jget_str(info.clone(), "titleRaw") ?? ""
+    let title: str = if title_raw.len() > 0u64 {
+        title_raw
+    } else {
+        ec_jget_str(data.clone(), "title") ?? ""
+    }
+    let description: Option<str> = ec_jget_str(info.clone(), "descriptionRaw")
+    let thumb_raw: str = ec_jget_str(info.clone(), "socialMediaImage") ?? ""
+    let thumbnail: Option<str> = if thumb_raw.len() > 0u64 {
+        .Some(thumb_raw)
+    } else {
+        match ec_jget_str(data.clone(), "image") {
+            .Some(i) => if i.len() > 0u64 { .Some(i) } else { Option.None },
+            .None => Option.None,
+        }
+    }
+    let duration: Option<i64> = match jget_i64(info.clone(), "videoTotalSecondsDuration") {
+        .Some(d) => if d != 0i64 { .Some(d) } else { jget_i64(data.clone(), "totalSecondsDuration") },
+        .None => jget_i64(data.clone(), "totalSecondsDuration"),
+    }
+    let timestamp: Option<i64> = match ec_jget_str(info.clone(), "publishDate") {
+        .Some(pd) => unified_timestamp_local(.Some(pd)),
+        .None => Option.None,
+    }
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    let out: Info = Info.new()
+    info_set_str(mut out, "id", video_id)
+    info_set_str(mut out, "display_id", display_id)
+    info_set_str(mut out, "title", title)
+    info_set_opt_str(mut out, "description", description)
+    info_set_opt_str(mut out, "thumbnail", thumbnail)
+    info_set_opt_int(mut out, "duration", duration)
+    info_set_opt_int(mut out, "timestamp", timestamp)
+    out.set("formats", Json.list(formats_json))
+    out
+}
+
+pub fn expressen_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !expressen_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(EXPRESSEN_IE_KEY, EXPRESSEN_IE_NAME)
+    let display_id: str = re_text_named(EXPRESSEN_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), display_id, "webpage")?
+    expressen_extract_from_html(url, webpage)?
+}

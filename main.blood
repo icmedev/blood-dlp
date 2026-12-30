@@ -312,7 +312,8 @@ priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info) -> Result<()
             .Some(p) => p.as_str() ?? "https",
             .None => "https",
         }
-        if proto != "https" && proto != "http" {
+        let is_hls: bool = proto == "m3u8_native" || proto == "m3u8"
+        if proto != "https" && proto != "http" && !is_hls {
             continue
         }
         let merged: Info = info.clone()
@@ -331,8 +332,12 @@ priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info) -> Result<()
             continue
         }
         print_out("[download] Destination: $fname")
-        let fd: HttpFD = HttpFD.new()
-        let dl_res: Result<u64, DlpError> = try { .Ok(HttpFD.download(fd, url, fname.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
+        let dl_res: Result<u64, DlpError> = if is_hls {
+            try { .Ok(FragmentFD.new().download(url.clone(), fname.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
+        } else {
+            let fd: HttpFD = HttpFD.new()
+            try { .Ok(HttpFD.download(fd, url.clone(), fname.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
+        }
         match dl_res {
             .Ok(n) => print_out("[download] 100% of ${n} bytes in ${fname}"),
             .Err(e) => return .Err(e.msg),

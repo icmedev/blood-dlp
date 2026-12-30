@@ -151,17 +151,429 @@ pub fn HttpFD.download(fd: HttpFD, url: str, dest: str) -> u64 needs { HttpClien
 pub struct FragmentFD {
     pub base: FileDownloader = FileDownloader {},
     pub concurrent_fragments: u64 = 1,
+    pub headers: Vec<(str, str)> = [],
+    pub max_bytes: u64 = 33_554_432,
+    pub retries: u64 = 0,
 }
 
 pub fn FragmentFD.new() -> FragmentFD {
     FragmentFD {}
 }
 
-pub fn FragmentFD.download(fd: FragmentFD, url: str, dest: str) -> u64 fails { DlpError } {
-    let _ = fd
-    let _ = url
-    let _ = dest
-    fail DlpError.make(.Download, "downloader.FragmentFD.download is not implemented yet")
+pub fn FragmentFD.with_header(fd: FragmentFD, name: str, value: str) -> FragmentFD {
+    let out: FragmentFD = fd.clone()
+    out.headers.push((name.clone(), value.clone()))
+    out
+}
+
+pub fn FragmentFD.with_max_bytes(fd: FragmentFD, max_bytes: u64) -> FragmentFD {
+    let out: FragmentFD = fd.clone()
+    out.max_bytes = max_bytes
+    out
+}
+
+pub struct HlsSegment {
+    pub url: str = "",
+    pub duration: f64 = 0.0,
+    pub byte_range_start: u64 = 0,
+    pub byte_range_len: u64 = 0,
+    pub media_sequence: u64 = 0,
+    pub key_method: str = "NONE",
+    pub key_uri: str = "",
+    pub key_iv: Vec<u8> = [],
+}
+
+pub struct HlsVariant {
+    pub url: str = "",
+    pub bandwidth: u64 = 0,
+}
+
+pub struct HlsPlaylist {
+    pub is_master: bool = false,
+    pub is_live: bool = false,
+    pub has_endlist: bool = false,
+    pub target_duration: f64 = 0.0,
+    pub media_sequence: u64 = 0,
+    pub map_url: Option<str> = Option.None,
+    pub map_byte_range_start: u64 = 0,
+    pub map_byte_range_len: u64 = 0,
+    pub segments: Vec<HlsSegment> = [],
+    pub variants: Vec<HlsVariant> = [],
+}
+
+priv fn hls_after_colon(line: str) -> str {
+    match find_opt(line.clone(), ":") {
+        .Some(i) => sslice(line, i + 1u64, line.len()).trim().clone(),
+        .None => "",
+    }
+}
+
+priv fn hls_parse_byterange(spec: str, default_offset: u64) -> (u64, u64) {
+    let s: str = spec.trim().clone()
+    match find_opt(s.clone(), "@") {
+        .Some(i) => {
+            let len_s: str = sslice(s.clone(), 0u64, i).trim().clone()
+            let off_s: str = sslice(s.clone(), i + 1u64, s.len()).trim().clone()
+            let len: u64 = std.num.parse_u64(len_s) ?? 0u64
+            let off: u64 = std.num.parse_u64(off_s) ?? default_offset
+            (off, len)
+        },
+        .None => {
+            let len: u64 = std.num.parse_u64(s) ?? 0u64
+            (default_offset, len)
+        },
+    }
+}
+
+priv fn hls_parse_hex(s: str) -> Vec<u8> {
+    let raw: str = s.trim().clone()
+    let body: str = if raw.starts_with("0x") || raw.starts_with("0X") {
+        sslice(raw.clone(), 2u64, raw.len())
+    } else {
+        raw.clone()
+    }
+    let padded: str = ""
+    let pad_n: u64 = if body.len() < 32u64 { 32u64 - body.len() } else { 0u64 }
+    for _ in 0..pad_n {
+        padded.push("0")
+    }
+    padded.push(body.clone())
+    let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.hex_decode_vec(padded)
+    match decoded {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+priv fn hls_sequence_iv(seq: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..8u64 {
+        out.push_byte(0u8)
+    }
+    out.push_u64_be(seq)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn parse_hls_playlist(doc: str, base_url: str) -> HlsPlaylist {
+    let out: HlsPlaylist = HlsPlaylist {}
+    let pending_duration: f64 = 0.0
+    let pending_range: bool = false
+    let pending_range_start: u64 = 0u64
+    let pending_range_len: u64 = 0u64
+    let key_method: str = "NONE"
+    let key_uri: str = ""
+    let key_iv: Vec<u8> = []
+    let byte_range_offset: u64 = 0u64
+    let media_sequence: u64 = 0u64
+    let last_stream_inf: Option<Info> = Option.None
+    for raw_line in doc.lines() {
+        let line: str = raw_line.trim().clone()
+        if line.len() == 0u64 {
+            continue
+        }
+        if line.starts_with("#EXT-X-STREAM-INF:") {
+            out.is_master = true
+            last_stream_inf = Option.Some(parse_m3u8_attributes(line.clone()))
+            continue
+        }
+        if line.starts_with("#EXT-X-TARGETDURATION:") {
+            out.target_duration = std.num.parse_f64(hls_after_colon(line.clone())) ?? 0.0
+            continue
+        }
+        if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
+            media_sequence = std.num.parse_u64(hls_after_colon(line.clone())) ?? 0u64
+            out.media_sequence = media_sequence
+            continue
+        }
+        if line.starts_with("#EXT-X-ENDLIST") {
+            out.has_endlist = true
+            continue
+        }
+        if line.starts_with("#EXT-X-KEY:") {
+            let attrs: Info = parse_m3u8_attributes(line.clone())
+            let method: str = info_get_str(attrs.clone(), "METHOD") ?? "NONE"
+            key_method = method.clone()
+            if method == "AES-128" {
+                match info_get_str(attrs.clone(), "URI") {
+                    .Some(u) => key_uri = m3u8_format_url(u, base_url.clone()),
+                    .None => key_uri = "",
+                }
+                match info_get_str(attrs, "IV") {
+                    .Some(ivs) => key_iv = hls_parse_hex(ivs),
+                    .None => key_iv = [],
+                }
+            } else {
+                key_uri = ""
+                key_iv = []
+            }
+            continue
+        }
+        if line.starts_with("#EXT-X-MAP:") {
+            let attrs: Info = parse_m3u8_attributes(line.clone())
+            match info_get_str(attrs.clone(), "URI") {
+                .Some(u) => {
+                    out.map_url = Option.Some(m3u8_format_url(u, base_url.clone()))
+                    match info_get_str(attrs, "BYTERANGE") {
+                        .Some(br) => {
+                            let (s0, l0): (u64, u64) = hls_parse_byterange(br, 0u64)
+                            out.map_byte_range_start = s0
+                            out.map_byte_range_len = l0
+                        },
+                        .None => {
+                            out.map_byte_range_start = 0u64
+                            out.map_byte_range_len = 0u64
+                        },
+                    }
+                },
+                .None => {},
+            }
+            continue
+        }
+        if line.starts_with("#EXT-X-BYTERANGE:") {
+            let (s0, l0): (u64, u64) = hls_parse_byterange(hls_after_colon(line.clone()), byte_range_offset)
+            pending_range = true
+            pending_range_start = s0
+            pending_range_len = l0
+            continue
+        }
+        if line.starts_with("#EXTINF:") {
+            let body: str = hls_after_colon(line.clone())
+            match find_opt(body.clone(), ",") {
+                .Some(c) => pending_duration = std.num.parse_f64(sslice(body.clone(), 0u64, c).trim().clone()) ?? 0.0,
+                .None => pending_duration = std.num.parse_f64(body.trim().clone()) ?? 0.0,
+            }
+            continue
+        }
+        if line.starts_with("#") {
+            continue
+        }
+        match last_stream_inf.clone() {
+            .Some(sinf) => {
+                let url: str = m3u8_format_url(line.clone(), base_url.clone())
+                let bw: u64 = match info_get_str(sinf.clone(), "BANDWIDTH") {
+                    .Some(b) => std.num.parse_u64(b) ?? 0u64,
+                    .None => match info_get_str(sinf, "AVERAGE-BANDWIDTH") {
+                        .Some(b) => std.num.parse_u64(b) ?? 0u64,
+                        .None => 0u64,
+                    },
+                }
+                let v: HlsVariant = HlsVariant { url: url.clone(), bandwidth: bw }
+                out.variants.push(v)
+                last_stream_inf = Option.None
+            },
+            .None => {
+                let url: str = m3u8_format_url(line.clone(), base_url.clone())
+                let seg: HlsSegment = HlsSegment {
+                    url: url.clone(),
+                    duration: pending_duration,
+                    byte_range_start: pending_range_start,
+                    byte_range_len: pending_range_len,
+                    media_sequence: media_sequence,
+                    key_method: key_method.clone(),
+                    key_uri: key_uri.clone(),
+                    key_iv: key_iv.clone(),
+                }
+                out.segments.push(seg)
+                media_sequence += 1u64
+                pending_duration = 0.0
+                if pending_range {
+                    byte_range_offset = pending_range_start + pending_range_len
+                    pending_range = false
+                    pending_range_start = 0u64
+                    pending_range_len = 0u64
+                }
+            },
+        }
+    }
+    out.is_live = if out.is_master { false } else { !out.has_endlist }
+    out
+}
+
+priv fn hls_fetch_playlist(fd: FragmentFD, url: str) -> (str, str) needs { HttpClient } fails { DlpError } {
+    let req: HttpRequest = HttpRequest.get(url.clone())
+    req.max_bytes = fd.max_bytes
+    for h in fd.headers.clone() {
+        req.headers.push((h.0.clone(), h.1.clone()))
+    }
+    let (resp, text): (HttpResponse, str) = HttpClient.fetch_text(req)?
+    let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { url.clone() }
+    (final_url, text)
+}
+
+priv fn hls_fetch_bytes(fd: FragmentFD, url: str, range_start: u64, range_len: u64) -> Vec<u8> needs { HttpClient } fails { DlpError } {
+    let req: HttpRequest = HttpRequest.get(url.clone())
+    req.max_bytes = fd.max_bytes
+    for h in fd.headers.clone() {
+        req.headers.push((h.0.clone(), h.1.clone()))
+    }
+    if range_len > 0u64 {
+        let end: u64 = range_start + range_len - 1u64
+        req.headers.push(("Range", "bytes=${range_start}-${end}"))
+    }
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    resp.body
+}
+
+priv fn hls_best_variant_url(pl: HlsPlaylist) -> str {
+    let best_url: str = ""
+    let best_bw: u64 = 0u64
+    for v in pl.variants.clone() {
+        if best_url.len() == 0u64 || v.bandwidth > best_bw {
+            best_bw = v.bandwidth
+            best_url = v.url.clone()
+        }
+    }
+    best_url
+}
+
+priv fn hls_lookup_key(cache: Vec<(str, Vec<u8>)>, url: str) -> Option<Vec<u8>> {
+    for i in 0..cache.len() {
+        if cache[i].0 == url {
+            return Option.Some(cache[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn hls_decrypt_segment(data: Vec<u8>, key: Vec<u8>, iv: Vec<u8>) -> Vec<u8> {
+    let dec: Vec<u8> = aes_cbc_decrypt(data, key, iv)
+    unpad_pkcs7(dec)
+}
+
+priv fn hls_download_media(fd: FragmentFD, out_fd: std.os.Fd, url: str) -> u64 needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
+    let (first_final, first_doc): (str, str) = hls_fetch_playlist(fd.clone(), url.clone())?
+    let first_pl: HlsPlaylist = parse_hls_playlist(first_doc, first_final.clone())
+    let media_url: str = if first_pl.is_master {
+        let vurl: str = hls_best_variant_url(first_pl.clone())
+        if vurl.len() == 0u64 {
+            fail DlpError.make(.Download, "No HLS variants found in master playlist")
+        }
+        vurl
+    } else {
+        first_final.clone()
+    }
+    let current_url: str = media_url.clone()
+    let current_pl: HlsPlaylist = if first_pl.is_master {
+        let (mf, md): (str, str) = hls_fetch_playlist(fd.clone(), media_url.clone())?
+        current_url = mf.clone()
+        parse_hls_playlist(md, mf)
+    } else {
+        first_pl.clone()
+    }
+    let key_cache: Vec<(str, Vec<u8>)> = []
+    let seen_segments: Vec<str> = []
+    let map_written: bool = false
+    let total_written: u64 = 0u64
+    let reload_errors: u64 = 0u64
+    let done: bool = false
+    while !done {
+        match current_pl.map_url.clone() {
+            .Some(murl) => {
+                if !map_written {
+                    let init_data: Vec<u8> = hls_fetch_bytes(fd.clone(), murl.clone(), current_pl.map_byte_range_start, current_pl.map_byte_range_len)?
+                    if init_data.len() > 0u64 {
+                        let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(out_fd, init_data.view_of())
+                        match wres {
+                            .Ok(_) => total_written += init_data.len(),
+                            .Err(e) => fail DlpError.make(.Download, "Unable to write HLS output: ${std.text.show(e)}"),
+                        }
+                    }
+                    map_written = true
+                }
+            },
+            .None => {},
+        }
+        for seg in current_pl.segments.clone() {
+            let seg_key: str = if seg.byte_range_len > 0u64 {
+                "${seg.url}|${seg.byte_range_start}|${seg.byte_range_len}"
+            } else {
+                seg.url.clone()
+            }
+            if seen_segments.contains(seg_key.clone()) {
+                continue
+            }
+            let data: Vec<u8> = hls_fetch_bytes(fd.clone(), seg.url.clone(), seg.byte_range_start, seg.byte_range_len)?
+            if seg.key_method == "AES-128" {
+                if seg.key_uri.len() == 0u64 {
+                    fail DlpError.make(.Download, "HLS AES-128 key has no URI")
+                }
+                let key_bytes: Vec<u8> = match hls_lookup_key(key_cache.clone(), seg.key_uri.clone()) {
+                    .Some(k) => k,
+                    .None => {
+                        let fetched: Vec<u8> = hls_fetch_bytes(fd.clone(), seg.key_uri.clone(), 0u64, 0u64)?
+                        key_cache.push((seg.key_uri.clone(), fetched.clone()))
+                        fetched
+                    },
+                }
+                let iv: Vec<u8> = if seg.key_iv.len() == 16u64 { seg.key_iv.clone() } else { hls_sequence_iv(seg.media_sequence) }
+                data = hls_decrypt_segment(data, key_bytes, iv)
+            }
+            if data.len() > 0u64 {
+                let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(out_fd, data.view_of())
+                match wres {
+                    .Ok(_) => total_written += data.len(),
+                    .Err(e) => fail DlpError.make(.Download, "Unable to write HLS output: ${std.text.show(e)}"),
+                }
+            }
+            seen_segments.push(seg_key)
+        }
+        if current_pl.has_endlist {
+            done = true
+            break
+        }
+        let target: f64 = current_pl.target_duration
+        let sleep_ms: i64 = if target <= 0.0 {
+            1000i64
+        } else {
+            let half: f64 = target * 500.0
+            if half < 500.0 { 500i64 } else if half > 2000.0 { 2000i64 } else { half.to_i64() }
+        }
+        std.time.sleep(std.time.millis(sleep_ms))
+        let reloaded: Result<(str, str), DlpError> = try hls_fetch_playlist(fd.clone(), current_url.clone())
+        match reloaded {
+            .Ok((fu, doc)) => {
+                current_url = fu.clone()
+                current_pl = parse_hls_playlist(doc, fu)
+                reload_errors = 0u64
+            },
+            .Err(e) => {
+                reload_errors += 1u64
+                if reload_errors >= 5u64 {
+                    fail e
+                }
+            },
+        }
+    }
+    total_written
+}
+
+pub fn FragmentFD.download(fd: FragmentFD, url: str, dest: str) -> u64 needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
+    let part: str = "${dest}.part"
+    let out_fd: std.os.Fd = match hfd_open_part(part.clone(), false) {
+        .Ok(f) => move f,
+        .Err(e) => fail e,
+    }
+    let res: Result<u64, DlpError> = try hls_download_media(fd.clone(), out_fd, url.clone())
+    let close_fd_res: Result<(), std.sys.IoError> = try std.sys.Fs.close(out_fd)
+    let _ = close_fd_res
+    match res {
+        .Ok(n) => {
+            if n == 0u64 {
+                fail DlpError.make(.Download, "The downloaded file is empty")
+            }
+            let dest_exists: bool = std.sys.Fs.exists(dest.clone()) catch { std.sys.IoError { .. } => false }
+            if dest_exists {
+                let _ = try { std.sys.Fs.remove(dest.clone())?; true } catch { std.sys.IoError { .. } => false }
+            }
+            let ren_res: Result<(), std.sys.IoError> = try std.sys.Fs.rename(part.clone(), dest.clone())
+            match ren_res {
+                .Ok(_) => (),
+                .Err(e) => fail DlpError.make(.Download, "Unable to move $part to $dest: ${std.text.show(e)}"),
+            }
+            n
+        },
+        .Err(e) => fail e,
+    }
 }
 
 pub struct ExternalFD {

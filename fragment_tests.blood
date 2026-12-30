@@ -1,0 +1,353 @@
+namespace bdlp
+
+// Offline tests for the native HLS playlist parser and FragmentFD downloader.
+
+priv fn ft_media_fixture() -> str {
+    r#"#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:6
+#EXT-X-MEDIA-SEQUENCE:7
+#EXT-X-KEY:METHOD=AES-128,URI="https://keys.example/k1",IV=0x0000000000000000000000000000002a
+#EXTINF:5.5,
+seg/a.ts
+#EXT-X-BYTERANGE:100@0
+#EXTINF:4.5,
+blob.bin
+#EXT-X-ENDLIST
+"#
+}
+
+priv fn ft_master_fixture() -> str {
+    r#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+low/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720
+high/index.m3u8
+"#
+}
+
+priv fn ft_live_fixture() -> str {
+    r#"#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:10
+#EXTINF:2.0,
+live0.ts
+"#
+}
+
+test "test_hls_parse_media_playlist" {
+    let pl: HlsPlaylist = parse_hls_playlist(ft_media_fixture(), "https://example.com/hls/media.m3u8")
+    assert !pl.is_master
+    assert !pl.is_live
+    assert pl.has_endlist
+    assert pl.target_duration > 5.9 && pl.target_duration < 6.1
+    assert pl.media_sequence == 7u64
+    assert pl.segments.len() == 2u64
+    assert pl.map_url is .None
+    let s0: HlsSegment = pl.segments[0].clone()
+    assert s0.url == "https://example.com/hls/seg/a.ts"
+    assert s0.duration > 5.4 && s0.duration < 5.6
+    assert s0.media_sequence == 7u64
+    assert s0.key_method == "AES-128"
+    assert s0.key_uri == "https://keys.example/k1"
+    assert s0.key_iv.len() == 16u64
+    assert s0.key_iv[15] == 42u8
+    let s1: HlsSegment = pl.segments[1].clone()
+    assert s1.url == "https://example.com/hls/blob.bin"
+    assert s1.media_sequence == 8u64
+    assert s1.byte_range_start == 0u64
+    assert s1.byte_range_len == 100u64
+}
+
+test "test_hls_parse_master_and_live" {
+    let master: HlsPlaylist = parse_hls_playlist(ft_master_fixture(), "http://cdn.example/app/master.m3u8")
+    assert master.is_master
+    assert !master.is_live
+    assert master.variants.len() == 2u64
+    assert master.variants[0].url == "http://cdn.example/app/low/index.m3u8"
+    assert master.variants[0].bandwidth == 800000u64
+    assert master.variants[1].url == "http://cdn.example/app/high/index.m3u8"
+    assert master.variants[1].bandwidth == 2500000u64
+    assert master.segments.len() == 0u64
+    let live: HlsPlaylist = parse_hls_playlist(ft_live_fixture(), "http://cdn.example/live/media.m3u8")
+    assert !live.is_master
+    assert live.is_live
+    assert !live.has_endlist
+    assert live.segments.len() == 1u64
+    assert live.segments[0].url == "http://cdn.example/live/live0.ts"
+    assert live.segments[0].media_sequence == 10u64
+}
+
+test "test_hls_parse_map_and_byterange" {
+    let doc: str = r#"#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:4
+#EXT-X-MAP:URI="init.mp4",BYTERANGE="64@0"
+#EXT-X-BYTERANGE:64@0
+#EXTINF:2.0,
+blob.bin
+#EXT-X-BYTERANGE:50
+#EXTINF:2.0,
+blob.bin
+#EXT-X-ENDLIST
+"#
+    let pl: HlsPlaylist = parse_hls_playlist(doc, "https://example.com/v/index.m3u8")
+    match pl.map_url.clone() {
+        .Some(murl) => assert murl == "https://example.com/v/init.mp4",
+        .None => fail DlpError.make(.Extractor, "expected EXT-X-MAP URI"),
+    }
+    assert pl.map_byte_range_start == 0u64
+    assert pl.map_byte_range_len == 64u64
+    assert pl.segments.len() == 2u64
+    assert pl.segments[0].byte_range_start == 0u64
+    assert pl.segments[0].byte_range_len == 64u64
+    assert pl.segments[1].byte_range_start == 64u64
+    assert pl.segments[1].byte_range_len == 50u64
+}
+
+priv fn ft_read_head(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+        let s: str = buf.to_str() ?? ""
+        if s.contains("\r\n\r\n") {
+            return s
+        }
+        if got == 0u64 {
+            return s
+        }
+    }
+}
+
+priv fn ft_request_path(head: str) -> str {
+    let lines: Vec<str> = head.split("\r\n")
+    if lines.len() == 0u64 {
+        return ""
+    }
+    let parts: Vec<str> = lines[0].clone().split(" ")
+    if parts.len() < 2u64 {
+        return ""
+    }
+    parts[1].clone()
+}
+
+priv fn ft_vod_playlist() -> str {
+    r#"#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:4
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:2.0,
+seg0.m4s
+#EXTINF:2.0,
+seg1.m4s
+#EXT-X-ENDLIST
+"#
+}
+
+priv fn ft_master_playlist() -> str {
+    r#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=100000
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=900000
+high.m3u8
+"#
+}
+
+priv fn ft_low_playlist() -> str {
+    r#"#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXTINF:2.0,
+low.ts
+#EXT-X-ENDLIST
+"#
+}
+
+priv fn ft_high_playlist() -> str {
+    r#"#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXTINF:2.0,
+high.ts
+#EXT-X-ENDLIST
+"#
+}
+
+priv fn ft_live_playlist_first() -> str {
+    r#"#EXTM3U
+#EXT-X-TARGETDURATION:1
+#EXT-X-MEDIA-SEQUENCE:1
+#EXTINF:1.0,
+live1.ts
+"#
+}
+
+priv fn ft_live_playlist_second() -> str {
+    r#"#EXTM3U
+#EXT-X-TARGETDURATION:1
+#EXT-X-MEDIA-SEQUENCE:1
+#EXTINF:1.0,
+live1.ts
+#EXTINF:1.0,
+live2.ts
+#EXT-X-ENDLIST
+"#
+}
+
+priv fn ft_serve_hls(listener: std.os.Fd, mode: u64, total: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let served: u64 = 0u64
+    let playlist_hits: u64 = 0u64
+    while served < total {
+        let conn: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let head: str = ft_read_head(conn)?
+        let path: str = ft_request_path(head)
+        let body_str: str = if mode == 0u64 {
+            if path == "/media.m3u8" {
+                ft_vod_playlist()
+            } else if path == "/init.mp4" {
+                "INIT"
+            } else if path == "/seg0.m4s" {
+                "SEG0"
+            } else if path == "/seg1.m4s" {
+                "SEG1"
+            } else {
+                ""
+            }
+        } else if mode == 1u64 {
+            if path == "/master.m3u8" {
+                ft_master_playlist()
+            } else if path == "/low.m3u8" {
+                ft_low_playlist()
+            } else if path == "/high.m3u8" {
+                ft_high_playlist()
+            } else if path == "/low.ts" {
+                "LOW"
+            } else if path == "/high.ts" {
+                "HIGH"
+            } else {
+                ""
+            }
+        } else {
+            if path == "/live.m3u8" {
+                playlist_hits += 1u64
+                if playlist_hits == 1u64 {
+                    ft_live_playlist_first()
+                } else {
+                    ft_live_playlist_second()
+                }
+            } else if path == "/live1.ts" {
+                "LIVE1"
+            } else if path == "/live2.ts" {
+                "LIVE2"
+            } else {
+                ""
+            }
+        }
+        let body: Vec<u8> = std.bytes.of_str(body_str.clone())
+        let ctype: str = if body_str.starts_with("#EXTM3U") { "application/vnd.apple.mpegurl" } else { "application/octet-stream" }
+        let head_out: str = "HTTP/1.1 200 OK\r\nContent-Type: $ctype\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str(head_out)
+        out.push_bytes(body.view_of())
+        let resp: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+        std.sys.Net.send(conn, resp.view_of())?
+        served += 1u64
+    }
+}
+
+@timeout(ms: 20000)
+test "test_fragmentfd_vod_loopback" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hls-vod")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/out.mp4"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/media.m3u8"
+        let got_ok: bool = scope {
+            let srv = fork { ft_serve_hls(listener, 0u64, 4u64)? }
+            let res: Result<bool, DlpError> = try {
+                let n: u64 = FragmentFD.new().download(url.clone(), dest.clone())?
+                assert n == 12u64
+                let data: Vec<u8> = std.sys.Fs.read(dest.clone()) ?? []
+                let text: str = std.text.from_utf8_lossy(data.view_of())
+                assert text == "INITSEG0SEG1"
+                let part_exists: bool = std.sys.Fs.exists("${dest}.part") catch { std.sys.IoError { .. } => false }
+                assert !part_exists
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}
+
+@timeout(ms: 20000)
+test "test_fragmentfd_master_selects_highest_bandwidth" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hls-master")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/out.ts"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/master.m3u8"
+        let got_ok: bool = scope {
+            let srv = fork { ft_serve_hls(listener, 1u64, 3u64)? }
+            let res: Result<bool, DlpError> = try {
+                let n: u64 = FragmentFD.new().download(url.clone(), dest.clone())?
+                assert n == 4u64
+                let data: Vec<u8> = std.sys.Fs.read(dest.clone()) ?? []
+                let text: str = std.text.from_utf8_lossy(data.view_of())
+                assert text == "HIGH"
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}
+
+@timeout(ms: 20000)
+test "test_fragmentfd_live_reload_loopback" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hls-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/out.ts"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/live.m3u8"
+        let got_ok: bool = scope {
+            let srv = fork { ft_serve_hls(listener, 2u64, 4u64)? }
+            let res: Result<bool, DlpError> = try {
+                let n: u64 = FragmentFD.new().download(url.clone(), dest.clone())?
+                assert n == 10u64
+                let data: Vec<u8> = std.sys.Fs.read(dest.clone()) ?? []
+                let text: str = std.text.from_utf8_lossy(data.view_of())
+                assert text == "LIVE1LIVE2"
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}

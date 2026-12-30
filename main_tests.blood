@@ -72,7 +72,7 @@ test "http_config_from_options loads Netscape cookies and rejects missing files"
 
 @timeout(ms: 20000)
 test "HttpClient.Configured sends Cookie header only for matching domains" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
         let td = std.r#test.TempDir.with_prefix("bdlp-cookie-hdr")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -134,7 +134,7 @@ test "HttpClient.Configured sends Cookie header only for matching domains" {
 
 @timeout(ms: 20000)
 test "write_subtitles downloads requested subtitles to outtmpl paths" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
         let td = std.r#test.TempDir.with_prefix("bdlp-subs-write")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.r#test.TempDir.path(td)
@@ -256,7 +256,7 @@ test "config_for_args wires --cookies into the HttpClientConfig" {
 
 @timeout(ms: 20000)
 test "YouTube watch page and innertube player requests carry cookies from HttpClient.Configured" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let watch_html: str = load_fixture("yt-watch.html")?
         let pr_json: str = load_fixture("yt-player-response.json")?
         let jar: YoutubeDLCookieJar = YoutubeDLCookieJar.new()
@@ -321,7 +321,7 @@ priv fn mt_line_ids(lines: Vec<str>) -> Vec<str> {
 test "playlist --dump-json prints one JSON line per entry" {
     provide { std.sys.Host } {
         let cfg: HttpClientConfig = HttpClientConfig.default()
-        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, http.tls.Live } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
             let args: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--dump-json", "--load-info-json", "fixtures/playlist-info.json"]
             let (code, out, err) = mt_run_cli_capture(args)?
             assert code == 0u8
@@ -343,7 +343,7 @@ test "playlist --dump-json prints one JSON line per entry" {
 test "playlist --dump-single-json prints one playlist line" {
     provide { std.sys.Host } {
         let cfg: HttpClientConfig = HttpClientConfig.default()
-        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, http.tls.Live } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
             let args: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--skip-download", "--dump-single-json", "--load-info-json", "fixtures/playlist-info.json"]
             let (code, out, err) = mt_run_cli_capture(args)?
             assert code == 0u8
@@ -365,7 +365,7 @@ test "playlist --dump-single-json prints one playlist line" {
 test "playlist --print and --get-id emit one line per entry; playlist: prints once" {
     provide { std.sys.Host } {
         let cfg: HttpClientConfig = HttpClientConfig.default()
-        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, http.tls.Live } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
             let args1: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--print", "%(id)s", "--load-info-json", "fixtures/playlist-info.json"]
             let (c1, o1, _e1) = mt_run_cli_capture(args1)?
             assert c1 == 0u8
@@ -385,7 +385,7 @@ test "playlist --print and --get-id emit one line per entry; playlist: prints on
 test "playlist --playlist-items/--playlist-start/--playlist-end/--max-downloads filter entries" {
     provide { std.sys.Host } {
         let cfg: HttpClientConfig = HttpClientConfig.default()
-        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, http.tls.Live } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
             let a1: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--print", "%(id)s", "--playlist-items", "2,4", "--load-info-json", "fixtures/playlist-info.json"]
             let (c1, o1, _e1) = mt_run_cli_capture(a1)?
             assert c1 == 0u8
@@ -407,7 +407,7 @@ test "playlist --playlist-items/--playlist-start/--playlist-end/--max-downloads 
 test "playlist --flat-playlist keeps url entries and emits one line per entry" {
     provide { std.sys.Host } {
         let cfg: HttpClientConfig = HttpClientConfig.default()
-        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, http.tls.Live } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
             let a1: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--flat-playlist", "--dump-json", "--load-info-json", "fixtures/playlist-flat-info.json"]
             let (c1, o1, e1) = mt_run_cli_capture(a1)?
             assert c1 == 0u8

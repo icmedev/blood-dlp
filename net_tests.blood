@@ -540,14 +540,14 @@ priv fn net_test_download_all(chunk_size: u64, server_requests: u64) needs { Htt
 
 @timeout(ms: 20000)
 test "TestHttpFD.test_regular" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
         net_test_download_all(0u64, 4u64)?
     }
 }
 
 @timeout(ms: 20000)
 test "TestHttpFD.test_chunked" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
         net_test_download_all(1000u64, 24u64)?
     }
 }
@@ -694,7 +694,7 @@ priv fn net_test_proxy_serve(listener: std.os.Fd, count: u64) needs { std.sys.Ne
 
 @timeout(ms: 20000)
 test "TestProxy.test_http_connect_fetch_and_stream" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.tls.Live, http.DnsLookup, http.Client.Stub(.empty()) } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, tls.Unaudited, http.tls.Live, http.DnsLookup, http.Client.Stub(.empty()) } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
         defer std.sys.Net.close_quiet(move listener)
         let port: u16 = std.sys.Net.local_port(listener)?

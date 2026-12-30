@@ -1,0 +1,102 @@
+namespace bdlp
+
+// Offline tests for the MLSSoccer extractor.
+// The extractor returns a `url` result for BrightcoveNew (not ported in this batch), so the
+// HTTP path is exercised with a local canned-response layer instead of a fixture replay dir.
+
+priv const MLS_URL: str = "https://www.mlssoccer.com/video/the-octagon-can-alphonso-davies-lead-canada-to-first-world-cup-since-1986#the-octagon-can-alphonso-davies-lead-canada-to-first-world-cup-since-1986"
+priv const MLS_PAGE_URL: str = "https://www.mlssoccer.com/video/the-octagon-can-alphonso-davies-lead-canada-to-first-world-cup-since-1986"
+
+priv fn mls_sample_html() -> str {
+    r#"<!DOCTYPE html><html><body><div class="mls-video" data-options="{&quot;videoList&quot;: [{&quot;accountId&quot;: &quot;5530036772001&quot;, &quot;videoId&quot;: &quot;6276033198001&quot;, &quot;title&quot;: &quot;Can Alphonso Davies lead Canada?&quot;}]}"></div></body></html>"#
+}
+
+priv fn mls_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body: Vec<u8> = std.bytes.of_str(mls_sample_html())
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer MlsTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        mls_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = mls_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = mls_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by MlsTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by MlsTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by MlsTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "mlssoccer: URL matching" {
+    assert mlssoccer_suitable(MLS_URL)
+    assert mlssoccer_suitable("https://www.whitecapsfc.com/video/highlights-san-jose-earthquakes-vs-vancouver-whitecaps-fc-october-23-2021#highlights-san-jose-earthquakes-vs-vancouver-whitecaps-fc-october-23-2021")
+    assert mlssoccer_suitable("https://www.torontofc.ca/video/highlights-toronto-fc-vs-cf-montreal-october-23-2021-x6733#highlights-toronto-fc-vs-cf-montreal-october-23-2021-x6733")
+    assert mlssoccer_suitable("https://www.sportingkc.com/video/post-match-press-conference-john-pulskamp-oct-27-2021#post-match-press-conference-john-pulskamp-oct-27-2021")
+    assert mlssoccer_suitable("https://www.soundersfc.com/video/highlights-seattle-sounders-fc-vs-sporting-kansas-city-october-23-2021")
+    assert mlssoccer_suitable("https://www.sjearthquakes.com/video/#highlights-austin-fc-vs-san-jose-earthquakes-june-19-2021")
+    assert mlssoccer_suitable("https://www.rsl.com/video/2021-u-of-u-health-mic-d-up-vs-colorado-10-16-21#2021-u-of-u-health-mic-d-up-vs-colorado-10-16-21")
+    assert mlssoccer_suitable("https://www.timbers.com/video/highlights-d-chara-asprilla-with-goals-in-portland-timbers-2-0-win-over-san-jose#highlights-d-chara-asprilla-with-goals-in-portland-timbers-2-0-win-over-san-jose")
+    assert mlssoccer_suitable("https://www.philadelphiaunion.com/video/highlights-torvphi")
+    assert mlssoccer_suitable("https://www.orlandocitysc.com/video/highlight-columbus-crew-vs-orlando-city-sc")
+    assert mlssoccer_suitable("https://www.newyorkredbulls.com/video/all-access-matchday-double-derby-week#all-access-matchday-double-derby-week")
+    assert mlssoccer_suitable("https://www.nycfc.com/video/highlights-nycfc-1-0-chicago-fire-fc#highlights-nycfc-1-0-chicago-fire-fc")
+    assert mlssoccer_suitable("https://www.revolutionsoccer.net/video/two-minute-highlights-revs-1-rapids-0-october-27-2021#two-minute-highlights-revs-1-rapids-0-october-27-2021")
+    assert mlssoccer_suitable("https://www.nashvillesc.com/video/goal-c-j-sapong-nashville-sc-92nd-minute")
+    assert mlssoccer_suitable("https://www.cfmontreal.com/video/faits-saillants-tor-v-mtl#faits-saillants-orl-v-mtl-x5645")
+    assert mlssoccer_suitable("https://www.intermiamicf.com/video/all-access-victory-vs-nashville-sc-by-ukg#all-access-victory-vs-nashville-sc-by-ukg")
+    assert mlssoccer_suitable("https://www.lagalaxy.com/video/#moment-of-the-month-presented-by-san-manuel-casino-rayan-raveloson-scores-his-se")
+    assert mlssoccer_suitable("https://www.lafc.com/video/breaking-down-lafc-s-final-6-matches-of-the-2021-mls-regular-season#breaking-down-lafc-s-final-6-matches-of-the-2021-mls-regular-season")
+    assert mlssoccer_suitable("https://www.houstondynamofc.com/video/postgame-press-conference-michael-nelson-presented-by-coushatta-casino-res-x9660#postgame-press-conference-michael-nelson-presented-by-coushatta-casino-res-x9660")
+    assert mlssoccer_suitable("https://www.dcunited.com/video/tony-alfaro-my-family-pushed-me-to-believe-everything-was-possible")
+    assert mlssoccer_suitable("https://www.fcdallas.com/video/highlights-fc-dallas-vs-minnesota-united-fc-october-02-2021#highlights-fc-dallas-vs-minnesota-united-fc-october-02-2021")
+    assert mlssoccer_suitable("https://www.columbuscrew.com/video/match-rewind-columbus-crew-vs-new-york-red-bulls-october-23-2021")
+    assert mlssoccer_suitable("https://www.coloradorapids.com/video/postgame-reaction-robin-fraser-october-27#postgame-reaction-robin-fraser-october-27")
+    assert mlssoccer_suitable("https://www.fccincinnati.com/video/#keeping-cincy-chill-presented-by-coors-lite")
+    assert mlssoccer_suitable("https://www.chicagofirefc.com/video/all-access-fire-score-dramatic-road-win-in-cincy#all-access-fire-score-dramatic-road-win-in-cincy")
+    assert mlssoccer_suitable("https://www.austinfc.com/video/highlights-colorado-rapids-vs-austin-fc-september-29-2021#highlights-colorado-rapids-vs-austin-fc-september-29-2021")
+    assert mlssoccer_suitable("https://www.atlutd.com/video/goal-josef-martinez-scores-in-the-73rd-minute#goal-josef-martinez-scores-in-the-73rd-minute")
+    assert !mlssoccer_suitable("https://www.mlssoccer.com/match/2021-10-23")
+    assert !mlssoccer_suitable("https://example.com/video/foo")
+}
+
+test "mlssoccer: brightcove URL builder" {
+    assert mlssoccer_brightcove_url("5530036772001", "6276033198001") == "https://players.brightcove.net/5530036772001/default_default/index.html?videoId=6276033198001"
+}
+
+test "mlssoccer: extract_from_html with page markup" {
+    let info: Info = mlssoccer_extract_from_html(MLS_PAGE_URL, mls_sample_html())?
+    assert info.get_str("id") == .Some("the-octagon-can-alphonso-davies-lead-canada-to-first-world-cup-since-1986")
+    assert info.get_str("_type") == .Some("url")
+    assert info.get_str("url") == .Some("https://players.brightcove.net/5530036772001/default_default/index.html?videoId=6276033198001")
+    assert info.get_str("ie_key") == .Some("BrightcoveNew")
+}
+
+test "mlssoccer: extract with canned HTTP response" {
+    provide { http.Client.Stub(.empty()), MlsTestHttp } {
+        let info: Info = mlssoccer_extract(MLS_URL)?
+        assert info.get_str("id") == .Some("the-octagon-can-alphonso-davies-lead-canada-to-first-world-cup-since-1986")
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("url") == .Some("https://players.brightcove.net/5530036772001/default_default/index.html?videoId=6276033198001")
+        assert info.get_str("ie_key") == .Some("BrightcoveNew")
+    }
+}

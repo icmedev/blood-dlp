@@ -1,0 +1,211 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="BrightcoveLegacy" name="brightcove:legacy" suitable="brightcove_suitable" extract="brightcove_extract" valid_url="(?:https?://.*brightcove\\.com/(services|viewer).*?\\?|brightcove:)(?P<query>.*)"
+//
+// Port of yt_dlp/extractor/brightcove.py (BrightcoveLegacyIE).
+// Upstream test: http://c.brightcove.com/services/viewer/federated_f9?&playerID=1265504713001&publisherID=...&videoID=2750934548001
+// Normalizes the legacy query params, resolves the publisher id (query / playerKey / player page)
+// and returns a `url` result for BrightcoveNew (`https://players.brightcove.net/<pub>/default_default/index.html?videoId=<id>`).
+
+pub const BRIGHTCOVE_IE_KEY: str = "BrightcoveLegacy"
+pub const BRIGHTCOVE_IE_NAME: str = "brightcove:legacy"
+pub const BRIGHTCOVE_VALID_URL: str = "(?:https?://.*brightcove\\.com/(services|viewer).*?\\?|brightcove:)(?P<query>.*)"
+
+pub fn brightcove_suitable(url: str) -> bool {
+    re_is_match(BRIGHTCOVE_VALID_URL, url)
+}
+
+priv fn bc_qget(query: Vec<(str, Vec<str>)>, key: str) -> Option<Vec<str>> {
+    for pair in query {
+        if pair.0 == key {
+            return .Some(pair.1.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn bc_qfirst(query: Vec<(str, Vec<str>)>, key: str) -> Option<str> {
+    match bc_qget(query, key) {
+        .Some(vals) => if vals.len() > 0u64 { .Some(vals[0].clone()) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+priv fn bc_is_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+// Rewrites the query parameter names the way yt-dlp does with
+// `re.sub(r'(?<=[?&])(videoI(d|D)|idVideo|bctid)', '%40videoPlayer', url)` and
+// `re.sub(r'(?<=[?&])bckey', 'playerKey', url)` (the regex crate has no lookbehind).
+pub fn brightcove_rewrite_query_keys(url: str) -> str {
+    let qpos: u64 = url.find("?") ?? std.u64.MAX
+    if qpos == std.u64.MAX {
+        return url.clone()
+    }
+    let head: str = sslice(url.clone(), 0u64, qpos + 1u64)
+    let query: str = sslice(url.clone(), qpos + 1u64, url.len())
+    let out: Vec<str> = []
+    for part in query.split("&") {
+        let eq: u64 = part.find("=") ?? std.u64.MAX
+        let key: str = if eq == std.u64.MAX { part.clone() } else { sslice(part.clone(), 0u64, eq) }
+        let rest: str = if eq == std.u64.MAX { "" } else { sslice(part.clone(), eq, part.len()) }
+        let newkey: str = if key == "videoId" || key == "videoID" || key == "idVideo" || key == "bctid" {
+            "%40videoPlayer"
+        } else if key == "bckey" {
+            "playerKey"
+        } else {
+            key.clone()
+        }
+        out.push("$newkey$rest")
+    }
+    "$head${std.text.join(out, "&")}"
+}
+
+// base64.urlsafe_b64decode + struct.unpack('>Q', ...) -> decimal string
+pub fn brightcove_decode_publisher_id(enc_pub_id: str) -> Option<str> {
+    let translated: str = enc_pub_id.replace("-", "+").replace("_", "/")
+    let bytes: Vec<u8> = base64_decode_local(translated)
+    if bytes.len() < 8u64 {
+        return Option.None
+    }
+    let v: u64 = 0u64
+    for i in 0..8u64 {
+        v = (v << 8u64) | bytes[i].to_u64()
+    }
+    .Some(std.text.show(v))
+}
+
+pub fn brightcove_new_url(publisher_id: str, video_id: str) -> str {
+    "https://players.brightcove.net/$publisher_id/default_default/index.html?videoId=$video_id"
+}
+
+priv fn brightcove_download_player_page(url: str, referer: str) -> Option<str> needs { HttpClient } {
+    let req: HttpRequest = HttpRequest.get(url.clone())
+    if referer.len() > 0u64 {
+        req = req.with_header("Referer", referer.clone())
+    }
+    let fetched: Option<HttpResponse> = try { .Some(HttpClient.fetch(req)?) } catch { DlpError { .. } => Option.None }
+    match fetched {
+        .Some(resp) => {
+            if resp.status >= 200u16 && resp.status <= 299u16 {
+                .Some(std.text.from_utf8_lossy(resp.body.view_of()))
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn brightcove_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    let unsmuggled: (str, Option<Json>) = unsmuggle_url(url.clone())
+    let clean_url: str = brightcove_rewrite_query_keys(unsmuggled.0)
+    let smuggled_data: Option<Json> = unsmuggled.1
+    if !re_is_match(BRIGHTCOVE_VALID_URL, clean_url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let query_str: str = re_text_named(BRIGHTCOVE_VALID_URL, clean_url.clone(), "query") ?? ""
+    let query: Vec<(str, Vec<str>)> = parse_qs_raw(query_str, false)
+    let video_player: Option<Vec<str>> = bc_qget(query.clone(), "@videoPlayer")
+    match video_player {
+        .Some(vp) => {
+            if vp.len() > 0u64 {
+                let mut_referer: str = ""
+                match bc_qfirst(query.clone(), "linkBaseURL") {
+                    .Some(v) => mut_referer = v,
+                    .None => {
+                        match smuggled_data.clone() {
+                            .Some(sd) => {
+                                match ec_jget_str(sd, "Referer") {
+                                    .Some(r) => mut_referer = r,
+                                    .None => mut_referer = clean_url.clone(),
+                                }
+                            },
+                            .None => mut_referer = clean_url.clone(),
+                        }
+                    },
+                }
+                let referer: str = mut_referer
+                let video_id: str = vp[0].clone()
+                let mut_query: Vec<(str, Vec<str>)> = query.clone()
+                if bc_qget(mut_query.clone(), "playerID") is .None {
+                    match re_first_group("/bcpid(\\d+)", clean_url.clone()) {
+                        .Some(pid) => mut_query.push(("playerID".clone(), [pid].to_vec())),
+                        .None => {},
+                    }
+                }
+                let mut_publisher_id: Option<str> = Option.None
+                match bc_qfirst(mut_query.clone(), "publisherId") {
+                    .Some(pid) => {
+                        if bc_is_digits(pid.clone()) {
+                            mut_publisher_id = .Some(pid)
+                        }
+                    },
+                    .None => {},
+                }
+                if mut_publisher_id is .None {
+                    let mut_player_key: Option<str> = bc_qfirst(mut_query.clone(), "playerKey")
+                    let has_comma: bool = match mut_player_key.clone() {
+                        .Some(pk) => pk.contains(","),
+                        .None => false,
+                    }
+                    if !has_comma {
+                        let player_id: Option<str> = bc_qfirst(mut_query.clone(), "playerID")
+                        match player_id {
+                            .Some(pid) => {
+                                if bc_is_digits(pid.clone()) {
+                                    let player_url: str = "https://link.brightcove.com/services/player/bcpid$pid"
+                                    match brightcove_download_player_page(player_url, referer.clone()) {
+                                        .Some(player_page) => {
+                                            mut_player_key = re_first_group("<param\\s+name=\"playerKey\"\\s+value=\"([\\w~,-]+)\"", player_page)
+                                        },
+                                        .None => {},
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                    match mut_player_key {
+                        .Some(pk) => {
+                            let parts: Vec<str> = pk.split(",")
+                            if parts.len() > 1u64 {
+                                let enc_pub_id: str = parts[1].replace("~", "=")
+                                mut_publisher_id = brightcove_decode_publisher_id(enc_pub_id)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                match mut_publisher_id {
+                    .Some(publisher_id) => {
+                        let mut_new_url: str = brightcove_new_url(publisher_id, video_id.clone())
+                        if referer.len() > 0u64 {
+                            let data_json: str = "{\"referrer\": ${ec_json_escape(referer.clone())}}"
+                            mut_new_url = smuggle_url(mut_new_url, data_json)
+                        }
+                        let info: Info = Info.new()
+                        info_set_str(mut info, "id", video_id)
+                        info.set("_type", Json.str("url"))
+                        info_set_str(mut info, "url", mut_new_url)
+                        info.set("ie_key", Json.str("BrightcoveNew"))
+                        return info
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+}

@@ -10,8 +10,12 @@ pub struct RegistryEntry {
     pub source_file: str,
 }
 
-pub const REGISTRY_ENTRIES: [RegistryEntry; 5] = [
+pub const REGISTRY_ENTRIES: [RegistryEntry; 9] = [
+    RegistryEntry { ie_key: "BrightcoveLegacy", name: "brightcove:legacy", valid_url: "(?:https?://.*brightcove\\.com/(services|viewer).*?\\?|brightcove:)(?P<query>.*)", source_file: "extractors/brightcove.blood" },
+    RegistryEntry { ie_key: "CCTV", name: "CCTV", valid_url: "https?://(?:(?:[^/]+)\\.(?:cntv|cctv)\\.(?:com|cn)|(?:www\\.)?ncpa-classic\\.com)/(?:[^/]+/)*?(?P<id>[^/?#&]+?)(?:/index)?(?:\\.s?html|[?#&]|$)", source_file: "extractors/cctv.blood" },
     RegistryEntry { ie_key: "Freesound", name: "freesound", valid_url: "https?://(?:www\\.)?freesound\\.org/people/[^/]+/sounds/(?P<id>[^/]+)", source_file: "extractors/freesound.blood" },
+    RegistryEntry { ie_key: "MLSSoccer", name: "MLSSoccer", valid_url: "https?://(?:www\\.)?(?:(?:cfmontreal|intermiamicf|lagalaxy|lafc|houstondynamofc|dcunited|atlutd|mlssoccer|fcdallas|columbuscrew|coloradorapids|fccincinnati|chicagofirefc|austinfc|nashvillesc|whitecapsfc|sportingkc|soundersfc|sjearthquakes|rsl|timbers|philadelphiaunion|orlandocitysc|newyorkredbulls|nycfc)\\.com|(?:torontofc)\\.ca|(?:revolutionsoccer)\\.net)/video/#?(?P<id>[^/&$#?]+)", source_file: "extractors/mlssoccer.blood" },
+    RegistryEntry { ie_key: "ORFRadio", name: "orf:radio", valid_url: "https?://(?:(?P<station>fm4|noe|wien|burgenland|ooe|steiermark|kaernten|salzburg|tirol|vorarlberg|oe3|oe1)\\.orf\\.at/player|radiothek\\.orf\\.at/(?P<station2>fm4|noe|wien|burgenland|ooe|steiermark|kaernten|salzburg|tirol|vorarlberg|oe3|oe1))/(?P<date>[0-9]+)/(?P<show>\\w+)", source_file: "extractors/orf.blood" },
     RegistryEntry { ie_key: "Pyvideo", name: "pyvideo", valid_url: "https?://(?:www\\.)?pyvideo\\.org/(?P<category>[^/]+)/(?P<id>[^/?#&.]+)", source_file: "extractors/pyvideo.blood" },
     RegistryEntry { ie_key: "Soundgasm", name: "soundgasm", valid_url: "https?://(?:www\\.)?soundgasm\\.net/u/(?P<user>[0-9a-zA-Z_-]+)/(?P<display_id>[0-9a-zA-Z_-]+)", source_file: "extractors/soundgasm.blood" },
     RegistryEntry { ie_key: "Vocaroo", name: "Vocaroo", valid_url: "https?://(?:www\\.)?(?:vocaroo\\.com|voca\\.ro)/(?:embed/)?(?P<id>\\w+)", source_file: "extractors/vocaroo.blood" },
@@ -49,8 +53,20 @@ pub fn registry_find_by_name(name: str) -> Option<RegistryEntry> {
 
 /// Whether a registered extractor with `ie_key` claims `url`.
 pub fn registry_suitable(ie_key: str, url: str) -> bool {
+    if ie_key == "BrightcoveLegacy" {
+        return brightcove_suitable(url)
+    }
+    if ie_key == "CCTV" {
+        return cctv_suitable(url)
+    }
     if ie_key == "Freesound" {
         return freesound_suitable(url)
+    }
+    if ie_key == "MLSSoccer" {
+        return mlssoccer_suitable(url)
+    }
+    if ie_key == "ORFRadio" {
+        return orf_suitable(url)
     }
     if ie_key == "Pyvideo" {
         return pyvideo_suitable(url)
@@ -69,8 +85,20 @@ pub fn registry_suitable(ie_key: str, url: str) -> bool {
 
 /// Dispatches extraction to the registered extractor for `ie_key`.
 pub fn registry_extract(ie_key: str, url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if ie_key == "BrightcoveLegacy" {
+        return brightcove_extract(url)?
+    }
+    if ie_key == "CCTV" {
+        return cctv_extract(url)?
+    }
     if ie_key == "Freesound" {
         return freesound_extract(url)?
+    }
+    if ie_key == "MLSSoccer" {
+        return mlssoccer_extract(url)?
+    }
+    if ie_key == "ORFRadio" {
+        return orf_extract(url)?
     }
     if ie_key == "Pyvideo" {
         return pyvideo_extract(url)?

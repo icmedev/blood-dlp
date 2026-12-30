@@ -1,0 +1,76 @@
+namespace bdlp
+
+// Offline tests for the ORFRadio extractor (fixture: fixtures/extractors/orf/).
+
+priv const ORF_URL: str = "https://salzburg.orf.at/player/20261230/SGUM"
+
+priv fn orf_fixture_json() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/orf/req-02.json")?
+}
+
+test "orf: URL matching" {
+    assert orf_suitable("https://radiothek.orf.at/ooe/20220801/OGMO")
+    assert orf_suitable("https://ooe.orf.at/player/20220801/OGMO")
+    assert orf_suitable("http://fm4.orf.at/player/20170107/4CC")
+    assert orf_suitable("https://noe.orf.at/player/20200423/NGM")
+    assert orf_suitable("https://wien.orf.at/player/20200423/WGUM")
+    assert orf_suitable("https://burgenland.orf.at/player/20200423/BGM")
+    assert orf_suitable("https://steiermark.orf.at/player/20200423/STGMS")
+    assert orf_suitable("https://kaernten.orf.at/player/20200423/KGUMO")
+    assert orf_suitable("https://salzburg.orf.at/player/20200423/SGUM")
+    assert orf_suitable("https://tirol.orf.at/player/20200423/TGUMO")
+    assert orf_suitable("https://vorarlberg.orf.at/player/20200423/VGUM")
+    assert orf_suitable("https://oe3.orf.at/player/20200424/3WEK")
+    assert orf_suitable("http://oe1.orf.at/player/20170108/456544")
+    assert orf_suitable(ORF_URL)
+    assert !orf_suitable("https://example.com/ooe/20220801/OGMO")
+    assert !orf_suitable("https://ooe.orf.at/player/OGMO")
+}
+
+test "orf: station mapping and API URL" {
+    assert orf_station_parts("salzburg") == ("sbg", "oe2s", "orfsbg")
+    assert orf_station_parts("ooe") == ("ooe", "oe2o", "orfooe")
+    assert orf_station_parts("wien") == ("wie", "oe2w", "orfwie")
+    assert orf_station_parts("fm4") == ("fm4", "fm4", "orffm4")
+    assert orf_api_url("salzburg", "SGUM", "20261230") == "http://audioapi.orf.at/sbg/api/json/current/broadcast/SGUM/20261230"
+    assert orf_api_url("ooe", "OGMO", "20220801") == "http://audioapi.orf.at/ooe/api/json/current/broadcast/OGMO/20220801"
+}
+
+test "orf: extract_from_json against captured fixture" {
+    provide { std.sys.Host } {
+        let text: str = orf_fixture_json()?
+        let data: Json = parse_json_local(text, true, true)?
+        let info: Info = orf_extract_from_json(ORF_URL, "SGUM", "salzburg", data)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("SGUM")
+        assert info.get_str("title") == .Some("Guten Morgen Salzburg")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let e: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e.get_str("id") == .Some("2026-12-30_0559_tl_67_7DaysWed1_662866")
+                assert e.get_str("ext") == .Some("mp3")
+                assert e.get_str("url") == .Some("https://loopstream01.apa.at/?channel=oe2s&id=2026-12-30_0559_tl_67_7DaysWed1_662866.mp3")
+                assert e.get_str("title") == .Some("Guten Morgen Salzburg")
+                assert e.get_i64("timestamp") == .Some(1798606790i64)
+                match e.get_f64("duration") {
+                    .Some(d) => assert d > 3609.9 && d < 3610.1,
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "orf: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/orf") } {
+        let info: Info = orf_extract(ORF_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("SGUM")
+        match info.get("entries") {
+            .Some(Json.List { items }) => assert items.len() == 1u64,
+            _ => assert false,
+        }
+    }
+}

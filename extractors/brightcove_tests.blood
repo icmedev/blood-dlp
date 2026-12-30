@@ -1,0 +1,110 @@
+namespace bdlp
+
+// Offline tests for the BrightcoveLegacy extractor.
+// The extractor returns a `url` result for BrightcoveNew (not ported in this batch), so the
+// player-page lookup is exercised with a local canned-response layer.
+
+priv const BC_URL: str = "http://c.brightcove.com/services/viewer/federated_f9?&playerID=1265504713001&publisherID=AQ%7E%7E%2CAAABBzUwv1E%7E%2CxP-xFHVUstiMFlNYfvF4G9yFnNaqCw_9&videoID=2750934548001"
+priv const BC_EXPECT_REFERER: str = "http://c.brightcove.com/services/viewer/federated_f9?&playerID=1265504713001&publisherID=AQ%7E%7E%2CAAABBzUwv1E%7E%2CxP-xFHVUstiMFlNYfvF4G9yFnNaqCw_9&%40videoPlayer=2750934548001"
+priv const BC_PLAYER_PAGE: str = "<html><body><object><param name=\"playerKey\" value=\"AQ~~,AAABBzUwv1E~,xP-xFHVUstiMFlNYfvF4G9yFnNaqCw_9\" /></object></body></html>"
+
+priv fn bc_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body: Vec<u8> = if req.url.contains("link.brightcove.com/services/player/bcpid1265504713001") {
+        std.bytes.of_str(BC_PLAYER_PAGE.clone())
+    } else {
+        fail DlpError.make(.Download, "unexpected request in BrightcoveLegacy test: ${req.url}")
+    }
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer BcTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        bc_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = bc_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = bc_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by BcTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by BcTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by BcTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "brightcove: URL matching" {
+    assert brightcove_suitable(BC_URL)
+    assert brightcove_suitable("http://c.brightcove.com/services/viewer/htmlFederated?playerID=1654948606001&flashID=myExperience&%40videoPlayer=2371591881001")
+    assert brightcove_suitable("http://link.brightcove.com/services/player/bcpid756015033001?bckey=AQ~~,AAAApYJi_Ck~,GxhXCegT1Dp39ilhXuxMJxasUhVNZiil&bctid=2878862109001")
+    assert brightcove_suitable("http://c.brightcove.com/services/json/experience/runtime/?command=get_programming_for_experience&playerKey=AQ%7E%7E,AAABXlLMdok%7E,NJ4EoMlZ4rZdx9eU1rkMVd8EaYPBBUlg")
+    assert brightcove_suitable("https://link.brightcove.com/services/player/bcpid1722935254001/?bctid=5360463607001&autoStart=false")
+    assert brightcove_suitable("brightcove:playerID=1&@videoPlayer=2")
+    assert !brightcove_suitable("https://example.com/services/viewer")
+}
+
+test "brightcove: query key rewriting" {
+    assert brightcove_rewrite_query_keys("http://c.brightcove.com/services/viewer/federated_f9?&playerID=1&videoID=2") == "http://c.brightcove.com/services/viewer/federated_f9?&playerID=1&%40videoPlayer=2"
+    assert brightcove_rewrite_query_keys("http://c.brightcove.com/services/viewer/x?a=1&videoId=2&idVideo=3&bctid=4&bckey=k") == "http://c.brightcove.com/services/viewer/x?a=1&%40videoPlayer=2&%40videoPlayer=3&%40videoPlayer=4&playerKey=k"
+    assert brightcove_rewrite_query_keys("https://example.com/noquery") == "https://example.com/noquery"
+}
+
+test "brightcove: publisher id decoding" {
+    assert brightcove_decode_publisher_id("AAABBzUwv1E=") == .Some("1130468786001")
+    assert brightcove_decode_publisher_id("short") == Option.None
+    assert brightcove_new_url("1130468786001", "2750934548001") == "https://players.brightcove.net/1130468786001/default_default/index.html?videoId=2750934548001"
+}
+
+test "brightcove: extract resolves publisher via player page" {
+    provide { http.Client.Stub(.empty()), BcTestHttp } {
+        let info: Info = brightcove_extract(BC_URL)?
+        assert info.get_str("id") == .Some("2750934548001")
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("ie_key") == .Some("BrightcoveNew")
+        let raw_url: str = info.get_str("url") ?? ""
+        let unsmuggled: (str, Option<Json>) = unsmuggle_url(raw_url.clone())
+        assert unsmuggled.0 == "https://players.brightcove.net/1130468786001/default_default/index.html?videoId=2750934548001"
+        match unsmuggled.1 {
+            .Some(sd) => assert ec_jget_str(sd, "referrer") == .Some(BC_EXPECT_REFERER),
+            .None => assert false,
+        }
+    }
+}
+
+test "brightcove: extract uses numeric publisherId without player page fetch" {
+    provide { http.Client.Stub(.empty()), BcTestHttp } {
+        let url: str = "http://c.brightcove.com/services/viewer/federated_f9?playerID=1265504713001&publisherId=1130468786001&videoId=2750934548001"
+        let info: Info = brightcove_extract(url)?
+        assert info.get_str("id") == .Some("2750934548001")
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("ie_key") == .Some("BrightcoveNew")
+        let raw_url: str = info.get_str("url") ?? ""
+        let unsmuggled: (str, Option<Json>) = unsmuggle_url(raw_url)
+        assert unsmuggled.0 == "https://players.brightcove.net/1130468786001/default_default/index.html?videoId=2750934548001"
+    }
+}
+
+test "brightcove: brightcove: scheme URL without videoPlayer is unsupported" {
+    provide { http.Client.Stub(.empty()), BcTestHttp } {
+        let failed: bool = try {
+            let _ = brightcove_extract("brightcove:playerID=1")?
+            false
+        } catch { DlpError { .. } => true }
+        assert failed
+    }
+}

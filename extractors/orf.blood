@@ -1,0 +1,117 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="ORFRadio" name="orf:radio" suitable="orf_suitable" extract="orf_extract" valid_url="https?://(?:(?P<station>fm4|noe|wien|burgenland|ooe|steiermark|kaernten|salzburg|tirol|vorarlberg|oe3|oe1)\\.orf\\.at/player|radiothek\\.orf\\.at/(?P<station2>fm4|noe|wien|burgenland|ooe|steiermark|kaernten|salzburg|tirol|vorarlberg|oe3|oe1))/(?P<date>[0-9]+)/(?P<show>\\w+)"
+//
+// Port of yt_dlp/extractor/orf.py (ORFRadioIE).
+// Upstream test: https://radiothek.orf.at/ooe/20220801/OGMO (7-day archive, expired);
+// fixture uses https://salzburg.orf.at/player/20261230/SGUM (same station/date/show shape).
+// Fetches the ORF audioapi broadcast JSON and returns a playlist of loopstream mp3 entries.
+
+pub const ORF_IE_KEY: str = "ORFRadio"
+pub const ORF_IE_NAME: str = "orf:radio"
+pub const ORF_VALID_URL: str = "https?://(?:(?P<station>fm4|noe|wien|burgenland|ooe|steiermark|kaernten|salzburg|tirol|vorarlberg|oe3|oe1)\\.orf\\.at/player|radiothek\\.orf\\.at/(?P<station2>fm4|noe|wien|burgenland|ooe|steiermark|kaernten|salzburg|tirol|vorarlberg|oe3|oe1))/(?P<date>[0-9]+)/(?P<show>\\w+)"
+
+pub fn orf_suitable(url: str) -> bool {
+    re_is_match(ORF_VALID_URL, url)
+}
+
+// STATION_INFO: station -> (api_station, loop_station, old_ie)
+pub fn orf_station_parts(station: str) -> (str, str, str) {
+    if station == "fm4" { ("fm4", "fm4", "orffm4") }
+    else if station == "noe" { ("noe", "oe2n", "orfnoe") }
+    else if station == "wien" { ("wie", "oe2w", "orfwie") }
+    else if station == "burgenland" { ("bgl", "oe2b", "orfbgl") }
+    else if station == "ooe" { ("ooe", "oe2o", "orfooe") }
+    else if station == "steiermark" { ("stm", "oe2st", "orfstm") }
+    else if station == "kaernten" { ("ktn", "oe2k", "orfktn") }
+    else if station == "salzburg" { ("sbg", "oe2s", "orfsbg") }
+    else if station == "tirol" { ("tir", "oe2t", "orftir") }
+    else if station == "vorarlberg" { ("vbg", "oe2v", "orfvbg") }
+    else if station == "oe3" { ("oe3", "oe3", "orfoe3") }
+    else if station == "oe1" { ("oe1", "oe1", "orfoe1") }
+    else { ("", "", "") }
+}
+
+pub fn orf_api_url(station: str, show_id: str, show_date: str) -> str {
+    let api_station: str = orf_station_parts(station).0
+    "http://audioapi.orf.at/$api_station/api/json/current/broadcast/$show_id/$show_date"
+}
+
+// Pure extraction from the audioapi broadcast JSON; `orf_extract` fetches it.
+pub fn orf_extract_from_json(url: str, show_id: str, station: str, data: Json) -> Info fails { DlpError } {
+    let _ = url
+    let parts: (str, str, str) = orf_station_parts(station)
+    let loop_station: str = parts.1
+    let old_ie: str = parts.2
+    let title: Option<str> = ec_jget_str(data.clone(), "title")
+    let description: Option<str> = match ec_jget_str(data.clone(), "subtitle") {
+        .Some(s) => .Some(clean_html_local(s)),
+        .None => Option.None,
+    }
+    let series: Option<str> = ec_jget_str(data.clone(), "programTitle")
+    let streams: Vec<Json> = match j_obj_get(data.clone(), "streams") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    let entries: Vec<Json> = []
+    for info in streams {
+        let item_id: str = match ec_jget_str(info.clone(), "loopStreamId") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if item_id.len() == 0u64 {
+            continue
+        }
+        let video_id: str = item_id.replace(".mp3", "")
+        let e: Info = Info.new()
+        info_set_str(mut e, "id", video_id.clone())
+        info_set_str(mut e, "ext", "mp3")
+        info_set_str(mut e, "url", "https://loopstream01.apa.at/?channel=$loop_station&id=$item_id")
+        let archive_ids: Vec<Json> = [Json.str("$old_ie $video_id")]
+        e.set("_old_archive_ids", Json.list(archive_ids))
+        info_set_opt_str(mut e, "title", title.clone())
+        info_set_opt_str(mut e, "description", description.clone())
+        let start_ms: Option<i64> = jget_i64(info.clone(), "start")
+        let end_ms: Option<i64> = jget_i64(info.clone(), "end")
+        let duration: Option<f64> = match start_ms {
+            .Some(s) => match end_ms {
+                .Some(en) => .Some((en - s).to_f64() / 1000.0),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+        info_set_opt_f64(mut e, "duration", duration)
+        let timestamp: Option<i64> = match start_ms {
+            .Some(s) => .Some(s / 1000i64),
+            .None => Option.None,
+        }
+        info_set_opt_int(mut e, "timestamp", timestamp)
+        info_set_opt_str(mut e, "series", series.clone())
+        entries.push(e.to_json())
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", show_id)
+    info_set_opt_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn orf_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !orf_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ORF_IE_KEY, ORF_IE_NAME)
+    let station: str = re_text_named(ORF_VALID_URL, url.clone(), "station") ?? ""
+    let station2: str = re_text_named(ORF_VALID_URL, url.clone(), "station2") ?? ""
+    let show_date: str = re_text_named(ORF_VALID_URL, url.clone(), "date") ?? ""
+    let show_id: str = re_text_named(ORF_VALID_URL, url.clone(), "show") ?? ""
+    let st: str = if station.len() > 0u64 { station.clone() } else { station2.clone() }
+    if show_id.len() == 0u64 || show_date.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let api_url: str = orf_api_url(st.clone(), show_id.clone(), show_date)
+    let data: Json = ie.download_json(api_url, show_id.clone(), "JSON metadata", Option.None)?
+    orf_extract_from_json(url, show_id, st, data)?
+}

@@ -1,0 +1,66 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="MLSSoccer" name="MLSSoccer" suitable="mlssoccer_suitable" extract="mlssoccer_extract" valid_url="https?://(?:www\\.)?(?:(?:cfmontreal|intermiamicf|lagalaxy|lafc|houstondynamofc|dcunited|atlutd|mlssoccer|fcdallas|columbuscrew|coloradorapids|fccincinnati|chicagofirefc|austinfc|nashvillesc|whitecapsfc|sportingkc|soundersfc|sjearthquakes|rsl|timbers|philadelphiaunion|orlandocitysc|newyorkredbulls|nycfc)\\.com|(?:torontofc)\\.ca|(?:revolutionsoccer)\\.net)/video/#?(?P<id>[^/&$#?]+)"
+//
+// Port of yt_dlp/extractor/mlssoccer.py (MLSSoccerIE).
+// Upstream test: https://www.mlssoccer.com/video/the-octagon-can-alphonso-davies-lead-canada-to-first-world-cup-since-1986#...
+// Reads the `data-options` JSON attribute and returns a url result for BrightcoveNew
+// (`https://players.brightcove.net/<accountId>/default_default/index.html?videoId=<videoId>`).
+
+pub const MLSSOCCER_IE_KEY: str = "MLSSoccer"
+pub const MLSSOCCER_IE_NAME: str = "MLSSoccer"
+pub const MLSSOCCER_VALID_URL: str = "https?://(?:www\\.)?(?:(?:cfmontreal|intermiamicf|lagalaxy|lafc|houstondynamofc|dcunited|atlutd|mlssoccer|fcdallas|columbuscrew|coloradorapids|fccincinnati|chicagofirefc|austinfc|nashvillesc|whitecapsfc|sportingkc|soundersfc|sjearthquakes|rsl|timbers|philadelphiaunion|orlandocitysc|newyorkredbulls|nycfc)\\.com|(?:torontofc)\\.ca|(?:revolutionsoccer)\\.net)/video/#?(?P<id>[^/&$#?]+)"
+
+pub fn mlssoccer_suitable(url: str) -> bool {
+    re_is_match(MLSSOCCER_VALID_URL, url)
+}
+
+pub fn mlssoccer_brightcove_url(account_id: str, brightcove_video_id: str) -> str {
+    "https://players.brightcove.net/$account_id/default_default/index.html?videoId=$brightcove_video_id"
+}
+
+// Pure extraction from a captured page; `mlssoccer_extract` fetches it.
+pub fn mlssoccer_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(MLSSOCCER_IE_KEY, MLSSOCCER_IE_NAME)
+    let video_id: str = re_text_named(MLSSOCCER_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let json_raw: str = match ie.html_search_regex("data-options\\=\"([^\"]+)\"", webpage.clone(), "json", Option.None, true)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract json"),
+    }
+    let data: Json = ie.parse_json(json_raw)?
+    let video_list: Vec<Json> = match j_obj_get(data, "videoList") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    if video_list.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract video list")
+    }
+    let first: Json = video_list[0].clone()
+    let account_id: str = match ec_jget_str(first.clone(), "accountId") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract accountId"),
+    }
+    let brightcove_video_id: str = match ec_jget_str(first, "videoId") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract videoId"),
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info.set("_type", Json.str("url"))
+    info_set_str(mut info, "url", mlssoccer_brightcove_url(account_id, brightcove_video_id))
+    info.set("ie_key", Json.str("BrightcoveNew"))
+    info
+}
+
+pub fn mlssoccer_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !mlssoccer_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MLSSOCCER_IE_KEY, MLSSOCCER_IE_NAME)
+    let video_id: str = re_text_named(MLSSOCCER_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), video_id, "webpage")?
+    mlssoccer_extract_from_html(url, webpage)?
+}

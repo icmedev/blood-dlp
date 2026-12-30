@@ -1,0 +1,173 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="CCTV" name="CCTV" suitable="cctv_suitable" extract="cctv_extract" valid_url="https?://(?:(?:[^/]+)\\.(?:cntv|cctv)\\.(?:com|cn)|(?:www\\.)?ncpa-classic\\.com)/(?:[^/]+/)*?(?P<id>[^/?#&]+?)(?:/index)?(?:\\.s?html|[?#&]|$)"
+//
+// Port of yt_dlp/extractor/cctv.py (CCTVIE).
+// Upstream test: http://tv.cctv.com/2016/02/05/VIDEUS7apq3lKrHG9Dncm03B160205.shtml
+// Fetches the page, scrapes the CNTV video GUID and asks vdn.apps.cntv.cn for the video info JSON.
+
+pub const CCTV_IE_KEY: str = "CCTV"
+pub const CCTV_IE_NAME: str = "CCTV"
+pub const CCTV_VALID_URL: str = "https?://(?:(?:[^/]+)\\.(?:cntv|cctv)\\.(?:com|cn)|(?:www\\.)?ncpa-classic\\.com)/(?:[^/]+/)*?(?P<id>[^/?#&]+?)(?:/index)?(?:\\.s?html|[?#&]|$)"
+
+pub fn cctv_suitable(url: str) -> bool {
+    re_is_match(CCTV_VALID_URL, url)
+}
+
+pub fn cctv_api_url(video_id: str, url: str) -> str {
+    update_url_query("http://vdn.apps.cntv.cn/api/getHttpVideoInfo.do", [
+        ("pid", video_id.clone()),
+        ("url", url.clone()),
+        ("idl", "32"),
+        ("idlr", "32"),
+        ("modifyed", "false"),
+    ])
+}
+
+pub fn cctv_guid_patterns() -> Vec<str> {
+    [
+        "var\\s+guid\\s*=\\s*[\"']([\\da-fA-F]+)",
+        "videoCenterId(?:[\"']\\s*,|:)\\s*[\"']([\\da-fA-F]+)",
+        "changePlayer\\s*\\(\\s*[\"']([\\da-fA-F]+)",
+        "load[Vv]ideo\\s*\\(\\s*[\"']([\\da-fA-F]+)",
+        "var\\s+initMyAray\\s*=\\s*[\"']([\\da-fA-F]+)",
+        "var\\s+ids\\s*=\\s*\\[[\"']([\\da-fA-F]+)",
+    ]
+}
+
+// Local m3u8 helper: the shared `extract_m3u8_formats` does not take an `m3u8_id`,
+// so fetch the playlist and parse it with the full options (m3u8_id = "hls").
+priv fn cctv_extract_m3u8_formats(ie: InfoExtractor, m3u8_url: str, video_id: str, m3u8_id: str) -> Vec<Info> needs { HttpClient } fails { DlpError } {
+    let empty: Vec<Info> = []
+    if m3u8_url.len() == 0u64 {
+        return empty
+    }
+    let fetched: Option<(str, HttpResponse)> = ie.download_webpage_handle_opts(m3u8_url.clone(), video_id.clone(), "Downloading m3u8 information", Option.None, false)?
+    let (content, resp) = match fetched {
+        .Some(pair) => pair,
+        .None => return empty,
+    }
+    if !content.starts_with("#EXTM3U") {
+        return empty
+    }
+    let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { m3u8_url.clone() }
+    let (formats, _subs) = ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, video_id, .Some("mp4"), "m3u8_native", false, .Some(m3u8_id.clone()))?
+    formats
+}
+
+// Pure extraction from the captured page + CNTV API JSON; `cctv_extract` fetches both.
+pub fn cctv_extract_from_parts(url: str, webpage: str, data: Json) -> Info needs { HttpClient } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(CCTV_IE_KEY, CCTV_IE_NAME)
+    let mut_video_id: str = ""
+    for pat in cctv_guid_patterns() {
+        match re_first_group(pat, webpage.clone()) {
+            .Some(v) => {
+                mut_video_id = v
+                break
+            },
+            .None => {},
+        }
+    }
+    if mut_video_id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract video id")
+    }
+    let video_id: str = mut_video_id
+    let title: Option<str> = ec_jget_str(data.clone(), "title")
+    let formats: Vec<Json> = []
+    let video: Json = match j_obj_get(data.clone(), "video") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let is_video_obj: bool = match video.clone() {
+        Json.Object { .. } => true,
+        _ => false,
+    }
+    if is_video_obj {
+        let chapter_keys: Vec<str> = ["lowChapters", "chapters"]
+        for qi in 0..chapter_keys.len() {
+            let ck: str = chapter_keys[qi].clone()
+            let chapters: Vec<Json> = match j_obj_get(video.clone(), ck.clone()) {
+                .Some(v) => j_as_list(v) ?? [],
+                .None => [],
+            }
+            if chapters.len() == 0u64 {
+                continue
+            }
+            let chapter_url: str = match ec_jget_str(chapters[0].clone(), "url") {
+                .Some(u) => u,
+                .None => "",
+            }
+            if chapter_url.len() == 0u64 {
+                continue
+            }
+            let f: Info = Info.new()
+            f.set("url", Json.str(chapter_url.clone()))
+            f.set("format_id", Json.str("http"))
+            f.set("quality", Json.int(qi.to_i64()))
+            f.set("preference", Json.int(-10i64))
+            formats.push(f.to_json())
+        }
+    }
+    let hls_raw: Option<str> = ec_jget_str(data.clone(), "hls_url")
+    match hls_raw {
+        .Some(raw) => {
+            if raw.len() > 0u64 {
+                let mut_hls: str = re_replace_all("maxbr=\\d+&?", raw, "")
+                if mut_hls.ends_with("?") {
+                    mut_hls = mut_hls[0..mut_hls.len() - 1u64].clone()
+                }
+                let hls_formats: Vec<Info> = cctv_extract_m3u8_formats(ie.clone(), mut_hls, video_id.clone(), "hls")?
+                for hf in hls_formats {
+                    formats.push(hf.to_json())
+                }
+            }
+        },
+        .None => {},
+    }
+    let uploader: Option<str> = ec_jget_str(data.clone(), "editer_name")
+    let description: Option<str> = ie.html_search_meta("description", webpage.clone(), Option.None, false)?
+    let timestamp: Option<i64> = match ec_jget_str(data.clone(), "f_pgmtime") {
+        .Some(s) => unified_timestamp_local(.Some(s)),
+        .None => Option.None,
+    }
+    let duration: Option<f64> = match j_obj_get(video.clone(), "totalLength") {
+        .Some(Json.Str { v }) => ec_parse_f64_opt(v),
+        .Some(Json.Num { text, .. }) => ec_parse_f64_opt(text),
+        _ => Option.None,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_opt_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_str(mut info, "uploader", uploader)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info_set_opt_f64(mut info, "duration", duration)
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn cctv_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !cctv_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(CCTV_IE_KEY, CCTV_IE_NAME)
+    let page_id: str = re_text_named(CCTV_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), page_id, "webpage")?
+    let mut_video_id: str = ""
+    for pat in cctv_guid_patterns() {
+        match re_first_group(pat, webpage.clone()) {
+            .Some(v) => {
+                mut_video_id = v
+                break
+            },
+            .None => {},
+        }
+    }
+    if mut_video_id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract video id")
+    }
+    let video_id: str = mut_video_id
+    let api_url: str = cctv_api_url(video_id.clone(), url.clone())
+    let data: Json = ie.download_json(api_url, video_id, "JSON metadata", Option.None)?
+    cctv_extract_from_parts(url, webpage, data)?
+}

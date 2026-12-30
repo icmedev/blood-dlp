@@ -20,17 +20,21 @@ Status columns:
 | Framework-ready, partial helpers | 267 |
 | Needs base extractor first | 798 |
 | Base classes | 282 |
-| Framework-ready + upstream tests, unported | 679 |
-| Ported (registry) | 5 |
-| Fixtures captured | 5 |
-| Fixtures validated | 5 |
+| Framework-ready + upstream tests, unported | 675 |
+| Ported (registry) | 9 |
+| Fixtures captured | 7 |
+| Fixtures validated | 7 |
 | Supported helper names | 76 |
 
 ## Ported extractors
 
 | IE key | IE name | Module | Source file | Fixture | Fixture validated | Notes |
 |---|---|---|---|---|---|---|
+| BrightcoveLegacy | brightcove:legacy | brightcove | extractors/brightcove.blood | - | pending | - |
+| CCTV | CCTV | cctv | extractors/cctv.blood | fixtures/extractors/cctv | yes | fixture-validated (20 fields) |
 | Freesound | Freesound | freesound | extractors/freesound.blood | fixtures/extractors/freesound | yes | fixture-validated (28 fields) |
+| MLSSoccer | MLSSoccer | mlssoccer | extractors/mlssoccer.blood | - | pending | - |
+| ORFRadio | orf:radio | orf | extractors/orf.blood | fixtures/extractors/orf | yes | fixture-validated (11 fields) |
 | Pyvideo | Pyvideo | pyvideo | extractors/pyvideo.blood | fixtures/extractors/pyvideo | yes | fixture-validated (10 fields) |
 | Soundgasm | soundgasm | soundgasm | extractors/soundgasm.blood | fixtures/extractors/soundgasm | yes | fixture-validated (8 fields) |
 | Vocaroo | Vocaroo | vocaroo | extractors/vocaroo.blood | fixtures/extractors/vocaroo | yes | fixture-validated (8 fields) |
@@ -42,13 +46,9 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 
 | IE key | IE name | Module | `_VALID_URL` | module tests | url-match tests |
 |---|---|---|---:|---:|---:|
-| MLSSoccer | MLSSoccer | mlssoccer | 1 | 27 | 0 |
 | XVideos | XVideos | xvideos | 1 | 21 | 0 |
-| BrightcoveLegacy | brightcove:legacy | brightcove | 1 | 18 | 0 |
 | TVP | tvp | tvp | 1 | 17 | 0 |
 | Tagesschau | Tagesschau | tagesschau | 1 | 16 | 0 |
-| ORFRadio | orf:radio | orf | 1 | 13 | 0 |
-| CCTV | CCTV | cctv | 1 | 12 | 0 |
 | Disney | Disney | disney | 1 | 12 | 0 |
 | LSMLREmbed | LSMLREmbed | lsm | 1 | 12 | 0 |
 | PeerTube | PeerTube | peertube | 1 | 12 | 0 |
@@ -92,6 +92,10 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | SharePoint | SharePoint | sharepoint | 2 | 7 | 0 |
 | Arnes | video.arnes.si | arnes | 1 | 6 | 0 |
 | Art19Show | Art19Show | art19 | 2 | 6 | 0 |
+| BitChute | BitChute | bitchute | 1 | 6 | 0 |
+| CeskaTelevize | CeskaTelevize | ceskatelevize | 1 | 6 | 0 |
+| CondeNast | CondeNast | condenast | 1 | 6 | 0 |
+| ElTreceTV | ElTreceTV | eltrecetv | 1 | 6 | 0 |
 
 ## Full inventory
 
@@ -310,7 +314,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | BrainPOPLegacyBase | BrainPOPLegacyBase | brainpop | 0 | 0 | 0 | base | no | - | base class; missing helpers: _extract_adaptive_formats |
 | BravoTV | BravoTV | nbc | 1 | 5 | 0 | needs-base | no | - | base=NBCUniversalBaseIE; missing helpers: _extract_nbcu_video |
 | BreitBart | BreitBart | breitbart | 1 | 2 | 0 | partial | no | - | missing helpers: _generic_title, _rta_search |
-| BrightcoveLegacy | brightcove:legacy | brightcove | 1 | 18 | 0 | yes | no | - | - |
+| BrightcoveLegacy | brightcove:legacy | brightcove | 1 | 18 | 0 | yes | yes | - | - |
 | BrightcoveNew | brightcove:new | brightcove | 1 | 12 | 0 | needs-base | no | - | base=BrightcoveNewBaseIE; missing helpers: _extract_mvpd_auth, _initialize_geo_bypass, _parse_brightcove_metadata |
 | BrightcoveNewBase | BrightcoveNewBase | brightcove | 0 | 0 | 0 | base | no | - | base class; missing helpers: _merge_subtitles |
 | BrilliantpalaBase | BrilliantpalaBase | brilliantpala | 0 | 0 | 0 | base | no | - | base class; missing helpers: _set_cookie |
@@ -367,7 +371,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | CCC | media.ccc.de | ccc | 1 | 3 | 0 | yes | no | - | - |
 | CCCPlaylist | media.ccc.de:lists | ccc | 1 | 2 | 0 | yes | no | - | - |
 | CCMA | CCMA | ccma | 1 | 4 | 0 | yes | no | - | - |
-| CCTV | CCTV | cctv | 1 | 12 | 0 | yes | no | - | - |
+| CCTV | CCTV | cctv | 1 | 12 | 0 | yes | yes | yes | fixture-validated (20 fields) |
 | CDA | CDA | cda | 1 | 6 | 0 | partial | no | - | missing helpers: _set_cookie |
 | CDAFolder | CDAFolder | cda | 1 | 5 | 0 | yes | no | - | - |
 | Cellebrite | Cellebrite | cellebrite | 1 | 1 | 0 | needs-base | no | - | base=VidyardBaseIE; missing helpers: _fetch_video_json, _process_video_json |
@@ -988,7 +992,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | MLBBase | MLBBase | mlb | 0 | 0 | 0 | base | no | - | base class; missing helpers: _download_video_data, _extract_mlb_subtitles, _get_feed |
 | MLBTV | MLBTV | mlb | 1 | 2 | 0 | partial | no | - | missing helpers: _get_login_info, _merge_subtitles |
 | MLBVideo | MLBVideo | mlb | 1 | 1 | 0 | needs-base | no | - | base=MLBBaseIE |
-| MLSSoccer | MLSSoccer | mlssoccer | 1 | 27 | 0 | yes | no | - | - |
+| MLSSoccer | MLSSoccer | mlssoccer | 1 | 27 | 0 | yes | yes | - | - |
 | MNetTV | MNetTV | zattoo | 1 | 2 | 0 | needs-base | no | - | base=MNetTVBaseIE |
 | MNetTVBase | MNetTVBase | zattoo | 0 | 0 | 0 | base | no | - | base class |
 | MNetTVLive | MNetTVLive | zattoo | 1 | 2 | 0 | needs-base | no | - | base=MNetTVBaseIE |
@@ -1225,7 +1229,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | ORFIPTV | orf:iptv | orf | 1 | 1 | 0 | yes | no | - | - |
 | ORFON | orf:on | orf | 1 | 5 | 0 | partial | no | - | missing helpers: _configuration_arg, _merge_subtitles, _yes_playlist |
 | ORFPodcast | orf:podcast | orf | 1 | 1 | 0 | yes | no | - | - |
-| ORFRadio | orf:radio | orf | 1 | 13 | 0 | yes | no | - | - |
+| ORFRadio | orf:radio | orf | 1 | 13 | 0 | yes | yes | yes | fixture-validated (11 fields) |
 | OsnatelTV | OsnatelTV | zattoo | 1 | 2 | 0 | needs-base | no | - | base=OsnatelTVBaseIE |
 | OsnatelTVBase | OsnatelTVBase | zattoo | 0 | 0 | 0 | base | no | - | base class |
 | OsnatelTVLive | OsnatelTVLive | zattoo | 1 | 2 | 0 | needs-base | no | - | base=OsnatelTVBaseIE |

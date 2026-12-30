@@ -1,10 +1,10 @@
-# blood-dlp — large playlist / large info-json performance
+# blood-dlp large playlist and large info-json performance
 
 Date: 2026-12-30T05:22:27Z · Device: `icmecodes-acer-aspiree5` (x86_64, Linux 7.3.6-15-omarchy)
 
 - blood-dlp: `blood-dlp-rel` (release)
 - yt-dlp: `/usr/bin/yt-dlp` (2026.12.06)
-- Peak RSS = `VmHWM` polled from `/proc/<pid>/status` after exec (KiB); medians over N runs; all children under a resource cap (capped).
+- Peak RSS is `VmHWM` polled from `/proc/<pid>/status` after exec, in KiB. Values are medians over N runs, and all children ran under a resource cap.
 
 | Case | blood-dlp wall (ms) | blood-dlp RSS (KiB) | blood-dlp stdout | yt-dlp wall (ms) | yt-dlp RSS (KiB) | yt-dlp stdout | Notes |
 |---|---:|---:|---|---:|---:|---|---|
@@ -45,14 +45,14 @@ Date: 2026-12-30T05:22:27Z · Device: `icmecodes-acer-aspiree5` (x86_64, Linux 7
 
 ## Findings / gaps
 
-- Live playlist `--flat-playlist`: blood-dlp FAILED (`ERROR: extractor YoutubeTab is not implemented`) with 0 entries; yt-dlp returned 456 entries in 22493 ms at 79.2 MiB peak RSS. This is a functional gap (YoutubeTabIE.extract is a stub with no entries and main.blood's process_one_url does not dispatch YoutubeTab), not a speed win.
-- Synthetic playlist `--dump-json`: yt-dlp emitted 500 entry JSON lines; blood-dlp emitted 1 line(s) — main.blood emits outputs only for the top-level result, not per playlist entry (gap).
-- Synthetic 500-entry playlist `--dump-single-json`: blood-dlp 2164.7 ms / 44.2 MiB vs yt-dlp 13980.7 ms / 79.1 MiB (wall 6.5x, RSS 1.8x).
-- Large 500-format video `--load-info-json --dump-json`: blood-dlp 7619.8 ms / 32.1 MiB vs yt-dlp 5261.5 ms / 79.4 MiB (wall 0.7x, RSS 2.5x).
+- Live playlist `--flat-playlist`: blood-dlp failed with `ERROR: extractor YoutubeTab is not implemented` and returned 0 entries. yt-dlp returned 456 entries in 22493 ms at 79.2 MiB peak RSS. This is a functional gap, not a speed difference: `YoutubeTabIE.extract` is a stub with no entries and `main.blood`'s `process_one_url` does not dispatch `YoutubeTab`.
+- Synthetic playlist `--dump-json`: yt-dlp emitted 500 entry JSON lines, and blood-dlp emitted 1 line. `main.blood` emits output only for the top-level result, not for each playlist entry, which is a gap.
+- Synthetic 500-entry playlist `--dump-single-json`: blood-dlp took 2164.7 ms at 44.2 MiB peak RSS; yt-dlp took 13980.7 ms at 79.1 MiB. The wall-time ratio is 6.5x and the RSS ratio is 1.8x.
+- Large 500-format video `--load-info-json --dump-json`: blood-dlp took 7619.8 ms at 32.1 MiB peak RSS; yt-dlp took 5261.5 ms at 79.4 MiB. The wall-time ratio is 0.7x and the RSS ratio is 2.5x.
 
 ## Method / caveats
 
-- Synthetic playlist/video info jsons are generated deterministically at runtime into a temp dir (not committed): 500 entries = 254986 B; 500 formats = 1014226 B.
-- The live playlist case uses `--flat-playlist --print %(id)s`, which yt-dlp resolves with a handful of innertube browse requests; 2 runs with 2.0s pacing. blood-dlp currently errors before any request.
+- The benchmark generates synthetic playlist and video info JSON files deterministically at runtime in a temp directory; they are not committed. The 500-entry file is 254986 B and the 500-format file is 1014226 B.
+- The live playlist case uses `--flat-playlist --print %(id)s`, which yt-dlp resolves with a few innertube browse requests. It runs 2 times with 2.0s pacing. blood-dlp currently errors before making any request.
 - `--no-clean-info-json` is passed on the playlist load-info-json cases because yt-dlp's default sanitizer strips the `entries` array from the loaded file.
-- Peak RSS is the child's VmHWM from /proc/<pid>/status polled every 0.5 ms after exec (comm matches the binary); wall time is polled every 0.5 ms.
+- Peak RSS is the child's `VmHWM` from `/proc/<pid>/status`, polled every 0.5 ms after exec once `comm` matches the binary. Wall time is polled every 0.5 ms.

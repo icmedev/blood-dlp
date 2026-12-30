@@ -1,12 +1,12 @@
-# blood-dlp — concurrent fragment downloads (`-N` / `--concurrent-fragments`)
+# blood-dlp concurrent fragment downloads (`-N` / `--concurrent-fragments`)
 
 Date: 2026-12-30T05:50:10Z · Device: `icmecodes-acer-aspiree5` (x86_64, Linux 7.3.6-15-omarchy)
 
 - blood-dlp: `blood-dlp-rel` (release)
 - yt-dlp: `/usr/bin/yt-dlp` (2026.12.06)
-- Stream: 16 HLS fMP4 segments x 64 KiB + 4 KiB init, 60 ms server delay per segment (sequential floor ~960 ms).
-- 5 runs per point, median; all children under a resource cap (capped); peak RSS = VmHWM polled every 2 ms after exec.
-- Output verified byte-identical to init || seg0 || ... || seg15 (sha256 `eb3294ae080411d8`).
+- Stream: 16 HLS fMP4 segments of 64 KiB each plus a 4 KiB init segment, with a 60 ms server delay per segment and a sequential floor of about 960 ms.
+- 5 runs per point reported as the median. All children ran under a resource cap. Peak RSS is `VmHWM` polled every 2 ms after exec.
+- Output was verified byte-identical to `init || seg0 || ... || seg15` with sha256 `eb3294ae080411d8`.
 
 | Tool | Case | -N | Governor cap | Wall median (ms) | Speedup vs N=1 | Server peak in-flight | Peak RSS (KiB) | Output OK |
 |---|---|---:|---:|---:|---:|---:|---:|---|
@@ -22,14 +22,14 @@ Date: 2026-12-30T05:50:10Z · Device: `icmecodes-acer-aspiree5` (x86_64, Linux 7
 
 ## Findings
 
-- blood-dlp HLS fragment concurrency: -N 1 993.8 ms (peak in-flight 1) -> -N 4 270.1 ms (peak 4), speedup 3.68x; -N 8 1141.5 ms, speedup 0.87x.
-- Default governor (50% of 4 logical CPUs = 2 workers) clamps -N 8 to ~2 in-flight: 510.5 ms (peak in-flight 2), confirming the CPU-budget cap works; raise with --max-cpu-percent to use more fragment workers.
-- yt-dlp reference on the same stream: -N 1 4873.3 ms -> -N 4 3832.5 ms (speedup 1.27x), -N 8 2584.3 ms; peak RSS 79.4 MiB vs blood-dlp 8.7 MiB at -N 4.
-- All blood-dlp outputs byte-identical to the expected init+segments stream (order preserved under concurrency).
+- blood-dlp HLS fragment concurrency: with `-N 1` it took 993.8 ms at peak in-flight 1; with `-N 4` it took 270.1 ms at peak in-flight 4, a 3.68x speedup; with `-N 8` it took 1141.5 ms, a 0.87x speedup.
+- The default governor uses 50% of 4 logical CPUs, which is 2 workers, so it clamps `-N 8` to 2 in-flight workers: 510.5 ms at peak in-flight 2. This confirms the CPU-budget cap works. Raise `--max-cpu-percent` to use more fragment workers.
+- On the same stream, yt-dlp took 4873.3 ms with `-N 1`, 3832.5 ms with `-N 4` for a 1.27x speedup, and 2584.3 ms with `-N 8`. At `-N 4`, peak RSS was 79.4 MiB for yt-dlp and 8.7 MiB for blood-dlp.
+- All blood-dlp outputs were byte-identical to the expected init and segment stream; order is preserved under concurrency.
 
 ## Method / notes
 
-- Loopback HTTP with a 60 ms artificial delay per segment: measures fragment scheduling/parallelism, not YouTube CDN throughput.
-- blood-dlp enforces the Limits governor: effective workers = min(N, clamp(logical_cpus * --max-cpu-percent / 100, 1, 64)). Default --max-cpu-percent 50 on 4 logical CPUs caps at 2 workers; the sweep passes --max-cpu-percent 200 to allow up to 8.
-- The server is a Python ThreadingHTTPServer; per-connection threads handle the delayed segments concurrently, so peak in-flight equals what the client actually issued.
-- yt-dlp is run with the same --load-info-json (protocol m3u8_native) and -N; its downloader concatenates init + fragments natively without ffmpeg.
+- Loopback HTTP with an artificial 60 ms delay per segment measures fragment scheduling and parallelism, not YouTube CDN throughput.
+- blood-dlp enforces the Limits governor: effective workers = min(N, clamp(logical_cpus * --max-cpu-percent / 100, 1, 64)). The default `--max-cpu-percent` of 50 on 4 logical CPUs caps at 2 workers; the sweep passes `--max-cpu-percent 200` to allow up to 8.
+- The server is a Python `ThreadingHTTPServer`; per-connection threads handle the delayed segments concurrently, so peak in-flight equals what the client actually issued.
+- yt-dlp is run with the same `--load-info-json` (protocol `m3u8_native`) and `-N`; its downloader concatenates init and fragments natively without ffmpeg.

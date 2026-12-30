@@ -1,19 +1,19 @@
 # blood-dlp extractor porting guide
 
 Audience: contributors porting extractors from yt-dlp.
-Everything here is verified by the reference extractors in `extractors/` (Freesound, Pyvideo, Soundgasm, Vocaroo, Wikimedia).
+The reference extractors in `extractors/` verify everything here: Freesound, Pyvideo, Soundgasm, Vocaroo and Wikimedia.
 
 ## 1. What the framework is
 
 | Piece | Path | Role |
 |---|---|---|
-| Extractor modules | `extractors/<name>.blood` | One file per upstream extractor module. Declares an `@bdlp-extractor` metadata header + `<name>_suitable(url)` + `<name>_extract(url)` (+ optional pure `<name>_extract_from_html` / `_from_json` helpers). |
-| Generated registry | `extractor_registry.blood` | Emitted by `tools/gen_registry.py` from the metadata headers. Holds `RegistryEntry` list and `registry_suitable` / `registry_extract` dispatch. Never edit by hand. |
-| Registry integration | `extractors.blood` | `gen_extractors()`, `get_info_extractor()`, `find_extractor_by_name()`, `extractor_suitable()`, `suitable_extractor()`, `extract_with()` now include the generated registry. Order: built-in YouTube family + TestURL, then registry entries (filename order), then Generic last. |
-| Offline HTTP replay | `fixture_replay.blood` | `HttpClient.Fixture(dir)` layer: serves recorded responses from `fixtures/extractors/<name>/manifest.json` (exact/normalized URL match, follows recorded redirects, supports HEAD). `main.blood` selects it when `BDLP_FIXTURE_DIR` is set. Metadata only (no streaming downloads). |
+| Extractor modules | `extractors/<name>.blood` | One file per upstream extractor module. Declares an `@bdlp-extractor` metadata header, `<name>_suitable(url)`, `<name>_extract(url)`, and optional pure `<name>_extract_from_html` / `_from_json` helpers. |
+| Generated registry | `extractor_registry.blood` | Emitted by `tools/gen_registry.py` from the metadata headers. Holds the `RegistryEntry` list and the `registry_suitable` / `registry_extract` dispatch. Never edit by hand. |
+| Registry integration | `extractors.blood` | `gen_extractors()`, `get_info_extractor()`, `find_extractor_by_name()`, `extractor_suitable()`, `suitable_extractor()` and `extract_with()` include the generated registry. Order: built-in YouTube family and TestURL, then registry entries in filename order, then Generic last. |
+| Offline HTTP replay | `fixture_replay.blood` | `HttpClient.Fixture(dir)` layer: serves recorded responses from `fixtures/extractors/<name>/manifest.json` (exact/normalized URL match, follows recorded redirects, supports HEAD). `main.blood` selects it when `BDLP_FIXTURE_DIR` is set. It replays metadata only and does not stream downloads. |
 | Fixture capture | `tools/capture_fixture.py` | Runs yt-dlp in-process, records every metadata request/response into `fixtures/extractors/<name>/` and saves the sanitized yt-dlp info dict as `reference.json`. |
-| Validator | `tools/validate_extractor.py` | Runs the built `blood-dlp` against a fixture (offline) or a live URL and diffs it against the yt-dlp reference per field. `--write-validation` stores `validation.json` in the fixture dir. |
-| Compatibility tracker | `tools/extractor_inventory.py` → `EXTRACTOR_COMPAT.{md,json}` | Inventory of all yt-dlp IE classes: module, `_VALID_URL` count, upstream tests, framework readiness, ported, fixture-validated. |
+| Validator | `tools/validate_extractor.py` | Runs the built `blood-dlp` against a fixture (offline) or a live URL and compares it with the yt-dlp reference field by field. `--write-validation` stores `validation.json` in the fixture dir. |
+| Compatibility tracker | `tools/extractor_inventory.py` writes `EXTRACTOR_COMPAT.md` and `EXTRACTOR_COMPAT.json` | Inventory of all yt-dlp extractor classes: module, `_VALID_URL` count, upstream tests, framework readiness, ported, fixture-validated. |
 
 Gates:
 
@@ -27,7 +27,7 @@ python3 tools/parity.py
 
 ## 2. Module convention
 
-One file `extractors/<name>.blood` (namespace `bdlp`; subdirectories work — Blood loads every `.blood` under the package root and discovers sibling `*_tests.blood` in subfolders).
+One file `extractors/<name>.blood` in namespace `bdlp`. Subdirectories work: Blood loads every `.blood` under the package root and discovers sibling `*_tests.blood` files in subfolders.
 
 ```blood
 namespace bdlp
@@ -51,13 +51,13 @@ pub fn vocaroo_extract(url: str) -> Info needs { HttpClient } fails { DlpError }
 ```
 
 Rules:
-- The metadata header is a `//` line comment (not `///` — `///` must attach to the next item with no blank line). `valid_url` may be written as a raw regex (single backslashes, e.g. `\.`) or already Blood-escaped (double backslashes); `tools/gen_registry.py` normalizes either spelling into a proper Blood string literal in `extractor_registry.blood`.
-- `ie_key` = yt-dlp `ie_key()` = class name minus trailing `IE` (`VocarooIE` → `Vocaroo`). `name` = yt-dlp `IE_NAME` (`wikimedia.org`, `soundgasm`, ...). `ie_key` and `name` must be unique across the registry.
-- `suitable(url)` is a regex match on `_VALID_URL` (`re_is_match`). For extractors with `_VALID_URL = False` (embed-only) use the embed regex or `false`.
-- `extract(url)` returns `Info needs { HttpClient } fails { DlpError }`; add `std.sys.Stdio` to its `needs` if it calls helpers that need it (`extract_m3u8_formats*`, `parse_mpd_formats*`, `report_warning`). `registry_extract` provides both `HttpClient` and `std.sys.Stdio`. It should reject non-matching URLs with `DlpError.make(.UnsupportedUrl, ...)`.
-- Provide a pure helper when practical (`<name>_extract_from_html(url, html)` / `<name>_extract_from_json(url, id, json)`) and have `extract` fetch + call it. Unit tests then test the parser directly as well as the full `extract` path through `HttpClient.Fixture`.
-- Multi-IE upstream modules (e.g. `soundgasm.py` has `SoundgasmIE` + `SoundgasmProfileIE`): either add one file per IE, or put several `@bdlp-extractor` lines in one file with distinct `ie_key` / `suitable` / `extract` names. The generator sorts by file name, then declaration order.
-- Do not modify `extractor_common.blood`, `extractors.blood`, `main.blood` or `ytdl_core.blood` unless the framework is missing something you need — report it instead.
+- The metadata header is a `//` line comment, not `///`, because `///` must attach to the next item with no blank line. `valid_url` may be written as a raw regex with single backslashes, for example `\.`, or already Blood-escaped with double backslashes. `tools/gen_registry.py` normalizes either spelling into a proper Blood string literal in `extractor_registry.blood`.
+- `ie_key` equals yt-dlp's `ie_key()`, which is the class name minus the trailing `IE`: `VocarooIE` becomes `Vocaroo`. `name` equals yt-dlp's `IE_NAME`, for example `wikimedia.org` or `soundgasm`. `ie_key` and `name` must be unique across the registry.
+- `suitable(url)` is a regex match on `_VALID_URL` using `re_is_match`. For embed-only extractors with `_VALID_URL = False`, use the embed regex or `false`.
+- `extract(url)` returns `Info needs { HttpClient } fails { DlpError }`. Add `std.sys.Stdio` to its `needs` if it calls helpers that need it (`extract_m3u8_formats*`, `parse_mpd_formats*`, `report_warning`). `registry_extract` provides both `HttpClient` and `std.sys.Stdio`. It should reject non-matching URLs with `DlpError.make(.UnsupportedUrl, ...)`.
+- Provide a pure helper when practical, such as `<name>_extract_from_html(url, html)` or `<name>_extract_from_json(url, id, json)`, and have `extract` fetch the page and call it. Unit tests can then test the parser directly and the full `extract` path through `HttpClient.Fixture`.
+- For multi-IE upstream modules, such as `soundgasm.py` with `SoundgasmIE` and `SoundgasmProfileIE`, either add one file per extractor class or put several `@bdlp-extractor` lines in one file with distinct `ie_key`, `suitable` and `extract` names. The generator sorts by file name, then declaration order.
+- Do not modify `extractor_common.blood`, `extractors.blood`, `main.blood` or `ytdl_core.blood` unless the framework is missing something you need. Report it instead.
 
 Adding an extractor:
 
@@ -67,7 +67,7 @@ python3 tools/gen_registry.py          # regenerates extractor_registry.blood
 python3 tools/gen_registry.py --check  # CI-style staleness check
 ```
 
-## 3. Mapping yt-dlp → Blood
+## 3. Mapping yt-dlp to Blood
 
 ### URL matching and ids
 
@@ -87,30 +87,30 @@ python3 tools/gen_registry.py --check  # CI-style staleness check
 | yt-dlp | Blood |
 |---|---|
 | `self._download_webpage(url, id, note)` | `ie.download_webpage(url, id, "webpage")?` |
-| `self._download_webpage(..., fatal=False)` | `ie.download_webpage_opts(url, id, "webpage", Option.None, false)?` → `Option<str>` |
-| `self._download_webpage_handle(...)` | `ie.download_webpage_handle(url, id, "webpage")?` → `(str, HttpResponse)` |
-| `self._download_json(url, id, ...)` | `ie.download_json(url, id, "JSON metadata", Option.None)?` (returns `Json`) |
-| `self._download_json(..., fatal=False)` | `ie.download_json_opts(url, id, "JSON metadata", Option.None, false)?` → `Option<Json>` |
+| `self._download_webpage(..., fatal=False)` | `ie.download_webpage_opts(url, id, "webpage", Option.None, false)?` returns `Option<str>` |
+| `self._download_webpage_handle(...)` | `ie.download_webpage_handle(url, id, "webpage")?` returns `(str, HttpResponse)` |
+| `self._download_json(url, id, ...)` | `ie.download_json(url, id, "JSON metadata", Option.None)?` returns `Json` |
+| `self._download_json(..., fatal=False)` | `ie.download_json_opts(url, id, "JSON metadata", Option.None, false)?` returns `Option<Json>` |
 | `self._download_json(..., transform_source='strip_jsonp')` | `ie.download_json(url, id, note, .Some("strip_jsonp"))` |
-| `self._download_json(..., headers=..., query=..., fatal=...)` | `ie.download_json_full(url, id, note, transform, fatal, headers, query)?` → `Option<Json>` (`headers: Vec<(str,str)>`, `query: Vec<(str, Option<str>)>`) |
-| `self._download_webpage(..., headers=..., query=...)` | `ie.download_webpage_full(url, id, note, expected_status, fatal, headers, query)?` → `Option<str>`; `ie.download_webpage_handle_full(...)` → `Option<(str, HttpResponse)>` |
+| `self._download_json(..., headers=..., query=..., fatal=...)` | `ie.download_json_full(url, id, note, transform, fatal, headers, query)?` returns `Option<Json>` (`headers: Vec<(str,str)>`, `query: Vec<(str, Option<str>)>`) |
+| `self._download_webpage(..., headers=..., query=...)` | `ie.download_webpage_full(url, id, note, expected_status, fatal, headers, query)?` returns `Option<str>`; `ie.download_webpage_handle_full(...)` returns `Option<(str, HttpResponse)>` |
 | `self._request_webpage(HEADRequest(url), id, headers=...)` | `HttpClient.fetch(HttpRequest.head(url).with_header("Referer", "..."))?` |
 | `self._request_webpage(Request(url, method=...), ...)` | `HttpClient.fetch(HttpRequest.new("GET", url).with_header(...))?` |
-| `self._download_xml(url, id)` | `parse_xml_local(ie.download_webpage(url, id, "XML")?, false, true)?` then walk `EcXmlNode` (or `parse_xml` → `Json`) — no `download_xml` wrapper yet |
+| `self._download_xml(url, id)` | `parse_xml_local(ie.download_webpage(url, id, "XML")?, false, true)?` then walk `EcXmlNode`, or `parse_xml` returning `Json`. There is no `download_xml` wrapper yet. |
 | `self._download_smil_formats` / `_extract_smil_formats` | `extractor_formats.blood` (`parse_smil_formats_node` etc.) |
 
 ### Regex / HTML / JSON helpers (in `extractor_common.blood` unless noted)
 
 | yt-dlp | Blood |
 |---|---|
-| `self._search_regex(pat, s, name, default=None, fatal=True, group=None)` | `ie.search_regex(pat, s, name, default, fatal)?` → `Option<str>`; named/other group: `ie.search_regex_group(pat, s, name, default, fatal, group)?` |
+| `self._search_regex(pat, s, name, default=None, fatal=True, group=None)` | `ie.search_regex(pat, s, name, default, fatal)?` returns `Option<str>`; named/other group: `ie.search_regex_group(pat, s, name, default, fatal, group)?` |
 | `self._html_search_regex(pat, html, name, ...)` | `ie.html_search_regex(pat, html, name, default, fatal)?` (cleans HTML) |
 | `self._search_regex([pat1, pat2], ...)` (list) | try patterns in order, first `Some` |
 | `self._og_search_title/description/thumbnail/video_url(html)` | `ie.og_search_title/description/thumbnail/video_url(html, default, fatal)?` |
 | `self._og_search_property(prop, html, ...)` | `ie.og_search_property(prop, html, default, fatal)?` |
 | `self._html_search_meta(query, html, ...)` | `ie.html_search_meta(query, html, default, fatal)?` (single query; `html_search_meta_any` for a list) |
-| `self._html_extract_title(html)` | `ie.html_extract_title(html)` → `Option<str>` |
-| `self._hidden_inputs(html)` | `ie.hidden_inputs(html)` → `Vec<(str, str)>` |
+| `self._html_extract_title(html)` | `ie.html_extract_title(html)` returns `Option<str>` |
+| `self._hidden_inputs(html)` | `ie.hidden_inputs(html)` returns `Vec<(str, str)>` |
 | `self._search_json(pat, text, var, id, default=..., fatal=...)` | `ie.search_json(text, var, default, fatal)?` (note: `var` is the start pattern; returns `Json`; default is `Option<Json>`) |
 | `self._parse_json(text, id, ...)` | `ie.parse_json(text)?` or `parse_json_local(text, true, true)?` |
 | `self._parse_xml(text, name, fatal)` | `ie.parse_xml(xml_string, name, fatal)` |
@@ -123,33 +123,33 @@ python3 tools/gen_registry.py --check  # CI-style staleness check
 | `get_element_by_id(id, html)` | `get_element_by_attribute("id", id, html)` (utils.blood) |
 | `get_element_by_attribute(attr, val, html)` | `get_element_by_attribute(attr, val, html)` (utils.blood) |
 | `clean_html(s)` | `clean_html_local(s)` |
-| `mimetype2ext(mt)` | `mimetype2ext_local(mt)` → `Option<str>` |
-| `parse_codecs(s)` | `parse_codecs_info(s)` → `Info`; read `info_get_str(ci, "vcodec")` / `"acodec"` |
-| `parse_iso8601(s)` / `unified_timestamp(s)` | `parse_iso8601_local(s)` / `unified_timestamp_local(Some(s))` → `Option<i64>`; `unified_timestamp_local` handles ISO 8601, RFC 2822 and HTTP Last-Modified dates |
+| `mimetype2ext(mt)` | `mimetype2ext_local(mt)` returns `Option<str>` |
+| `parse_codecs(s)` | `parse_codecs_info(s)` returns `Info`; read `info_get_str(ci, "vcodec")` / `"acodec"` |
+| `parse_iso8601(s)` / `unified_timestamp(s)` | `parse_iso8601_local(s)` / `unified_timestamp_local(Some(s))` returns `Option<i64>`; `unified_timestamp_local` handles ISO 8601, RFC 2822 and HTTP Last-Modified dates |
 | `truncate_string(s, left, right=0)` | `truncate_string(s, left, right)` (utils.blood; byte/UTF-8-safe) |
 | `unified_strdate(s)` | `unified_strdate(s)` (utils_time) |
 | `int_or_none(v, scale=...)` | `ec_parse_i64_opt(s)` / `jget_i64`; for scale use floor division (see pitfalls) |
 | `float_or_none(v, scale=...)` | `ec_parse_f64_opt(s)` / `jget_f64`; divide by scale as `f64` |
 | `url_or_none(v)` | `url_or_none_local(Some(v))` |
 | `determine_ext(url)` | `determine_ext_local(url)` / `determine_ext_opt(url, default)` |
-| `self._extract_m3u8_formats(...)` | `ie.extract_m3u8_formats(url, id)?` → `Vec<Info>`; full params: `ie.extract_m3u8_formats_opts(url, id, ext, entry_protocol, m3u8_id, live, fatal, headers, query)` (extractor_formats) |
-| `self._extract_m3u8_formats_and_subtitles(...)` | `ie.extract_m3u8_formats_and_subtitles_opts(url, id, ext, entry_protocol, m3u8_id, live, fatal, headers, query)` / `_and_subtitles`; ext None falls back to `m4a` (audio-only) / `mp4` |
+| `self._extract_m3u8_formats(...)` | `ie.extract_m3u8_formats(url, id)?` returns `Vec<Info>`; full params: `ie.extract_m3u8_formats_opts(url, id, ext, entry_protocol, m3u8_id, live, fatal, headers, query)` (extractor_formats) |
+| `self._extract_m3u8_formats_and_subtitles(...)` | `ie.extract_m3u8_formats_and_subtitles_opts(url, id, ext, entry_protocol, m3u8_id, live, fatal, headers, query)` / `_and_subtitles`; an `ext` of None falls back to `m4a` (audio-only) or `mp4` |
 | `self._extract_mpd_formats(...)` | `ie.extract_mpd_formats(url, id)?` / `extract_mpd_formats_and_subtitles`; full params: `ie.extract_mpd_formats_opts(url, id, mpd_id, fatal, headers, query)` / `extract_mpd_formats_and_subtitles_opts(...)` |
-| `self._extract_akamai_formats_and_subtitles(manifest_url, id, hosts)` | `ie.extract_akamai_formats_and_subtitles(manifest_url, id, hosts)` → `(Vec<Info>, Info)` (`hosts` is an `Info` with optional `hds`/`hls`/`http` keys) |
-| `self._get_tokenized_src(url, id, format_id)` (SRGSSR) | `ie.get_tokenized_src(url, id, format_id)` → `str` |
-| `self._merge_subtitles(target, source)` | `merge_subtitles(target, source)` / `ie.merge_subtitles(target, source)` → merged `Info` |
+| `self._extract_akamai_formats_and_subtitles(manifest_url, id, hosts)` | `ie.extract_akamai_formats_and_subtitles(manifest_url, id, hosts)` returns `(Vec<Info>, Info)`; `hosts` is an `Info` with optional `hds`, `hls` and `http` keys |
+| `self._get_tokenized_src(url, id, format_id)` in SRGSSR | `ie.get_tokenized_src(url, id, format_id)` returns `str` |
+| `self._merge_subtitles(target, source)` | `merge_subtitles(target, source)` / `ie.merge_subtitles(target, source)` returns the merged `Info` |
 | `self._extract_ism_formats(...)` / `_extract_f4m_formats(...)` / `_extract_xspf_playlist(...)` | same names in extractor_formats; `ie.extract_f4m_formats_opts(url, id, f4m_id, fatal)` for id/fatal |
-| `self._parse_html5_media_entries(...)` / `_parse_jwplayer_data(...)` | **not exported yet** — private copies exist in `generic.blood` (`g_parse_html5_media_entries`, `g_parse_jwplayer_data`); promote them to `extractor_common.blood` before porting sites that need them |
+| `self._parse_html5_media_entries(...)` / `_parse_jwplayer_data(...)` | **Not exported yet.** Private copies exist in `generic.blood` (`g_parse_html5_media_entries`, `g_parse_jwplayer_data`); promote them to `extractor_common.blood` before porting sites that need them |
 | `traverse_obj(data, ...)` | hand-written navigation with `j_obj_get`, `j_as_str`, `j_as_list`, `j_as_i64`, `j_as_f64`, `j_as_object`, `jget_i64`, `jget_f64`, `ec_jget_str` |
 
 JSON value constructors: `Json.str(s)`, `Json.int(i)`, `Json.float(f)`, `Json.bool(b)`, `Json.Null`, `Json.list(v)`, `Info.new()` + `info.set(key, value)` / `Info.to_json()`.
 
 ### Results
 
-`extract_with(ie_key, url)` returns `Info` (not `IeResult`), so extractors return `Info` directly:
+`extract_with(ie_key, url)` returns `Info` rather than `IeResult`, so extractors return `Info` directly:
 
-- Single video: `id` + (`formats` list of `Info` dicts, or `url` + `ext`), plus `title`, `uploader`, `duration`, `timestamp`, `thumbnail`, `description`, ... . `title: ""` is legal; core fills `<extractor> video #<id>` when empty.
-- URL redirect result: `{ "_type": "url", "url": "...", "ie_key": "Youtube" }` (as an entry in a playlist, or top-level `_type: "url_transparent"` with extra fields).
+- Single video: `id` and either a `formats` list of `Info` dicts or `url` and `ext`, plus `title`, `uploader`, `duration`, `timestamp`, `thumbnail`, `description` and other fields. `title: ""` is legal; the core fills `<extractor> video #<id>` when the title is empty.
+- URL redirect result: `{ "_type": "url", "url": "...", "ie_key": "Youtube" }` as an entry in a playlist, or top-level `_type: "url_transparent"` with extra fields.
 - Playlist: `_type: "playlist"`, `id`, `entries: Json.List([...])`, optional `title`, `webpage_url`. Entries are either direct video dicts (`id`, `url`, `title`, ...) or `{_type: "url", url, ie_key}`.
 - The core fills: `extractor`, `extractor_key`, `webpage_url`, `original_url`, `ext` (from URL), `protocol` (`determine_protocol` semantics), `upload_date` from `timestamp`, `display_id` from `id`, `format_id` numbering, format sorting, `title` fallback. Set `webpage_url` in the extractor only if it differs from the requested URL.
 
@@ -170,9 +170,9 @@ For login/geo responses: detect the marker (e.g. JSON error code / HTML text), t
 ## 4. Offline fixture workflow
 
 ```sh
-# 1. capture (polite: one run, no retries; bodies capped at 1 MB)
+# 1. capture: one run, no retries; bodies capped at 1 MB
 python3 tools/capture_fixture.py "https://example.com/video/123" --name example
-#   -> fixtures/extractors/example/{manifest.json, reference.json, req-NN.*}
+#   writes fixtures/extractors/example/{manifest.json, reference.json, req-NN.*}
 #   playlist extractors: add --flat-playlist (records the flag in manifest.json)
 #   yt-dlp source: a yt-dlp checkout (set YTDLP_SRC or pass --yt-dlp-src)
 
@@ -229,28 +229,28 @@ test "example: parser against captured fixture" {
 
 ## 5. Compatibility tracking
 
-`python3 tools/extractor_inventory.py` scans a yt-dlp source checkout (`yt_dlp/extractor/**/*.py`, via `--yt-dlp-src` or `YTDLP_SRC`; AST) and writes:
+`python3 tools/extractor_inventory.py` scans a yt-dlp source checkout with Python's abstract syntax tree parser. It reads `yt_dlp/extractor/**/*.py` from `--yt-dlp-src` or `YTDLP_SRC` and writes:
 
-- `EXTRACTOR_COMPAT.json`: per-IE `{ie_key, ie_name, class, module, valid_urls, module_tests, url_match_tests, upstream_tests, framework_ready, missing_helpers, direct_base, ported, ported_file, fixture, fixture_validated, notes}` + summary.
-- `EXTRACTOR_COMPAT.md`: summary table, ported table, candidate shortlist (framework-ready + tests + unported, top 50 by test count), full inventory table.
+- `EXTRACTOR_COMPAT.json`: per-IE `{ie_key, ie_name, class, module, valid_urls, module_tests, url_match_tests, upstream_tests, framework_ready, missing_helpers, direct_base, ported, ported_file, fixture, fixture_validated, notes}` plus a summary.
+- `EXTRACTOR_COMPAT.md`: summary table, ported table, candidate shortlist (framework-ready, tested and unported, top 50 by test count), and full inventory table.
 
 `framework_ready` values:
-- `yes`: direct `InfoExtractor` subclass whose `self._helper` calls are all in the supported helper set (`extractor_common.blood` + `extractor_formats.blood` + documented extras).
-- `partial`: missing helpers listed in notes.
+- `yes`: direct `InfoExtractor` subclass whose `self._helper` calls are all in the supported helper set from `extractor_common.blood`, `extractor_formats.blood` and documented extras.
+- `partial`: some helpers are missing; the notes list them.
 - `needs-base`: subclasses another extractor (`base=<Class>`); port the base first.
 - `base`: abstract base class (`*BaseIE`).
 
-Snapshot (yt-dlp 2026.12.12): 2042 IE classes across 943 modules, 1775 `_VALID_URL` patterns, 6204 module test cases + 14 `test_all_urls.py` methods; 695 framework-ready, 267 partial, 798 needs-base, 282 base; 5 ported + fixture-validated.
+Snapshot (yt-dlp 2026.12.12): 2042 IE classes across 943 modules, 1775 `_VALID_URL` patterns, 6204 module test cases and 14 `test_all_urls.py` methods; 695 framework-ready, 267 partial, 798 needs-base, 282 base; 5 ported and fixture-validated.
 
 ## 6. Porting recipe
 
-1. Pick targets from `EXTRACTOR_COMPAT.md` → **Candidate shortlist** (`framework_ready = yes`, `upstream_tests > 0`, not ported). Prefer single-page HTML/JSON extractors with a live upstream test URL.
+1. Pick targets from the **Candidate shortlist** in `EXTRACTOR_COMPAT.md` where `framework_ready = yes`, `upstream_tests > 0` and the extractor is not ported. Prefer single-page HTML/JSON extractors with a live upstream test URL.
 2. Capture: `python3 tools/capture_fixture.py <url> --name <name>`; confirm `reference.json` has the fields you expect and every `req-NN.*` is <= 1 MB. If the upstream test URL is dead/403/404, pick another extractor or another test case in the same module.
-3. Port into `extractors/<name>.blood` following §2–§3; name functions/constants `<snake>_suitable` / `<snake>_extract` / `<SNAKE>_IE_KEY` etc. Use `snake` from the upstream module/IE name.
-4. Write `extractors/<name>_tests.blood`: URL matching (positive + negative), pure parser test against the fixture file, full `extract` test under `HttpClient.Fixture`, registry dispatch (`suitable_extractor(url)` → expected `ie_key`).
+3. Port into `extractors/<name>.blood` following sections 2 and 3. Name functions and constants `<snake>_suitable`, `<snake>_extract`, `<SNAKE>_IE_KEY` and so on. Use `snake` from the upstream module or IE name.
+4. Write `extractors/<name>_tests.blood` with URL matching for positive and negative cases, a pure parser test against the fixture file, a full `extract` test under `HttpClient.Fixture`, and registry dispatch where `suitable_extractor(url)` returns the expected `ie_key`.
 5. `python3 tools/gen_registry.py`; run `blood check`, `blood test extractors/<name>_tests.blood < /dev/null`, `blood build bdlp.main -o blood-dlp`; run `python3 tools/validate_extractor.py --fixture <name> --write-validation` until PASS.
 6. `python3 tools/extractor_inventory.py` to refresh the compatibility tracker (include the fixture directory and `validation.json` in your change).
-7. Run the full gates before submitting: `blood check`, `blood lint` (exit 0; only the 5 pre-existing utils.blood advices), `blood test < /dev/null` (all passing), build ok, `python3 tools/parity.py` 15/15.
+7. Run the full gates before submitting: `blood check`; `blood lint`, which exits 0 with only the 5 pre-existing utils.blood advices; `blood test < /dev/null` with all tests passing; the build; and `python3 tools/parity.py` at 15/15.
 
 Do not:
 - edit `extractor_registry.blood` by hand (regenerate);
@@ -267,7 +267,7 @@ Do not:
 - Regex crate limitations: no lookahead/lookbehind or backreferences (`(?!...)`, `(?P=q)`, `\1`). Rewrite patterns: e.g. Soundgasm's `m4a\s*:\s*(["'])(?P<url>(?:(?!\1).)+)\1` became `(?s)m4a\s*:\s*["']([^"']+)["']`. `(?s)`, `(?i)`, named groups, non-greedy and `\b` work.
 - `re_replace_all` does not expand capture groups (`$1` is literal). Do group substitution with `re_first_group("^prefix(rest)", s)` and use the returned group.
 - `re_text_named` / `re_text_idx` return `Option<str>`; `re_first_group` returns the first non-empty capture group (or group 0 if no groups).
-- Integer division truncates toward zero; Python `//` floors. yt-dlp's `int_or_none(v, scale=1000)` uses floor division: for negative values (e.g. Wikimedia bandwidth `-1` → `tbr: -1`) use `(b - 999) / 1000` when `b < 0` (see `wikimedia_floor_div1000`).
+- Integer division truncates toward zero; Python `//` floors. yt-dlp's `int_or_none(v, scale=1000)` uses floor division. For negative values, for example Wikimedia bandwidth `-1` producing `tbr: -1`, use `(b - 999) / 1000` when `b < 0` (see `wikimedia_floor_div1000`).
 - `find` fallback idiom: `let i: u64 = s.find("x") ?? std.u64.MAX`; slicing is byte-based `s[a..b].clone()`; views must be `.clone()`d when stored/returned past their lender (`v.clone()` in match arms over borrowed `Json`).
 - Blood regex patterns in metadata comments and constants need double backslashes (`\\.`, `\\s`, `\\d`), and quotes escaped as `\"`.
 - `str.length` is bytes (`len()`); compare with `0u64` explicitly.
@@ -278,9 +278,9 @@ Do not:
 
 | Extractor | Fixture | Validation | Notes |
 |---|---|---|---|
-| `Freesound` (`freesound`) | `fixtures/extractors/freesound` | PASS | HTML og:audio + og tags, redirect chain (301→301→200), 2 formats (lq/hq) |
-| `Pyvideo` (`pyvideo`) | `fixtures/extractors/pyvideo` | PASS | JSON from raw.githubusercontent.com, playlist result with direct + url entries |
-| `Soundgasm` (`soundgasm`) | `fixtures/extractors/soundgasm` | PASS | HTML regex, http→https redirect replay |
-| `Vocaroo` (`Vocaroo`) | `fixtures/extractors/vocaroo` | PASS | HEAD request headers (`x-bz-upload-timestamp`), timestamp + upload_date |
+| `Freesound` (`freesound`) | `fixtures/extractors/freesound` | PASS | HTML `og:audio` and Open Graph tags, redirect chain 301, 301, 200, 2 formats (lq/hq) |
+| `Pyvideo` (`pyvideo`) | `fixtures/extractors/pyvideo` | PASS | JSON from raw.githubusercontent.com, playlist result with direct and url entries |
+| `Soundgasm` (`soundgasm`) | `fixtures/extractors/soundgasm` | PASS | HTML regex, `http` to `https` redirect replay |
+| `Vocaroo` (`Vocaroo`) | `fixtures/extractors/vocaroo` | PASS | HEAD request headers (`x-bz-upload-timestamp`), timestamp and upload_date |
 | `Wikimedia` (`wikimedia.org`) | `fixtures/extractors/wikimedia` | PASS | MediaWiki API JSON, 7 formats with codecs/ext/tbr, 3 subtitle languages, extmetadata, 16 categories |
 

@@ -1,11 +1,11 @@
-# blood-dlp — download benchmarks (blood-dlp vs yt-dlp)
+# blood-dlp download benchmarks: blood-dlp and yt-dlp
 
 Date: 2026-12-30T05:41:46Z · Device: `icmecodes-acer-aspiree5` (x86_64, Linux 7.3.6-15-omarchy)
 
 - blood-dlp: `blood-dlp-rel` (release)
 - yt-dlp: `/usr/bin/yt-dlp` (2026.12.06)
-- Protocol: 3 runs per point, median; live runs paced 2.0s apart; all timed children ran under a resource cap (capped).
-- `--ignore-config` passed to both tools. Every download <= 2 MB.
+- Protocol: 3 runs per point reported as the median. Live runs are paced 2.0s apart, and all timed children ran under a resource cap.
+- Both tools received `--ignore-config`. Every download is at most 2 MB.
 
 ## 1. Startup (`--version`, median of 5)
 
@@ -42,7 +42,7 @@ URL: `https://www.youtube.com/watch?v=jNQXAC9IVRw`
 
 ## 3. Local loopback transfer (`--load-info-json`, synthetic payload)
 
-Serves 256.0 KiB from a 127.0.0.1 HTTP server, isolating startup + transfer from YouTube extraction. blood-dlp runs with `BLOOD_DLP_ALLOW_LOOPBACK_HTTP=1`.
+The benchmark serves 256.0 KiB from a 127.0.0.1 HTTP server, which isolates startup and transfer from YouTube extraction. blood-dlp runs with `BLOOD_DLP_ALLOW_LOOPBACK_HTTP=1`.
 
 | Tool | Download runs (ms) | Median download (ms) | Simulate median (ms) | Startup (ms) | Transfer+write est. (ms) | Throughput end-to-end | Output |
 |---|---:|---:|---:|---:|---:|---:|---|
@@ -54,14 +54,14 @@ Serves 256.0 KiB from a 127.0.0.1 HTTP server, isolating startup + transfer from
 
 ## 4. Not benchmarked yet
 
-- Live HLS/m3u8 and DASH fragmented downloads against a public CDN: not fetched to keep live traffic tiny; fragment concurrency is measured on a loopback HLS stream in tools/bench_concurrency.py and its results.
-- FFmpeg merge / postprocessing download step (requested_formats video+audio): handled by FFmpegMergerPP, not timed by this script.
-- Concurrent fragment downloads (`-N` / `--concurrent-fragments`): measured separately in tools/bench_concurrency.py on a loopback multi-fragment HLS stream.
-- Fragment transfer throughput under YouTube CDN throttling: not measured; loopback synthetic only.
+- Live HLS/m3u8 and DASH fragmented downloads against a public CDN were not fetched, to keep live traffic small. Fragment concurrency is measured on a loopback HLS stream by `tools/bench_concurrency.py`; see its results.
+- The FFmpeg merge and postprocessing download step for `requested_formats` video and audio is handled by `FFmpegMergerPP` and is not timed by this script.
+- Concurrent fragment downloads with `-N` or `--concurrent-fragments` are measured separately in `tools/bench_concurrency.py` on a loopback multi-fragment HLS stream.
+- Fragment transfer throughput under YouTube CDN throttling was not measured; only the synthetic loopback stream was measured.
 
 ## 5. Method / caveats
 
-- Live numbers include real YouTube network extraction latency (visionos player API + m3u8 manifest requests) and vary with network conditions; the local loopback row isolates startup + transfer.
-- Startup is `--version` wall time (includes dynamic linker + runtime init); extraction is estimated as simulate_ms - startup_ms and transfer+write as download_ms - simulate_ms (each median).
-- Every sample runs under a resource cap (MemoryMax=3G, CPUQuota=150%, taskset 0-1, nice 10); run the script under the same cap for the numbers to match.
-- blood-dlp HttpFD sends `Range: bytes=<offset>-` on every download. googlevideo throttles non-Range GETs to ~20 KB/s: before the fix the 191 KiB format-160 download took ~9.5 s after extraction (curl without Range 9.3 s vs 0.23 s with `Range: bytes=0-`). Numbers in this report are post-fix.
+- Live numbers include real YouTube network extraction latency from visionos player API and m3u8 manifest requests, and they vary with network conditions. The local loopback row isolates startup and transfer.
+- Startup is the `--version` wall time, which includes the dynamic linker and runtime initialization. Extraction is estimated as `simulate_ms - startup_ms` and transfer plus write as `download_ms - simulate_ms`, using the medians.
+- Every sample runs under a resource cap: `MemoryMax=3G`, `CPUQuota=150%`, `taskset 0-1`, `nice 10`. Run the script under the same cap to reproduce the numbers.
+- blood-dlp's `HttpFD` sends `Range: bytes=<offset>-` on every download. googlevideo throttles non-Range GETs to about 20 KB/s: before the fix, the 191 KiB format-160 download took about 9.5 s after extraction, compared with 9.3 s for curl without Range and 0.23 s with `Range: bytes=0-`. The numbers in this report were measured after the fix.

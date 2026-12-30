@@ -1,11 +1,11 @@
-# blood-dlp — memory profiling (peak RSS, blood-dlp vs yt-dlp)
+# blood-dlp memory profiling: peak RSS for blood-dlp and yt-dlp
 
 Date: 2026-12-30T05:19:41Z · Device: `icmecodes-acer-aspiree5` (x86_64, Linux 7.3.6-15-omarchy)
 
 - blood-dlp: `blood-dlp-rel` (release)
 - yt-dlp: `/usr/bin/yt-dlp` (2026.12.06)
-- Peak RSS = `VmHWM` polled from `/proc/<pid>/status` after exec (KiB); median of 3 runs (live: 2 runs, 2.0s apart).
-- All children ran under a resource cap (capped). Wall time here is polled every 5 ms (secondary to `bench_downloads.py`).
+- Peak RSS is `VmHWM` polled from `/proc/<pid>/status` after exec, in KiB, as the median of 3 runs; live cases use 2 runs 2.0s apart.
+- All children ran under a resource cap. Wall time is polled every 5 ms here and is secondary to `bench_downloads.py`.
 
 | Case | blood-dlp peak RSS (KiB) | blood-dlp wall (ms) | yt-dlp peak RSS (KiB) | yt-dlp wall (ms) | RSS ratio (yt/blood) | RSS saved |
 |---|---:|---:|---:|---:|---:|---:|
@@ -63,7 +63,7 @@ Date: 2026-12-30T05:19:41Z · Device: `icmecodes-acer-aspiree5` (x86_64, Linux 7
 
 ## Method / caveats
 
-- Peak RSS is the child's VmHWM from /proc/<pid>/status, polled every 0.5 ms after /proc/<pid>/comm matches the target binary. Linux wait4 ru_maxrss is NOT used: a forked child inherits the Python parent's ~12-20 MiB RSS at fork, which inflates short-lived processes.
-- Live cases hit the network (YouTube extraction + one ~191 KiB download); they run 2 times, 2.0s apart, and were measured under a resource cap.
-- Synthetic playlist entries are full `_type: video` dicts (no network); `--no-clean-info-json` is needed so yt-dlp keeps the `entries` array from the file (its default sanitizer strips `entries`).
-- Synthetic large video duplicates fixtures/yt-info.json's first format 500 times with unique format_id/url.
+- Peak RSS is the child's `VmHWM` from `/proc/<pid>/status`, polled every 0.5 ms once `/proc/<pid>/comm` matches the target binary. The script does not use Linux `wait4` `ru_maxrss`, because a forked child inherits the Python parent's 12 to 20 MiB RSS at fork, which inflates short-lived processes.
+- Live cases use the network for YouTube extraction and one about 191 KiB download. They run 2 times, 2.0s apart, under a resource cap.
+- Synthetic playlist entries are full `_type: video` dicts and need no network. `--no-clean-info-json` is required because yt-dlp's default sanitizer strips the `entries` array from the file.
+- The synthetic large video duplicates the first format in `fixtures/yt-info.json` 500 times with a unique `format_id` and `url`.

@@ -287,3 +287,152 @@ test "YouTube watch page and innertube player requests carry cookies from HttpCl
         }
     }
 }
+
+// ---------- playlist output modes (per-entry lines, dump-single-json, filters) ----------
+
+priv fn mt_run_cli_capture(args: Vec<str>) -> (u8, str, str) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, HttpClient, http.Client, std.tasks.Tasks } fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let code: u8 = run_cli(args)
+    let out: str = std.sys.Stdio.Capture.stdout_text()?
+    let err: str = std.sys.Stdio.Capture.stderr_text()?
+    (code, out, err)
+}
+
+priv fn mt_nonempty_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in s.split("\n") {
+        if line.len() > 0u64 {
+            out.push(ytdl_own(line.trim()))
+        }
+    }
+    out
+}
+
+priv fn mt_line_ids(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines {
+        let j: Json = yt_parse_json(line) ?? Json.Null
+        out.push(jget_str(j, "id") ?? "")
+    }
+    out
+}
+
+test "playlist --dump-json prints one JSON line per entry" {
+    provide { std.sys.Host } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, http.tls.Live } {
+            let args: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--dump-json", "--load-info-json", "fixtures/playlist-info.json"]
+            let (code, out, err) = mt_run_cli_capture(args)?
+            assert code == 0u8
+            assert err == ""
+            let lines: Vec<str> = mt_nonempty_lines(out.clone())
+            assert lines.len() == 4u64
+            assert mt_line_ids(lines.clone()) == ["v1", "v2", "v3", "v4"]
+            let first: Json = yt_parse_json(lines[0].clone()) ?? Json.Null
+            assert jget_str(first.clone(), "_type") == Option.Some("video")
+            assert jget_int_any(first.clone(), "playlist_index") == Option.Some(1i64)
+            assert jget_int_any(first.clone(), "playlist_autonumber") == Option.Some(1i64)
+            assert jget_int_any(first.clone(), "n_entries") == Option.Some(4i64)
+            assert jget_str(first.clone(), "playlist_id") == Option.Some("PLTEST")
+            assert jget_str(first.clone(), "filename").is_some()
+        }
+    }
+}
+
+test "playlist --dump-single-json prints one playlist line" {
+    provide { std.sys.Host } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, http.tls.Live } {
+            let args: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--skip-download", "--dump-single-json", "--load-info-json", "fixtures/playlist-info.json"]
+            let (code, out, err) = mt_run_cli_capture(args)?
+            assert code == 0u8
+            assert err == ""
+            let lines: Vec<str> = mt_nonempty_lines(out.clone())
+            assert lines.len() == 1u64
+            let j: Json = yt_parse_json(lines[0].clone()) ?? Json.Null
+            assert jget_str(j.clone(), "_type") == Option.Some("playlist")
+            assert jget_str(j.clone(), "id") == Option.Some("PLTEST")
+            let entries: Vec<Json> = match jget(j, "entries") {
+                .Some(v) => v.as_list() ?? [],
+                .None => [],
+            }
+            assert entries.len() == 4u64
+        }
+    }
+}
+
+test "playlist --print and --get-id emit one line per entry; playlist: prints once" {
+    provide { std.sys.Host } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, http.tls.Live } {
+            let args1: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--print", "%(id)s", "--load-info-json", "fixtures/playlist-info.json"]
+            let (c1, o1, _e1) = mt_run_cli_capture(args1)?
+            assert c1 == 0u8
+            assert mt_nonempty_lines(o1.clone()) == ["v1", "v2", "v3", "v4"]
+            let args2: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--get-id", "--load-info-json", "fixtures/playlist-info.json"]
+            let (c2, o2, _e2) = mt_run_cli_capture(args2)?
+            assert c2 == 0u8
+            assert mt_nonempty_lines(o2.clone()) == ["v1", "v2", "v3", "v4"]
+            let args3: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--print", "playlist:%(id)s|%(title)s", "--load-info-json", "fixtures/playlist-info.json"]
+            let (c3, o3, _e3) = mt_run_cli_capture(args3)?
+            assert c3 == 0u8
+            assert mt_nonempty_lines(o3.clone()) == ["PLTEST|Test Playlist"]
+        }
+    }
+}
+
+test "playlist --playlist-items/--playlist-start/--playlist-end/--max-downloads filter entries" {
+    provide { std.sys.Host } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, http.tls.Live } {
+            let a1: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--print", "%(id)s", "--playlist-items", "2,4", "--load-info-json", "fixtures/playlist-info.json"]
+            let (c1, o1, _e1) = mt_run_cli_capture(a1)?
+            assert c1 == 0u8
+            assert mt_nonempty_lines(o1.clone()) == ["v2", "v4"]
+            let a2: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--print", "%(id)s", "--playlist-start", "2", "--playlist-end", "3", "--load-info-json", "fixtures/playlist-info.json"]
+            let (c2, o2, _e2) = mt_run_cli_capture(a2)?
+            assert c2 == 0u8
+            assert mt_nonempty_lines(o2.clone()) == ["v2", "v3"]
+            let a3: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--dump-json", "--max-downloads", "2", "--load-info-json", "fixtures/playlist-info.json"]
+            let (c3, o3, _e3) = mt_run_cli_capture(a3)?
+            assert c3 == 0u8
+            let l3: Vec<str> = mt_nonempty_lines(o3.clone())
+            assert l3.len() == 2u64
+            assert mt_line_ids(l3) == ["v1", "v2"]
+        }
+    }
+}
+
+test "playlist --flat-playlist keeps url entries and emits one line per entry" {
+    provide { std.sys.Host } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, http.tls.Live } {
+            let a1: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--flat-playlist", "--dump-json", "--load-info-json", "fixtures/playlist-flat-info.json"]
+            let (c1, o1, e1) = mt_run_cli_capture(a1)?
+            assert c1 == 0u8
+            assert e1 == ""
+            let lines: Vec<str> = mt_nonempty_lines(o1.clone())
+            assert lines.len() == 3u64
+            let first: Json = yt_parse_json(lines[0].clone()) ?? Json.Null
+            assert jget_str(first.clone(), "_type") == Option.Some("url")
+            assert jget_str(first.clone(), "ie_key") == Option.Some("Youtube")
+            assert jget_str(first.clone(), "id") == Option.Some("f1")
+            assert jget_str(first.clone(), "title") == Option.Some("Flat 1")
+            assert jget_str(first.clone(), "url") == Option.Some("https://www.youtube.com/watch?v=f1")
+            assert jget_str(first.clone(), "extractor") == Option.Some("youtube")
+            assert jget_str(first.clone(), "extractor_key") == Option.Some("Youtube")
+            assert jget_str(first.clone(), "playlist_id") == Option.Some("PLFLAT")
+            assert jget_int_any(first.clone(), "playlist_index") == Option.Some(1i64)
+            assert jget_int_any(first.clone(), "n_entries") == Option.Some(3i64)
+            assert jget_int_any(first.clone(), "duration") == Option.Some(60i64)
+            assert jget(first.clone(), "filename").is_none()
+            assert jget(first.clone(), "_filename").is_none()
+            assert mt_line_ids(lines) == ["f1", "f2", "f3"]
+            let a2: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--flat-playlist", "--print", "%(id)s|%(title)s|%(playlist_index)s", "--load-info-json", "fixtures/playlist-flat-info.json"]
+            let (c2, o2, _e2) = mt_run_cli_capture(a2)?
+            assert c2 == 0u8
+            assert mt_nonempty_lines(o2.clone()) == ["f1|Flat 1|1", "f2|Flat 2|2", "f3|Flat 3|3"]
+        }
+    }
+}

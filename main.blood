@@ -186,6 +186,25 @@ priv fn build_ydl_params(options: Options, list_only: bool, eff_simulate: bool) 
         slangs.push(Json.str(s.clone()))
     }
     params.set("subtitleslangs", Json.List { items: slangs })
+    match options.playlist_items.clone() {
+        .Some(ps) => if ps.len() > 0u64 { params.set("playlist_items", Json.str(ps.clone())) },
+        .None => (),
+    }
+    params.set("playliststart", Json.int(options.playliststart))
+    match options.playlistend {
+        .Some(pe) => params.set("playlistend", Json.int(pe)),
+        .None => (),
+    }
+    params.set("playlistreverse", Json.bool(options.playlist_reverse))
+    match options.max_downloads {
+        .Some(md) => params.set("max_downloads", Json.int(md.to_i64())),
+        .None => (),
+    }
+    match options.extract_flat {
+        Val.Str { v } => params.set("extract_flat", Json.str(v.clone())),
+        Val.Bool { v } => params.set("extract_flat", Json.bool(v)),
+        _ => params.set("extract_flat", Json.bool(options.flat_playlist)),
+    }
     params
 }
 
@@ -240,24 +259,39 @@ priv fn print_formats_table(info: Info, quiet: bool) needs { std.sys.Stdio } {
     }
 }
 
-priv fn emit_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
-    let prints: Vec<str> = []
-    for entry in options.forceprint.clone() {
-        let when: str = entry.0.clone()
-        if when == "video" || when == "pre_process" || when == "after_filter" || when == "before_dl" {
-            for t in entry.1 {
-                prints.push(t.clone())
-            }
+priv fn emit_video_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let is_url_result: bool = ytdl_info_s_or(info.clone(), "_type", "video") == "url"
+    let print_info: Info = info.clone()
+    if !print_info.contains("filename") || print_info.get("filename") is .Some(Json.Null) {
+        let fname_res: Result<str, DlpError> = try {
+            .Ok(ydl.prepare_filename(print_info.clone())?)
+        } catch {
+            DlpError { kind: _, msg } => .Err(DlpError.make(.Io, msg)),
+        }
+        match fname_res {
+            .Ok(fname) => print_info.set("filename", Json.str(fname)),
+            .Err(_) => {},
         }
     }
-    if prints.len() == 0u64 {
+    let prints: Vec<str> = []
+    let has_forceprint: bool = options.forceprint.len() > 0u64
+    if has_forceprint {
+        for entry in options.forceprint.clone() {
+            let when: str = entry.0.clone()
+            if when == "video" || when == "pre_process" || when == "after_filter" || when == "before_dl" {
+                for t in entry.1 {
+                    prints.push(t.clone())
+                }
+            }
+        }
+    } else {
         for t in options.print_specs.clone() {
             prints.push(t.clone())
         }
     }
     for tmpl in prints {
         let rendered: Result<str, DlpError> = try {
-            .Ok(ydl.render_print(tmpl.clone(), info.clone())?)
+            .Ok(ydl.render_print(tmpl.clone(), print_info.clone())?)
         } catch {
             DlpError { kind: _, msg } => .Err(DlpError.make(.Usage, msg)),
         }
@@ -270,25 +304,25 @@ priv fn emit_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(),
         }
     }
     if options.get_title {
-        print_optional_field(info.clone(), "title")
+        print_optional_field(print_info.clone(), "title")
     }
     if options.get_id {
-        print_optional_field(info.clone(), "id")
+        print_optional_field(print_info.clone(), "id")
     }
     if options.get_url {
-        print_optional_field(info.clone(), "url")
+        print_optional_field(print_info.clone(), "url")
     }
     if options.get_thumbnail {
-        print_optional_field(info.clone(), "thumbnail")
+        print_optional_field(print_info.clone(), "thumbnail")
     }
     if options.get_description {
-        print_optional_field(info.clone(), "description")
+        print_optional_field(print_info.clone(), "description")
     }
     if options.get_filename {
-        print_optional_field(info.clone(), "filename")
+        print_optional_field(print_info.clone(), "filename")
     }
     if options.get_duration {
-        match info.get("duration") {
+        match print_info.get("duration") {
             .Some(v) => match v {
                 Json.Null => (),
                 _ => {
@@ -305,26 +339,134 @@ priv fn emit_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(),
     if options.dumpjson || options.forcejson {
         let out_info: Info = info.clone()
         let _ = out_info.remove("requested_downloads")
-        if !out_info.contains("_filename") {
-            let fname_res: Result<str, DlpError> = try {
-                .Ok(ydl.prepare_filename(out_info.clone())?)
-            } catch {
-                DlpError { kind: _, msg } => .Err(DlpError.make(.Io, msg)),
-            }
-            match fname_res {
-                .Ok(fname) => {
-                    out_info.set("_filename", Json.str(fname.clone()))
-                    out_info.set("filename", Json.str(fname))
+        if !is_url_result && !out_info.contains("_filename") {
+            match print_info.get("filename") {
+                .Some(v) => match v {
+                    Json.Str { v: fname } => {
+                        out_info.set("_filename", Json.str(fname.clone()))
+                        out_info.set("filename", Json.str(fname.clone()))
+                    },
+                    _ => {},
                 },
-                .Err(_) => (),
+                .None => {},
             }
         }
         print_out(ydl.dump_json(out_info))
     }
-    if options.dump_single_json {
-        print_out(ydl.dump_json(info.clone()))
-    }
     .Ok(())
+}
+
+priv fn emit_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let t: str = ytdl_info_s_or(info.clone(), "_type", "video")
+    if t == "playlist" || t == "multi_video" {
+        let entries: Vec<Json> = match info.get("entries") {
+            .Some(v) => v.as_list() ?? [],
+            .None => [],
+        }
+        for e in entries {
+            match e {
+                Json.Object { .. } => {
+                    let eo: Info = e.as_object() ?? Info.new()
+                    let et: str = ytdl_info_s_or(eo.clone(), "_type", "video")
+                    if et == "playlist" || et == "multi_video" {
+                        emit_outputs(ydl.clone(), options.clone(), eo)?;
+                    } else {
+                        emit_video_outputs(ydl.clone(), options.clone(), eo)?;
+                    }
+                },
+                _ => {},
+            }
+        }
+        let playlist_prints: Vec<str> = []
+        for entry in options.forceprint.clone() {
+            if entry.0 == "playlist" {
+                for tmpl in entry.1 {
+                    playlist_prints.push(tmpl.clone())
+                }
+            }
+        }
+        for tmpl in playlist_prints {
+            let rendered: Result<str, DlpError> = try {
+                .Ok(ydl.render_print(tmpl.clone(), info.clone())?)
+            } catch {
+                DlpError { kind: _, msg } => .Err(DlpError.make(.Usage, msg)),
+            }
+            match rendered {
+                .Ok(line) => print_out(line),
+                .Err(err) => {
+                    print_err("ERROR: ${err.msg}")
+                    return .Err(err.msg)
+                },
+            }
+        }
+        if options.dump_single_json {
+            print_out(ydl.dump_json(info.clone()))
+        }
+        .Ok(())
+    } else {
+        emit_video_outputs(ydl, options.clone(), info.clone())?;
+        if options.dump_single_json {
+            print_out(ydl.dump_json(info.clone()))
+        }
+        .Ok(())
+    }
+}
+
+priv fn resolve_playlist_entries(params: Info, info: Info, depth: u64) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if depth > 4u64 {
+        return info.clone()
+    }
+    let out: Info = info.clone()
+    match out.get("entries") {
+        .Some(Json.List { items }) => {
+            let new_items: Vec<Json> = []
+            for item in items {
+                match item.clone() {
+                    Json.Object { .. } => {
+                        let o: Info = item.as_object() ?? Info.new()
+                        let typ: str = ytdl_info_s_or(o.clone(), "_type", "video")
+                        if typ == "url" {
+                            let sub_url: str = ytdl_info_s_or(o.clone(), "url", "")
+                            let iek: str = ytdl_info_s_or(o.clone(), "ie_key", "")
+                            if sub_url.len() > 0u64 && iek.len() > 0u64 && iek != "Generic" {
+                                let sub_res: Result<Info, DlpError> = try { .Ok(extract_with_opts(iek.clone(), sub_url.clone(), Option.Some(params.clone()))?) } catch { err => .Err(err) }
+                                match sub_res {
+                                    .Ok(s) => {
+                                        let with_def: Info = match get_info_extractor(iek.clone()) {
+                                            .Some(d) => {
+                                                let ex: Info = Info.new()
+                                                ex.set("extractor", Json.str(d.name.clone()))
+                                                ex.set("extractor_key", Json.str(d.ie_key.clone()))
+                                                ytdl_info_merge_missing(s, ex)
+                                            },
+                                            .None => s.clone(),
+                                        }
+                                        let resolved: Info = resolve_playlist_entries(params.clone(), with_def, depth + 1u64)?
+                                        new_items.push(resolved.to_json())
+                                    },
+                                    .Err(e) => {
+                                        if ytdl_info_b_or(params.clone(), "ignoreerrors", false) {
+                                            new_items.push(Json.Null)
+                                        } else {
+                                            fail e
+                                        }
+                                    },
+                                }
+                            } else {
+                                new_items.push(item.clone())
+                            }
+                        } else {
+                            new_items.push(item.clone())
+                        }
+                    },
+                    _ => new_items.push(item.clone()),
+                }
+            }
+            out.set("entries", Json.List { items: new_items })
+        },
+        _ => {},
+    }
+    out
 }
 
 priv fn process_one_url(mut ydl: YoutubeDL, options: Options, url: str, download: bool) -> Result<Info, str> needs { HttpClient, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env } {
@@ -338,7 +480,16 @@ priv fn process_one_url(mut ydl: YoutubeDL, options: Options, url: str, download
     }
     let res: Result<Info, DlpError> = try {
         let raw_info: Info = extract_with_all(ie_key.clone(), url.clone(), Option.Some(ydl.params.clone()), options.extractor_args_map.clone())?
-        let with_defaults: Info = ytdl_add_default_extra_info(raw_info, Option.None, url.clone())
+        let resolved_raw: Info = raw_info.clone()
+        let raw_type: str = ytdl_info_s_or(raw_info.clone(), "_type", "video")
+        let flat_mode: bool = match ytdl_info_s(ydl.params.clone(), "extract_flat") {
+            .Some(v) => v == "in_playlist",
+            .None => ytdl_info_b_or(ydl.params.clone(), "extract_flat", false),
+        }
+        if (raw_type == "playlist" || raw_type == "multi_video") && !flat_mode {
+            resolved_raw = resolve_playlist_entries(ydl.params.clone(), raw_info.clone(), 0u64)?
+        }
+        let with_defaults: Info = ytdl_add_default_extra_info(resolved_raw, Option.None, url.clone())
         let ie_name: str = match get_info_extractor(ie_key.clone()) {
             .Some(d) => d.name.clone(),
             .None => ie_key.clone(),

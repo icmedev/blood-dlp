@@ -415,6 +415,197 @@ test "captions: HLS subtitle renditions merge ahead of automatic captions" {
     assert (jget_str(en_list[1].clone(), "name") ?? "") == "English"
 }
 
+// ---------- YoutubeTabIE extraction (fixtures + inline ytInitialData) ----------
+
+priv fn yt_tab_entry_ids(info: Info) -> Vec<str> {
+    let out: Vec<str> = []
+    let entries: Vec<Json> = ytdl_info_l(info.clone(), "entries") ?? []
+    for e in entries {
+        match e.as_object() {
+            .Some(o) => out.push(ytdl_info_s_or(o, "id", "")),
+            .None => out.push("".clone()),
+        }
+    }
+    out
+}
+
+test "YoutubeTabIE: playlist fixture extraction from ytInitialData" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+        let html: str = load_fixture("yt-tab-playlist.html")?
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            http.ClientStubCtrl.on_get("/playlist", 200u16, html.clone())
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let info: Info = ie.extract("https://www.youtube.com/playlist?list=PL6IaIsEjSbf96XFRuNccS_RuEXwNdsoEu")?
+            assert ytdl_info_s_or(info.clone(), "_type", "") == "playlist"
+            assert ytdl_info_s_or(info.clone(), "id", "") == "PL6IaIsEjSbf96XFRuNccS_RuEXwNdsoEu"
+            assert ytdl_info_s_or(info.clone(), "title", "") == "JODA15"
+            assert ytdl_info_s_or(info.clone(), "channel", "") == "milan"
+            assert ytdl_info_s_or(info.clone(), "channel_id", "") == "UCEI1-PVPcYXjB73Hfelbmaw"
+            assert ytdl_info_s_or(info.clone(), "channel_url", "") == "https://www.youtube.com/channel/UCEI1-PVPcYXjB73Hfelbmaw"
+            assert ytdl_info_s_or(info.clone(), "uploader", "") == "milan"
+            assert ytdl_info_s_or(info.clone(), "uploader_id", "") == "@milan5503"
+            assert ytdl_info_s_or(info.clone(), "uploader_url", "") == "https://www.youtube.com/@milan5503"
+            assert ytdl_info_s_or(info.clone(), "availability", "") == "public"
+            assert ytdl_info_s_or(info.clone(), "description", "") == ""
+            assert ytdl_info_s_or(info.clone(), "modified_date", "") == "20140919"
+            assert ytdl_info_i_or(info.clone(), "playlist_count", 0i64) == 4i64
+            assert ytdl_info_i_or(info.clone(), "view_count", 0i64) == 8806i64
+            assert yt_tab_entry_ids(info.clone()) == ["yN-Q-tFFElc", "aVjGozRKnS0", "BdvQkoF6Jq4", "DpNKHkMbULM"]
+            let entries: Vec<Json> = ytdl_info_l(info.clone(), "entries") ?? []
+            let e0: Info = entries[0].as_object() ?? Info.new()
+            assert ytdl_info_s_or(e0.clone(), "_type", "") == "url"
+            assert ytdl_info_s_or(e0.clone(), "ie_key", "") == "Youtube"
+            assert ytdl_info_s_or(e0.clone(), "id", "") == "yN-Q-tFFElc"
+            assert ytdl_info_s_or(e0.clone(), "title", "") == "JOD"
+            assert ytdl_info_s_or(e0.clone(), "url", "") == "https://www.youtube.com/watch?v=yN-Q-tFFElc"
+            assert ytdl_info_s_or(e0.clone(), "channel", "") == "milan"
+            assert ytdl_info_s_or(e0.clone(), "channel_id", "") == "UCEI1-PVPcYXjB73Hfelbmaw"
+            assert ytdl_info_s_or(e0.clone(), "uploader_id", "") == "@milan5503"
+            assert ytdl_info_i_or(e0.clone(), "duration", 0i64) == 517i64
+            assert ytdl_info_i_or(e0.clone(), "view_count", 0i64) == 4000i64
+            let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent.len() == 1u64
+            assert sent[0].url == "https://www.youtube.com/playlist?list=PL6IaIsEjSbf96XFRuNccS_RuEXwNdsoEu"
+        }
+    }
+}
+
+test "YoutubeTabIE: @handle channel /videos fixture extraction" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+        let html: str = load_fixture("yt-tab-channel.html")?
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            http.ClientStubCtrl.on_get("/@milan5503/videos", 200u16, html.clone())
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let info: Info = ie.extract("https://www.youtube.com/@milan5503/videos")?
+            assert ytdl_info_s_or(info.clone(), "_type", "") == "playlist"
+            assert ytdl_info_s_or(info.clone(), "id", "") == "UCEI1-PVPcYXjB73Hfelbmaw"
+            assert ytdl_info_s_or(info.clone(), "title", "") == "milan - Videos"
+            assert ytdl_info_s_or(info.clone(), "channel", "") == "milan"
+            assert ytdl_info_s_or(info.clone(), "uploader_id", "") == "@milan5503"
+            assert ytdl_info_s_or(info.clone(), "availability", "") == "public"
+            assert ytdl_info_i_or(info.clone(), "playlist_count", -1i64) == -1i64
+            assert yt_tab_entry_ids(info.clone()).len() == 30u64
+            assert yt_tab_entry_ids(info.clone())[0] == "rtgY08LadVo"
+            assert yt_tab_entry_ids(info.clone())[1] == "ENi1Pe-Eft4"
+            let entries: Vec<Json> = ytdl_info_l(info.clone(), "entries") ?? []
+            let e0: Info = entries[0].as_object() ?? Info.new()
+            assert ytdl_info_s_or(e0.clone(), "title", "") == "Paththare Wisthare 14 05 2015 Part 4 01"
+            assert ytdl_info_s_or(e0.clone(), "url", "") == "https://www.youtube.com/watch?v=rtgY08LadVo"
+            assert ytdl_info_i_or(e0.clone(), "duration", 0i64) == 314i64
+            assert ytdl_info_i_or(e0.clone(), "view_count", 0i64) == 636i64
+            assert !e0.contains("channel")
+            let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent.len() == 1u64
+            assert sent[0].url == "https://www.youtube.com/@milan5503/videos"
+        }
+    }
+}
+
+test "YoutubeTabIE: channel and watch?list URL forms route to tab requests" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+        let html: str = load_fixture("yt-tab-channel.html")?
+        let pl_html: str = load_fixture("yt-tab-playlist.html")?
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg.clone()) } {
+            http.ClientStubCtrl.on_get("/channel/UCEI1-PVPcYXjB73Hfelbmaw/streams", 200u16, html.clone())
+            http.ClientStubCtrl.on_get("/c/milan5503/playlists", 200u16, html.clone())
+            http.ClientStubCtrl.on_get("/user/milan5503/videos", 200u16, html.clone())
+            http.ClientStubCtrl.on_get("/@milan5503/videos", 200u16, html.clone())
+            http.ClientStubCtrl.on_get("/playlist", 200u16, pl_html.clone())
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let a: Info = ie.extract("https://www.youtube.com/channel/UCEI1-PVPcYXjB73Hfelbmaw/streams")?
+            assert yt_tab_entry_ids(a).len() == 30u64
+            let b: Info = ie.extract("https://www.youtube.com/c/milan5503/playlists")?
+            assert yt_tab_entry_ids(b).len() == 30u64
+            let c: Info = ie.extract("https://www.youtube.com/user/milan5503")?
+            assert yt_tab_entry_ids(c).len() == 30u64
+            let d: Info = ie.extract("https://www.youtube.com/@milan5503")?
+            assert yt_tab_entry_ids(d).len() == 30u64
+            let e: Info = ie.extract("https://www.youtube.com/watch?v=yN-Q-tFFElc&list=PL6IaIsEjSbf96XFRuNccS_RuEXwNdsoEu")?
+            assert yt_tab_entry_ids(e).len() == 4u64
+            let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent.len() == 5u64
+            assert sent[0].url == "https://www.youtube.com/channel/UCEI1-PVPcYXjB73Hfelbmaw/streams"
+            assert sent[1].url == "https://www.youtube.com/c/milan5503/playlists"
+            assert sent[2].url == "https://www.youtube.com/user/milan5503/videos"
+            assert sent[3].url == "https://www.youtube.com/@milan5503/videos"
+            assert sent[4].url == "https://www.youtube.com/playlist?list=PL6IaIsEjSbf96XFRuNccS_RuEXwNdsoEu"
+        }
+    }
+}
+
+test "YoutubeTabIE: innertube browse fallback when webpage has no ytInitialData" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            http.ClientStubCtrl.on_get("/playlist", 500u16, "error")
+            let browse_json: str = "{\"metadata\":{\"playlistMetadataRenderer\":{\"title\":\"API Playlist\"}},\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"selected\":true,\"content\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"lockupViewModel\":{\"contentId\":\"apiVideo001\",\"contentType\":\"LOCKUP_CONTENT_TYPE_VIDEO\",\"contentImage\":{\"thumbnailViewModel\":{\"image\":{\"sources\":[{\"url\":\"https://i.ytimg.com/vi/apiVideo001/hq.jpg\",\"width\":168,\"height\":94}]},\"overlays\":[{\"thumbnailBottomOverlayViewModel\":{\"badges\":[{\"thumbnailBadgeViewModel\":{\"text\":\"4:05\",\"badgeStyle\":\"THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT\"}}]}}]}},\"metadata\":{\"lockupMetadataViewModel\":{\"title\":{\"content\":\"API Video\"},\"metadata\":{\"contentMetadataViewModel\":{\"metadataRows\":[{\"metadataParts\":[{\"text\":{\"content\":\"ChannelX\",\"commandRuns\":[{\"onTap\":{\"innertubeCommand\":{\"browseEndpoint\":{\"browseId\":\"UCchan000000000000000000\",\"canonicalBaseUrl\":\"/@chanx\"}}}}]}}]},{\"metadataParts\":[{\"text\":{\"content\":\"2.5K\"},\"accessibilityLabel\":\"2.5 thousand views\"},{\"text\":{\"content\":\"1y ago\"},\"accessibilityLabel\":\"1 year ago\"}]}]}}}}}}]}}]}}}}]}}}"
+            http.ClientStubCtrl.on_post("/youtubei/v1/browse", 200u16, browse_json.clone())
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let info: Info = ie.extract("https://www.youtube.com/playlist?list=PLapiPlaylist0000000000")?
+            assert ytdl_info_s_or(info.clone(), "title", "") == "API Playlist"
+            assert yt_tab_entry_ids(info.clone()) == ["apiVideo001"]
+            let entries: Vec<Json> = ytdl_info_l(info.clone(), "entries") ?? []
+            let e0: Info = entries[0].as_object() ?? Info.new()
+            assert ytdl_info_s_or(e0.clone(), "title", "") == "API Video"
+            assert ytdl_info_s_or(e0.clone(), "channel", "") == "ChannelX"
+            assert ytdl_info_s_or(e0.clone(), "channel_id", "") == "UCchan000000000000000000"
+            assert ytdl_info_i_or(e0.clone(), "duration", 0i64) == 245i64
+            assert ytdl_info_i_or(e0.clone(), "view_count", 0i64) == 2500i64
+            let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent.len() == 2u64
+            assert sent[0].url.contains("/playlist?list=PLapiPlaylist0000000000")
+            assert sent[1].url.contains("/youtubei/v1/browse")
+        }
+    }
+}
+
+test "YoutubeTabIE: legacy playlistVideoRenderer and lockup playlist entries" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            let legacy_data: str = "{\"metadata\":{\"playlistMetadataRenderer\":{\"title\":\"Legacy List\"}},\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"selected\":true,\"content\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"playlistVideoListRenderer\":{\"contents\":[{\"playlistVideoRenderer\":{\"videoId\":\"legacyvid01\",\"title\":{\"runs\":[{\"text\":\"Legacy One\"}]},\"lengthText\":{\"simpleText\":\"3:21\"},\"shortBylineText\":{\"runs\":[{\"text\":\"Chan\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"UClegacy0000000000000000\",\"canonicalBaseUrl\":\"/@legacychan\"}}}]},\"viewCountText\":{\"simpleText\":\"1.2K views\"},\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://i.ytimg.com/vi/legacyvid01/hq.jpg\",\"width\":168,\"height\":94}]}}}]}}]}}]}}}}]}},\"sidebar\":{\"playlistSidebarRenderer\":{\"items\":[{\"playlistSidebarPrimaryInfoRenderer\":{\"stats\":[{\"runs\":[{\"text\":\"1\"},{\"text\":\" video\"}]},{\"simpleText\":\"1,200 views\"}]}}]}}}"
+            let html: str = "<html><script>var ytInitialData = ${legacy_data};</script></html>"
+            http.ClientStubCtrl.on_get("/playlist", 200u16, html.clone())
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let info: Info = ie.extract("https://www.youtube.com/playlist?list=PLlegacy000000000000000")?
+            assert ytdl_info_s_or(info.clone(), "title", "") == "Legacy List"
+            assert ytdl_info_i_or(info.clone(), "playlist_count", 0i64) == 1i64
+            assert yt_tab_entry_ids(info.clone()) == ["legacyvid01"]
+            let entries: Vec<Json> = ytdl_info_l(info.clone(), "entries") ?? []
+            let e0: Info = entries[0].as_object() ?? Info.new()
+            assert ytdl_info_s_or(e0.clone(), "title", "") == "Legacy One"
+            assert ytdl_info_s_or(e0.clone(), "channel", "") == "Chan"
+            assert ytdl_info_s_or(e0.clone(), "channel_id", "") == "UClegacy0000000000000000"
+            assert ytdl_info_s_or(e0.clone(), "uploader_id", "") == "@legacychan"
+            assert ytdl_info_i_or(e0.clone(), "duration", 0i64) == 201i64
+            assert ytdl_info_i_or(e0.clone(), "view_count", 0i64) == 1200i64
+        }
+    }
+}
+
+test "YoutubeTabIE: playlist lockup entries become YoutubeTab url results" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            let data: str = "{\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"selected\":true,\"content\":{\"richGridRenderer\":{\"contents\":[{\"richItemRenderer\":{\"content\":{\"lockupViewModel\":{\"contentId\":\"PLotherPlaylist00000000\",\"contentType\":\"LOCKUP_CONTENT_TYPE_PLAYLIST\",\"metadata\":{\"lockupMetadataViewModel\":{\"title\":{\"content\":\"Other Playlist\"}}}}}}}]}}}}]}}}}"
+            let html: str = "<html><script>var ytInitialData = ${data};</script></html>"
+            http.ClientStubCtrl.on_get("/@milan5503/playlists", 200u16, html.clone())
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let info: Info = ie.extract("https://www.youtube.com/@milan5503/playlists")?
+            assert yt_tab_entry_ids(info.clone()) == ["PLotherPlaylist00000000"]
+            let entries: Vec<Json> = ytdl_info_l(info.clone(), "entries") ?? []
+            let e0: Info = entries[0].as_object() ?? Info.new()
+            assert ytdl_info_s_or(e0.clone(), "_type", "") == "url"
+            assert ytdl_info_s_or(e0.clone(), "ie_key", "") == "YoutubeTab"
+            assert ytdl_info_s_or(e0.clone(), "title", "") == "Other Playlist"
+            assert ytdl_info_s_or(e0.clone(), "url", "") == "https://www.youtube.com/playlist?list=PLotherPlaylist00000000"
+        }
+    }
+}
+
 test "clients: contexts, headers, resolution and extractor args" {
     assert (yt_client_context_fragment("tv_samsung") ?? "").contains("\"clientName\":\"TVHTML5\"")
     assert (yt_client_context_fragment("tv_samsung") ?? "").contains("\"deviceMake\":\"Samsung\"")

@@ -4292,6 +4292,13 @@ pub fn YoutubeDL.playlist_infodict(ydl: YoutubeDL, ie_result: Info, strict: bool
     info
 }
 
+pub fn ytdl_extract_flat_active(params: Info, extra: Info) -> bool {
+    match ytdl_info_s(params.clone(), "extract_flat") {
+        .Some(v) => if v == "in_playlist" { extra.contains("playlist") } else { false },
+        .None => ytdl_info_b_or(params, "extract_flat", false),
+    }
+}
+
 pub fn YoutubeDL.process_playlist(mut ydl: YoutubeDL, ie_result_in: Info, download: bool, source_opt: Option<LazyEntries>) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
     let ie_result: Info = ie_result_in.clone()
     let common_info: Info = ydl.playlist_infodict(ie_result.clone(), true, Option.None)
@@ -4372,6 +4379,12 @@ pub fn YoutubeDL.process_playlist(mut ydl: YoutubeDL, ie_result_in: Info, downlo
                     resolved.push(Option.None)
                 } else {
                     resolved.push(.Some(entry_result))
+                }
+                match ytdl_info_i(ydl.params.clone(), "max_downloads") {
+                    .Some(md) => if md > 0i64 && ydl.num_videos >= md.to_u64() {
+                        break
+                    },
+                    .None => {},
                 }
             },
             .Err(err) => {
@@ -4559,6 +4572,38 @@ pub fn YoutubeDL.process_ie_result_info(mut ydl: YoutubeDL, ie_result_in: Info, 
             ne.set("original_url", Json.str(orig))
             extra_info = ytdl_info_merge(ne, extra_info.clone())
         }
+    }
+    if (result_type == "url" || result_type == "url_transparent") && ytdl_extract_flat_active(ydl.params.clone(), extra_info.clone()) {
+        let info_copy: Info = ie_result.clone()
+        let flat_url: str = ytdl_info_s_or(info_copy.clone(), "url", "")
+        if flat_url.len() > 0u64 {
+            let ex1: Info = Info.new()
+            ex1.set("webpage_url", Json.str(flat_url.clone()))
+            ex1.set("original_url", Json.str(flat_url.clone()))
+            info_copy = ytdl_info_merge_missing(info_copy, ex1)
+            let ex2: Info = Info.new()
+            ex2.set("webpage_url_basename", Json.str(ytdl_url_basename(flat_url.clone())))
+            ex2.set("webpage_url_domain", Json.str(ytdl_domain(flat_url.clone())))
+            info_copy = ytdl_info_merge_missing(info_copy, ex2)
+        }
+        let iek_opt: Option<str> = ytdl_info_s(info_copy.clone(), "ie_key")
+        match iek_opt {
+            .Some(iek) => {
+                match get_info_extractor(iek.clone()) {
+                    .Some(def) => {
+                        let ex3: Info = Info.new()
+                        ex3.set("extractor", Json.str(def.name.clone()))
+                        ex3.set("extractor_key", Json.str(def.ie_key.clone()))
+                        info_copy = ytdl_info_merge_missing(info_copy, ex3)
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        info_copy = ytdl_info_merge_missing(info_copy, extra_info.clone())
+        info_copy = ytdl_fill_common_fields(info_copy, false)
+        return info_copy
     }
     if result_type == "video" {
         ie_result = ytdl_info_merge_missing(ie_result, extra_info.clone())

@@ -113,7 +113,7 @@ priv fn tc_sub_info_dict() -> Info {
     info
 }
 
-priv fn tc_sub_get(params: Info) -> Info needs { std.sys.Fs, std.sys.Clock } fails { DlpError } {
+priv fn tc_sub_get(params: Info) -> Info needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError } {
     let p: Info = params.clone()
     if !p.contains("simulate") {
         p.set("simulate", Json.bool(true))
@@ -302,10 +302,10 @@ test "test_postprocessors" {
         let info1: Info = Info.new()
         info1.set("filepath", Json.str(filename.clone()))
         let _ = ydl1.post_process(filename.clone(), info1)?
-        assert (std.sys.Fs.exists(filename.clone()) catch { _ => false })
-        assert (std.sys.Fs.exists(audiofile.clone()) catch { _ => false })
-        let _ = std.sys.Fs.remove(filename.clone()) catch { _ => () }
-        let _ = std.sys.Fs.remove(audiofile.clone()) catch { _ => () }
+        assert (std.sys.Fs.exists(filename.clone()) catch { std.sys.IoError { .. } => false })
+        assert (std.sys.Fs.exists(audiofile.clone()) catch { std.sys.IoError { .. } => false })
+        let _ = try { std.sys.Fs.remove(filename.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(audiofile.clone())?; true } catch { std.sys.IoError { .. } => false }
 
         let _ = std.sys.write_text(filename.clone(), "EXAMPLE")?
         let _ = std.sys.write_text(audiofile.clone(), "EXAMPLE")?
@@ -314,9 +314,9 @@ test "test_postprocessors" {
         let info2: Info = Info.new()
         info2.set("filepath", Json.str(filename.clone()))
         let _ = ydl2.post_process(filename.clone(), info2)?
-        assert !(std.sys.Fs.exists(filename.clone()) catch { _ => false })
-        assert (std.sys.Fs.exists(audiofile.clone()) catch { _ => false })
-        let _ = std.sys.Fs.remove(audiofile.clone()) catch { _ => () }
+        assert !(std.sys.Fs.exists(filename.clone()) catch { std.sys.IoError { .. } => false })
+        assert (std.sys.Fs.exists(audiofile.clone()) catch { std.sys.IoError { .. } => false })
+        let _ = try { std.sys.Fs.remove(audiofile.clone())?; true } catch { std.sys.IoError { .. } => false }
 
         // ModifierPP: returns [], info -> original file is kept
         let _ = std.sys.write_text(filename.clone(), "EXAMPLE")?
@@ -325,8 +325,8 @@ test "test_postprocessors" {
         let info3: Info = Info.new()
         info3.set("filepath", Json.str(filename.clone()))
         let _ = ydl3.post_process(filename.clone(), info3)?
-        assert (std.sys.Fs.exists(filename.clone()) catch { _ => false })
-        let _ = std.sys.Fs.remove(filename.clone()) catch { _ => () }
+        assert (std.sys.Fs.exists(filename.clone()) catch { std.sys.IoError { .. } => false })
+        let _ = try { std.sys.Fs.remove(filename.clone())?; true } catch { std.sys.IoError { .. } => false }
     }
 }
 
@@ -340,7 +340,7 @@ priv fn tc_mf_custom(v: Info, incomplete: bool) -> Option<str> {
     Option.Some("Video id is not 1")
 }
 
-priv fn tc_match_videos(videos: Vec<Info>, spec: Option<str>, custom: Option<fn(Info, bool) -> Option<str>>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { DlpError } {
+priv fn tc_match_videos(videos: Vec<Info>, spec: Option<str>, custom: Option<fn(Info, bool) -> Option<str>>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError } {
     let ydl: YoutubeDL = YoutubeDL.from_params(tc_params([("simulate", Json.bool(true))]))
     match spec {
         .Some(s) => ydl.match_filter_obj = .Some(match_filter_func([s.clone()])),
@@ -459,24 +459,7 @@ priv fn tc_pl_info() -> Info {
     pl
 }
 
-priv fn tc_sort_u64(items: Vec<u64>) -> Vec<u64> {
-    let out: Vec<u64> = items.clone()
-    let n: u64 = out.len()
-    let i: u64 = 1u64
-    while i < n {
-        let key: u64 = out[i]
-        let j: u64 = i
-        while j > 0u64 && out[j - 1u64] > key {
-            out[j] = out[j - 1u64]
-            j -= 1u64
-        }
-        out[j] = key
-        i += 1u64
-    }
-    out
-}
-
-priv fn tc_pl_downloaded(params: Info, kind: u64) -> Vec<(u64, i64, i64)> needs { std.sys.Fs, std.sys.Clock } fails { DlpError } {
+priv fn tc_pl_downloaded(params: Info, kind: u64) -> Vec<(u64, i64, i64)> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError } {
     let ydl: YoutubeDL = YoutubeDL.from_params(params.clone())
     let src: LazyEntries = tc_pl_source(kind)
     let _ = ydl.process_playlist_source(tc_pl_info(), src, true)?
@@ -496,7 +479,7 @@ priv fn tc_pl_evaluated(params: Info, kind: u64) -> Vec<u64> fails { DlpError } 
     src.evaluated
 }
 
-priv fn tc_pl_check(params: Info, expected_ids: Vec<i64>, evaluate_all: bool) -> () needs { std.sys.Fs, std.sys.Clock } fails { DlpError } {
+priv fn tc_pl_check(params: Info, expected_ids: Vec<i64>, evaluate_all: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError } {
     let ids: Vec<u64> = []
     for e in expected_ids.clone() {
         ids.push(e.to_u64())
@@ -523,24 +506,22 @@ priv fn tc_pl_check(params: Info, expected_ids: Vec<i64>, evaluate_all: bool) ->
         let page_num_max: u64 = (mut_max + page_size - 1u64) / page_size
         let lo: u64 = page_size * page_num_min - page_size + 1u64
         let hi: u64 = page_size * page_num_max
-        if hi > 10u64 {
-            hi = 10u64
-        }
-        for i in lo..=hi {
+        let hi_c: u64 = if hi > 10u64 { 10u64 } else { hi }
+        for i in lo..=hi_c {
             paged_eval.push(i)
         }
     }
     // evaluation (laziness)
-    let gen_got: Vec<u64> = tc_sort_u64(tc_pl_evaluated(params.clone(), 1u64)?)
+    let gen_got: Vec<u64> = tc_pl_evaluated(params.clone(), 1u64)?
     assert gen_got == gen_eval
-    let paged_got: Vec<u64> = tc_sort_u64(tc_pl_evaluated(params.clone(), 2u64)?)
+    let paged_got: Vec<u64> = tc_pl_evaluated(params.clone(), 2u64)?
     assert paged_got == paged_eval
     let list_got: Vec<u64> = tc_pl_evaluated(params.clone(), 0u64)?
     let all10: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     assert list_got == all10
     // results
     for kind in 0u64..3u64 {
-        let got: Vec<(u64, i64, i64)> = tc_pl_downloaded(params.clone(), kind)?
+        let got: Vec<(u64, i64, i64)> = tc_pl_downloaded(params, kind)?
         assert got.len() == expected_ids.len()
         for i in 0..expected_ids.len() {
             assert got[i].0 == i
@@ -749,10 +730,12 @@ priv fn tc_jar_eq(jar: YdlCookieJar, expected: Vec<YdlCookie>) -> bool {
     if jar.cookies.len() != expected.len() {
         return false
     }
+    let cookies_l: Vec<YdlCookie> = jar.cookies.clone()
     for e in expected {
         let found: bool = false
-        for c in jar.cookies.clone() {
-            if tc_cookie_fields_eq(c, e.clone()) {
+        for ci in 0..cookies_l.len() {
+            let c: YdlCookie = cookies_l[ci].clone()
+            if tc_cookie_fields_eq(c, e) {
                 found = true
                 break
             }
@@ -908,13 +891,10 @@ priv fn tc_cookies_field(info: Info) -> str {
     }
 }
 
-priv fn tc_infojson_check(initial_info: Info, test_file: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { DlpError, std.sys.IoError, std.Malformed } {
+priv fn tc_infojson_check(initial_info: Info, test_file: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError, std.sys.IoError, std.Malformed } {
     let cookies: str = "a=b; Domain=.example.com; c=d; Domain=.example.com"
     let test_url: str = "https://example.com/example.mp4"
-    let p: Info = Info.new()
-    p.set("writeinfojson", Json.bool(true))
-    p.set("overwrites", Json.bool(true))
-    let ydl: YoutubeDL = YoutubeDL.from_params(p.clone())
+    let ydl: YoutubeDL = YoutubeDL.from_params(tc_params([("writeinfojson", Json.bool(true))]))
     ydl.process_info_write_json = .Some(test_file.clone())
     let processed: Info = ydl.process_ie_result_info(initial_info, true, Info.new())?
     assert ydl.cookiejar_has_for_url(test_url.clone())
@@ -960,7 +940,7 @@ test "test_infojson_cookies" {
         only_field.set("title", Json.str("x"))
         tc_infojson_check(only_field, test_file.clone())?
 
-        let _ = std.sys.Fs.remove(test_file.clone()) catch { _ => () }
+        let _ = try { std.sys.Fs.remove(test_file.clone())?; true } catch { std.sys.IoError { .. } => false }
     }
 }
 
@@ -1059,10 +1039,10 @@ test "test_close_hooks" {
 test "test_cache" {
     provide { std.sys.Host } {
         let test_dir: str = testdata_path("cache_test")
-        let _ = std.sys.Fs.make_dir_all(testdata_path("")) catch { _ => () }
-        let exists0: bool = std.sys.Fs.exists(test_dir.clone()) catch { _ => false }
+        let _ = try { std.sys.Fs.make_dir_all(testdata_path(""))?; true } catch { std.sys.IoError { .. } => false }
+        let exists0: bool = std.sys.Fs.exists(test_dir.clone()) catch { std.sys.IoError { .. } => false }
         if exists0 {
-            let _ = std.sys.Fs.remove_tree(test_dir.clone()) catch { _ => () }
+            let _ = try { std.sys.Fs.remove_tree(test_dir.clone())?; true } catch { std.sys.IoError { .. } => false }
         }
         let params: Info = Info.new()
         params.set("cachedir", Json.str(test_dir.clone()))
@@ -1080,7 +1060,7 @@ test "test_cache" {
             .Some(_) => assert false,
             .None => (),
         }
-        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(test_dir.clone()) catch { _ => [] }
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(test_dir.clone()) catch { std.sys.IoError { .. } => [] }
         assert entries.len() > 0u64
         match Cache.load_section(cache.clone(), "test_cache", "k.", Option.None) {
             .Some(v) => assert ytdl_json_eq(v, obj.clone()),
@@ -1095,7 +1075,7 @@ test "test_cache" {
             .None => (),
         }
         let _ = cache.remove_all()?
-        assert !(std.sys.Fs.exists(test_dir.clone()) catch { _ => false })
+        assert !(std.sys.Fs.exists(test_dir.clone()) catch { std.sys.IoError { .. } => false })
         match Cache.load_section(cache.clone(), "test_cache", "k.", Option.None) {
             .Some(_) => assert false,
             .None => (),

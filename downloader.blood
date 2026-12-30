@@ -1,23 +1,151 @@
 namespace bdlp
 
+// File downloader core (port of yt_dlp/downloader/common.py + http.py subset).
+// HttpFD streams over HttpClient.open_stream/read_stream and
+// writes `<dest>.part`, resuming with Range when `resume` is set, then renames
+// the completed part file over `dest`.
+
 pub struct FileDownloader {
     pub quiet: bool = false,
     pub noprogress: bool = false,
 }
 
+pub fn FileDownloader.new() -> FileDownloader {
+    FileDownloader {}
+}
+
 pub struct HttpFD {
     pub base: FileDownloader = FileDownloader {},
     pub max_bytes: u64 = 33_554_432,
+    pub resume: bool = false,
+    pub chunk_size: u64 = 65_536,
+    pub headers: Vec<(str, str)> = [],
+    pub retries: u64 = 0,
 }
 
 pub fn HttpFD.new() -> HttpFD {
     HttpFD {}
 }
 
-pub fn HttpFD.download(fd: HttpFD, url: str, dest: str) -> u64 fails { DlpError } {
-    let _ = url
-    let _ = dest
-    fail DlpError.make(.Download, "downloader.HttpFD.download is not implemented yet")
+pub fn HttpFD.with_resume(fd: HttpFD, resume: bool) -> HttpFD {
+    let out: HttpFD = fd.clone()
+    out.resume = resume
+    out
+}
+
+pub fn HttpFD.with_header(fd: HttpFD, name: str, value: str) -> HttpFD {
+    let out: HttpFD = fd.clone()
+    out.headers.push((name.clone(), value.clone()))
+    out
+}
+
+pub fn HttpFD.with_max_bytes(fd: HttpFD, max_bytes: u64) -> HttpFD {
+    let out: HttpFD = fd.clone()
+    out.max_bytes = max_bytes
+    out
+}
+
+priv fn hfd_part_size(path: str) -> u64 needs { std.sys.Fs } {
+    let exists: bool = std.sys.Fs.exists(path.clone()) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return 0u64
+    }
+    let fd: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)
+    match fd {
+        .Ok(f) => {
+            let n: u64 = std.sys.Fs.size(f) catch { std.sys.IoError { .. } => 0u64 }
+            std.sys.close_quiet(move f)
+            n
+        },
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn hfd_open_part(path: str, append: bool) -> Result<std.os.Fd, DlpError> needs { std.sys.Fs } {
+    let how: std.sys.OpenHow = if append { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }
+    let res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path.clone(), how)
+    match res {
+        .Ok(f) => .Ok(move f),
+        .Err(e) => .Err(DlpError.make(.Download, "Unable to open $path for writing: ${std.text.show(e)}")),
+    }
+}
+
+pub fn HttpFD.download(fd: HttpFD, url: str, dest: str) -> u64 needs { HttpClient, std.sys.Fs } fails { DlpError } {
+    let part: str = "${dest}.part"
+    let resume_len: u64 = if fd.resume { hfd_part_size(part.clone()) } else { 0u64 }
+    let req: HttpRequest = HttpRequest.get(url.clone())
+    req.max_bytes = fd.max_bytes
+    req.allow_error_status = true
+    for h in fd.headers.clone() {
+        req.headers.push((h.0.clone(), h.1.clone()))
+    }
+    if resume_len > 0u64 {
+        req.headers.push(("Range", "bytes=${resume_len}-"))
+    }
+    let stream: HttpStream = HttpClient.open_stream(req)?
+    let status: u16 = stream.status
+    let is_resume: bool = status == 206u16 && resume_len > 0u64
+    if status != 200u16 && status != 206u16 {
+        let close_res: Result<(), DlpError> = try HttpClient.close_stream(move stream)
+        let _ = close_res
+        fail DlpError.make(.Download, "HTTP Error $status")
+    }
+    let append: bool = is_resume
+    let out_fd: std.os.Fd = match hfd_open_part(part.clone(), append) {
+        .Ok(f) => move f,
+        .Err(e) => {
+            let close_res: Result<(), DlpError> = try HttpClient.close_stream(move stream)
+            let _ = close_res
+            fail e
+        },
+    }
+    let written: u64 = 0u64
+    let read_err: Option<DlpError> = Option.None
+    loop {
+        let chunk_res: Result<StreamChunk, DlpError> = try HttpClient.read_stream(mut stream, fd.chunk_size)
+        match chunk_res {
+            .Ok(chunk) => {
+                let data: Vec<u8> = chunk.data
+                if data.len() > 0u64 {
+                    let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(out_fd, data.view_of())
+                    match wres {
+                        .Ok(_) => {
+                            written += data.len()
+                        },
+                        .Err(e) => {
+                            read_err = .Some(DlpError.make(.Download, "Unable to write $part: ${std.text.show(e)}"))
+                            break
+                        },
+                    }
+                }
+                if chunk.done {
+                    break
+                }
+            },
+            .Err(e) => {
+                read_err = .Some(e)
+                break
+            },
+        }
+    }
+    let close_fd_res: Result<(), std.sys.IoError> = try std.sys.Fs.close(out_fd)
+    let _ = close_fd_res
+    let close_stream_res: Result<(), DlpError> = try HttpClient.close_stream(move stream)
+    let _ = close_stream_res
+    match read_err {
+        .Some(e) => fail e,
+        .None => (),
+    }
+    let dest_exists: bool = std.sys.Fs.exists(dest.clone()) catch { std.sys.IoError { .. } => false }
+    if dest_exists {
+        let _ = try { std.sys.Fs.remove(dest.clone())?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let ren_res: Result<(), std.sys.IoError> = try std.sys.Fs.rename(part.clone(), dest.clone())
+    match ren_res {
+        .Ok(_) => (),
+        .Err(e) => fail DlpError.make(.Download, "Unable to move $part to $dest: ${std.text.show(e)}"),
+    }
+    written
 }
 
 pub struct FragmentFD {
@@ -30,6 +158,7 @@ pub fn FragmentFD.new() -> FragmentFD {
 }
 
 pub fn FragmentFD.download(fd: FragmentFD, url: str, dest: str) -> u64 fails { DlpError } {
+    let _ = fd
     let _ = url
     let _ = dest
     fail DlpError.make(.Download, "downloader.FragmentFD.download is not implemented yet")

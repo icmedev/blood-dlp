@@ -1,0 +1,92 @@
+namespace bdlp
+
+// Offline tests for the NRK extractors (fixture: fixtures/extractors/nrk/).
+
+priv const NRKTV_URL: str = "https://tv.nrk.no/program/MDDP12000117"
+
+test "nrk: URL matching" {
+    assert nrktv_suitable(NRKTV_URL)
+    assert nrktv_suitable("https://tv.nrk.no/serie/20-spoersmaal-tv/MUHH48000314/23-05-2014")
+    assert nrktv_suitable("https://radio.nrk.no/serie/dagsnytt/NPUB21019315/12-07-2015#")
+    assert nrktv_suitable("https://tv.nrksuper.no/serie/labyrint/MUHH48000314")
+    assert !nrktv_suitable("https://tv.nrk.no/direkte/nrk1")
+    assert !nrktv_suitable("https://example.com/program/MDDP12000117")
+
+    assert nrk_suitable("nrk:ecc1b952-96dc-4a98-81b9-5296dc7a98d9")
+    assert nrk_suitable("nrk:clip/7707d5a3-ebe7-434a-87d5-a3ebe7a34a70")
+    assert nrk_suitable("http://www.nrk.no/video/PS*150533")
+    assert nrk_suitable("https://www.nrk.no/video/dompap-og-andre-fugler-i-piip-show_150533")
+    assert nrk_suitable("https://v8-psapi.nrk.no/mediaelement/ecc1b952-96dc-4a98-81b9-5296dc7a98d9")
+    assert !nrk_suitable("https://tv.nrk.no/program/MDDP12000117")
+    assert !nrk_suitable("https://example.com/video/PS*150533")
+
+    assert nrktv_direkte_suitable("https://tv.nrk.no/direkte/nrk1")
+    assert nrktv_direkte_suitable("https://radio.nrk.no/direkte/p1_oslo_akershus")
+    assert !nrktv_direkte_suitable("https://tv.nrk.no/program/MDDP12000117")
+
+    assert nrk_radio_podkast_suitable("https://radio.nrk.no/podkast/ulrikkes_univers/l_96f4f1b0-de54-4e6a-b4f1-b0de54fe6af8")
+    assert nrk_radio_podkast_suitable("https://radio.nrk.no/podcast/ulrikkes_univers/l_96f4f1b0-de54-4e6a-b4f1-b0de54fe6af8")
+    assert nrk_radio_podkast_suitable("https://radio.nrk.no/podkast/ulrikkes_univers/sesong/1/l_96f4f1b0-de54-4e6a-b4f1-b0de54fe6af8")
+    assert !nrk_radio_podkast_suitable("https://tv.nrk.no/program/MDDP12000117")
+}
+
+test "nrk: clean asset URL drops adap and sets s=0" {
+    assert nrk_clean_asset_url("https://nrk-od-world-62.akamaized.net/open/ps/mddp/mddp12000117/73feaf50-3.smil/cmaf.m3u8?adap=large_h265") == "https://nrk-od-world-62.akamaized.net/open/ps/mddp/mddp12000117/73feaf50-3.smil/cmaf.m3u8?s=0"
+    assert nrk_clean_asset_url("https://example.com/a.m3u8?bw_low=100&s=5") == "https://example.com/a.m3u8?s=0"
+}
+
+test "nrk: extract via fixture replay layer (NRKTV redirects to NRK)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/nrk") } {
+        let info: Info = nrktv_extract(NRKTV_URL)?
+        assert info.get_str("id") == .Some("MDDP12000117")
+        assert info.get_str("title") == .Some("Alarm Trolltunga")
+        assert info.get_str("alt_title") == .Some("Strømmen av turister mot Trolltunga eksploderer. Røde Kors-mannskaper må rykke ut dag og natt for å redde turister i nød.")
+        assert info.get_i64("age_limit") == .Some(6i64)
+        assert info.get_i64("timestamp") == .Some(1498591822i64)
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 2223.4 && d < 2223.5,
+            .None => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 6u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("aud1-Undetermined")
+                assert f0.get_str("vcodec") == .Some("none")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                let f5: Info = Info.from_json(items[5].clone()) ?? Info.new()
+                assert f5.get_str("format_id") == .Some("2368")
+                assert f5.get_i64("width") == .Some(1280i64)
+                assert f5.get_i64("height") == .Some(720i64)
+            },
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, .. }) => {
+                assert keys.len() == 2u64
+                assert keys.contains("nb-nor")
+                assert keys.contains("nb-ttv")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "nrk: registry dispatch" {
+    match suitable_extractor(NRKTV_URL) {
+        .Some(d) => assert d.ie_key == "NRKTV",
+        .None => assert false,
+    }
+    match suitable_extractor("nrk:MDDP12000117") {
+        .Some(d) => assert d.ie_key == "NRK",
+        .None => assert false,
+    }
+    match suitable_extractor("https://tv.nrk.no/direkte/nrk1") {
+        .Some(d) => assert d.ie_key == "NRKTVDirekte",
+        .None => assert false,
+    }
+    match suitable_extractor("https://radio.nrk.no/podkast/ulrikkes_univers/l_96f4f1b0-de54-4e6a-b4f1-b0de54fe6af8") {
+        .Some(d) => assert d.ie_key == "NRKRadioPodkast",
+        .None => assert false,
+    }
+}

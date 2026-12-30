@@ -1,0 +1,53 @@
+namespace bdlp
+
+// Offline tests for the TMZ extractor (fixture: fixtures/extractors/tmz/).
+
+priv const TMZ_URL: str = "http://www.tmz.com/videos/0-cegprt2p/"
+
+priv fn tmz_fixture_html() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/tmz/req-03.html")?
+}
+
+test "tmz: URL matching" {
+    assert tmz_suitable("http://www.tmz.com/videos/0-cegprt2p/")
+    assert tmz_suitable("https://www.tmz.com/2020/11/05/gervonta-davis-car-crash-hit-and-run-police/")
+    assert tmz_suitable("https://tmz.com/videos/071119-chris-morgan-women-4590005-0-zcsejvcr/")
+    assert !tmz_suitable("https://example.com/videos/0-cegprt2p/")
+    assert !tmz_suitable("https://not-tmz.com/watch/0-cegprt2p/")
+}
+
+test "tmz: extract_from_html against captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = tmz_fixture_html()?
+        let info: Info = tmz_extract_from_html(TMZ_URL, html)?
+        assert info.get_str("id") == .Some(TMZ_URL)
+        assert info.get_str("title") == .Some("No Charges Against Hillary Clinton? Harvey Says It Ain't Over Yet")
+        assert info.get_str("description") == .Some("Harvey talks about Director Comey’s decision not to prosecute Hillary Clinton.")
+        assert info.get_str("uploader") == .Some("TMZ Staff")
+        assert info.get_i64("timestamp") == .Some(1467831837i64)
+        assert info.get_i64("width") == .Some(560i64)
+        assert info.get_i64("height") == .Some(315i64)
+        assert info.get_str("url") == .Some("https://ovp.tmz.com/video/32/o/2022/12/27/326797321996495aa0101feb5c482982.mp4")
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 771.9 && d < 772.1,
+            .None => assert false,
+        }
+        assert info.get_str("thumbnail") is .None
+    }
+}
+
+test "tmz: extract via fixture replay layer (follows redirect chain)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/tmz") } {
+        let info: Info = tmz_extract(TMZ_URL)?
+        assert info.get_str("id") == .Some(TMZ_URL)
+        assert info.get_str("title") == .Some("No Charges Against Hillary Clinton? Harvey Says It Ain't Over Yet")
+        assert info.get_str("uploader") == .Some("TMZ Staff")
+    }
+}
+
+test "tmz: registry dispatch" {
+    match suitable_extractor("https://www.tmz.com/videos/071119-chris-morgan-women-4590005-0-zcsejvcr/") {
+        .Some(d) => assert d.ie_key == "TMZ",
+        .None => assert false,
+    }
+}

@@ -1,0 +1,71 @@
+namespace bdlp
+
+// Offline tests for the ABC extractor (fixture: fixtures/extractors/abc/).
+
+priv const ABC_URL: str = "https://www.abc.net.au/news/2023-06-25/wagner-boss-orders-troops-back-to-bases-to-avoid-bloodshed/102520540"
+
+priv fn abc_fixture_html() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/abc/req-01.html")?
+}
+
+test "abc: URL matching" {
+    assert abc_suitable("http://www.abc.net.au/news/2015-10-19/6866214")
+    assert abc_suitable("https://www.abc.net.au/btn/classroom/wwi-centenary/10527914")
+    assert abc_suitable("https://www.abc.net.au/news/programs/the-world/2020-06-10/black-lives-matter-protests-spawn-support-for/12342074")
+    assert abc_suitable("https://www.abc.net.au/listen/programs/the-followers-madness-of-two/presents-followers-madness-of-two/105697646")
+    assert !abc_suitable("https://iview.abc.net.au/show/utopia/series/1/video/CO1211V001S00")
+    assert !abc_suitable("https://www.abc.net.au/news/2015-10-19/")
+    assert !abc_suitable("https://example.com/news/2023-06-25/foo/102520540")
+}
+
+test "abc: extract_from_html against captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = abc_fixture_html()?
+        let info: Info = abc_extract_from_html(ABC_URL, html)?
+        assert info.get_str("id") == .Some("102520540")
+        assert info.get_str("title") == .Some("Wagner Group retreating from Russia, leader Prigozhin to move to Belarus")
+        let desc: str = info.get_str("description") ?? ""
+        assert desc.starts_with("Wagner troops leave Rostov-on-Don and")
+        assert desc.contains("Yevgeny Prigozhin will move to Belarus under a deal brokered by Belarusian President Alexander Lukashenko to end the mutiny.")
+        assert info.get_str("thumbnail") == .Some("https://live-production.wcms.abc-cdn.net.au/0c170f5b57f0105c432f366c0e8e267b?impolicy=wcms_watermark_news&cropH=2813&cropW=5000&xPos=0&yPos=249&width=862&height=485&imformat=generic")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("url") == .Some("https://mediacore-live-production.akamaized.net/video/01/jk/Z/q9.mp4")
+                assert f0.get_str("vcodec") == .Some("AVC")
+                assert f0.get_i64("width") == .Some(512i64)
+                assert f0.get_i64("height") == .Some(288i64)
+                assert f0.get_i64("tbr") is .None
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f1.get_str("url") == .Some("https://mediacore-live-production.akamaized.net/video/01/jk/Z/qa.mp4")
+                assert f1.get_i64("width") == .Some(320i64)
+                assert f1.get_i64("height") == .Some(180i64)
+                let f2: Info = Info.from_json(items[2].clone()) ?? Info.new()
+                assert f2.get_str("url") == .Some("https://mediacore-live-production.akamaized.net/video/01/jk/Z/qb.mp4")
+                assert f2.get_i64("width") == .Some(1024i64)
+                assert f2.get_i64("height") == .Some(576i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "abc: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/abc") } {
+        let info: Info = abc_extract(ABC_URL)?
+        assert info.get_str("id") == .Some("102520540")
+        assert info.get_str("title") == .Some("Wagner Group retreating from Russia, leader Prigozhin to move to Belarus")
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 3u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "abc: registry dispatch" {
+    match suitable_extractor(ABC_URL) {
+        .Some(d) => assert d.ie_key == "ABC",
+        .None => assert false,
+    }
+}

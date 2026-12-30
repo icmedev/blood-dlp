@@ -1,0 +1,164 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Dumpert" name="Dumpert" suitable="dumpert_suitable" extract="dumpert_extract" valid_url="(?x)(?P<protocol>https?)://(?:(?:www|legacy)\\.)?dumpert\\.nl/(?:(?:mediabase|embed|item)/|[^#]*[?&]selectedId=)(?P<id>[0-9]+[/_][0-9a-zA-Z]+)"
+//
+// Port of yt_dlp/extractor/dumpert.py (DumpertIE).
+// Upstream test: https://www.dumpert.nl/item/6646981_951bc60f
+// Mobile API JSON supplies media variants; HLS variants are expanded to formats.
+
+pub const DUMPERT_IE_KEY: str = "Dumpert"
+pub const DUMPERT_IE_NAME: str = "Dumpert"
+pub const DUMPERT_VALID_URL: str = "(?x)(?P<protocol>https?)://(?:(?:www|legacy)\\.)?dumpert\\.nl/(?:(?:mediabase|embed|item)/|[^#]*[?&]selectedId=)(?P<id>[0-9]+[/_][0-9a-zA-Z]+)"
+
+pub fn dumpert_suitable(url: str) -> bool {
+    re_is_match(DUMPERT_VALID_URL, url)
+}
+
+priv fn dumpert_quality(version: str) -> i64 {
+    if version == "flv" {
+        0i64
+    } else if version == "mobile" {
+        1i64
+    } else if version == "tablet" {
+        2i64
+    } else if version == "720p" {
+        3i64
+    } else if version == "1080p" {
+        4i64
+    } else {
+        -1i64
+    }
+}
+
+priv fn dumpert_m3u8_formats(m3u8_url: str, video_id: str, version: str, preference: i64) -> Vec<Info> needs { HttpClient } fails { DlpError } {
+    let req: HttpRequest = HttpRequest.get(m3u8_url.clone())
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    let content: str = std.text.from_utf8_lossy(resp.body.view_of())
+    if !content.starts_with("#EXTM3U") {
+        fail DlpError.make(.Extractor, "Response data has no m3u header")
+    }
+    let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { m3u8_url.clone() }
+    let ie: InfoExtractor = InfoExtractor.new(DUMPERT_IE_KEY, DUMPERT_IE_NAME)
+    let m3u8_id: Option<str> = if version.len() > 0u64 { .Some(version.clone()) } else { Option.None }
+    let (formats, _subs) = ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, video_id, .Some("mp4"), "m3u8_native", false, m3u8_id)?
+    let out: Vec<Info> = []
+    for f in formats {
+        let owned: Info = f.clone()
+        owned.set("quality", Json.int(preference))
+        out.push(move owned)
+    }
+    out
+}
+
+// Pure extraction from the mobile API JSON.
+pub fn dumpert_extract_from_json(url: str, api: Json) -> Info needs { HttpClient } fails { DlpError } {
+    let id_raw: str = re_text_named(DUMPERT_VALID_URL, url.clone(), "id") ?? ""
+    if id_raw.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = id_raw.replace("_", "/")
+    let items: Vec<Json> = match j_obj_get(api.clone(), "items") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    if items.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract item")
+    }
+    let item: Json = items[0].clone()
+    let title: str = ec_jget_str(item.clone(), "title") ?? ""
+    let media_list: Vec<Json> = match j_obj_get(item.clone(), "media") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    let media: Option<Json> = .None
+    for m in media_list {
+        if (ec_jget_str(m.clone(), "mediatype") ?? "") == "VIDEO" {
+            media = .Some(m.clone())
+            break
+        }
+    }
+    let media_json: Json = match media {
+        .Some(m) => m,
+        .None => fail DlpError.make(.Extractor, "Unable to extract media"),
+    }
+    let formats: Vec<Json> = []
+    let variants: Vec<Json> = match j_obj_get(media_json.clone(), "variants") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    for variant in variants {
+        let uri: str = ec_jget_str(variant.clone(), "uri") ?? ""
+        if uri.len() == 0u64 {
+            continue
+        }
+        let version: str = ec_jget_str(variant.clone(), "version") ?? ""
+        let preference: i64 = dumpert_quality(version.clone())
+        if determine_ext_local(uri.clone()) == "m3u8" {
+            let mformats: Vec<Info> = dumpert_m3u8_formats(uri.clone(), video_id.clone(), version.clone(), preference)?
+            for f in mformats {
+                formats.push(f.to_json())
+            }
+        } else {
+            let f: Info = Info.new()
+            f.set("url", Json.str(uri.clone()))
+            if version.len() > 0u64 {
+                f.set("format_id", Json.str(version.clone()))
+            }
+            f.set("quality", Json.int(preference))
+            formats.push(f.to_json())
+        }
+    }
+    let thumbnails: Vec<Json> = []
+    let stills: Json = match j_obj_get(item.clone(), "stills") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    for t in ["thumb", "still"] {
+        for s in ["", "-medium", "-large"] {
+            let still_id: str = "$t$s"
+            match ec_jget_str(stills.clone(), still_id.clone()) {
+                .Some(still_url) => {
+                    if still_url.len() > 0u64 {
+                        let th: Info = Info.new()
+                        th.set("id", Json.str(still_id.clone()))
+                        th.set("url", Json.str(still_url.clone()))
+                        thumbnails.push(th.to_json())
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    let stats: Json = match j_obj_get(item.clone(), "stats") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    match ec_jget_str(item.clone(), "description") {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => info_set_null(mut info, "description"),
+    }
+    info.set("thumbnails", Json.list(thumbnails))
+    info.set("formats", Json.list(formats))
+    info_set_opt_int(mut info, "duration", jget_i64(media_json.clone(), "duration"))
+    info_set_opt_int(mut info, "like_count", jget_i64(stats.clone(), "kudos_total"))
+    info_set_opt_int(mut info, "view_count", jget_i64(stats, "views_total"))
+    info
+}
+
+pub fn dumpert_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !dumpert_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let id_raw: str = re_text_named(DUMPERT_VALID_URL, url.clone(), "id") ?? ""
+    if id_raw.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = id_raw.replace("_", "/")
+    let api_id: str = video_id.replace("/", "_")
+    let ie: InfoExtractor = InfoExtractor.new(DUMPERT_IE_KEY, DUMPERT_IE_NAME)
+    let api: Json = ie.download_json("http://api-live.dumpert.nl/mobile_api/json/info/$api_id", video_id.clone(), "item JSON", Option.None)?
+    dumpert_extract_from_json(url, api)?
+}

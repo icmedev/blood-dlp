@@ -1,0 +1,446 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="NRKTV" name="NRKTV" suitable="nrktv_suitable" extract="nrktv_extract" valid_url="https?://(?:tv|radio)\\.nrk(?:super)?\\.no/(?:[^/]+/)*(?P<id>[a-zA-Z]{4}\\d{8})"
+// @bdlp-extractor ie_key="NRK" name="NRK" suitable="nrk_suitable" extract="nrk_extract" valid_url="(?:nrk:|https?://(?:(?:www\\.)?nrk\\.no/video/(?:PS\\*|[^_]+_)|v8[-.]psapi\\.nrk\\.no/mediaelement/))(?P<id>[^?#&]+)"
+// @bdlp-extractor ie_key="NRKTVDirekte" name="NRKTVDirekte" suitable="nrktv_direkte_suitable" extract="nrktv_direkte_extract" valid_url="https?://(?:tv|radio)\\.nrk\\.no/direkte/(?P<id>[^/?#&]+)"
+// @bdlp-extractor ie_key="NRKRadioPodkast" name="NRKRadioPodkast" suitable="nrk_radio_podkast_suitable" extract="nrk_radio_podkast_extract" valid_url="https?://radio\\.nrk\\.no/pod[ck]ast/(?:[^/]+/)+(?P<id>l_[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12})"
+//
+// Port of yt_dlp/extractor/nrk.py (NRKIE + NRKBaseIE helpers, NRKTVIE, NRKTVDirekteIE, NRKRadioPodkastIE).
+// Upstream test: https://tv.nrk.no/program/MDDP12000117
+// psapi.nrk.no playback manifest + metadata JSON; HLS assets parsed with the shared m3u8 parser.
+
+pub const NRK_IE_KEY: str = "NRK"
+pub const NRK_IE_NAME: str = "NRK"
+pub const NRK_VALID_URL: str = "(?:nrk:|https?://(?:(?:www\\.)?nrk\\.no/video/(?:PS\\*|[^_]+_)|v8[-.]psapi\\.nrk\\.no/mediaelement/))(?P<id>[^?#&]+)"
+pub const NRKTV_IE_KEY: str = "NRKTV"
+pub const NRKTV_IE_NAME: str = "NRKTV"
+pub const NRKTV_VALID_URL: str = "https?://(?:tv|radio)\\.nrk(?:super)?\\.no/(?:[^/]+/)*(?P<id>[a-zA-Z]{4}\\d{8})"
+pub const NRKTVDIREKTE_IE_KEY: str = "NRKTVDirekte"
+pub const NRKTVDIREKTE_IE_NAME: str = "NRKTVDirekte"
+pub const NRKTVDIREKTE_VALID_URL: str = "https?://(?:tv|radio)\\.nrk\\.no/direkte/(?P<id>[^/?#&]+)"
+pub const NRKRADIOPODKAST_IE_KEY: str = "NRKRadioPodkast"
+pub const NRKRADIOPODKAST_IE_NAME: str = "NRKRadioPodkast"
+pub const NRKRADIOPODKAST_VALID_URL: str = "https?://radio\\.nrk\\.no/pod[ck]ast/(?:[^/]+/)+(?P<id>l_[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12})"
+pub const NRK_API_ACCEPT: str = "application/vnd.nrk.psapi+json; version=9; player=tv-player; device=player-core"
+
+pub fn nrk_suitable(url: str) -> bool {
+    re_is_match(NRK_VALID_URL, url)
+}
+
+pub fn nrktv_suitable(url: str) -> bool {
+    re_is_match(NRKTV_VALID_URL, url)
+}
+
+pub fn nrktv_direkte_suitable(url: str) -> bool {
+    re_is_match(NRKTVDIREKTE_VALID_URL, url)
+}
+
+pub fn nrk_radio_podkast_suitable(url: str) -> bool {
+    re_is_match(NRKRADIOPODKAST_VALID_URL, url)
+}
+
+priv fn nrk_api_fetch(url: str) -> HttpResponse needs { HttpClient } fails { DlpError } {
+    let req: HttpRequest = HttpRequest.get(url.clone()).with_header("Accept", NRK_API_ACCEPT)
+    HttpClient.fetch(req)?
+}
+
+priv fn nrk_parse_api_resp(resp: HttpResponse, url: str) -> Json fails { DlpError } {
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: $url")
+    }
+    let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+    parse_json_local(text, true, true)?
+}
+
+priv fn nrk_api_json(url: str) -> Json needs { HttpClient } fails { DlpError } {
+    let resp: HttpResponse = nrk_api_fetch(url.clone())?
+    nrk_parse_api_resp(resp, url)?
+}
+
+priv fn nrk_call_playback_api(item: str, video_id: str, query: Vec<(str, str)>) -> Json needs { HttpClient } fails { DlpError } {
+    let qs: str = if query.len() > 0u64 { "?${urlencode_pairs(query.clone())}" } else { "" }
+    let url1: str = "https://psapi.nrk.no/playback/$item/program/$video_id$qs"
+    let resp1: HttpResponse = nrk_api_fetch(url1.clone())?
+    if resp1.status == 400u16 {
+        let url2: str = "https://psapi.nrk.no/playback/$item/$video_id$qs"
+        let resp2: HttpResponse = nrk_api_fetch(url2.clone())?
+        return nrk_parse_api_resp(resp2, url2)?
+    }
+    nrk_parse_api_resp(resp1, url1)?
+}
+
+priv fn nrk_message_for(message_type: str) -> str {
+    if message_type == "ProgramRightsAreNotReady" {
+        "Du kan dessverre ikke se eller høre programmet"
+    } else if message_type == "ProgramRightsHasExpired" {
+        "Programmet har gått ut"
+    } else if message_type == "NoProgramRights" {
+        "Ikke tilgjengelig"
+    } else if message_type == "ProgramIsGeoBlocked" {
+        "NRK har ikke rettigheter til å vise dette programmet utenfor Norge"
+    } else {
+        message_type.clone()
+    }
+}
+
+priv fn nrk_raise_error(data: Json) fails { DlpError } {
+    let message_type: str = ec_jget_str(data.clone(), "messageType") ?? ""
+    let geo_flag: bool = message_type.contains("IsGeoBlocked")
+    let usage_geo: bool = match j_obj_get(data.clone(), "usageRights") {
+        .Some(ur) => match ec_jget_bool(ur, "isGeoBlocked") {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    }
+    if geo_flag || usage_geo {
+        fail DlpError.make(.Geo, "NRK har ikke rettigheter til å vise dette programmet utenfor Norge")
+    }
+    let end_user: Option<str> = ec_jget_str(data.clone(), "endUserMessage")
+    let message: str = match end_user {
+        .Some(m) => if m.len() > 0u64 { m } else { nrk_message_for(message_type.clone()) },
+        .None => nrk_message_for(message_type.clone()),
+    }
+    fail DlpError.make(.Extractor, "nrk said: $message")
+}
+
+// `update_url_query(asset_url, {'adap': [], 's': 0})` + strip bw/no_audio_only params.
+priv fn nrk_clean_asset_url(url: str) -> str {
+    let p: UrlParts = parse_url(url.clone())
+    let existing: Vec<(str, Vec<str>)> = parse_qs_raw(p.query.clone(), false)
+    let parts: Vec<str> = []
+    for pair in existing {
+        if pair.0 == "adap" {
+            continue
+        }
+        if pair.0 == "s" {
+            continue
+        }
+        for v in pair.1 {
+            parts.push("${quote_plus(pair.0.clone(), "")}=${quote_plus(v, "")}")
+        }
+    }
+    parts.push("s=0")
+    let q: str = std.text.join(parts, "&")
+    let updated: str = urlunsplit_parts(p.scheme, p.netloc, p.path, p.params, q, p.fragment)
+    re_replace_all("(?:bw_(?:low|high)=\\d+|no_audio_only)&?", updated, "")
+}
+
+priv fn nrk_extract_formats(asset_url: str, video_id: str) -> Vec<Info> needs { HttpClient } fails { DlpError } {
+    let cleaned: str = nrk_clean_asset_url(asset_url)
+    if re_is_match("https?://[^/]+\\.akamaihd\\.net/i/", cleaned.clone()) {
+        fail DlpError.make(.Extractor, "Akamai HD formats not supported by framework")
+    }
+    let url: str = cleaned
+    let fetched: Option<HttpResponse> = try { .Some(HttpClient.fetch(HttpRequest.get(url.clone()))?) } catch { DlpError { .. } => .None }
+    let resp: HttpResponse = match fetched {
+        .Some(r) => r,
+        .None => return [],
+    }
+    if resp.status < 200u16 || resp.status > 299u16 {
+        return []
+    }
+    let content: str = std.text.from_utf8_lossy(resp.body.view_of())
+    if !content.starts_with("#EXTM3U") {
+        return []
+    }
+    let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { url.clone() }
+    let ie: InfoExtractor = InfoExtractor.new(NRK_IE_KEY, NRK_IE_NAME)
+    let (formats, _subs) = ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, video_id, .Some("mp4"), "m3u8_native", false, Option.None)?
+    formats
+}
+
+pub fn nrk_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !nrk_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let raw_id: str = re_text_named(NRK_VALID_URL, url.clone(), "id") ?? ""
+    if raw_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let id_parts: Vec<str> = raw_id.split("/")
+    let video_id0: str = id_parts[id_parts.len() - 1u64].clone()
+    let manifest: Json = nrk_call_playback_api("manifest", video_id0.clone(), [("preferredCdn", "akamai")].to_vec())?
+    let video_id: str = match ec_jget_str(manifest.clone(), "id") {
+        .Some(v) => if v.len() > 0u64 { v } else { video_id0.clone() },
+        .None => video_id0.clone(),
+    }
+    let playability: str = ec_jget_str(manifest.clone(), "playability") ?? ""
+    if playability == "nonPlayable" {
+        let non_playable: Json = match j_obj_get(manifest.clone(), "nonPlayable") {
+            .Some(v) => v,
+            .None => Json.Null,
+        }
+        nrk_raise_error(non_playable)?
+    }
+    let playable: Json = match j_obj_get(manifest.clone(), "playable") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract playable"),
+    }
+    let formats: Vec<Json> = []
+    let assets: Vec<Json> = match j_obj_get(playable.clone(), "assets") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    for asset in assets {
+        if j_as_object(asset.clone()) is .None {
+            continue
+        }
+        match ec_jget_bool(asset.clone(), "encrypted") {
+            .Some(true) => continue,
+            _ => {},
+        }
+        let f_url: str = match url_or_none_local(ec_jget_str(asset.clone(), "url")) {
+            .Some(u) => u,
+            .None => continue,
+        }
+        let asset_format: str = std.text.ascii_lower_str(ec_jget_str(asset.clone(), "format") ?? "")
+        if asset_format == "hls" || determine_ext_local(f_url.clone()) == "m3u8" {
+            let fmts: Vec<Info> = nrk_extract_formats(f_url.clone(), video_id.clone())?
+            for f in fmts {
+                formats.push(f.to_json())
+            }
+        } else if asset_format == "mp3" {
+            let f: Info = Info.new()
+            f.set("url", Json.str(f_url.clone()))
+            f.set("format_id", Json.str(asset_format.clone()))
+            f.set("vcodec", Json.str("none"))
+            formats.push(f.to_json())
+        }
+    }
+    let no_query: Vec<(str, str)> = []
+    let data: Json = nrk_call_playback_api("metadata", video_id.clone(), no_query)?
+    let preplay: Json = match j_obj_get(data.clone(), "preplay") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let titles: Json = match j_obj_get(preplay.clone(), "titles") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let title: str = ec_jget_str(titles.clone(), "title") ?? ""
+    let alt_title: Option<str> = ec_jget_str(titles.clone(), "subtitle")
+    let description: Option<str> = match ec_jget_str(preplay.clone(), "description") {
+        .Some(d) => .Some(d.replace("\r", "\n")),
+        .None => Option.None,
+    }
+    let duration: Option<f64> = match parse_duration_local(ec_jget_str(playable.clone(), "duration") ?? "") {
+        .Some(d) => .Some(d),
+        .None => parse_duration_local(ec_jget_str(data.clone(), "duration") ?? ""),
+    }
+    let thumbnails: Vec<Json> = []
+    let images: Vec<Json> = match j_obj_get(preplay.clone(), "poster") {
+        .Some(poster) => match j_obj_get(poster, "images") {
+            .Some(v) => j_as_list(v) ?? [],
+            .None => [],
+        },
+        .None => [],
+    }
+    for image in images {
+        if j_as_object(image.clone()) is .None {
+            continue
+        }
+        let image_url: str = match url_or_none_local(ec_jget_str(image.clone(), "url")) {
+            .Some(u) => u,
+            .None => continue,
+        }
+        let th: Info = Info.new()
+        th.set("url", Json.str(image_url.clone()))
+        info_set_opt_int(mut th, "width", jget_i64(image.clone(), "pixelWidth"))
+        info_set_opt_int(mut th, "height", jget_i64(image.clone(), "pixelHeight"))
+        thumbnails.push(th.to_json())
+    }
+    let subtitles: Info = Info.new()
+    let subs_list: Vec<Json> = match j_obj_get(playable.clone(), "subtitles") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    for sub in subs_list {
+        if j_as_object(sub.clone()) is .None {
+            continue
+        }
+        let sub_url: str = match url_or_none_local(ec_jget_str(sub.clone(), "webVtt")) {
+            .Some(u) => u,
+            .None => continue,
+        }
+        let language: str = match ec_jget_str(sub.clone(), "language") {
+            .Some(l) => if l.len() > 0u64 { l } else { "nb".clone() },
+            .None => "nb".clone(),
+        }
+        let sub_type: Option<str> = match ec_jget_str(sub.clone(), "type") {
+            .Some(t) => if t.len() > 0u64 { .Some(t) } else { Option.None },
+            .None => Option.None,
+        }
+        let sub_key: str = match sub_type {
+            .Some(t) => "$language-$t",
+            .None => language.clone(),
+        }
+        let entry: Info = Info.new()
+        entry.set("url", Json.str(sub_url.clone()))
+        entry.set("ext", Json.str(determine_ext_local(sub_url.clone())))
+        let existing: Vec<Json> = match subtitles.get(sub_key.clone()) {
+            .Some(Json.List { items }) => items.clone(),
+            _ => [],
+        }
+        existing.push(entry.to_json())
+        subtitles.set(sub_key.clone(), Json.list(existing))
+    }
+    let legal_age: Option<str> = match j_obj_get(data.clone(), "legalAge") {
+        .Some(la) => match j_obj_get(la, "body") {
+            .Some(body) => match j_obj_get(body, "rating") {
+                .Some(rating) => ec_jget_str(rating, "code"),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let age_limit: Option<i64> = match legal_age {
+        .Some(code) => {
+            if code == "A" {
+                .Some(0i64)
+            } else if re_is_match("^[0-9]+$", code.clone()) {
+                ec_parse_i64_opt(code)
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+    let is_series: bool = match j_obj_get(data.clone(), "_links") {
+        .Some(links) => match j_obj_get(links, "series") {
+            .Some(s) => (ec_jget_str(s, "name") ?? "") == "series",
+            .None => false,
+        },
+        .None => false,
+    }
+    let timestamp: Option<i64> = match j_obj_get(manifest.clone(), "availability") {
+        .Some(avail) => match j_obj_get(avail, "onDemand") {
+            .Some(od) => match ec_jget_str(od, "from") {
+                .Some(from) => parse_iso8601_local(from),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_str(mut info, "title", title.clone())
+    info_set_opt_str(mut info, "alt_title", alt_title.clone())
+    info_set_opt_str(mut info, "description", description.clone())
+    info_set_opt_f64(mut info, "duration", duration)
+    info.set("thumbnails", Json.list(thumbnails))
+    info_set_opt_int(mut info, "age_limit", age_limit)
+    info.set("formats", Json.list(formats))
+    info.set("subtitles", subtitles.to_json())
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    if is_series {
+        let series: Option<str> = Option.None
+        let season_id: Option<str> = Option.None
+        let season_number: Option<i64> = Option.None
+        let episode: Option<str> = Option.None
+        let episode_number: Option<i64> = Option.None
+        let programs_url: str = urljoin_local("https://psapi.nrk.no/", "programs/$video_id")
+        let programs_opt: Option<Json> = try { .Some(nrk_api_json(programs_url.clone())?) } catch { DlpError { .. } => .None }
+        match programs_opt {
+            .Some(programs) => {
+                if j_as_object(programs.clone()) is .Some(_) {
+                    match ec_jget_str(programs.clone(), "seriesTitle") {
+                        .Some(v) => if v.len() > 0u64 { series = .Some(v) },
+                        .None => {},
+                    }
+                    match ec_jget_str(programs.clone(), "seasonId") {
+                        .Some(v) => if v.len() > 0u64 { season_id = .Some(v) },
+                        .None => {},
+                    }
+                    season_number = jget_i64(programs.clone(), "seasonNumber")
+                    match ec_jget_str(programs.clone(), "episodeTitle") {
+                        .Some(v) => if v.len() > 0u64 { episode = .Some(v) },
+                        .None => {},
+                    }
+                    episode_number = jget_i64(programs.clone(), "episodeNumber")
+                }
+            },
+            .None => {},
+        }
+        if series is .None {
+            series = .Some(title.clone())
+        }
+        let mut_title: str = title.clone()
+        match alt_title.clone() {
+            .Some(at) => mut_title = "$mut_title - $at",
+            .None => {},
+        }
+        if season_number is .None {
+            let desc_str: str = match description.clone() { .Some(d) => d, .None => "" }
+            season_number = match re_text_idx("Sesong\\s+(\\d+)", desc_str, 1u64) {
+                .Some(v) => ec_parse_i64_opt(v),
+                .None => Option.None,
+            }
+        }
+        if episode is .None {
+            episode = alt_title.clone()
+        }
+        if episode_number is .None {
+            let ep_str: str = match episode.clone() { .Some(e) => e, .None => "" }
+            episode_number = match re_text_idx("^(\\d+)\\.", ep_str, 1u64) {
+                .Some(v) => ec_parse_i64_opt(v),
+                .None => Option.None,
+            }
+        }
+        if episode_number is .None {
+            let desc_str2: str = match description.clone() { .Some(d) => d, .None => "" }
+            episode_number = match re_text_idx("\\((\\d+)\\s*:\\s*\\d+\\)", desc_str2, 1u64) {
+                .Some(v) => ec_parse_i64_opt(v),
+                .None => Option.None,
+            }
+        }
+        info_set_str(mut info, "title", mut_title)
+        info_set_opt_str(mut info, "series", series)
+        info_set_opt_str(mut info, "season_id", season_id)
+        info_set_opt_int(mut info, "season_number", season_number)
+        info_set_opt_str(mut info, "episode", episode)
+        info_set_opt_int(mut info, "episode_number", episode_number)
+    }
+    info
+}
+
+pub fn nrktv_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !nrktv_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(NRKTV_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let info: Info = nrk_extract("nrk:$video_id")?
+    info_set_str(mut info, "webpage_url", "nrk:$video_id")
+    info
+}
+
+pub fn nrktv_direkte_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !nrktv_direkte_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(NRKTVDIREKTE_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let info: Info = nrk_extract("nrk:$video_id")?
+    info_set_str(mut info, "webpage_url", "nrk:$video_id")
+    info
+}
+
+pub fn nrk_radio_podkast_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !nrk_radio_podkast_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(NRKRADIOPODKAST_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let info: Info = nrk_extract("nrk:$video_id")?
+    info_set_str(mut info, "webpage_url", "nrk:$video_id")
+    info
+}

@@ -1,0 +1,257 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Servus" name="Servus" suitable="servus_suitable" extract="servus_extract" valid_url="https?://(?:www\\.)?(?:servus(?:tv)?\\.com/(?:(?:at|de)/p(?:age)?/?[^/]+|tv/videos)?|(?:servustv|pm-wissen)\\.com/(?:[^/]+/)?v(?:ideos)?)/(?P<id>[aA]{2}-?\\w+|\\d+-\\d+)"
+//
+// Port of yt_dlp/extractor/servus.py (ServusIE).
+// Upstream test: https://www.servustv.com/natur/v/aa-28bycqnh92111/
+// Redirects to the canonical page, reads next.js v13 flight data for the featured card, and fetches the Red Bull player JSON.
+
+pub const SERVUS_IE_KEY: str = "Servus"
+pub const SERVUS_IE_NAME: str = "Servus"
+pub const SERVUS_VALID_URL: str = "https?://(?:www\\.)?(?:servus(?:tv)?\\.com/(?:(?:at|de)/p(?:age)?/?[^/]+|tv/videos)?|(?:servustv|pm-wissen)\\.com/(?:[^/]+/)?v(?:ideos)?)/(?P<id>[aA]{2}-?\\w+|\\d+-\\d+)"
+
+pub fn servus_suitable(url: str) -> bool {
+    re_is_match(SERVUS_VALID_URL, url)
+}
+
+priv fn servus_walk_cards(node: Json, video_id: str, mut acc: Info) {
+    match node.clone() {
+        Json.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "featuredCollectionCards" {
+                    match j_as_list(values[i].clone()) {
+                        .Some(items) => {
+                            for it in items {
+                                if (ec_jget_str(it.clone(), "id") ?? "") == video_id {
+                                    match j_as_object(it.clone()) {
+                                        .Some(obj) => {
+                                            for e in obj.entries() {
+                                                acc.set(e.0.clone(), e.1.clone())
+                                            }
+                                        },
+                                        .None => {},
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                servus_walk_cards(values[i].clone(), video_id.clone(), mut acc)
+            }
+        },
+        Json.List { items } => {
+            for it in items {
+                servus_walk_cards(it, video_id.clone(), mut acc)
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn servus_extract_next_data(webpage: str, video_id: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(SERVUS_IE_KEY, SERVUS_IE_NAME)
+    let nextjs: Json = ie.search_nextjs_v13_data_opts(webpage.clone(), video_id.clone(), false)?
+    let acc: Info = Info.new()
+    servus_walk_cards(nextjs, video_id, mut acc)
+    acc
+}
+
+priv fn servus_report_errors(video: Json) fails { DlpError } {
+    let errors: Vec<Json> = match j_obj_get(video.clone(), "playabilityErrors") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    if errors.len() == 0u64 {
+        fail DlpError.make(.Extractor, "No videoUrl and no information about errors")
+    }
+    let names: Vec<str> = []
+    for e in errors.clone() {
+        match j_as_str(e) {
+            .Some(s) => names.push(s.clone()),
+            .None => {},
+        }
+    }
+    let details: Json = match j_obj_get(video.clone(), "playabilityErrorDetails") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    if names.contains("FSK_BLOCKED") {
+        let fsk: Json = match j_obj_get(details.clone(), "FSK_BLOCKED") {
+            .Some(v) => v,
+            .None => Json.Null,
+        }
+        let msg: str = "Only available"
+        let has_detail: bool = false
+        match jget_i64(fsk.clone(), "minEveningHour") {
+            .Some(h) => {
+                has_detail = true
+                msg.push(" from ")
+                if h < 10i64 { msg.push("0") }
+                msg.push("$h:00")
+            },
+            .None => {},
+        }
+        match jget_i64(fsk.clone(), "maxMorningHour") {
+            .Some(h) => {
+                has_detail = true
+                msg.push(" to ")
+                if h < 10i64 { msg.push("0") }
+                msg.push("$h:00")
+            },
+            .None => {},
+        }
+        match jget_i64(fsk.clone(), "minAge") {
+            .Some(a) => {
+                has_detail = true
+                msg.push(" (Minimum age $a)")
+            },
+            .None => {},
+        }
+        if has_detail {
+            fail DlpError.make(.Extractor, msg)
+        }
+        fail DlpError.make(.Extractor, "Blocked by FSK with unknown availability")
+    }
+    if names.contains("NOT_YET_AVAILABLE") {
+        let avail: Option<str> = match j_obj_get(details.clone(), "NOT_YET_AVAILABLE") {
+            .Some(ny) => ec_jget_str(ny, "availableFrom"),
+            .None => Option.None,
+        }
+        let avail2: Option<str> = match avail {
+            .Some(v) => .Some(v),
+            .None => ec_jget_str(video.clone(), "currentSunrise"),
+        }
+        match avail2 {
+            .Some(v) => fail DlpError.make(.Extractor, "Only available from $v"),
+            .None => fail DlpError.make(.Extractor, "Video not yet available with unknown availability"),
+        }
+    }
+    fail DlpError.make(.Extractor, "Video unavailable: ${std.text.join(names, ", ")}")
+}
+
+priv fn servus_m3u8_formats(video_url: str, video_id: str) -> (Vec<Info>, Info) needs { HttpClient } fails { DlpError } {
+    let req: HttpRequest = HttpRequest.get(video_url.clone())
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: $video_url")
+    }
+    let content: str = std.text.from_utf8_lossy(resp.body.view_of())
+    if !content.starts_with("#EXTM3U") {
+        fail DlpError.make(.Extractor, "Response data has no m3u header")
+    }
+    let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { video_url.clone() }
+    let ie: InfoExtractor = InfoExtractor.new(SERVUS_IE_KEY, SERVUS_IE_NAME)
+    ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, video_id, .Some("mp4"), "m3u8_native", false, .Some("hls"))?
+}
+
+pub fn servus_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !servus_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id0: str = ascii_upper_str(re_text_named(SERVUS_VALID_URL, url.clone(), "id") ?? "")
+    if video_id0.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(SERVUS_IE_KEY, SERVUS_IE_NAME)
+    let (webpage, resp) = ie.download_webpage_handle(url.clone(), video_id0.clone(), "webpage")?
+    let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { resp.url.clone() }
+    let video_id: str = match re_text_named(SERVUS_VALID_URL, final_url.clone(), "id") {
+        .Some(v) => ascii_upper_str(v),
+        .None => video_id0.clone(),
+    }
+    let next_data: Info = servus_extract_next_data(webpage.clone(), video_id.clone())?
+    let api_url: str = "https://api-player.redbull.com/tv?${urlencode_pairs([("videoId", video_id.clone()), ("tenant", "stv"), ("locale", "de")])}"
+    let video: Json = ie.download_json(api_url, video_id.clone(), "Downloading video JSON", Option.None)?
+    let video_url_opt: Option<str> = url_or_none_local(ec_jget_str(video.clone(), "videoUrl"))
+    let video_url: str = match video_url_opt {
+        .Some(v) => v,
+        .None => {
+            servus_report_errors(video.clone())?
+            ""
+        },
+    }
+    let ext: str = determine_ext_local(video_url.clone())
+    let formats: Vec<Info> = []
+    let subtitles: Info = Info.new()
+    if ext == "m3u8" {
+        let (fmts, subs) = servus_m3u8_formats(video_url.clone(), video_id.clone())?
+        formats = fmts
+        subtitles = subs
+    } else if ext == "mpd" {
+        fail DlpError.make(.Extractor, "DASH/MPD formats not supported by framework (parse_mpd needs std.sys.Stdio)")
+    } else {
+        ie.raise_no_formats(Info.new(), "Unsupported video URL extension \"$ext\"")?
+    }
+    let season_opt: Option<str> = ec_jget_str(video.clone(), "season")
+    let season_str: str = match season_opt { .Some(s) => s, .None => "" }
+    let season_number: Option<i64> = match re_text_idx("Season (\\d+)", season_str, 1u64) {
+        .Some(v) => ec_parse_i64_opt(v),
+        .None => Option.None,
+    }
+    let episode_opt: Option<str> = ec_jget_str(video.clone(), "chapter")
+    let episode_str: str = match episode_opt { .Some(s) => s, .None => "" }
+    let episode_number: Option<i64> = match re_text_idx("Episode (\\d+)", episode_str, 1u64) {
+        .Some(v) => ec_parse_i64_opt(v),
+        .None => Option.None,
+    }
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_opt_str(mut info, "title", ec_jget_str(video.clone(), "title"))
+    let desc_opt: Option<str> = match next_data.get_str("long_description") {
+        .Some(d) => .Some(clean_html_local(d)),
+        .None => ec_jget_str(video.clone(), "description"),
+    }
+    info_set_opt_str(mut info, "description", desc_opt)
+    let thumb_opt: Option<str> = match url_or_none_local(ec_jget_str(video.clone(), "poster")) {
+        .Some(t) => .Some(t),
+        .None => ie.og_search_thumbnail(webpage.clone(), Option.None, false)?,
+    }
+    info_set_opt_str(mut info, "thumbnail", thumb_opt)
+    match j_obj_get(video.clone(), "duration") {
+        .Some(d) => info_set_opt_f64(mut info, "duration", json_float_or_none(d)),
+        .None => info_set_null(mut info, "duration"),
+    }
+    match unified_timestamp_local(ec_jget_str(video.clone(), "currentSunrise")) {
+        .Some(ts) => info_set_int(mut info, "timestamp", ts),
+        .None => info_set_null(mut info, "timestamp"),
+    }
+    info_set_opt_str(mut info, "series", ec_jget_str(video.clone(), "label"))
+    info_set_opt_str(mut info, "season", season_opt)
+    info_set_opt_int(mut info, "season_number", season_number)
+    info_set_opt_str(mut info, "episode", episode_opt)
+    info_set_opt_int(mut info, "episode_number", episode_number)
+    info.set("formats", Json.list(formats_json))
+    info.set("subtitles", subtitles.to_json())
+    // next.js card overrides
+    match next_data.get_str("title") {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    match next_data.get_i64("duration") {
+        .Some(d) => info_set_int(mut info, "duration", d / 1000i64),
+        .None => {},
+    }
+    match next_data.get("product") {
+        .Some(prod) => {
+            match ec_jget_str(prod.clone(), "title") {
+                .Some(t) => info_set_str(mut info, "title", t),
+                .None => {},
+            }
+            match ec_jget_str(prod.clone(), "long_description") {
+                .Some(d) => info_set_str(mut info, "description", d),
+                .None => {},
+            }
+            match jget_i64(prod.clone(), "duration") {
+                .Some(d) => info_set_int(mut info, "duration", d / 1000i64),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    info
+}

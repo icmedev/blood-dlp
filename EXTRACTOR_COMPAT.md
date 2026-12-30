@@ -20,23 +20,31 @@ Status columns:
 | Framework-ready, partial helpers | 267 |
 | Needs base extractor first | 798 |
 | Base classes | 282 |
-| Framework-ready + upstream tests, unported | 675 |
-| Ported (registry) | 9 |
-| Fixtures captured | 7 |
-| Fixtures validated | 7 |
+| Framework-ready + upstream tests, unported | 669 |
+| Ported (registry) | 17 |
+| Fixtures captured | 12 |
+| Fixtures validated | 12 |
 | Supported helper names | 76 |
 
 ## Ported extractors
 
 | IE key | IE name | Module | Source file | Fixture | Fixture validated | Notes |
 |---|---|---|---|---|---|---|
+| ABC | abc.net.au | abc | extractors/abc.blood | fixtures/extractors/abc | yes | fixture-validated (36 fields) |
 | BrightcoveLegacy | brightcove:legacy | brightcove | extractors/brightcove.blood | - | pending | - |
 | CCTV | CCTV | cctv | extractors/cctv.blood | fixtures/extractors/cctv | yes | fixture-validated (20 fields) |
+| Dumpert | Dumpert | dumpert | extractors/dumpert.blood | fixtures/extractors/dumpert | yes | fixture-validated (73 fields) |
 | Freesound | Freesound | freesound | extractors/freesound.blood | fixtures/extractors/freesound | yes | fixture-validated (28 fields) |
 | MLSSoccer | MLSSoccer | mlssoccer | extractors/mlssoccer.blood | - | pending | - |
+| NRK | NRK | nrk | extractors/nrk.blood | fixtures/extractors/nrk | yes | base=NRKBaseIE; missing helpers: _call_api, _extract_nrk_formats, _raise_error; fixture-validated (76 fields) |
+| NRKRadioPodkast | NRKRadioPodkast | nrk | extractors/nrk.blood | - | pending | - |
+| NRKTV | NRKTV | nrk | extractors/nrk.blood | - | pending | - |
+| NRKTVDirekte | NRKTVDirekte | nrk | extractors/nrk.blood | - | pending | base=NRKTVIE |
 | ORFRadio | orf:radio | orf | extractors/orf.blood | fixtures/extractors/orf | yes | fixture-validated (11 fields) |
 | Pyvideo | Pyvideo | pyvideo | extractors/pyvideo.blood | fixtures/extractors/pyvideo | yes | fixture-validated (10 fields) |
+| Servus | Servus | servus | extractors/servus.blood | fixtures/extractors/servus | yes | fixture-validated (72 fields) |
 | Soundgasm | soundgasm | soundgasm | extractors/soundgasm.blood | fixtures/extractors/soundgasm | yes | fixture-validated (8 fields) |
+| TMZ | TMZ | tmz | extractors/tmz.blood | fixtures/extractors/tmz | yes | fixture-validated (11 fields) |
 | Vocaroo | Vocaroo | vocaroo | extractors/vocaroo.blood | fixtures/extractors/vocaroo | yes | fixture-validated (8 fields) |
 | Wikimedia | wikimedia.org | wikimedia | extractors/wikimedia.blood | fixtures/extractors/wikimedia | yes | fixture-validated (81 fields) |
 
@@ -59,12 +67,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | Yahoo | yahoo | yahoo | 1 | 11 | 0 |
 | Bluesky | Bluesky | bluesky | 2 | 10 | 0 |
 | NDTV | NDTV | ndtv | 1 | 10 | 0 |
-| NRKTV | NRKTV | nrk | 1 | 10 | 0 |
-| ABC | abc.net.au | abc | 1 | 9 | 0 |
 | AMCNetworks | AMCNetworks | amcnetworks | 1 | 9 | 0 |
-| Dumpert | Dumpert | dumpert | 1 | 9 | 0 |
-| Servus | Servus | servus | 1 | 9 | 0 |
-| TMZ | TMZ | tmz | 1 | 9 | 0 |
 | UOL | uol.com.br | uol | 1 | 9 | 0 |
 | ARDMediathekCollection | ARDMediathekCollection | ard | 1 | 8 | 0 |
 | BlackboardCollaborate | BlackboardCollaborate | blackboardcollaborate | 1 | 8 | 0 |
@@ -96,12 +99,17 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | CeskaTelevize | CeskaTelevize | ceskatelevize | 1 | 6 | 0 |
 | CondeNast | CondeNast | condenast | 1 | 6 | 0 |
 | ElTreceTV | ElTreceTV | eltrecetv | 1 | 6 | 0 |
+| Faz | faz.net | faz | 1 | 6 | 0 |
+| Le | Le | leeco | 1 | 6 | 0 |
+| Likee | likee | likee | 1 | 6 | 0 |
+| MarkizaPage | MarkizaPage | markiza | 1 | 6 | 0 |
+| MediasiteCatalog | MediasiteCatalog | mediasite | 1 | 6 | 0 |
 
 ## Full inventory
 
 | IE key | IE name | Module | Valid URLs | Tests | URL-match | Framework-ready | Ported | Fixture-validated | Notes |
 |---|---|---|---:|---:|---:|---|---|---|---|
-| ABC | abc.net.au | abc | 1 | 9 | 0 | yes | no | - | - |
+| ABC | abc.net.au | abc | 1 | 9 | 0 | yes | yes | yes | fixture-validated (36 fields) |
 | ABCIView | abc.net.au:iview | abc | 1 | 4 | 0 | yes | no | - | - |
 | ABCIViewShowSeries | abc.net.au:iview:showseries | abc | 1 | 4 | 0 | partial | no | - | missing helpers: _yes_playlist |
 | AbcNews | abcnews | abcnews | 1 | 4 | 0 | yes | no | - | - |
@@ -508,7 +516,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | DRTVSeason | drtv:season | drtv | 1 | 2 | 0 | yes | no | - | - |
 | DRTVSeries | drtv:series | drtv | 1 | 1 | 0 | yes | no | - | - |
 | DTube | DTube | dtube | 1 | 1 | 0 | yes | no | - | - |
-| Dumpert | Dumpert | dumpert | 1 | 9 | 0 | yes | no | - | - |
+| Dumpert | Dumpert | dumpert | 1 | 9 | 0 | yes | yes | yes | fixture-validated (73 fields) |
 | Duoplay | Duoplay | duoplay | 1 | 4 | 0 | yes | no | - | - |
 | DVTV | dvtv | dvtv | 1 | 5 | 0 | yes | no | - | - |
 | DW | dw | dw | 1 | 3 | 0 | partial | no | - | missing helpers: _extract_smil_formats |
@@ -1163,14 +1171,14 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | NPORadio | npo.nl:radio | npo | 1 | 1 | 0 | yes | no | - | - |
 | NPORadioFragment | npo.nl:radio:fragment | npo | 1 | 1 | 0 | yes | no | - | - |
 | Npr | Npr | npr | 1 | 5 | 0 | partial | no | - | missing helpers: _extract_smil_formats |
-| NRK | NRK | nrk | 1 | 15 | 0 | needs-base | no | - | base=NRKBaseIE; missing helpers: _call_api, _extract_nrk_formats, _raise_error |
+| NRK | NRK | nrk | 1 | 15 | 0 | needs-base | yes | yes | base=NRKBaseIE; missing helpers: _call_api, _extract_nrk_formats, _raise_error; fixture-validated (76 fields) |
 | NRKBase | NRKBase | nrk | 0 | 0 | 0 | base | no | - | base class; missing helpers: _extract_akamai_formats |
 | NRKPlaylist | NRKPlaylist | nrk | 1 | 2 | 0 | needs-base | no | - | base=NRKPlaylistBaseIE |
 | NRKPlaylistBase | NRKPlaylistBase | nrk | 0 | 0 | 0 | base | no | - | base class; missing helpers: _extract_title |
-| NRKRadioPodkast | NRKRadioPodkast | nrk | 1 | 4 | 0 | yes | no | - | - |
+| NRKRadioPodkast | NRKRadioPodkast | nrk | 1 | 4 | 0 | yes | yes | - | - |
 | NRKSkole | NRKSkole | nrk | 1 | 2 | 0 | yes | no | - | - |
-| NRKTV | NRKTV | nrk | 1 | 10 | 0 | yes | no | - | - |
-| NRKTVDirekte | NRKTVDirekte | nrk | 1 | 2 | 0 | needs-base | no | - | base=NRKTVIE |
+| NRKTV | NRKTV | nrk | 1 | 10 | 0 | yes | yes | - | - |
+| NRKTVDirekte | NRKTVDirekte | nrk | 1 | 2 | 0 | needs-base | yes | - | base=NRKTVIE |
 | NRKTVEpisode | NRKTVEpisode | nrk | 1 | 2 | 0 | yes | no | - | - |
 | NRKTVEpisodes | NRKTVEpisodes | nrk | 1 | 1 | 0 | needs-base | no | - | base=NRKPlaylistBaseIE |
 | NRKTVSeason | NRKTVSeason | nrk | 1 | 7 | 0 | needs-base | no | - | base=NRKTVSerieBaseIE; missing helpers: _call_api, _catalog_name, _entries |
@@ -1531,7 +1539,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | SenalColombiaLive | SenalColombiaLive | senalcolombia | 1 | 1 | 0 | yes | no | - | - |
 | SenateGov | senate.gov | senategov | 1 | 15 | 0 | partial | no | - | missing helpers: _generic_id, _og_regexes, _rta_search |
 | SenateISVP | senate.gov:isvp | senategov | 1 | 6 | 0 | yes | no | - | - |
-| Servus | Servus | servus | 1 | 9 | 0 | yes | no | - | - |
+| Servus | Servus | servus | 1 | 9 | 0 | yes | yes | yes | fixture-validated (72 fields) |
 | SevenPlus | 7plus | sevenplus | 1 | 2 | 0 | needs-base | no | - | base=BrightcoveNewBaseIE; missing helpers: _get_cookies, _parse_brightcove_metadata |
 | Sexu | Sexu | sexu | 1 | 1 | 0 | yes | no | - | - |
 | SeznamZpravy | SeznamZpravy | seznamzpravy | 1 | 2 | 0 | yes | no | - | - |
@@ -1752,7 +1760,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | TikTokUser | tiktok:user | tiktok | 1 | 4 | 0 | needs-base | no | - | base=TikTokBaseIE; missing helpers: _create_url, _extract_web_data_and_status, _generate_blockbuster_headers, _get_universal_data, _parse_aweme_video_web |
 | TikTokVM | vm.tiktok | tiktok | 1 | 3 | 0 | yes | no | - | - |
 | TLC | TLC | dplay | 1 | 3 | 0 | needs-base | no | - | base=DiscoveryPlusBaseIE |
-| TMZ | TMZ | tmz | 1 | 9 | 0 | yes | no | - | - |
+| TMZ | TMZ | tmz | 1 | 9 | 0 | yes | yes | yes | fixture-validated (11 fields) |
 | TNAEMPFlixBase | TNAEMPFlixBase | tnaflix | 0 | 0 | 0 | base | no | - | base class |
 | TNAFlix | TNAFlix | tnaflix | 1 | 3 | 0 | needs-base | no | - | base=TNAEMPFlixBaseIE |
 | TNAFlixNetworkBase | TNAFlixNetworkBase | tnaflix | 0 | 0 | 0 | base | no | - | base class; missing helpers: _download_xml, _proto_relative_url, _rta_search |

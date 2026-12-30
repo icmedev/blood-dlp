@@ -1,0 +1,67 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="TMZ" name="TMZ" suitable="tmz_suitable" extract="tmz_extract" valid_url="https?://(?:www\\.)?tmz\\.com/.*"
+//
+// Port of yt_dlp/extractor/tmz.py (TMZIE).
+// Upstream test: http://www.tmz.com/videos/0-cegprt2p/
+// Primary path is the page's JSON-LD VideoObject; falls back to YouTube cueVideoById and Twitter embeds.
+
+pub const TMZ_IE_KEY: str = "TMZ"
+pub const TMZ_IE_NAME: str = "TMZ"
+pub const TMZ_VALID_URL: str = "https?://(?:www\\.)?tmz\\.com/.*"
+
+pub fn tmz_suitable(url: str) -> bool {
+    re_is_match(TMZ_VALID_URL, url)
+}
+
+// Pure extraction from a captured page; `tmz_extract` wraps it with the HTTP fetch.
+pub fn tmz_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(TMZ_IE_KEY, TMZ_IE_NAME)
+    let jsonld: Json = ie.search_json_ld(webpage.clone(), url.clone())
+    let has_url: bool = match j_obj_get(jsonld.clone(), "url") {
+        .Some(v) => !j_is_null(v),
+        .None => false,
+    }
+    if !has_url {
+        // YouTube Player API queueing: `.cueVideoById('<id>')` (upstream backreference rewritten)
+        let yt_id: Option<str> = re_text_named("\\.cueVideoById\\(\\s*['\"](?P<id>[^'\"]+)", webpage.clone(), "id")
+        match yt_id {
+            .Some(vid) => {
+                let out: Info = Info.new()
+                out.set("_type", Json.str("url"))
+                out.set("url", Json.str(vid.clone()))
+                return out
+            },
+            .None => {},
+        }
+        // Twitter embed blockquote
+        match get_element_by_attribute("class", "twitter-tweet", webpage.clone()) {
+            .Some(blockquote_el) => {
+                let links: Vec<str> = re_find_all_group1("<a[^>]+href=\\s*['\"]([^'\"]+)", blockquote_el)
+                for link in links {
+                    if link.contains("/status/") {
+                        let out: Info = Info.new()
+                        out.set("_type", Json.str("url"))
+                        out.set("url", Json.str(link.clone()))
+                        return out
+                    }
+                }
+            },
+            .None => {},
+        }
+        fail DlpError.make(.Extractor, "No video found!")
+    }
+    let info: Info = Info.from_json(jsonld.clone()) ?? Info.new()
+    // Upstream checks `id not in jsonld` against the Python builtin, so id is always the page URL
+    info_set_str(mut info, "id", url)
+    info
+}
+
+pub fn tmz_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !tmz_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(TMZ_IE_KEY, TMZ_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), url.clone(), "webpage")?
+    tmz_extract_from_html(url, webpage)?
+}

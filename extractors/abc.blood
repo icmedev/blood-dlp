@@ -1,0 +1,233 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="ABC" name="abc.net.au" suitable="abc_suitable" extract="abc_extract" valid_url="https?://(?:www\\.)?abc\\.net\\.au/(?:news|btn|listen)/(?:[^/?#]+/){1,4}(?P<id>\\d{5,})"
+//
+// Port of yt_dlp/extractor/abc.py (ABCIE).
+// Upstream test: https://www.abc.net.au/news/2023-06-25/wagner-boss-orders-troops-back-to-bases-to-avoid-bloodshed/102520540
+// Reads the page's embedded `"files"/"sources"/"renditions"` JSON array (or inline*Data.push(...)), plus direct audio/YouTube links.
+
+pub const ABC_IE_KEY: str = "ABC"
+pub const ABC_IE_NAME: str = "abc.net.au"
+pub const ABC_VALID_URL: str = "https?://(?:www\\.)?abc\\.net\\.au/(?:news|btn|listen)/(?:[^/?#]+/){1,4}(?P<id>\\d{5,})"
+
+pub const ABC_AUDIO_LINK_RE: str = "<a\\s+href=\"(?P<url>[^\"]+)\"\\s+data-duration=\"\\d+\"\\s+title=\"Download audio directly\">"
+pub const ABC_YT_LINK_RE: str = "<a href=\"(?P<url>http://www\\.youtube\\.com/watch\\?v=[^\"]+)\"><span><strong>External Link:</strong>"
+pub const ABC_YT_IFRAME_RE: str = "<iframe width=\"100%\" src=\"(?P<url>//www\\.youtube-nocookie\\.com/embed/[^?\"]+)"
+pub const ABC_FILES_RE: str = "\"(?:sources|files|renditions)\":\\s*(?P<json_data>\\[[^\\]]+\\])"
+pub const ABC_INLINE_RE: str = "inline(?P<type>Video|Audio|YouTube)Data\\.push\\((?P<json_data>[^)]+)\\);"
+pub const ABC_URL_SUFFIX_RE: str = "_(?:(?P<height>\\d+)|(?P<bitrate>\\d+)k)\\.mp4$"
+
+pub fn abc_suitable(url: str) -> bool {
+    re_is_match(ABC_VALID_URL, url)
+}
+
+priv fn abc_json_int(v: Option<Json>) -> Option<i64> {
+    match v {
+        .Some(x) => match j_as_i64(x.clone()) {
+            .Some(i) => .Some(i),
+            .None => match x {
+                Json.Str { v: s } => match ec_parse_f64_opt(s.clone()) {
+                    .Some(f) => .Some(f.to_i64()),
+                    .None => ec_parse_i64_opt(s),
+                },
+                _ => Option.None,
+            },
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn abc_as_list(v: Json) -> Vec<Json> {
+    match v {
+        Json.List { items } => items.clone(),
+        _ => [v.clone()].to_vec(),
+    }
+}
+
+priv fn abc_first_is_video(v: Json) -> bool {
+    let items: Vec<Json> = match v {
+        Json.List { items } => items.clone(),
+        _ => [],
+    }
+    if items.len() == 0u64 {
+        return false
+    }
+    let first: Json = items[0].clone()
+    match ec_jget_str(first.clone(), "contentType") {
+        .Some(t) => if t == "video/mp4" {
+            return true
+        },
+        .None => {},
+    }
+    match ec_jget_str(first, "MIMEType") {
+        .Some(t) => t == "video/mp4",
+        .None => false,
+    }
+}
+
+priv fn abc_single_url_json(u: str) -> Json {
+    let o: Info = Info.new()
+    o.set("url", Json.str(u))
+    Json.list([o.to_json()])
+}
+
+priv fn parsed_is_list(v: Json) -> bool {
+    match v {
+        Json.List { .. } => true,
+        _ => false,
+    }
+}
+
+// Pure extraction from a captured page; `abc_extract` wraps it with the HTTP fetch.
+pub fn abc_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(ABC_IE_KEY, ABC_IE_NAME)
+    let video_id: str = re_text_named(ABC_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let urls_json: Json = Json.list([])
+    let youtube: bool = false
+    let video: bool = false
+    let matched: bool = false
+    match re_text_named(ABC_AUDIO_LINK_RE, webpage.clone(), "url") {
+        .Some(u) => {
+            urls_json = abc_single_url_json(u)
+            matched = true
+        },
+        .None => {},
+    }
+    if !matched {
+        let yt_url: Option<str> = match re_text_named(ABC_YT_LINK_RE, webpage.clone(), "url") {
+            .Some(u) => .Some(u),
+            .None => re_text_named(ABC_YT_IFRAME_RE, webpage.clone(), "url"),
+        }
+        match yt_url {
+            .Some(u) => {
+                urls_json = abc_single_url_json(u)
+                youtube = true
+                video = true
+                matched = true
+            },
+            .None => {},
+        }
+    }
+    if !matched {
+        match re_text_named(ABC_FILES_RE, webpage.clone(), "json_data") {
+            .Some(js) => {
+                let parsed: Json = parse_json_local(js_to_json_local(js), true, true)?
+                urls_json = if parsed_is_list(parsed.clone()) { parsed.clone() } else { Json.list([parsed.clone()]) }
+                video = abc_first_is_video(parsed)
+                matched = true
+            },
+            .None => {},
+        }
+    }
+    if !matched {
+        match re_text_named(ABC_INLINE_RE, webpage.clone(), "json_data") {
+            .Some(js) => {
+                let kind: str = re_text_named(ABC_INLINE_RE, webpage.clone(), "type") ?? ""
+                let parsed: Json = parse_json_local(js_to_json_local(js), true, true)?
+                urls_json = if parsed_is_list(parsed.clone()) { parsed.clone() } else { Json.list([parsed.clone()]) }
+                youtube = kind == "YouTube"
+                video = kind == "Video" || abc_first_is_video(parsed)
+                matched = true
+            },
+            .None => {},
+        }
+    }
+    if !matched {
+        match ie.html_search_regex("(?s)class=\"expired-(?:video|audio)\".+?<span>(.+?)</span>", webpage.clone(), "expired", Option.None, false)? {
+            .Some(exp) => fail DlpError.make(.Extractor, "abc.net.au said: $exp"),
+            .None => fail DlpError.make(.Extractor, "Unable to extract video urls"),
+        }
+    }
+    let urls_info: Vec<Json> = abc_as_list(urls_json.clone())
+    if youtube {
+        let entries: Vec<Json> = []
+        for ui in urls_info {
+            match ec_jget_str(ui, "url") {
+                .Some(u) => {
+                    let e: Info = Info.new()
+                    e.set("_type", Json.str("url"))
+                    e.set("url", Json.str(u))
+                    entries.push(e.to_json())
+                },
+                .None => {},
+            }
+        }
+        let pl: Info = Info.new()
+        pl.set("_type", Json.str("playlist"))
+        pl.set("entries", Json.list(entries))
+        return pl
+    }
+    let formats: Vec<Json> = []
+    for ui in urls_info {
+        let url_s: str = ec_jget_str(ui.clone(), "url") ?? ""
+        if url_s.len() == 0u64 {
+            continue
+        }
+        let height: Option<i64> = abc_json_int(j_obj_get(ui.clone(), "height"))
+        let bitrate: Option<i64> = abc_json_int(j_obj_get(ui.clone(), "bitrate"))
+        let width: Option<i64> = abc_json_int(j_obj_get(ui.clone(), "width"))
+        let format_id: Option<str> = Option.None
+        let h_from_url: Option<str> = re_text_named(ABC_URL_SUFFIX_RE, url_s.clone(), "height")
+        if h_from_url is .Some(_) {
+            let hf: str = h_from_url ?? ""
+            if height is .None {
+                match ec_parse_i64_opt(hf) {
+                    .Some(hv) => height = .Some(hv),
+                    .None => {},
+                }
+            }
+            if width is .None {
+                width = abc_json_int(j_obj_get(ui.clone(), "label"))
+            }
+        } else {
+            match re_text_named(ABC_URL_SUFFIX_RE, url_s.clone(), "bitrate") {
+                .Some(b) => {
+                    if bitrate is .None {
+                        match ec_parse_i64_opt(b) {
+                            .Some(bv) => bitrate = .Some(bv),
+                            .None => {},
+                        }
+                    }
+                    match ec_jget_str(ui.clone(), "label") {
+                        .Some(l) => if l.len() > 0u64 { format_id = .Some(l) },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        let f: Info = Info.new()
+        f.set("url", Json.str(url_s))
+        let vcodec: Option<str> = if video { ec_jget_str(ui.clone(), "codec") } else { .Some("none") }
+        info_set_opt_str(mut f, "vcodec", vcodec)
+        info_set_opt_int(mut f, "width", width)
+        info_set_opt_int(mut f, "height", height)
+        info_set_opt_int(mut f, "tbr", bitrate)
+        info_set_opt_int(mut f, "filesize", abc_json_int(j_obj_get(ui.clone(), "filesize")))
+        match format_id {
+            .Some(fid) => f.set("format_id", Json.str(fid)),
+            .None => {},
+        }
+        formats.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_opt_str(mut info, "title", ie.og_search_title(webpage.clone(), Option.None, false)?)
+    info.set("formats", Json.list(formats))
+    info_set_opt_str(mut info, "description", ie.og_search_description(webpage.clone(), Option.None, false)?)
+    info_set_opt_str(mut info, "thumbnail", ie.og_search_thumbnail(webpage.clone(), Option.None, false)?)
+    info
+}
+
+pub fn abc_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !abc_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ABC_IE_KEY, ABC_IE_NAME)
+    let video_id: str = re_text_named(ABC_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), video_id, "webpage")?
+    abc_extract_from_html(url, webpage)?
+}

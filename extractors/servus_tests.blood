@@ -1,0 +1,56 @@
+namespace bdlp
+
+// Offline tests for the Servus extractor (fixture: fixtures/extractors/servus/).
+
+priv const SERVUS_URL: str = "https://www.servustv.com/natur/v/aa-28bycqnh92111/"
+
+test "servus: URL matching" {
+    assert servus_suitable(SERVUS_URL)
+    assert servus_suitable("https://www.servustv.com/natur/v/aa-1xg5xwmgw2112/")
+    assert servus_suitable("https://www.servustv.com/natur/v/aansszcx3yi9jmlmhdc1/")
+    assert servus_suitable("https://www.servustv.com/videos/aa-1t6vbu5pw1w12/")
+    assert servus_suitable("https://www.servus.com/de/p/Die-Gr%C3%BCnen-aus-Sicht-des-Volkes/AA-1T6VBU5PW1W12/")
+    assert servus_suitable("https://www.servus.com/at/p/Wie-das-Leben-beginnt/1309984137314-381415152/")
+    assert servus_suitable("https://www.servus.com/tv/videos/aa-1t6vbu5pw1w12/")
+    assert servus_suitable("https://www.servus.com/tv/videos/1380889096408-1235196658/")
+    assert servus_suitable("https://www.pm-wissen.com/videos/aa-24mus4g2w2112/")
+    assert !servus_suitable("https://example.com/videos/aa-1t6vbu5pw1w12/")
+}
+
+test "servus: extract_next_data against captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = std.sys.Fs.read_text("fixtures/extractors/servus/req-04.html")?
+        let data: Info = servus_extract_next_data(html, "AA-28BYCQNH92111")?
+        assert data.get_str("id") == .Some("AA-28BYCQNH92111")
+        assert data.get_str("title") == .Some("Klettersteige in den Alpen")
+        assert data.get_i64("duration") == .Some(2823280i64)
+        assert data.get_str("label") == .Some("Bergwelten")
+        let desc: str = data.get_str("long_description") ?? ""
+        assert desc.starts_with("Keine alpine Disziplin")
+    }
+}
+
+test "servus: extract via fixture replay layer (follows redirect chain)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/servus") } {
+        let info: Info = servus_extract(SERVUS_URL)?
+        assert info.get_str("id") == .Some("AA-28BYCQNH92111")
+        assert info.get_str("title") == .Some("Klettersteige in den Alpen")
+        assert info.get_str("series") == .Some("Bergwelten")
+        assert info.get_str("season") == .Some("Season 11")
+        assert info.get_i64("season_number") == .Some(11i64)
+        assert info.get_str("episode") == .Some("Episode 8 - Vie Ferrate – Klettersteige in den Alpen")
+        assert info.get_i64("episode_number") == .Some(8i64)
+        assert info.get_i64("timestamp") == .Some(1655752333i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 6u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "servus: registry dispatch" {
+    match suitable_extractor(SERVUS_URL) {
+        .Some(d) => assert d.ie_key == "Servus",
+        .None => assert false,
+    }
+}

@@ -111,6 +111,13 @@ priv fn build_ydl_params(options: Options) -> Info {
     params.set("no_warnings", Json.bool(options.no_warnings))
     params.set("forcejson", Json.bool(options.dumpjson || options.forcejson))
     params.set("dump_single_json", Json.bool(options.dump_single_json))
+    if options.outtmpl.len() > 0u64 {
+        let om: Info = Info.new()
+        for e in options.outtmpl.clone() {
+            om.set(e.0.clone(), Json.str(e.1.clone()))
+        }
+        params.set("outtmpl", om.to_json())
+    }
     params.set("overwrites", Json.bool(!options.no_overwrites))
     params.set("ignore_no_formats_error", Json.bool(options.ignore_no_formats_error))
     params
@@ -255,6 +262,85 @@ priv fn process_one_url(mut ydl: YoutubeDL, options: Options, url: str, download
     }
 }
 
+priv fn should_download(options: Options) -> bool {
+    if options.simulate || options.skip_download {
+        return false
+    }
+    if options.dumpjson || options.dump_single_json || options.listformats {
+        return false
+    }
+    if options.get_title || options.get_id || options.get_url || options.get_duration || options.get_filename || options.get_thumbnail || options.get_description {
+        return false
+    }
+    if options.print_specs.len() > 0u64 || options.forceprint.len() > 0u64 {
+        return false
+    }
+    true
+}
+
+priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { HttpClient, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    if !should_download(options.clone()) {
+        return .Ok(())
+    }
+    let targets: Vec<Info> = []
+    match info.get("requested_formats") {
+        .Some(v) => match v.as_list() {
+            .Some(items) => {
+                for it in items {
+                    match it.as_object() {
+                        .Some(o) => targets.push(o),
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    if targets.len() == 0u64 {
+        targets.push(info.clone())
+    }
+    for t in targets {
+        let url: str = match t.get("url") {
+            .Some(u) => u.as_str() ?? "",
+            .None => "",
+        }
+        if url.len() == 0u64 {
+            continue
+        }
+        let proto: str = match t.get("protocol") {
+            .Some(p) => p.as_str() ?? "https",
+            .None => "https",
+        }
+        if proto != "https" && proto != "http" {
+            continue
+        }
+        let merged: Info = info.clone()
+        let entries: Vec<(str, Json)> = t.entries()
+        for e in entries {
+            merged.set(e.0.clone(), e.1.clone())
+        }
+        let fname_res: Result<str, DlpError> = try { .Ok(ydl.prepare_filename(merged.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Io, msg)) }
+        let fname: str = match fname_res {
+            .Ok(f) => f,
+            .Err(e) => return .Err(e.msg),
+        }
+        let exists: bool = std.sys.Fs.exists(fname.clone()) catch { std.sys.IoError { .. } => false }
+        if exists {
+            print_out("[download] $fname has already been downloaded")
+            continue
+        }
+        print_out("[download] Destination: $fname")
+        let fd: HttpFD = HttpFD.new()
+        let dl_res: Result<u64, DlpError> = try { .Ok(HttpFD.download(fd, url, fname.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
+        match dl_res {
+            .Ok(n) => print_out("[download] 100% of ${n} bytes in ${fname}"),
+            .Err(e) => return .Err(e.msg),
+        }
+    }
+    .Ok(())
+}
+
 priv fn load_info_file(ydl: YoutubeDL, path: str) -> Result<Info, str> needs { std.sys.Env, std.sys.Fs } {
     let expanded: str = expand_path_env({ name => std.sys.Env.var(name) }, path.clone(), "")
     let res: Result<Info, DlpError> = try {
@@ -340,6 +426,15 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
                             match res {
                                 .Ok(info) => {
                                     print_downloading_line(ydl, options.clone(), eff_quiet, info.clone())
+                                    match run_downloads(ydl, options.clone(), info.clone()) {
+                                        .Ok(_) => {},
+                                        .Err(msg) => {
+                                            print_err("ERROR: $msg")
+                                            if !options.ignoreerrors {
+                                                return 1u8
+                                            }
+                                        },
+                                    }
                                     match emit_outputs(ydl, options.clone(), info) {
                                         .Ok(_) => 0u8,
                                         .Err(_) => 1u8,
@@ -362,6 +457,15 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
                         match process_one_url(mut ydl, options.clone(), url.clone(), download) {
                             .Ok(info) => {
                                 print_downloading_line(ydl, options.clone(), eff_quiet, info.clone())
+                                match run_downloads(ydl, options.clone(), info.clone()) {
+                                    .Ok(_) => {},
+                                    .Err(msg) => {
+                                        print_err("ERROR: $msg")
+                                        if !options.ignoreerrors {
+                                            return 1u8
+                                        }
+                                    },
+                                }
                                 match emit_outputs(ydl, options.clone(), info) {
                                     .Ok(_) => (),
                                     .Err(_) => {

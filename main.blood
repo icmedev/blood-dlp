@@ -359,7 +359,7 @@ priv fn proto_supported(proto: str) -> bool {
     proto == "https" || proto == "http" || proto == "m3u8" || proto == "m3u8_native" || proto == "http_dash_segments"
 }
 
-priv fn download_target(options: Options, info: Info, fname: str) -> Result<u64, str> needs { HttpClient, std.sys.Fs, std.sys.Clock } {
+priv fn download_target(options: Options, info: Info, fname: str) -> Result<u64, str> needs { HttpClient, http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let url: str = match info.get("url") {
         .Some(u) => u.as_str() ?? "",
         .None => "",
@@ -375,16 +375,20 @@ priv fn download_target(options: Options, info: Info, fname: str) -> Result<u64,
     if !is_dash && url.len() == 0u64 {
         return .Err("Format has no download URL")
     }
+    let limits: Limits = Limits.from_options(options.clone())
+    let frag_workers: u64 = limits.fragment_workers(options.concurrent_fragments, 0u64)
     let dl_res: Result<u64, DlpError> = if is_dash {
         let ffd: FragmentFD = FragmentFD.new()
             .with_resume(resume)
             .with_keep_fragments(options.keep_fragments)
             .with_fragment_retries(options.fragment_retries)
+            .with_concurrent_fragments(frag_workers)
         try { .Ok(FragmentFD.download_dash(ffd, info.clone(), fname.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
     } else if is_hls {
         let ffd: FragmentFD = FragmentFD.new()
             .with_resume(resume)
             .with_keep_fragments(options.keep_fragments)
+            .with_concurrent_fragments(frag_workers)
         try { .Ok(FragmentFD.download(ffd, url.clone(), fname.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
     } else {
         let hfd: HttpFD = HttpFD.new().with_resume(resume).with_nopart(nopart)
@@ -412,7 +416,7 @@ priv fn file_size_or_zero(path: str) -> u64 needs { std.sys.Fs } {
     }
 }
 
-priv fn run_merged_download(ydl: YoutubeDL, options: Options, info: Info, req_formats: Vec<Info>) -> Result<(), str> needs { HttpClient, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } {
+priv fn run_merged_download(ydl: YoutubeDL, options: Options, info: Info, req_formats: Vec<Info>) -> Result<(), str> needs { HttpClient, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let full_res: Result<str, DlpError> = try { .Ok(ydl.prepare_filename(info.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Io, msg)) }
     let full_filename: str = match full_res {
         .Ok(f) => f,
@@ -695,7 +699,7 @@ pub fn convert_subtitle_data(data: str, from_ext: str, to_ext: str) -> Result<st
     Result.Err("converting ${from_ext} subtitles to ${to_ext} is not supported")
 }
 
-priv fn write_subtitles(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { HttpClient, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+priv fn write_subtitles(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { HttpClient, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
     let writesubs: bool = options.write_subs || options.write_auto_subs
     if !writesubs {
         return .Ok(())
@@ -855,7 +859,7 @@ priv fn write_subtitles(ydl: YoutubeDL, options: Options, info: Info) -> Result<
     .Ok(())
 }
 
-priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info, list_only: bool, eff_simulate: bool) -> Result<(), str> needs { HttpClient, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } {
+priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info, list_only: bool, eff_simulate: bool) -> Result<(), str> needs { HttpClient, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     if !eff_simulate && !list_only {
         match write_subtitles(ydl.clone(), options.clone(), info.clone()) {
             .Ok(_) => {},
@@ -954,12 +958,12 @@ pub fn http_client_config_from_options(options: Options) -> HttpClientConfig {
     cfg
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, HttpClient } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, HttpClient, http.Client, std.tasks.Tasks } {
     let parsed: Result<ParseOutcome, DlpError> = try parse_args(args.view_of())
     run_cli_parsed(parsed)
 }
 
-priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, HttpClient } {
+priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, HttpClient, http.Client, std.tasks.Tasks } {
     match parsed {
         .Err(err) => {
             match err.kind {
@@ -1118,8 +1122,18 @@ pub fn main() -> u8 {
                 let cfg_res: Result<HttpClientConfig, str> = config_for_args(args.clone())
                 match cfg_res {
                     .Ok(config) => {
-                        provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, http.tls.Live, HttpClient.Configured(config) } {
-                            run_cli(args)
+                        let allow_loopback: bool = match std.sys.Env.var("BLOOD_DLP_ALLOW_LOOPBACK_HTTP") {
+                            .Some(v) => v == "1",
+                            .None => false,
+                        }
+                        if allow_loopback {
+                            provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), http.tls.Live, HttpClient.Configured(config) } {
+                                run_cli(args)
+                            }
+                        } else {
+                            provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, http.tls.Live, HttpClient.Configured(config) } {
+                                run_cli(args)
+                            }
                         }
                     },
                     .Err(msg) => {

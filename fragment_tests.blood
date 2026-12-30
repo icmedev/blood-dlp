@@ -119,6 +119,30 @@ priv fn ft_read_head(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys
     }
 }
 
+priv fn ft_set_blocking(fd: std.os.Fd, blocking: bool) -> bool needs { std.sys.Net } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, blocking)
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn ft_read_head_or_empty(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let r: Result<str, std.sys.IoError> = try ft_read_head(fd)
+    match r {
+        .Ok(h) => h,
+        .Err(_) => "",
+    }
+}
+
+priv fn ft_send_ignoring_close(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, data)
+    match r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
 priv fn ft_request_path(head: str) -> str {
     let lines: Vec<str> = head.split("\r\n")
     if lines.len() == 0u64 {
@@ -545,6 +569,287 @@ test "test_fragmentfd_live_reload_loopback" {
             }
             let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
             assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}
+
+priv fn ft_concurrent_playlist() -> str {
+    r#"#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:4
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:2.0,
+seg0.m4s
+#EXTINF:2.0,
+seg1.m4s
+#EXTINF:2.0,
+seg2.m4s
+#EXTINF:2.0,
+seg3.m4s
+#EXTINF:2.0,
+seg4.m4s
+#EXTINF:2.0,
+seg5.m4s
+#EXT-X-ENDLIST
+"#
+}
+
+priv fn ft_delayed_body(path: str) -> str {
+    if path == "/media.m3u8" {
+        ft_concurrent_playlist()
+    } else if path == "/init.mp4" {
+        "INIT"
+    } else if path == "/seg0.m4s" {
+        "S0"
+    } else if path == "/seg1.m4s" {
+        "S1"
+    } else if path == "/seg2.m4s" {
+        "S2"
+    } else if path == "/seg3.m4s" {
+        "S3"
+    } else if path == "/seg4.m4s" {
+        "S4"
+    } else if path == "/seg5.m4s" {
+        "S5"
+    } else {
+        ""
+    }
+}
+
+/// Serves one 8-connection VOD download, collecting simultaneously-waiting connections into a
+/// batch before answering them all, and returns the largest batch seen. With sequential segment
+/// fetching every batch is 1; with N concurrent workers the segment batch reaches N.
+priv fn ft_serve_batched(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let _ = ft_set_blocking(listener, true)
+    let peak: u64 = 0u64
+    let served: u64 = 0u64
+    while served < 8u64 {
+        let conns: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        let paths: Vec<str> = []
+        let first_deadline: u64 = std.sys.Clock.now() + 2_000_000_000u64
+        while conns.len_linear() == 0u64 && std.sys.Clock.now() < first_deadline {
+            let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { .. } => Option.None }
+            if move acc is .Some(p) {
+                let _ = ft_set_blocking(p, false)
+                let head: str = ft_read_head_or_empty(p)
+                paths.push(ft_request_path(head))
+                conns.push_linear(move p)
+            } else {
+                std.time.sleep(std.time.millis(5i64))
+            }
+        }
+        let drain_deadline: u64 = std.sys.Clock.now() + 150_000_000u64
+        while conns.len_linear() > 0u64 && std.sys.Clock.now() < drain_deadline {
+            let acc2: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { .. } => Option.None }
+            if move acc2 is .Some(p2) {
+                let _ = ft_set_blocking(p2, false)
+                let head2: str = ft_read_head_or_empty(p2)
+                paths.push(ft_request_path(head2))
+                conns.push_linear(move p2)
+            } else {
+                std.time.sleep(std.time.millis(5i64))
+            }
+        }
+        let bn: u64 = conns.len_linear()
+        if bn > peak {
+            peak = bn
+        }
+        served += bn
+        let idx: u64 = 0u64
+        Vec.drain_with<std.os.Fd>(move conns, |move fd: std.os.Fd| {
+            let path: str = if idx < paths.len() { paths[idx].clone() } else { "" }
+            let body_str: str = ft_delayed_body(path)
+            let body: Vec<u8> = std.bytes.of_str(body_str.clone())
+            let ctype: str = if body_str.starts_with("#EXTM3U") { "application/vnd.apple.mpegurl" } else { "application/octet-stream" }
+            let head_out: str = "HTTP/1.1 200 OK\r\nContent-Type: $ctype\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_str(head_out)
+            out.push_bytes(body.view_of())
+            let resp: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+            let _ = ft_send_ignoring_close(fd, resp.view_of())
+            std.sys.Net.close_quiet(move fd)
+            idx += 1u64
+        })
+    }
+    peak
+}
+
+@timeout(ms: 30000)
+test "test_fragmentfd_concurrent_vod_loopback" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        assert FragmentFD.new().with_concurrent_fragments(0u64).concurrent_fragments == 1u64
+        assert FragmentFD.new().with_concurrent_fragments(4u64).concurrent_fragments == 4u64
+        let td = std.r#test.TempDir.with_prefix("bdlp-hls-conc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let seq_dest: str = "$dir/seq.mp4"
+        let conc_dest: str = "$dir/conc.mp4"
+        let listener1: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 32 })?
+        defer std.sys.Net.close_quiet(move listener1)
+        let port1: u16 = std.sys.Net.local_port(listener1)?
+        let seq_url: str = "http://127.0.0.1:$port1/media.m3u8"
+        let seq_ok: bool = scope {
+            let srv = fork { ft_serve_batched(listener1) }
+            let res: Result<bool, DlpError> = try {
+                let n: u64 = FragmentFD.new().download(seq_url.clone(), seq_dest.clone())?
+                assert n == 16u64
+                let data: Vec<u8> = std.sys.Fs.read(seq_dest.clone()) ?? []
+                let text: str = std.text.from_utf8_lossy(data.view_of())
+                assert text == "INITS0S1S2S3S4S5"
+                true
+            }
+            let peak: u64 = std.tasks.Task.join_ok<u64>(move srv)
+            assert peak == 1u64
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert seq_ok
+        let listener2: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 32 })?
+        defer std.sys.Net.close_quiet(move listener2)
+        let port2: u16 = std.sys.Net.local_port(listener2)?
+        let conc_url: str = "http://127.0.0.1:$port2/media.m3u8"
+        let conc_ok: bool = scope {
+            let srv2 = fork { ft_serve_batched(listener2) }
+            let res: Result<bool, DlpError> = try {
+                let n: u64 = FragmentFD.new().with_concurrent_fragments(4u64).download(conc_url.clone(), conc_dest.clone())?
+                assert n == 16u64
+                let data: Vec<u8> = std.sys.Fs.read(conc_dest.clone()) ?? []
+                let text: str = std.text.from_utf8_lossy(data.view_of())
+                assert text == "INITS0S1S2S3S4S5"
+                true
+            }
+            let peak: u64 = std.tasks.Task.join_ok<u64>(move srv2)
+            assert peak >= 3u64
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert conc_ok
+    }
+}
+
+priv fn ft_dash_batch_info(base: str) -> Info {
+    let frags: Vec<Json> = []
+    let names: Vec<str> = ["init.mp4", "seg1.m4s", "seg2.m4s", "seg3.m4s", "seg4.m4s", "seg5.m4s"]
+    for nm in names {
+        let f: Info = Info.new()
+        f.set("url", Json.str("${base}${nm}"))
+        frags.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info.set("protocol", Json.str("http_dash_segments"))
+    info.set("fragment_base_url", Json.str(base.clone()))
+    info.set("url", Json.str("${base}manifest.mpd"))
+    info.set("fragments", Json.list(frags))
+    info
+}
+
+priv fn ft_dash_batch_body(path: str) -> str {
+    if path == "/dash/init.mp4" {
+        "INIT"
+    } else if path == "/dash/seg1.m4s" {
+        "SEG1"
+    } else if path == "/dash/seg2.m4s" {
+        "SEG2"
+    } else if path == "/dash/seg3.m4s" {
+        "SEG3"
+    } else if path == "/dash/seg4.m4s" {
+        "SEG4"
+    } else if path == "/dash/seg5.m4s" {
+        "SEG5"
+    } else {
+        ""
+    }
+}
+
+/// Serves one 6-fragment DASH download in batches and returns the largest simultaneous batch.
+priv fn ft_serve_dash_batched(listener: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let _ = ft_set_blocking(listener, true)
+    let peak: u64 = 0u64
+    let served: u64 = 0u64
+    while served < 6u64 {
+        let conns: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        let paths: Vec<str> = []
+        let first_deadline: u64 = std.sys.Clock.now() + 2_000_000_000u64
+        while conns.len_linear() == 0u64 && std.sys.Clock.now() < first_deadline {
+            let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { .. } => Option.None }
+            if move acc is .Some(p) {
+                let _ = ft_set_blocking(p, false)
+                let head: str = ft_read_head_or_empty(p)
+                paths.push(ft_request_path(head))
+                conns.push_linear(move p)
+            } else {
+                std.time.sleep(std.time.millis(5i64))
+            }
+        }
+        let drain_deadline: u64 = std.sys.Clock.now() + 150_000_000u64
+        while conns.len_linear() > 0u64 && std.sys.Clock.now() < drain_deadline {
+            let acc2: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { .. } => Option.None }
+            if move acc2 is .Some(p2) {
+                let _ = ft_set_blocking(p2, false)
+                let head2: str = ft_read_head_or_empty(p2)
+                paths.push(ft_request_path(head2))
+                conns.push_linear(move p2)
+            } else {
+                std.time.sleep(std.time.millis(5i64))
+            }
+        }
+        let bn: u64 = conns.len_linear()
+        if bn > peak {
+            peak = bn
+        }
+        served += bn
+        let idx: u64 = 0u64
+        Vec.drain_with<std.os.Fd>(move conns, |move fd: std.os.Fd| {
+            let path: str = if idx < paths.len() { paths[idx].clone() } else { "" }
+            let body_str: str = ft_dash_batch_body(path)
+            let body: Vec<u8> = std.bytes.of_str(body_str.clone())
+            let head_out: str = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_str(head_out)
+            out.push_bytes(body.view_of())
+            let resp: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+            let _ = ft_send_ignoring_close(fd, resp.view_of())
+            std.sys.Net.close_quiet(move fd)
+            idx += 1u64
+        })
+    }
+    peak
+}
+
+@timeout(ms: 30000)
+test "test_fragmentfd_dash_concurrent_loopback" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-dash-conc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/out.mp4"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let base: str = "http://127.0.0.1:$port/dash/"
+        let info: Info = ft_dash_batch_info(base.clone())
+        let got_ok: bool = scope {
+            let srv = fork { ft_serve_dash_batched(listener) }
+            let res: Result<bool, DlpError> = try {
+                let fd: FragmentFD = FragmentFD.new().with_concurrent_fragments(4u64)
+                let n: u64 = FragmentFD.download_dash(fd, info.clone(), dest.clone())?
+                assert n == 24u64
+                let data: Vec<u8> = std.sys.Fs.read(dest.clone()) ?? []
+                let text: str = std.text.from_utf8_lossy(data.view_of())
+                assert text == "INITSEG1SEG2SEG3SEG4SEG5"
+                true
+            }
+            let peak: u64 = std.tasks.Task.join_ok<u64>(move srv)
+            assert peak >= 3u64
             match res {
                 .Ok(v) => v,
                 .Err(e) => fail e,

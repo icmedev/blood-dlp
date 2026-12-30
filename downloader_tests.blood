@@ -225,3 +225,74 @@ test "test_httphd_resume" {
         assert got_ok
     }
 }
+
+priv fn dt_has_range(head: str) -> bool {
+    let lines: Vec<str> = head.split("\r\n")
+    for i in 1..lines.len() {
+        let line: str = lines[i].clone()
+        if line.starts_with("Range: bytes=") {
+            return true
+        }
+    }
+    false
+}
+
+priv const DT_CAP: u64 = 4096u64
+
+priv fn dt_build_capped_response(head: str) -> Vec<u8> {
+    let start: u64 = dt_range_start(head) ?? 0u64
+    if !dt_has_range(head) || start >= DT_SIZE {
+        return std.bytes.of_str("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    let end: u64 = std.num.min<u64>(start + DT_CAP - 1u64, DT_SIZE - 1u64)
+    let len: u64 = end - start + 1u64
+    let head_out: str = "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes $start-$end/$DT_SIZE\r\nContent-Length: $len\r\nConnection: close\r\n\r\n"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(head_out)
+    for _ in 0..len {
+        out.push_byte(35u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn dt_serve_capped(listener: std.os.Fd, total: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let served: u64 = 0
+    while served < total {
+        let conn: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let head: str = dt_read_head(conn)?
+        let resp: Vec<u8> = dt_build_capped_response(head)
+        std.sys.Net.send(conn, resp.view_of())?
+        served += 1u64
+    }
+}
+
+@timeout(ms: 20000)
+test "test_httphd_range_chunked" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hfd-range")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/file.mp4"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/file"
+        let got_ok: bool = scope {
+            let srv = fork { dt_serve_capped(listener, 3u64)? }
+            let res: Result<bool, DlpError> = try {
+                let n: u64 = HttpFD.new().download(url.clone(), dest.clone())?
+                assert n == DT_SIZE
+                assert dt_file_ok(dest)
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}

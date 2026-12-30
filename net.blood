@@ -2027,6 +2027,21 @@ priv fn http_client_fetch_core(
     HttpResponse { status: status, headers: raw_headers, body: body, url: original_url, final_url: final_url, reason: reason }
 }
 
+/// Buffered GET through the shareable `http.Client` service directly (safe inside PoolTasks
+/// workers). Headers are sent as-is; no cookie jar, redirects, retries, or decompression.
+pub fn net_client_get_bytes(url: str, headers: Vec<(str, str)>, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { DlpError } {
+    let timeout: http.ClientTimeout = http.ClientTimeout {}
+    let cr: http.ClientRequest = net_build_client_request("GET", url, headers, Option.None, timeout, max_bytes)?
+    let resp: http.ClientResponse = match (try http.Client.execute(cr)) {
+        .Ok(r) => move r,
+        .Err(err) => fail net_map_client_error(err),
+    }
+    if resp.status != 200u16 && resp.status != 206u16 {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status} for $url")
+    }
+    resp.body
+}
+
 priv fn net_fetch_text_core(
     config: HttpClientConfig,
     jar: view std.sync.Mutex<YoutubeDLCookieJar>,

@@ -1040,6 +1040,24 @@ pub fn yt_extract_player_response(text: str) -> Json fails { DlpError } {
 // Format parsing
 // ============================================================================
 
+priv fn yt_quality_index(q: str) -> f64 {
+    if q == "tiny" { 0.0 }
+    else if q == "audio_quality_ultralow" { 1.0 }
+    else if q == "audio_quality_low" { 2.0 }
+    else if q == "audio_quality_medium" { 3.0 }
+    else if q == "audio_quality_high" { 4.0 }
+    else if q == "small" { 5.0 }
+    else if q == "medium" { 6.0 }
+    else if q == "large" { 7.0 }
+    else if q == "hd720" { 8.0 }
+    else if q == "hd1080" { 9.0 }
+    else if q == "hd1440" { 10.0 }
+    else if q == "hd2160" { 11.0 }
+    else if q == "hd2880" { 12.0 }
+    else if q == "highres" { 13.0 }
+    else { -1.0 }
+}
+
 priv fn yt_ext_from_mime(mime: str) -> str {
     let base: str = match yt_find_opt(mime, ";") {
         .Some(i) => mime[0u64..i].trim().clone(),
@@ -1147,6 +1165,14 @@ priv fn yt_build_format(fmt: Json) -> Option<Info> {
         },
     }
     let format_note: str = if is_drc { "${base_name}, DRC" } else { base_name.clone() }
+    let aq_low: str = std.text.ascii_lower_str(audio_quality)
+    let q_raw: str = if (quality == "tiny" || quality.len() == 0u64) && aq_low.len() > 0u64 {
+        aq_low
+    } else {
+        std.text.ascii_lower_str(quality)
+    }
+    let q_idx: f64 = yt_quality_index(q_raw.clone())
+    let quality_num: f64 = if is_drc { q_idx - 0.5 } else { q_idx }
     let resolution: str = match (width_opt, height_opt) {
         (.Some(w), .Some(h)) => "${w}x${h}",
         _ => if is_audio { "audio only" } else { "" },
@@ -1178,6 +1204,7 @@ priv fn yt_build_format(fmt: Json) -> Option<Info> {
     out.set("format_id", Json.str(format_id))
     out.set("format_note", Json.str(format_note))
     out.set("source_preference", Json.int(-1i64))
+    out.set("quality", Json.num(std.text.show(quality_num)))
     out.set("fps", fps_val)
     match channels_opt { .Some(c) => out.set("audio_channels", Json.int(c)), .None => out.set("audio_channels", Json.Null) }
     out.set("height", height_val)

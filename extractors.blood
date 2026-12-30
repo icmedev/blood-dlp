@@ -253,12 +253,22 @@ pub fn suitable_extractor(url: str) -> Option<ExtractorDef> {
 
 /// Dispatches extraction for a registered `ie_key` (TestURL is built in; YouTube/generic delegate).
 pub fn extract_with(ie_key: str, url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
-    extract_with_opts(ie_key, url, Option.None)?
+    extract_with_all(ie_key, url, Option.None, [])?
 }
 
 /// Like `extract_with`, passing the resolved ydl params so extractors can honour
 /// request-scoped options (e.g. YouTube translated captions for `--write-auto-subs` / `--list-subs`).
 pub fn extract_with_opts(ie_key: str, url: str, params: Option<Info>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    extract_with_all(ie_key, url, params, [])?
+}
+
+/// Same as `extract_with`, forwarding parsed --extractor-args to YouTube client selection.
+pub fn extract_with_args(ie_key: str, url: str, extractor_args: Vec<(str, Vec<(str, Vec<str>)>)>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    extract_with_all(ie_key, url, Option.None, extractor_args)?
+}
+
+/// Full dispatch: forwards both request-scoped params (subtitles) and --extractor-args (player clients).
+pub fn extract_with_all(ie_key: str, url: str, params: Option<Info>, extractor_args: Vec<(str, Vec<(str, Vec<str>)>)>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
     if ie_key == "TestURL" {
         if !extractor_suitable("TestURL", url) {
             fail DlpError.make(.UnsupportedUrl, "Unsupported test URL: $url")
@@ -270,7 +280,9 @@ pub fn extract_with_opts(ie_key: str, url: str, params: Option<Info>) -> Info ne
         return info
     }
     if ie_key == "Youtube" {
-        return YoutubeIE.new().extract_opts(url, params)?
+        let req_clients: Vec<str> = yt_player_clients_from_extractor_args(extractor_args)
+        let include_translations: bool = yt_caption_params_flag(params.clone(), "writeautomaticsub") || yt_caption_params_flag(params, "listsubtitles")
+        return YoutubeIE.new().extract_with_clients_opts(url, req_clients, include_translations)?
     }
     if ie_key == "Generic" {
         return GenericIE.new().extract(url)?

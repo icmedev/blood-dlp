@@ -220,6 +220,26 @@ priv fn print_downloading_line(ydl: YoutubeDL, options: Options, eff_quiet: bool
     print_out("[info] ${vid}: Downloading ${n} format(s): ${fid}")
 }
 
+priv fn print_formats_table(info: Info, quiet: bool) needs { std.sys.Stdio } {
+    let vid: str = match info.get("id") {
+        .Some(v) => ytdl_json_to_display(v),
+        .None => "",
+    }
+    match render_formats_table(info) {
+        .Some(table) => {
+            if !quiet {
+                print_out("[info] Available formats for ${vid}:")
+            }
+            print_out(table)
+        },
+        .None => {
+            if !quiet {
+                print_out("${vid} has no formats")
+            }
+        },
+    }
+}
+
 priv fn emit_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
     let prints: Vec<str> = []
     for entry in options.forceprint.clone() {
@@ -317,7 +337,7 @@ priv fn process_one_url(mut ydl: YoutubeDL, options: Options, url: str, download
         }
     }
     let res: Result<Info, DlpError> = try {
-        let raw_info: Info = extract_with_opts(ie_key.clone(), url.clone(), Option.Some(ydl.params.clone()))?
+        let raw_info: Info = extract_with_all(ie_key.clone(), url.clone(), Option.Some(ydl.params.clone()), options.extractor_args_map.clone())?
         let with_defaults: Info = ytdl_add_default_extra_info(raw_info, Option.None, url.clone())
         let ie_name: str = match get_info_extractor(ie_key.clone()) {
             .Some(d) => d.name.clone(),
@@ -958,6 +978,11 @@ pub fn http_client_config_from_options(options: Options) -> HttpClientConfig {
     cfg
 }
 
+priv fn ffmpeg_available_local() -> bool needs { std.sys.Process } {
+    let pp: FFmpegPostProcessor = FFmpegPostProcessor.new(Option.None)
+    pp.available()
+}
+
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, HttpClient, http.Client, std.tasks.Tasks } {
     let parsed: Result<ParseOutcome, DlpError> = try parse_args(args.view_of())
     run_cli_parsed(parsed)
@@ -1005,6 +1030,7 @@ priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std
                 .None => Option.None,
             }
             let list_only: bool = options.list_subs && explicit_simulate is .None
+            let explicit_sim: bool = explicit_simulate ?? false
             let any_getting: bool = options.dumpjson || options.dump_single_json || options.get_title || options.get_id || options.get_url || options.get_duration || options.get_filename || options.get_thumbnail || options.get_description
             let eff_simulate: bool = match explicit_simulate {
                 .Some(v) => v,
@@ -1022,6 +1048,9 @@ priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std
             let limits: Limits = Limits.from_options(options.clone())
             let _ = limits
             let params: Info = build_ydl_params(options.clone(), list_only, eff_simulate)
+            let ffmpeg_ok: bool = ffmpeg_available_local()
+            params.set("ffmpeg_available", Json.bool(ffmpeg_ok))
+            params.set("ffmpeg_can_merge", Json.bool(ffmpeg_ok))
             let ydl: YoutubeDL = YoutubeDL.from_params(params.clone())
             ydl.options = options.clone()
             let download: bool = true
@@ -1040,7 +1069,10 @@ priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std
                             }
                             match res {
                                 .Ok(info) => {
-                                    if !list_only {
+                                    if options.listformats {
+                                        print_formats_table(info.clone(), options.quiet)
+                                    }
+                                    if !list_only && (!options.listformats || explicit_sim) {
                                         print_downloading_line(ydl, options.clone(), eff_quiet, info.clone())
                                     }
                                     match run_downloads(ydl, options.clone(), info.clone(), list_only, eff_simulate) {
@@ -1073,7 +1105,10 @@ priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std
                     for url in outcome.urls {
                         match process_one_url(mut ydl, options.clone(), url.clone(), download) {
                             .Ok(info) => {
-                                if !list_only {
+                                if options.listformats {
+                                    print_formats_table(info.clone(), options.quiet)
+                                }
+                                if !list_only && (!options.listformats || explicit_sim) {
                                     print_downloading_line(ydl, options.clone(), eff_quiet, info.clone())
                                 }
                                 match run_downloads(ydl, options.clone(), info.clone(), list_only, eff_simulate) {

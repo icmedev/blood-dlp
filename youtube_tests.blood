@@ -414,3 +414,178 @@ test "captions: HLS subtitle renditions merge ahead of automatic captions" {
     assert (jget_str(en_list[0].clone(), "url") ?? "") == "https://example.test/en.m3u8"
     assert (jget_str(en_list[1].clone(), "name") ?? "") == "English"
 }
+
+test "clients: contexts, headers, resolution and extractor args" {
+    assert (yt_client_context_fragment("tv_samsung") ?? "").contains("\"clientName\":\"TVHTML5\"")
+    assert (yt_client_context_fragment("tv_samsung") ?? "").contains("\"deviceMake\":\"Samsung\"")
+    assert (yt_client_context_fragment("tv_samsung") ?? "").contains("\"osName\":\"Tizen\"")
+    assert (yt_client_context_fragment("visionos") ?? "").contains("\"clientName\":\"VISIONOS\"")
+    assert (yt_client_context_fragment("web") ?? "").contains("\"clientName\":\"WEB\"")
+    assert (yt_client_context_fragment("web_safari") ?? "").contains("Version/15.5 Safari/605.1.15,gzip(gfe)")
+    assert (yt_client_context_fragment("android") ?? "").contains("\"clientName\":\"ANDROID\"")
+    assert (yt_client_context_fragment("android") ?? "").contains("\"androidSdkVersion\":30")
+    assert (yt_client_context_fragment("nope") ?? "").len() == 0u64
+    assert yt_client_number("tv_samsung") == "7"
+    assert yt_client_number("visionos") == "101"
+    assert yt_client_number("web") == "1"
+    assert yt_client_number("web_safari") == "1"
+    assert yt_client_number("web_embedded") == "56"
+    assert yt_client_number("android") == "3"
+    assert yt_client_version("tv_samsung") == "5.20260707"
+    assert yt_client_version("visionos") == "1.02"
+    assert yt_client_version("web") == "2.20260708.00.00"
+    assert yt_client_version("android") == "21.26.364"
+    assert yt_client_ua("tv_samsung").is_some()
+    assert yt_client_ua("web").is_none()
+    assert yt_client_known("web_safari")
+    assert !yt_client_known("tv")
+    let (c1, e1) = yt_resolve_clients([])
+    assert c1.len() == 2u64
+    assert c1[0] == "tv_samsung"
+    assert c1[1] == "visionos"
+    assert e1.len() == 0u64
+    let (c2, _e2) = yt_resolve_clients(["default", "-tv_samsung"])
+    assert c2.len() == 1u64
+    assert c2[0] == "visionos"
+    let (c3, _e3) = yt_resolve_clients(["web", "web_safari", "android"])
+    assert c3.len() == 3u64
+    assert c3[0] == "web"
+    assert c3[1] == "web_safari"
+    assert c3[2] == "android"
+    let (c4, _e4) = yt_resolve_clients(["all"])
+    assert c4.len() == 6u64
+    let args: Vec<(str, Vec<(str, Vec<str>)>)> = [("youtube", [("player_client", ["web", "-android"].to_vec())].to_vec())].to_vec()
+    let req: Vec<str> = yt_player_clients_from_extractor_args(args)
+    assert req.len() == 2u64
+    assert req[0] == "web"
+    assert req[1] == "-android"
+}
+
+test "clients: ytcfg parsing, player js url and sts extraction" {
+    let html: str = r#"<html><script>ytcfg.set({"STS":20802001,"WEB_PLAYER_CONTEXT_CONFIGS":{"WEB_PLAYER_CONTEXT_CONFIG_ID_LIVING_ROOM_WATCH":{"jsUrl":"/s/player/e03ac44d/tv-player-ias.vflset/tv-player-ias.js"}}});</script></html>"#
+    let cfg: Option<Json> = yt_parse_ytcfg_json(html)
+    assert cfg.is_some()
+    let c: Json = cfg ?? Json.Null
+    assert jget_int_any(c.clone(), "STS") == Option.Some(20802001i64)
+    assert (yt_extract_player_js_url(c) ?? "") == "https://www.youtube.com/s/player/e03ac44d/tv-player-ias.vflset/tv-player-ias.js"
+    assert yt_extract_sts_from_player_js("var a={signatureTimestamp:20802};") == Option.Some(20802i64)
+    assert yt_extract_sts_from_player_js(r#"{"signatureTimestamp":12345}"#) == Option.Some(12345i64)
+    assert yt_extract_sts_from_player_js("nothing here").is_none()
+    assert yt_extract_sts_from_player_js("sts:123").is_none()
+}
+
+test "clients: tv_samsung + visionos format merge and dedupe" {
+    let tv_text: str = r#"{"playabilityStatus":{"status":"OK"},"streamingData":{"formats":[{"itag":18,"url":"https://example.invalid/v18","quality":"small","audioQuality":"AUDIO_QUALITY_LOW","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","qualityLabel":"240p","width":320,"height":240,"fps":15,"bitrate":266531,"approxDurationMs":"19063","audioChannels":2,"audioSampleRate":"44100"}],"adaptiveFormats":[{"itag":140,"url":"https://example.invalid/v140","quality":"tiny","audioQuality":"AUDIO_QUALITY_MEDIUM","mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":130171,"averageBitrate":129796,"contentLength":"309288","approxDurationMs":"18933","audioChannels":2,"audioSampleRate":"44100"},{"itag":140,"url":"https://example.invalid/v140d","quality":"tiny","audioQuality":"AUDIO_QUALITY_MEDIUM","isDrc":true,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":130072,"averageBitrate":129650,"contentLength":"309197","approxDurationMs":"18933","audioChannels":2,"audioSampleRate":"44100"}]}}"#
+    let vis_text: str = r#"{"playabilityStatus":{"status":"OK"},"streamingData":{"adaptiveFormats":[{"itag":140,"url":"https://example.invalid/v140","quality":"tiny","audioQuality":"AUDIO_QUALITY_MEDIUM","mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":130171,"averageBitrate":129796,"contentLength":"309288","approxDurationMs":"18933","audioChannels":2,"audioSampleRate":"44100"},{"itag":139,"url":"https://example.invalid/v139","quality":"tiny","audioQuality":"AUDIO_QUALITY_LOW","mimeType":"audio/mp4; codecs=\"mp4a.40.5\"","bitrate":49140,"averageBitrate":49140,"contentLength":"117526","approxDurationMs":"18933","audioChannels":2,"audioSampleRate":"22050"}]}}"#
+    let st: YtFormatCollectState = YtFormatCollectState.new()
+    st.add_https_from_pr(yt_parse_json(tv_text)?)
+    st.add_https_from_pr(yt_parse_json(vis_text)?)
+    assert st.formats.len() == 4u64
+    let ids: Vec<str> = []
+    for f in st.formats.clone() {
+        ids.push(f.get_str("format_id") ?? "")
+    }
+    assert ids[0] == "18"
+    assert ids[1] == "140"
+    assert ids[2] == "140-drc"
+    assert ids[3] == "139"
+    let f18: Info = st.formats[0].clone()
+    assert (f18.get_str("vcodec") ?? "") == "avc1.42001E"
+    assert (f18.get_str("acodec") ?? "") == "mp4a.40.2"
+    assert (f18.get_str("resolution") ?? "") == "320x240"
+    assert (f18.get_str("format_note") ?? "") == "240p"
+    assert (f18.get_f64("quality") ?? 0.0) == 5.0
+    assert f18.get("container").is_none()
+    assert (f18.get("abr") ?? Json.int(1i64)) is Json.Null
+    assert (f18.get("vbr") ?? Json.int(1i64)) is Json.Null
+    assert f18.get_i64("filesize_approx") == Option.Some(635110i64)
+    assert f18.get_i64("filesize") == Option.None
+    assert f18.get_i64("audio_channels") == Option.Some(2i64)
+    assert f18.get_i64("asr") == Option.Some(44100i64)
+    let f140: Info = st.formats[1].clone()
+    assert (f140.get_f64("quality") ?? 0.0) == 3.0
+    assert (f140.get_str("container") ?? "") == "m4a_dash"
+    let f140d: Info = st.formats[2].clone()
+    assert (f140d.get_f64("quality") ?? 0.0) == 2.5
+    assert (f140d.get_str("format_note") ?? "") == "medium, DRC"
+    let f139: Info = st.formats[3].clone()
+    assert (f139.get_f64("quality") ?? 0.0) == 2.0
+}
+
+test "formats: HLS manifest formats quality, dedupe and resolution" {
+    let pr_text: str = r#"{"streamingData":{"adaptiveFormats":[{"itag":278,"url":"https://example.invalid/v278","quality":"tiny","mimeType":"video/webm; codecs=\"vp9\"","width":192,"height":144,"fps":15,"averageBitrate":81831},{"itag":133,"url":"https://example.invalid/v133","quality":"small","mimeType":"video/mp4; codecs=\"avc1.4D400C\"","width":320,"height":240,"fps":15,"averageBitrate":183848}]}}"#
+    let st: YtFormatCollectState = YtFormatCollectState.new()
+    st.add_https_from_pr(yt_parse_json(pr_text)?)
+    assert st.formats.len() == 2u64
+    let hls: Vec<Info> = []
+    let a: Info = Info.new()
+    a.set("url", Json.str("https://example.invalid/itag/269/playlist.m3u8"))
+    a.set("format_id", Json.str(""))
+    a.set("vcodec", Json.str("avc1.4D400B"))
+    a.set("acodec", Json.str("none"))
+    a.set("height", Json.int(144))
+    a.set("fps", Json.num("15.0"))
+    a.set("tbr", Json.num("139.566"))
+    hls.push(a)
+    let b: Info = Info.new()
+    b.set("url", Json.str("https://example.invalid/itag/233/playlist.m3u8"))
+    b.set("format_id", Json.str(""))
+    b.set("vcodec", Json.str("none"))
+    b.set("fps", Json.num("1.0"))
+    hls.push(b)
+    let c: Info = Info.new()
+    c.set("url", Json.str("https://example.invalid/itag/229/playlist.m3u8"))
+    c.set("format_id", Json.str(""))
+    c.set("vcodec", Json.str("avc1.4D400C"))
+    c.set("acodec", Json.str("none"))
+    c.set("height", Json.int(240))
+    hls.push(c)
+    let d: Info = Info.new()
+    d.set("url", Json.str("https://example.invalid/itag/133/playlist.m3u8"))
+    d.set("format_id", Json.str(""))
+    d.set("vcodec", Json.str("avc1.4D400C"))
+    d.set("acodec", Json.str("none"))
+    d.set("height", Json.int(240))
+    hls.push(d)
+    let e: Info = Info.new()
+    e.set("url", Json.str("https://example.invalid/itag/269/playlist2.m3u8"))
+    e.set("format_id", Json.str(""))
+    e.set("vcodec", Json.str("avc1.4D400B"))
+    e.set("acodec", Json.str("none"))
+    hls.push(e)
+    st.add_hls_formats(hls)
+    assert st.formats.len() == 6u64
+    let f269: Info = st.formats[2].clone()
+    assert (f269.get_str("format_id") ?? "") == "269"
+    assert (f269.get_f64("quality") ?? -9.0) == 0.0
+    assert f269.get_i64("source_preference") == Option.Some(-1i64)
+    assert f269.get_i64("height") == Option.Some(144i64)
+    let f233: Info = st.formats[3].clone()
+    assert (f233.get_str("format_id") ?? "") == "233"
+    assert (f233.get_str("resolution") ?? "") == "audio only"
+    assert (f233.get_f64("quality") ?? -9.0) == -1.0
+    assert f233.get_i64("source_preference") == Option.Some(-1i64)
+    assert (f233.get("fps") ?? Json.int(1i64)) is Json.Null
+    let f229: Info = st.formats[4].clone()
+    assert (f229.get_str("format_id") ?? "") == "229"
+    assert (f229.get_f64("quality") ?? -9.0) == 5.0
+    let f133h: Info = st.formats[5].clone()
+    assert (f133h.get_str("format_id") ?? "") == "133-hls"
+    assert (f133h.get_f64("quality") ?? -9.0) == 5.0
+}
+
+test "clients: live detection and videoDetails fill" {
+    let live_pr: Json = yt_parse_json(r#"{"videoDetails":{"videoId":"abc","isLive":true}}"#)?
+    assert yt_pr_is_live(live_pr)
+    let live_mf: Json = yt_parse_json(r#"{"microformat":{"playerMicroformatRenderer":{"liveBroadcastDetails":{"isLiveNow":true}}}}"#)?
+    assert yt_pr_is_live(live_mf)
+    let vod: Json = yt_parse_json(r#"{"videoDetails":{"videoId":"abc","isLive":false}}"#)?
+    assert !yt_pr_is_live(vod)
+    let primary: Json = yt_parse_json(r#"{"videoDetails":{"videoId":"abc","lengthSeconds":"19"},"playabilityStatus":{"status":"OK"}}"#)?
+    let fallback: Json = yt_parse_json(r#"{"videoDetails":{"videoId":"abc","title":"Me at the zoo","author":"jawed","lengthSeconds":"19"}}"#)?
+    let filled: Json = yt_pr_fill_video_details(primary, fallback)
+    let vd: Json = jget(filled, "videoDetails") ?? Json.Null
+    assert (jget_str(vd.clone(), "title") ?? "") == "Me at the zoo"
+    assert (jget_str(vd.clone(), "author") ?? "") == "jawed"
+    assert (jget_str(vd, "videoId") ?? "") == "abc"
+}

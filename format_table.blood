@@ -1,0 +1,310 @@
+namespace bdlp
+
+// ============================================================================
+// yt-dlp-style format table for -F / --list-formats
+// Port of YoutubeDL.render_formats_table (table mode) + render_table usage.
+// ============================================================================
+
+priv fn ft_str(f: Json, key: str) -> Option<str> {
+    match jget(f, key) {
+        .Some(v) => v.as_str(),
+        .None => Option.None,
+    }
+}
+
+priv fn ft_num(f: Json, key: str) -> Option<f64> {
+    match jget(f, key) {
+        .Some(v) => match v {
+            Json.Num { text, .. } => Option.Some(std.num.parse_f64(text) ?? 0.0),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn ft_int(f: Json, key: str) -> Option<i64> {
+    match ft_num(f, key) {
+        .Some(v) => Option.Some(v.to_i64()),
+        .None => Option.None,
+    }
+}
+
+/// Python round(): ties to even.
+pub fn ft_py_round(x: f64) -> i64 {
+    if x >= 0.0 {
+        let fl: f64 = std.f64.floor(x)
+        let diff: f64 = x - fl
+        let fli: i64 = fl.to_i64()
+        if diff > 0.5 {
+            return fli + 1i64
+        }
+        if diff < 0.5 {
+            return fli
+        }
+        if fli % 2i64 == 0i64 {
+            fli
+        } else {
+            fli + 1i64
+        }
+    } else {
+        -ft_py_round(-x)
+    }
+}
+
+/// yt-dlp utils.format_bytes: format_decimal_suffix(bytes, '%.2f%sB', factor=1024).
+pub fn ft_format_bytes(bytes: f64) -> str {
+    if bytes < 0.0 {
+        return "N/A"
+    }
+    let suffixes: [str; 9] = ["", "k", "M", "G", "T", "P", "E", "Z", "Y"]
+    let factor: f64 = 1024.0
+    let exponent: u64 = 0u64
+    let converted: f64 = bytes
+    if bytes > 0.0 {
+        while exponent < 8u64 && converted >= factor {
+            converted = converted / factor
+            exponent += 1u64
+        }
+    }
+    let suffix: str = suffixes[exponent].clone()
+    if factor == 1024.0 {
+        if suffix == "k" {
+            suffix = "Ki"
+        } else if suffix.len() > 0u64 {
+            suffix = "${suffix}i"
+        }
+    }
+    let body: str = std.text.fmt_f64_fixed_ties_even(converted, 2u64)
+    "${body}${suffix}B"
+}
+
+/// format_decimal_suffix(num, '%d%s', factor=1000) used for ASR.
+priv fn ft_decimal_suffix_int(num: f64) -> str {
+    if num < 0.0 {
+        return ""
+    }
+    let suffixes: [str; 9] = ["", "k", "M", "G", "T", "P", "E", "Z", "Y"]
+    let factor: f64 = 1000.0
+    let exponent: u64 = 0u64
+    let converted: f64 = num
+    if num > 0.0 {
+        while exponent < 8u64 && converted >= factor {
+            converted = converted / factor
+            exponent += 1u64
+        }
+    }
+    "${converted.to_i64()}${suffixes[exponent]}"
+}
+
+pub fn ft_shorten_protocol_name(proto: str) -> str {
+    match proto {
+        "m3u8_native" => "m3u8",
+        "m3u8" => "m3u8F",
+        "rtmp_ffmpeg" => "rtmpF",
+        "http_dash_segments" => "dash",
+        "http_dash_segments_generator" => "dashG",
+        "websocket_frag" => "WSfrag",
+        _ => proto.clone(),
+    }
+}
+
+priv fn ft_simplified_codec(f: Json, field: str) -> str {
+    let codec: str = ft_str(f.clone(), field) ?? ""
+    if codec.len() == 0u64 {
+        return "unknown"
+    }
+    if codec != "none" {
+        let parts: Vec<str> = codec.split(".")
+        let n: u64 = if parts.len() > 4u64 { 4u64 } else { parts.len() }
+        let out: Vec<str> = []
+        for i in 0..n {
+            out.push(parts[i].clone())
+        }
+        return std.text.join(out, ".")
+    }
+    let vc: str = ft_str(f.clone(), "vcodec") ?? ""
+    let ac: str = ft_str(f.clone(), "acodec") ?? ""
+    if field == "vcodec" && ac == "none" {
+        return "images"
+    }
+    if field == "acodec" && vc == "none" {
+        return ""
+    }
+    if field == "vcodec" { "audio only" } else { "video only" }
+}
+
+priv fn ft_format_resolution(f: Json) -> str {
+    let vc: str = ft_str(f.clone(), "vcodec") ?? ""
+    let ac: str = ft_str(f.clone(), "acodec") ?? ""
+    if vc == "none" && ac != "none" {
+        return "audio only"
+    }
+    match ft_str(f.clone(), "resolution") {
+        .Some(r) => if r.len() > 0u64 { return r.clone() },
+        .None => {},
+    }
+    let w: Option<i64> = ft_int(f.clone(), "width")
+    let h: Option<i64> = ft_int(f, "height")
+    match (w, h) {
+        (.Some(wv), .Some(hv)) => "${wv}x${hv}",
+        (.None, .Some(hv)) => "${hv}p",
+        (.Some(wv), .None) => "${wv}x?",
+        _ => "unknown",
+    }
+}
+
+pub fn render_formats_table(info: Info) -> Option<str> {
+    let formats: Vec<Json> = match info.get("formats") {
+        .Some(v) => v.as_list() ?? [],
+        .None => [],
+    }
+    if formats.len() == 0u64 {
+        return Option.None
+    }
+    let duration_opt: Option<f64> = match info.get("duration") {
+        .Some(v) => v.as_f64(),
+        .None => Option.None,
+    }
+    let rows: Vec<Vec<str>> = []
+    for f in formats {
+        match ft_num(f.clone(), "preference") {
+            .Some(pref) => if pref < -1000.0 { continue },
+            .None => {},
+        }
+        let row: Vec<str> = []
+        row.push(ft_str(f.clone(), "format_id") ?? "")
+        let ext: str = ft_str(f.clone(), "ext") ?? ""
+        row.push(ext.clone())
+        row.push(ft_format_resolution(f.clone()))
+        match ft_num(f.clone(), "fps") {
+            .Some(fps) => if fps != 0.0 {
+                row.push("\t${ft_py_round(fps)}")
+            } else {
+                row.push("")
+            },
+            .None => row.push(""),
+        }
+        match ft_str(f.clone(), "dynamic_range") {
+            .Some(dr) => if dr.len() > 0u64 && dr != "SDR" {
+                row.push(dr.replace("HDR", ""))
+            } else {
+                row.push("")
+            },
+            .None => row.push(""),
+        }
+        match ft_int(f.clone(), "audio_channels") {
+            .Some(ch) => if ch != 0i64 {
+                row.push("\t${ch}")
+            } else {
+                row.push("")
+            },
+            .None => row.push(""),
+        }
+        row.push("|")
+        let fs_cell: str = ""
+        match ft_num(f.clone(), "filesize") {
+            .Some(fs) => if fs > 0.0 {
+                fs_cell = " \t${ft_format_bytes(fs)}"
+            },
+            .None => {},
+        }
+        if fs_cell.len() == 0u64 {
+            match ft_num(f.clone(), "filesize_approx") {
+                .Some(fa) => if fa > 0.0 {
+                    fs_cell = "≈\t${ft_format_bytes(fa)}"
+                },
+                .None => {},
+            }
+        }
+        if fs_cell.len() == 0u64 {
+            match (ft_num(f.clone(), "tbr"), duration_opt) {
+                (.Some(t), .Some(d)) => {
+                    if t > 0.0 && d > 0.0 {
+                        let approx: i64 = (d * t * 125.0).to_i64()
+                        if approx > 0i64 {
+                            fs_cell = "~\t${ft_format_bytes(approx.to_f64())}"
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        row.push(fs_cell)
+        match ft_num(f.clone(), "tbr") {
+            .Some(t) => if t != 0.0 {
+                row.push("\t${ft_py_round(t)}k")
+            } else {
+                row.push("")
+            },
+            .None => row.push(""),
+        }
+        let proto: str = ft_str(f.clone(), "protocol") ?? ""
+        row.push(ft_shorten_protocol_name(proto))
+        row.push("|")
+        row.push(ft_simplified_codec(f.clone(), "vcodec"))
+        match ft_num(f.clone(), "vbr") {
+            .Some(v) => if v != 0.0 {
+                row.push("\t${ft_py_round(v)}k")
+            } else {
+                row.push("")
+            },
+            .None => row.push(""),
+        }
+        row.push(ft_simplified_codec(f.clone(), "acodec"))
+        match ft_num(f.clone(), "abr") {
+            .Some(v) => if v != 0.0 {
+                row.push("\t${ft_py_round(v)}k")
+            } else {
+                row.push("")
+            },
+            .None => row.push(""),
+        }
+        match ft_num(f.clone(), "asr") {
+            .Some(v) => if v != 0.0 {
+                row.push("\t${ft_decimal_suffix_int(v)}")
+            } else {
+                row.push("")
+            },
+            .None => row.push(""),
+        }
+        let more_parts: Vec<str> = []
+        if ext == "f4f" || ext == "f4m" {
+            more_parts.push("UNSUPPORTED")
+        }
+        let has_drm: bool = match jget(f.clone(), "has_drm") {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        }
+        if has_drm {
+            more_parts.push("DRM")
+        }
+        let note: str = ft_str(f.clone(), "format_note") ?? ""
+        if note.len() > 0u64 {
+            more_parts.push(note)
+        }
+        let container: str = ft_str(f.clone(), "container") ?? ""
+        if container.len() > 0u64 && container != ext {
+            more_parts.push(container)
+        }
+        let inner: str = std.text.join(more_parts, ", ")
+        let lang: str = ft_str(f.clone(), "language") ?? ""
+        let more: str = if lang.len() > 0u64 && inner.len() > 0u64 {
+            "[${lang}] ${inner}"
+        } else if lang.len() > 0u64 {
+            "[${lang}]"
+        } else {
+            inner
+        }
+        row.push(more)
+        rows.push(row)
+    }
+    if rows.len() == 0u64 {
+        return Option.None
+    }
+    let header: Vec<str> = [
+        "ID", "EXT", "RESOLUTION", "\tFPS", "HDR", "CH", "|",
+        "\tFILESIZE", "\tTBR", "PROTO", "|",
+        "VCODEC", "\tVBR", "ACODEC", "\tABR", "\tASR", "MORE INFO",
+    ].to_vec()
+    Option.Some(render_table(header, rows, Option.Some("-".clone()), 0u64, true))
+}

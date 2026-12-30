@@ -1109,28 +1109,80 @@ priv fn yt_mime_codec(mime: str) -> Option<str> {
     }
 }
 
+priv fn yt_mime_codecs(mime: str) -> Option<str> {
+    let key: str = "codecs=\""
+    if !mime.contains(key) {
+        return Option.None
+    }
+    let i: u64 = mime.find(key) ?? 0u64
+    let start: u64 = i + key.len()
+    if start > mime.len() {
+        return Option.None
+    }
+    let rest: str = mime[start..mime.len()].clone()
+    if rest.contains("\"") {
+        let j: u64 = rest.find("\"") ?? 0u64
+        Option.Some(rest[0u64..j].clone())
+    } else {
+        Option.None
+    }
+}
+
 priv fn yt_build_format(fmt: Json) -> Option<Info> {
-    let itag_opt: Option<i64> = jget_int_any(fmt, "itag")
+    let itag_opt: Option<i64> = jget_int_any(fmt.clone(), "itag")
     let itag: str = match itag_opt {
         .Some(v) => "${v}",
         .None => return Option.None,
     }
-    let is_drc: bool = jget_bool(fmt, "isDrc") ?? false
+    let is_drc: bool = jget_bool(fmt.clone(), "isDrc") ?? false
     let format_id: str = if is_drc { "${itag}-drc" } else { itag.clone() }
-    let mime: str = jget_str(fmt, "mimeType") ?? ""
-    let ext: str = yt_ext_from_mime(mime)
-    let is_audio: bool = mime.starts_with("audio/")
-    let is_video: bool = mime.starts_with("video/")
-    let codec: Option<str> = yt_mime_codec(mime)
-    let vcodec: str = if is_video {
-        match codec.clone() { .Some(c) => c, .None => "" }
-    } else {
-        "none"
+    let (lang_opt, lang_pref): (Option<str>, i64) = match jget(fmt.clone(), "audioTrack") {
+        .Some(at) => {
+            let dn: str = std.text.ascii_lower_str(jget_str(at.clone(), "displayName") ?? "")
+            let code_opt: Option<str> = match jget_str(at.clone(), "id") {
+                .Some(aid) => {
+                    let parts: Vec<str> = aid.split(".")
+                    if parts.len() > 0u64 && parts[0].len() > 0u64 { Option.Some(parts[0].clone()) } else { Option.None }
+                },
+                .None => Option.None,
+            }
+            if dn.contains("descriptive") {
+                let joined: str = match code_opt.clone() {
+                    .Some(c) => "${c}-desc",
+                    .None => "desc",
+                }
+                (Option.Some(joined), -10i64)
+            } else if dn.contains("original") {
+                (code_opt, 10i64)
+            } else if jget_bool(at, "audioIsDefault") ?? false {
+                (code_opt, 5i64)
+            } else {
+                (code_opt, -1i64)
+            }
+        },
+        .None => (Option.None, -1i64),
     }
-    let acodec: str = if is_audio {
-        match codec.clone() { .Some(c) => c, .None => "" }
-    } else {
-        "none"
+    let mime: str = jget_str(fmt.clone(), "mimeType") ?? ""
+    let ext: str = yt_ext_from_mime(mime.clone())
+    let mime_is_audio: bool = mime.starts_with("audio/")
+    let mime_is_video: bool = mime.starts_with("video/")
+    let codecs_info: Info = match yt_mime_codecs(mime.clone()) {
+        .Some(cs) => parse_codecs_info(cs),
+        .None => Info.new(),
+    }
+    let vcodec: str = match codecs_info.get_str("vcodec") {
+        .Some(v) => v.clone(),
+        .None => if mime_is_video { yt_mime_codec(mime.clone()) ?? "" } else { "none" },
+    }
+    let acodec: str = match codecs_info.get_str("acodec") {
+        .Some(a) => a.clone(),
+        .None => if mime_is_audio { yt_mime_codec(mime.clone()) ?? "" } else { "none" },
+    }
+    let is_video: bool = vcodec.len() > 0u64 && vcodec != "none"
+    let is_audio: bool = acodec.len() > 0u64 && acodec != "none"
+    let hdr_opt: Option<str> = match codecs_info.get_str("dynamic_range") {
+        .Some(h) => if h.len() > 0u64 { Option.Some(h.clone()) } else { Option.None },
+        .None => Option.None,
     }
     let width_opt: Option<i64> = jget_int_any(fmt, "width")
     let height_opt: Option<i64> = jget_int_any(fmt, "height")
@@ -1173,9 +1225,16 @@ priv fn yt_build_format(fmt: Json) -> Option<Info> {
     }
     let q_idx: f64 = yt_quality_index(q_raw.clone())
     let quality_num: f64 = if is_drc { q_idx - 0.5 } else { q_idx }
+    let src_pref: i64 = -1i64
+    if itag == "22" {
+        src_pref = -5i64
+    }
+    if base_name.contains("Premium") {
+        src_pref += 100i64
+    }
     let resolution: str = match (width_opt, height_opt) {
         (.Some(w), .Some(h)) => "${w}x${h}",
-        _ => if is_audio { "audio only" } else { "" },
+        _ => if is_audio || (mime_is_audio && !is_video) { "audio only" } else { "" },
     }
     let fps_val: Json = match fps_opt {
         .Some(f) => if f > 1i64 { Json.int(f) } else { Json.Null },
@@ -1185,25 +1244,38 @@ priv fn yt_build_format(fmt: Json) -> Option<Info> {
     let height_val: Json = match height_opt { .Some(h) => Json.int(h), .None => Json.Null }
     let filesize_val: Json = match filesize_opt { .Some(s) => Json.int(s), .None => Json.Null }
     let tbr_val: Json = match tbr { .Some(t) => Json.num(std.text.show(t)), .None => Json.Null }
-    let abr_val: Json = if is_audio {
+    let abr_val: Json = if is_audio && is_video {
+        Json.Null
+    } else if is_audio || (mime_is_audio && !is_video) {
         match tbr { .Some(t) => Json.num(std.text.show(t)), .None => Json.Null }
     } else {
         Json.int(0i64)
     }
-    let vbr_val: Json = if is_audio {
+    let vbr_val: Json = if is_audio && is_video {
+        Json.Null
+    } else if is_audio || (mime_is_audio && !is_video) {
         Json.int(0i64)
     } else {
         match tbr { .Some(t) => Json.num(std.text.show(t)), .None => Json.Null }
     }
-    let asr_opt: Option<i64> = jget_int_any(fmt, "audioSampleRate")
-    let channels_opt: Option<i64> = jget_int_any(fmt, "audioChannels")
+    let approx_ms_opt: Option<f64> = jget_f64_any(fmt.clone(), "approxDurationMs")
+    let filesize_approx_val: Json = match (tbr, approx_ms_opt) {
+        (.Some(t), .Some(ms)) => {
+            let dur_s: f64 = ms / 1000.0
+            Json.int((dur_s * t * 125.0).to_i64())
+        },
+        _ => Json.Null,
+    }
+    let asr_opt: Option<i64> = jget_int_any(fmt.clone(), "audioSampleRate")
+    let channels_opt: Option<i64> = jget_int_any(fmt.clone(), "audioChannels")
 
     let out: Info = Info.new()
     match asr_opt { .Some(a) => out.set("asr", Json.int(a)), .None => out.set("asr", Json.Null) }
     out.set("filesize", filesize_val)
+    out.set("filesize_approx", filesize_approx_val)
     out.set("format_id", Json.str(format_id))
     out.set("format_note", Json.str(format_note))
-    out.set("source_preference", Json.int(-1i64))
+    out.set("source_preference", Json.int(src_pref))
     out.set("quality", Json.num(std.text.show(quality_num)))
     out.set("fps", fps_val)
     match channels_opt { .Some(c) => out.set("audio_channels", Json.int(c)), .None => out.set("audio_channels", Json.Null) }
@@ -1211,16 +1283,21 @@ priv fn yt_build_format(fmt: Json) -> Option<Info> {
     out.set("has_drm", Json.bool(false))
     out.set("tbr", tbr_val)
     out.set("width", width_val)
-    out.set("language", Json.Null)
+    match lang_opt { .Some(l) => out.set("language", Json.str(l)), .None => out.set("language", Json.Null) }
+    out.set("language_preference", Json.int(lang_pref))
     out.set("ext", Json.str(ext.clone()))
     out.set("vcodec", Json.str(vcodec.clone()))
     out.set("acodec", Json.str(acodec.clone()))
     if is_video {
-        out.set("dynamic_range", Json.str("SDR"))
+        match hdr_opt {
+            .Some(h) => out.set("dynamic_range", Json.str(h.clone())),
+            .None => out.set("dynamic_range", Json.str("SDR")),
+        }
     } else {
         out.set("dynamic_range", Json.Null)
     }
-    if is_video || is_audio {
+    let single_stream: bool = vcodec == "none" || acodec == "none"
+    if single_stream && (is_video || is_audio) {
         out.set("container", Json.str("${ext}_dash"))
     }
     out.set("protocol", Json.str("https"))
@@ -1326,6 +1403,278 @@ priv fn yt_collect_formats(pr: Json) -> Vec<Info> {
         },
     }
     out
+}
+
+// ============================================================================
+// Multi-client format collection (yt-dlp _extract_formats_and_subtitles)
+// ============================================================================
+
+pub struct YtFormatCollectState {
+    pub formats: Vec<Info> = [],
+    pub seen_https: Vec<str> = [],
+    pub seen_hls: Vec<str> = [],
+    pub https_itags: Vec<str> = [],
+    pub itag_q: Vec<(str, f64)> = [],
+    pub res_q: Vec<(i64, f64)> = [],
+}
+
+pub fn YtFormatCollectState.new() -> YtFormatCollectState {
+    YtFormatCollectState {}
+}
+
+priv fn yt_map_get_sf(m: Vec<(str, f64)>, key: str) -> Option<f64> {
+    for i in 0..m.len() {
+        if m[i].0 == key {
+            return Option.Some(m[i].1)
+        }
+    }
+    Option.None
+}
+
+priv fn yt_map_get_if(m: Vec<(i64, f64)>, key: i64) -> Option<f64> {
+    for i in 0..m.len() {
+        if m[i].0 == key {
+            return Option.Some(m[i].1)
+        }
+    }
+    Option.None
+}
+
+priv fn yt_format_quality_metric(fmt: Json) -> f64 {
+    let itag_str: str = match jget_int_any(fmt.clone(), "itag") {
+        .Some(v) => "${v}",
+        .None => "",
+    }
+    let quality: str = jget_str(fmt.clone(), "quality") ?? ""
+    let audio_quality: str = jget_str(fmt.clone(), "audioQuality") ?? ""
+    let qname: str = ""
+    if quality == "tiny" || quality.len() == 0u64 {
+        if audio_quality.len() > 0u64 {
+            qname = std.text.ascii_lower_str(audio_quality)
+        } else {
+            qname = std.text.ascii_lower_str(quality)
+        }
+    } else {
+        qname = std.text.ascii_lower_str(quality)
+    }
+    if itag_str == "17" {
+        qname = "tiny"
+    }
+    let q_idx: f64 = yt_quality_index(qname)
+    let is_drc: bool = jget_bool(fmt, "isDrc") ?? false
+    if is_drc { q_idx - 0.5 } else { q_idx }
+}
+
+pub fn YtFormatCollectState.add_https_from_pr(mut st: YtFormatCollectState, pr: Json) {
+    match jget(pr, "streamingData") {
+        .Some(sd) => {
+            let list_names: Vec<str> = ["formats", "adaptiveFormats"].to_vec()
+            for list_name in list_names {
+                for fmt in jget_list(sd.clone(), list_name) {
+                    match jget_int_any(fmt.clone(), "targetDurationSec") {
+                        .Some(tds) => if tds > 0i64 { continue },
+                        .None => {},
+                    }
+                    let itag: str = match jget_int_any(fmt.clone(), "itag") {
+                        .Some(v) => "${v}",
+                        .None => continue,
+                    }
+                    let is_drc: bool = jget_bool(fmt.clone(), "isDrc") ?? false
+                    let audio_track_id: str = match jget(fmt.clone(), "audioTrack") {
+                        .Some(at) => jget_str(at, "id") ?? "",
+                        .None => "",
+                    }
+                    let key: str = "${itag}|${audio_track_id}|${if is_drc { "1" } else { "0" }}"
+                    if st.seen_https.contains(key.clone()) {
+                        continue
+                    }
+                    let qv: f64 = yt_format_quality_metric(fmt.clone())
+                    let found_q: bool = false
+                    for i in 0..st.itag_q.len() {
+                        if st.itag_q[i].0 == itag {
+                            st.itag_q[i] = (itag.clone(), qv)
+                            found_q = true
+                        }
+                    }
+                    if !found_q {
+                        st.itag_q.push((itag.clone(), qv))
+                    }
+                    match jget_int_any(fmt.clone(), "height") {
+                        .Some(h) => {
+                            if h > 0i64 {
+                                let found_h: bool = false
+                                for i in 0..st.res_q.len() {
+                                    if st.res_q[i].0 == h {
+                                        st.res_q[i] = (h, qv)
+                                        found_h = true
+                                    }
+                                }
+                                if !found_h {
+                                    st.res_q.push((h, qv))
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                    match yt_build_format(fmt.clone()) {
+                        .Some(f) => {
+                            let has_url: bool = match f.get("url") {
+                                .Some(u) => (u.as_str() ?? "").len() > 0u64,
+                                .None => false,
+                            }
+                            if has_url {
+                                st.seen_https.push(key)
+                                st.https_itags.push(itag.clone())
+                                st.formats.push(f)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn YtFormatCollectState.add_hls_formats(mut st: YtFormatCollectState, hls_formats: Vec<Info>) {
+    for hf in hls_formats {
+        let hurl: str = match hf.get("url") {
+            .Some(u) => u.as_str() ?? "",
+            .None => "",
+        }
+        let itag: str = match yt_itag_from_url(hurl) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let lang: str = match hf.get("language") {
+            .Some(l) => l.as_str() ?? "",
+            .None => "",
+        }
+        let key: str = "${itag}|${lang}"
+        if st.seen_hls.contains(key.clone()) {
+            continue
+        }
+        st.seen_hls.push(key)
+        let has_https_same_itag: bool = false
+        for e in st.https_itags.clone() {
+            if e == itag {
+                has_https_same_itag = true
+            }
+        }
+        let fid: str = if has_https_same_itag { "${itag}-hls" } else { itag.clone() }
+        let hf_owned: Info = hf.clone()
+        hf_owned.set("format_id", Json.str(fid))
+        match hf_owned.get("fps") {
+            .Some(fv) => {
+                let fps_num: f64 = fv.as_f64() ?? 0.0
+                if fps_num <= 1.0 {
+                    hf_owned.set("fps", Json.Null)
+                }
+            },
+            .None => {},
+        }
+        let vc: str = match hf_owned.get("vcodec") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let ac_is_none: bool = match hf_owned.get("acodec") {
+            .Some(v) => match v.as_str() { .Some(a) => a == "none", .None => false },
+            .None => false,
+        }
+        if vc == "none" && !ac_is_none {
+            hf_owned.set("resolution", Json.str("audio only"))
+        }
+        match hf_owned.get("source_preference") {
+            .Some(Json.Null) => hf_owned.set("source_preference", Json.int(-1i64)),
+            .None => hf_owned.set("source_preference", Json.int(-1i64)),
+            _ => {},
+        }
+        if itag == "616" || itag == "235" {
+            let note_old: str = match hf_owned.get("format_note") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            let new_note: str = if note_old.len() > 0u64 { "${note_old} Premium" } else { "Premium" }
+            hf_owned.set("format_note", Json.str(new_note))
+            let sp_now: i64 = hf_owned.get_i64("source_preference") ?? -1i64
+            hf_owned.set("source_preference", Json.int(sp_now + 100i64))
+        }
+        let q_final: f64 = match yt_map_get_sf(st.itag_q.clone(), itag.clone()) {
+            .Some(q) => q,
+            .None => -1.0,
+        }
+        if q_final == -1.0 {
+            match jget_int_any(hf_owned.to_json(), "height") {
+                .Some(h) => {
+                    if h > 0i64 {
+                        let best_key: i64 = 0i64
+                        let best_diff: i64 = -1i64
+                        let found: bool = false
+                        for e in st.res_q.clone() {
+                            let diff: i64 = if e.0 >= h { e.0 - h } else { h - e.0 }
+                            if !found || diff < best_diff {
+                                found = true
+                                best_key = e.0
+                                best_diff = diff
+                            }
+                        }
+                        if found {
+                            match yt_map_get_if(st.res_q.clone(), best_key) {
+                                .Some(qq) => q_final = qq,
+                                .None => {},
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        hf_owned.set("quality", Json.num(std.text.show(q_final)))
+        st.formats.push(hf_owned)
+    }
+}
+
+priv fn yt_collect_merged_formats(ie: YoutubeIE, prs: Vec<Json>, video_id: str) -> (Vec<Info>, Info) needs { HttpClient } {
+    let st: YtFormatCollectState = YtFormatCollectState.new()
+    let hls_subs_all: Info = Info.new()
+    for pr in prs {
+        st.add_https_from_pr(pr.clone())
+        let hls_opt: Option<str> = match jget(pr, "streamingData") {
+            .Some(sd) => jget_str(sd, "hlsManifestUrl"),
+            .None => Option.None,
+        }
+        match hls_opt {
+            .Some(hls_url) => {
+                if hls_url.len() > 0u64 {
+                    let m3u8_fetched: Option<(HttpResponse, str)> = try { .Some(HttpClient.fetch_text(HttpRequest.get(hls_url.clone()))?) } catch { DlpError { .. } => .None }
+                    match m3u8_fetched {
+                        .Some((resp, doc)) => {
+                            let m3u8_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { hls_url.clone() }
+                            let parsed_fmts: Result<(Vec<Info>, Info), DlpError> = try { ie.base.parse_m3u8_formats_and_subtitles_opts(doc, m3u8_url, video_id.clone(), Option.Some("mp4"), "m3u8_native", false, Option.None)? }
+                            match parsed_fmts {
+                                .Ok((hls_formats, hls_subs)) => {
+                                    st.add_hls_formats(hls_formats)
+                                    for lang in hls_subs.keys() {
+                                        if !hls_subs_all.contains(lang.clone()) {
+                                            match hls_subs.get(lang.clone()) {
+                                                .Some(v) => hls_subs_all.set(lang.clone(), v.clone()),
+                                                .None => {},
+                                            }
+                                        }
+                                    }
+                                },
+                                .Err(_) => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    (st.formats, hls_subs_all)
 }
 
 // ============================================================================
@@ -1741,6 +2090,11 @@ pub fn yt_build_info_opts(pr: Json, url: str, fallback_id: str, include_translat
     info.set("id", Json.str(id.clone()))
     info.set("title", Json.str(title.clone()))
     info.set("formats", Json.List { items: format_jsons })
+    let sort_fields: Vec<Json> = []
+    for sf_name in ["quality", "res", "fps", "hdr:12", "source", "vcodec", "channels", "acodec", "lang", "proto"] {
+        sort_fields.push(Json.str(sf_name))
+    }
+    info.set("_format_sort_fields", Json.List { items: sort_fields })
     info.set("thumbnails", Json.List { items: thumbnails })
     match thumb_primary {
         .Some(t) => info.set("thumbnail", Json.str(t)),
@@ -1809,10 +2163,9 @@ pub fn YoutubeIE.extract_from_html(ie: YoutubeIE, url: str, html_text: str) -> I
 }
 
 priv const YT_VISIONOS_UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
-
-priv const YT_PLAYER_API_PREFIX: str = r#"{"context":{"client":{"clientName":"VISIONOS","clientVersion":"1.02","deviceMake":"Apple","deviceModel":"RealityDevice17,1","userAgent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15","osName":"visionOS","osVersion":"26.5.23O471","hl":"en","timeZone":"UTC","utcOffsetMinutes":0}},"videoId":""#
-
-priv const YT_PLAYER_API_SUFFIX: str = r#"","playbackContext":{"contentPlaybackContext":{"html5Preference":"HTML5_PREF_WANTS"}},"contentCheckOk":true,"racyCheckOk":true}"#
+priv const YT_TV_UA: str = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1"
+priv const YT_SAFARI_UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)"
+priv const YT_ANDROID_UA: str = "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
 
 priv fn yt_extract_visitor_data(html_text: str) -> Option<str> {
     let marker: str = r#""visitorData":""#
@@ -1984,15 +2337,149 @@ priv fn yt_itag_from_url(url: str) -> Option<str> {
     }
 }
 
-pub fn YoutubeIE.extract_player_api(ie: YoutubeIE, video_id: str, visitor_data: Option<str>) -> Option<Json> needs { HttpClient } {
+pub fn yt_client_context_fragment(client: str) -> Option<str> {
+    match client {
+        "tv_samsung" => Option.Some(r#""clientName":"TVHTML5","clientVersion":"5.20260707","deviceMake":"Samsung","deviceModel":"UKS9800","userAgent":"Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1","osName":"Tizen","osVersion":"2.4.0""#),
+        "visionos" => Option.Some(r#""clientName":"VISIONOS","clientVersion":"1.02","deviceMake":"Apple","deviceModel":"RealityDevice17,1","userAgent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15","osName":"visionOS","osVersion":"26.5.23O471""#),
+        "web" => Option.Some(r#""clientName":"WEB","clientVersion":"2.20260708.00.00""#),
+        "web_safari" => Option.Some(r#""clientName":"WEB","clientVersion":"2.20260708.00.00","userAgent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)""#),
+        "web_embedded" => Option.Some(r#""clientName":"WEB_EMBEDDED_PLAYER","clientVersion":"2.20260708.00.00","userAgent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)""#),
+        "android" => Option.Some(r#""clientName":"ANDROID","clientVersion":"21.26.364","androidSdkVersion":30,"userAgent":"com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip","osName":"Android","osVersion":"11""#),
+        _ => Option.None,
+    }
+}
+
+pub fn yt_client_number(client: str) -> str {
+    match client {
+        "tv_samsung" => "7",
+        "visionos" => "101",
+        "web" => "1",
+        "web_safari" => "1",
+        "web_embedded" => "56",
+        "android" => "3",
+        _ => "",
+    }
+}
+
+pub fn yt_client_version(client: str) -> str {
+    match client {
+        "tv_samsung" => "5.20260707",
+        "visionos" => "1.02",
+        "web" => "2.20260708.00.00",
+        "web_safari" => "2.20260708.00.00",
+        "web_embedded" => "2.20260708.00.00",
+        "android" => "21.26.364",
+        _ => "",
+    }
+}
+
+pub fn yt_client_ua(client: str) -> Option<str> {
+    match client {
+        "tv_samsung" => Option.Some(YT_TV_UA.clone()),
+        "visionos" => Option.Some(YT_VISIONOS_UA.clone()),
+        "web_safari" => Option.Some(YT_SAFARI_UA.clone()),
+        "web_embedded" => Option.Some(YT_SAFARI_UA.clone()),
+        "android" => Option.Some(YT_ANDROID_UA.clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn yt_client_known(client: str) -> bool {
+    match yt_client_context_fragment(client) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn yt_resolve_clients(requested: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let default_clients: Vec<str> = ["tv_samsung", "visionos"].to_vec()
+    let all_clients: Vec<str> = ["tv_samsung", "visionos", "web", "web_safari", "web_embedded", "android"].to_vec()
+    let out: Vec<str> = []
+    let excluded: Vec<str> = []
+    if requested.len() == 0u64 {
+        for c in default_clients {
+            out.push(c.clone())
+        }
+        return (out, excluded)
+    }
+    for raw in requested {
+        let name: str = std.text.ascii_lower_str(raw.trim().clone())
+        if name == "default" {
+            for c in default_clients.clone() {
+                if !out.contains(c.clone()) {
+                    out.push(c.clone())
+                }
+            }
+        } else if name == "all" {
+            for c in all_clients.clone() {
+                if !out.contains(c.clone()) {
+                    out.push(c.clone())
+                }
+            }
+        } else if name.starts_with("-") {
+            excluded.push(name[1u64..name.len()].clone())
+        } else if yt_client_known(name.clone()) {
+            if !out.contains(name.clone()) {
+                out.push(name)
+            }
+        }
+    }
+    if out.len() == 0u64 {
+        for c in default_clients {
+            out.push(c.clone())
+        }
+    }
+    let filtered: Vec<str> = []
+    for c in out {
+        if !excluded.contains(c.clone()) {
+            filtered.push(c.clone())
+        }
+    }
+    if filtered.len() == 0u64 {
+        filtered.push("visionos".clone())
+    }
+    (filtered, excluded)
+}
+
+pub fn yt_player_clients_from_extractor_args(args: Vec<(str, Vec<(str, Vec<str>)>)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in args {
+        let key_low: str = std.text.ascii_lower_str(entry.0.clone())
+        if key_low == "youtube" || key_low == "youtubeie" {
+            for kv in entry.1 {
+                let arg_key: str = std.text.ascii_lower_str(kv.0.clone())
+                if arg_key == "player_client" {
+                    for val in kv.1 {
+                        out.push(val.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn YoutubeIE.extract_player_api_client(ie: YoutubeIE, video_id: str, client: str, visitor_data: Option<str>, sts: Option<i64>) -> Option<Json> needs { HttpClient } {
     let _ = ie
-    let body: str = "${YT_PLAYER_API_PREFIX}${video_id}${YT_PLAYER_API_SUFFIX}"
+    let frag: str = match yt_client_context_fragment(client.clone()) {
+        .Some(f) => f,
+        .None => return Option.None,
+    }
+    let client_obj: str = "${frag},\"hl\":\"en\",\"timeZone\":\"UTC\",\"utcOffsetMinutes\":0"
+    let pb_ctx: str = match sts {
+        .Some(s) => "{\"html5Preference\":\"HTML5_PREF_WANTS\",\"signatureTimestamp\":${s}}",
+        .None => "{\"html5Preference\":\"HTML5_PREF_WANTS\"}",
+    }
+    let body: str = "{\"context\":{\"client\":{${client_obj}}},\"videoId\":\"${video_id}\",\"playbackContext\":{\"contentPlaybackContext\":${pb_ctx}},\"contentCheckOk\":true,\"racyCheckOk\":true}"
     let req0: HttpRequest = HttpRequest.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
     let req1: HttpRequest = req0.with_header("Content-Type", "application/json")
-    let req2: HttpRequest = req1.with_header("X-Youtube-Client-Name", "101")
-    let req3: HttpRequest = req2.with_header("X-Youtube-Client-Version", "1.02")
+    let req2: HttpRequest = req1.with_header("X-Youtube-Client-Name", yt_client_number(client.clone()))
+    let req3: HttpRequest = req2.with_header("X-Youtube-Client-Version", yt_client_version(client.clone()))
     let req4: HttpRequest = req3.with_header("Origin", "https://www.youtube.com")
-    let req5: HttpRequest = req4.with_header("User-Agent", YT_VISIONOS_UA)
+    let req5: HttpRequest = match yt_client_ua(client.clone()) {
+        .Some(ua) => req4.with_header("User-Agent", ua),
+        .None => req4,
+    }
     let req6: HttpRequest = req5.with_header("Accept-Language", "en-us,en;q=0.5")
     let req7: HttpRequest = req6.with_text_body(body)
     let req: HttpRequest = match visitor_data {
@@ -2012,7 +2499,245 @@ pub fn YoutubeIE.extract_player_api(ie: YoutubeIE, video_id: str, visitor_data: 
     }
 }
 
-priv fn yt_caption_params_flag(params: Option<Info>, key: str) -> bool {
+pub fn YoutubeIE.extract_player_api(ie: YoutubeIE, video_id: str, visitor_data: Option<str>) -> Option<Json> needs { HttpClient } {
+    ie.extract_player_api_client(video_id, "visionos", visitor_data, Option.None)
+}
+
+priv fn yt_json_object_end(text: str, start: u64) -> Option<u64> {
+    if start >= text.len() || text.byte(start) != 0x7Bu8 {
+        return Option.None
+    }
+    let end: u64 = loop (i: u64 = start, d: i64 = 0i64, s: bool = false, e: bool = false) {
+        if i >= text.len() {
+            break 0u64
+        }
+        let b: u8 = text.byte(i)
+        if s {
+            if e {
+                continue(i + 1u64, d, true, false)
+            }
+            if b == 0x5Cu8 {
+                continue(i + 1u64, d, true, true)
+            }
+            if b == 0x22u8 {
+                continue(i + 1u64, d, false, false)
+            }
+            continue(i + 1u64, d, true, false)
+        }
+        if b == 0x22u8 {
+            continue(i + 1u64, d, true, false)
+        }
+        if b == 0x7Bu8 || b == 0x5Bu8 {
+            continue(i + 1u64, d + 1i64, false, false)
+        }
+        if b == 0x7Du8 || b == 0x5Du8 {
+            let nd: i64 = d - 1i64
+            if nd == 0i64 {
+                break i + 1u64
+            }
+            continue(i + 1u64, nd, false, false)
+        }
+        continue(i + 1u64, d, false, false)
+    }
+    if end == 0u64 {
+        Option.None
+    } else {
+        Option.Some(end)
+    }
+}
+
+pub fn yt_parse_ytcfg_json(html_text: str) -> Option<Json> {
+    let marker: str = "ytcfg.set("
+    let search: u64 = 0u64
+    while search < html_text.len() {
+        let found_idx: Option<u64> = try { .Some(html_text.find_from(marker.clone(), search)?) } catch { std.NotFound { .. } => Option.None }
+        let idx: u64 = match found_idx {
+            .Some(i) => i,
+            .None => break,
+        }
+        let i: u64 = idx + marker.len()
+        let j: u64 = i
+        while j < html_text.len() && (html_text.byte(j) == 0x20u8 || html_text.byte(j) == 0x09u8 || html_text.byte(j) == 0x0Au8 || html_text.byte(j) == 0x0Du8) {
+            j += 1u64
+        }
+        if j < html_text.len() && html_text.byte(j) == 0x7Bu8 {
+            match yt_json_object_end(html_text.clone(), j) {
+                .Some(end) => {
+                    let parsed: Result<Json, DlpError> = try { yt_parse_json(html_text[j..end].clone())? }
+                    match parsed {
+                        .Ok(cfg) => {
+                            match cfg {
+                                Json.Object { keys: _, values: _ } => return Option.Some(cfg),
+                                _ => {},
+                            }
+                        },
+                        .Err(_) => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        search = idx + marker.len()
+    }
+    Option.None
+}
+
+priv fn yt_abs_player_url(u: str) -> str {
+    if u.starts_with("http://") || u.starts_with("https://") {
+        u.clone()
+    } else if u.starts_with("/") {
+        "https://www.youtube.com${u}"
+    } else {
+        "https://www.youtube.com/${u}"
+    }
+}
+
+pub fn yt_extract_player_js_url(ytcfg: Json) -> Option<str> {
+    match jget_str(ytcfg.clone(), "PLAYER_JS_URL") {
+        .Some(u) => {
+            if u.len() > 0u64 {
+                return Option.Some(yt_abs_player_url(u))
+            }
+        },
+        .None => {},
+    }
+    match jget(ytcfg, "WEB_PLAYER_CONTEXT_CONFIGS") {
+        .Some(Json.Object { keys: _, values }) => {
+            for v in values {
+                match jget_str(v, "jsUrl") {
+                    .Some(u) => {
+                        if u.len() > 0u64 {
+                            return Option.Some(yt_abs_player_url(u))
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn yt_extract_sts_from_player_js(js: str) -> Option<i64> {
+    let markers: Vec<str> = ["signatureTimestamp", "\"sts\"", "sts"].to_vec()
+    for marker in markers {
+        match yt_find_opt(js.clone(), marker.clone()) {
+            .Some(idx) => {
+                let i: u64 = idx + marker.len()
+                let limit: u64 = if i + 24u64 < js.len() { i + 24u64 } else { js.len() }
+                let seen_colon: bool = false
+                let digits: str = ""
+                while i < limit {
+                    let b: u8 = js.byte(i)
+                    if !seen_colon {
+                        if b == 0x3Au8 {
+                            seen_colon = true
+                        } else if !(b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x22u8) {
+                            break
+                        }
+                    } else {
+                        if b >= 0x30u8 && b <= 0x39u8 {
+                            digits.push(js[i..i + 1u64].clone())
+                        } else {
+                            break
+                        }
+                    }
+                    i += 1u64
+                }
+                if digits.len() >= 5u64 && digits.len() <= 8u64 {
+                    match yt_parse_i64_opt(digits.clone()) {
+                        .Some(v) => return Option.Some(v),
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+priv fn yt_fetch_player_sts(js_url: str, ua: Option<str>) -> Option<i64> needs { HttpClient } {
+    let req0: HttpRequest = HttpRequest.get(js_url)
+    let req: HttpRequest = match ua {
+        .Some(u) => req0.with_header("User-Agent", u),
+        .None => req0,
+    }
+    let js_fetched: Option<(HttpResponse, str)> = try { .Some(HttpClient.fetch_text(req)?) } catch { DlpError { .. } => .None }
+    match js_fetched {
+        .Some((_r, js)) => yt_extract_sts_from_player_js(js),
+        .None => Option.None,
+    }
+}
+
+priv fn yt_fetch_tv_player_sts() -> Option<i64> needs { HttpClient } {
+    let req0: HttpRequest = HttpRequest.get("https://www.youtube.com/tv")
+    let req1: HttpRequest = req0.with_header("User-Agent", YT_TV_UA)
+    let req: HttpRequest = req1.with_header("Accept-Language", "en-us,en;q=0.5")
+    let fetched: Option<(HttpResponse, str)> = try { .Some(HttpClient.fetch_text(req)?) } catch { DlpError { .. } => .None }
+    match fetched {
+        .Some((_resp, html)) => {
+            match yt_parse_ytcfg_json(html) {
+                .Some(cfg) => {
+                    match jget_int_any(cfg.clone(), "STS") {
+                        .Some(s) => if s > 0i64 { return Option.Some(s) },
+                        .None => {},
+                    }
+                    match yt_extract_player_js_url(cfg) {
+                        .Some(js_url) => yt_fetch_player_sts(js_url, Option.Some(YT_TV_UA.clone())),
+                        .None => Option.None,
+                    }
+                },
+                .None => Option.None,
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn yt_fetch_web_player_sts(html_text: str) -> Option<i64> needs { HttpClient } {
+    match yt_parse_ytcfg_json(html_text) {
+        .Some(cfg) => {
+            match jget_int_any(cfg.clone(), "STS") {
+                .Some(s) => if s > 0i64 { return Option.Some(s) },
+                .None => {},
+            }
+            match yt_extract_player_js_url(cfg) {
+                .Some(js_url) => yt_fetch_player_sts(js_url, Option.None),
+                .None => Option.None,
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn yt_pr_is_live(pr: Json) -> bool {
+    match jget(pr.clone(), "videoDetails") {
+        .Some(vd) => {
+            if jget_bool(vd, "isLive") ?? false {
+                return true
+            }
+        },
+        .None => {},
+    }
+    match jget(pr, "microformat") {
+        .Some(mf) => {
+            match jget(mf, "playerMicroformatRenderer") {
+                .Some(pmr) => {
+                    match jget(pmr, "liveBroadcastDetails") {
+                        .Some(lbd) => jget_bool(lbd, "isLiveNow") ?? false,
+                        .None => false,
+                    }
+                },
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+pub fn yt_caption_params_flag(params: Option<Info>, key: str) -> bool {
     match params {
         .Some(p) => match p.get(key) {
             .Some(j) => match j {
@@ -2025,11 +2750,108 @@ priv fn yt_caption_params_flag(params: Option<Info>, key: str) -> bool {
     }
 }
 
+priv fn yt_pr_meta_score(pr: Json) -> i64 {
+    let score: i64 = 0i64
+    let status: str = match jget(pr.clone(), "playabilityStatus") {
+        .Some(ps) => jget_str(ps, "status") ?? "",
+        .None => "",
+    }
+    if status == "OK" || status == "LIVE_STREAM" {
+        score += 4i64
+    }
+    match jget(pr.clone(), "videoDetails") {
+        .Some(vd) => {
+            match jget_str(vd, "title") {
+                .Some(t) => if t.len() > 0u64 { score += 2i64 },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match jget(pr, "microformat") {
+        .Some(mf) => {
+            match jget(mf, "playerMicroformatRenderer") {
+                .Some(_) => score += 1i64,
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    score
+}
+
+priv fn yt_pr_fill_video_details(pr: Json, fallback_pr: Json) -> Json {
+    let fb_vd_opt: Option<Json> = jget(fallback_pr, "videoDetails")
+    match jget(pr.clone(), "videoDetails") {
+        .Some(vd) => {
+            match fb_vd_opt {
+                .Some(fvd) => {
+                    let keys: Vec<str> = match fvd.clone() {
+                        Json.Object { keys, values: _ } => keys.clone(),
+                        _ => [],
+                    }
+                    let new_vd: Info = match vd.as_object() {
+                        .Some(o) => o.clone(),
+                        .None => Info.new(),
+                    }
+                    for k in keys {
+                        let cur: Option<Json> = jget(new_vd.to_json(), k.clone())
+                        let missing: bool = false
+                        match cur {
+                            .None => missing = true,
+                            .Some(v) => match v {
+                                Json.Null => missing = true,
+                                Json.Str { v: s } => if s.len() == 0u64 { missing = true },
+                                _ => {},
+                            },
+                        }
+                        if missing {
+                            match jget(fvd.clone(), k.clone()) {
+                                .Some(fv) => new_vd.set(k, fv),
+                                .None => {},
+                            }
+                        }
+                    }
+                    let out: Info = match pr.as_object() {
+                        .Some(o) => o.clone(),
+                        .None => Info.new(),
+                    }
+                    out.set("videoDetails", new_vd.to_json())
+                    out.to_json()
+                },
+                .None => pr.clone(),
+            }
+        },
+        .None => {
+            match fb_vd_opt {
+                .Some(fvd) => {
+                    let out: Info = match pr.as_object() {
+                        .Some(o) => o.clone(),
+                        .None => Info.new(),
+                    }
+                    out.set("videoDetails", fvd)
+                    out.to_json()
+                },
+                .None => pr.clone(),
+            }
+        },
+    }
+}
+
 pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info needs { HttpClient } fails { DlpError } {
     ie.extract_opts(url, Option.None)?
 }
 
 pub fn YoutubeIE.extract_opts(ie: YoutubeIE, url: str, params: Option<Info>) -> Info needs { HttpClient } fails { DlpError } {
+    let include_translations: bool = yt_caption_params_flag(params.clone(), "writeautomaticsub") || yt_caption_params_flag(params, "listsubtitles")
+    ie.extract_with_clients_opts(url, [], include_translations)?
+}
+
+pub fn YoutubeIE.extract_with_clients(ie: YoutubeIE, url: str, requested_clients: Vec<str>) -> Info needs { HttpClient } fails { DlpError } {
+    ie.extract_with_clients_opts(url, requested_clients, false)?
+}
+
+pub fn YoutubeIE.extract_with_clients_opts(ie: YoutubeIE, url: str, requested_clients: Vec<str>, include_translations: bool) -> Info needs { HttpClient } fails { DlpError } {
     if !ie.suitable(url) {
         fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
     }
@@ -2037,97 +2859,149 @@ pub fn YoutubeIE.extract_opts(ie: YoutubeIE, url: str, params: Option<Info>) -> 
         .Some(v) => v,
         .None => fail DlpError.make(.Extractor, "Invalid YouTube URL: $url"),
     }
-    let include_translations: bool = yt_caption_params_flag(params.clone(), "writeautomaticsub") || yt_caption_params_flag(params, "listsubtitles")
     let watch_url: str = "https://www.youtube.com/watch?v=${id}"
     let html_text: str = ie.base.download_webpage(watch_url, id, "webpage")?
     let visitor: Option<str> = yt_extract_visitor_data(html_text.clone())
-    let api_pr: Option<Json> = ie.extract_player_api(id.clone(), visitor)
-    match api_pr {
-        .Some(pr) => {
-            let status: str = match jget(pr.clone(), "playabilityStatus") {
+    let html_pr_opt: Option<Json> = try { .Some(yt_extract_player_response(html_text.clone())?) } catch { DlpError { .. } => .None }
+    let html_is_live: bool = match html_pr_opt.clone() {
+        .Some(hpr) => yt_pr_is_live(hpr),
+        .None => false,
+    }
+    let (clients, excluded): (Vec<str>, Vec<str>) = yt_resolve_clients(requested_clients)
+    let queue: Vec<str> = []
+    for i in 0..clients.len() {
+        queue.push(clients[clients.len() - 1u64 - i].clone())
+    }
+    let used: Vec<str> = []
+    let prs: Vec<Json> = []
+    let tv_loaded: bool = false
+    let tv_sts: Option<i64> = Option.None
+    let web_sts_loaded: bool = false
+    let web_sts: Option<i64> = Option.None
+    while queue.len() > 0u64 {
+        let popped: Option<str> = try { .Some(queue.pop()?) } catch { std.NotFound { .. } => Option.None }
+        let client: str = match popped {
+            .Some(c) => c,
+            .None => break,
+        }
+        if used.contains(client.clone()) {
+            continue
+        }
+        used.push(client.clone())
+        let pr_opt: Option<Json> = if client == "tv_samsung" {
+            if !tv_loaded {
+                tv_loaded = true
+                tv_sts = yt_fetch_tv_player_sts()
+            }
+            match tv_sts.clone() {
+                .Some(sts) => ie.extract_player_api_client(id.clone(), client.clone(), visitor.clone(), Option.Some(sts)),
+                .None => Option.None,
+            }
+        } else if client == "visionos" || client == "android" {
+            ie.extract_player_api_client(id.clone(), client.clone(), visitor.clone(), Option.None)
+        } else {
+            if !web_sts_loaded {
+                web_sts_loaded = true
+                web_sts = yt_fetch_web_player_sts(html_text.clone())
+            }
+            match web_sts.clone() {
+                .Some(sts) => ie.extract_player_api_client(id.clone(), client.clone(), visitor.clone(), Option.Some(sts)),
+                .None => Option.None,
+            }
+        }
+        match pr_opt {
+            .Some(pr) => {
+                let valid: bool = match jget(pr.clone(), "videoDetails") {
+                    .Some(vd) => match jget_str(vd, "videoId") {
+                        .Some(v) => v == id,
+                        .None => true,
+                    },
+                    .None => true,
+                }
+                if valid {
+                    prs.push(pr.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    let has_streaming: bool = false
+    let any_live: bool = html_is_live
+    for pr in prs.clone() {
+        if yt_pr_is_live(pr.clone()) {
+            any_live = true
+        }
+        match jget(pr.clone(), "streamingData") {
+            .Some(sd) => {
+                let n_f: u64 = jget_list(sd.clone(), "formats").len() + jget_list(sd.clone(), "adaptiveFormats").len()
+                let hls_url_chk: str = jget_str(sd, "hlsManifestUrl") ?? ""
+                if n_f > 0u64 || hls_url_chk.len() > 0u64 {
+                    has_streaming = true
+                }
+            },
+            .None => {},
+        }
+    }
+    if !has_streaming && any_live && !used.contains("android".clone()) && !excluded.contains("android".clone()) {
+        let android_pr: Option<Json> = ie.extract_player_api_client(id.clone(), "android".clone(), visitor.clone(), Option.None)
+        match android_pr {
+            .Some(pr) => {
+                let valid: bool = match jget(pr.clone(), "videoDetails") {
+                    .Some(vd) => match jget_str(vd, "videoId") {
+                        .Some(v) => v == id,
+                        .None => true,
+                    },
+                    .None => true,
+                }
+                if valid {
+                    prs.push(pr)
+                }
+            },
+            .None => {},
+        }
+    }
+    let primary: Option<Json> = Option.None
+    let best_score: i64 = -1i64
+    for pr in prs.clone() {
+        let score: i64 = yt_pr_meta_score(pr.clone())
+        if score > best_score {
+            best_score = score
+            primary = Option.Some(pr.clone())
+        }
+    }
+    match primary {
+        .Some(pr0) => {
+            let status: str = match jget(pr0.clone(), "playabilityStatus") {
                 .Some(ps) => jget_str(ps, "status") ?? "",
                 .None => "",
             }
             let status_ok: bool = status == "OK" || status == "LIVE_STREAM" || status.len() == 0u64
             if status_ok {
-                let html_pr_opt: Option<Json> = try { .Some(yt_extract_player_response(html_text.clone())?) } catch { DlpError { .. } => .None }
-                let merged_pr: Json = match html_pr_opt {
-                    .Some(hpr) => yt_pr_merge_fallback(pr.clone(), hpr, ["microformat", "storyboards"].to_vec()),
-                    .None => pr.clone(),
-                }
-                let info: Info = ie.extract_from_player_response_opts(url.clone(), merged_pr, include_translations)?
-                let hls_url_opt: Option<str> = match jget(pr.clone(), "streamingData") {
-                    .Some(sd) => jget_str(sd, "hlsManifestUrl"),
-                    .None => Option.None,
-                }
-                match hls_url_opt {
-                    .Some(hls_url) => {
-                        if hls_url.len() > 0u64 {
-                            let m3u8_fetched: Option<(HttpResponse, str)> = try { .Some(HttpClient.fetch_text(HttpRequest.get(hls_url.clone()))?) } catch { DlpError { .. } => .None }
-                            match m3u8_fetched {
-                                .Some((resp, doc)) => {
-                                    let m3u8_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { hls_url.clone() }
-                                    let parsed_fmts: Result<(Vec<Info>, Info), DlpError> = try { ie.base.parse_m3u8_formats_and_subtitles_opts(doc, m3u8_url, id.clone(), Option.Some("mp4"), "m3u8_native", false, Option.None)? }
-                                    match parsed_fmts {
-                                        .Ok((hls_formats, hls_subs)) => {
-                                            let existing: Vec<Json> = match info.get("formats") {
-                                                .Some(v) => v.as_list() ?? [],
-                                                .None => [],
-                                            }
-                                            let seen: Vec<str> = []
-                                            for hf in hls_formats {
-                                                let hurl: str = match hf.get("url") {
-                                                    .Some(u) => u.as_str() ?? "",
-                                                    .None => "",
-                                                }
-                                                match yt_itag_from_url(hurl) {
-                                                    .Some(itag) => {
-                                                        let lang: str = match hf.get("language") {
-                                                            .Some(l) => l.as_str() ?? "",
-                                                            .None => "",
-                                                        }
-                                                        let key: str = "${itag}|${lang}"
-                                                        if !seen.contains(key.clone()) {
-                                                            seen.push(key.clone())
-                                                            let hf_owned: Info = hf.clone()
-                                                            hf_owned.set("format_id", Json.str(itag.clone()))
-                                                            match hf_owned.get("fps") {
-                                                                .Some(fv) => {
-                                                                    let fps_num: f64 = match fv.as_f64() { .Some(x) => x, .None => 0.0 }
-                                                                    if fps_num <= 1.0 {
-                                                                        hf_owned.set("fps", Json.Null)
-                                                                    }
-                                                                },
-                                                                .None => {},
-                                                            }
-                                                            existing.push(hf_owned.to_json())
-                                                        }
-                                                    },
-                                                    .None => {},
-                                                }
-                                            }
-                                            info.set("formats", Json.List { items: existing.clone() })
-                                            info = yt_merge_hls_subs(info.clone(), hls_subs)
-                                        },
-                                        .Err(_) => {},
-                                    }
-                                },
-                                .None => {},
-                            }
-                        }
+                let merged_pr: Json = pr0.clone()
+                match html_pr_opt.clone() {
+                    .Some(hpr) => {
+                        merged_pr = yt_pr_merge_fallback(merged_pr, hpr.clone(), ["microformat", "storyboards", "captions"].to_vec())
+                        merged_pr = yt_pr_fill_video_details(merged_pr, hpr)
                     },
                     .None => {},
                 }
-                let fmt_count: u64 = match info.get("formats") {
-                    .Some(v) => match v.as_list() {
-                        .Some(list) => list.len(),
-                        .None => 0u64,
-                    },
-                    .None => 0u64,
+                let info: Info = ie.extract_from_player_response_opts(url.clone(), merged_pr.clone(), include_translations)?
+                let (all_formats_base, hls_subs): (Vec<Info>, Info) = yt_collect_merged_formats(ie, prs.clone(), id.clone())
+                let all_formats: Vec<Info> = all_formats_base.clone()
+                let duration_f: f64 = match info.get("duration") {
+                    .Some(v) => v.as_f64() ?? 0.0,
+                    .None => 0.0,
                 }
-                if fmt_count > 0u64 {
-                    return info
+                for sf in yt_build_storyboards(merged_pr.clone(), duration_f) {
+                    all_formats.push(sf.clone())
                 }
+                let format_jsons: Vec<Json> = []
+                for f in all_formats.clone() {
+                    format_jsons.push(f.to_json())
+                }
+                info.set("formats", Json.List { items: format_jsons })
+                info = yt_merge_hls_subs(info.clone(), hls_subs)
+                return info
             }
         },
         .None => {},

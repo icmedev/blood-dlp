@@ -1,0 +1,89 @@
+namespace bdlp
+
+test "format table: rounding, bytes and decimal suffixes" {
+    assert ft_py_round(0.5) == 0i64
+    assert ft_py_round(1.5) == 2i64
+    assert ft_py_round(2.5) == 2i64
+    assert ft_py_round(15.0) == 15i64
+    assert ft_py_round(139.566) == 140i64
+    assert ft_py_round(-1.5) == -2i64
+    assert ft_format_bytes(0.0) == "0.00B"
+    assert ft_format_bytes(1024.0) == "1.00KiB"
+    assert ft_format_bytes(309288.0) == "302.04KiB"
+    assert ft_format_bytes(635110.0) == "620.22KiB"
+    assert ft_format_bytes(-1.0) == "N/A"
+    assert ft_shorten_protocol_name("m3u8_native") == "m3u8"
+    assert ft_shorten_protocol_name("https") == "https"
+    assert ft_shorten_protocol_name("http_dash_segments") == "dash"
+}
+
+test "format table: yt-dlp layout for audio, m3u8 video and muxed formats" {
+    let info: Info = Info.new()
+    info.set("id", Json.str("vid"))
+    info.set("duration", Json.int(19i64))
+    let f1: Info = Info.new()
+    f1.set("format_id", Json.str("140"))
+    f1.set("ext", Json.str("m4a"))
+    f1.set("resolution", Json.str("audio only"))
+    f1.set("vcodec", Json.str("none"))
+    f1.set("acodec", Json.str("mp4a.40.2"))
+    f1.set("fps", Json.Null)
+    f1.set("audio_channels", Json.int(2i64))
+    f1.set("filesize", Json.int(309288i64))
+    f1.set("filesize_approx", Json.int(309287i64))
+    f1.set("tbr", Json.num("129.796"))
+    f1.set("abr", Json.num("129.796"))
+    f1.set("vbr", Json.int(0i64))
+    f1.set("asr", Json.int(44100i64))
+    f1.set("protocol", Json.str("https"))
+    f1.set("format_note", Json.str("medium"))
+    f1.set("container", Json.str("m4a_dash"))
+    f1.set("language", Json.Null)
+    f1.set("dynamic_range", Json.Null)
+    f1.set("has_drm", Json.bool(false))
+    let f2: Info = Info.new()
+    f2.set("format_id", Json.str("269"))
+    f2.set("ext", Json.str("mp4"))
+    f2.set("resolution", Json.str("192x144"))
+    f2.set("width", Json.int(192i64))
+    f2.set("height", Json.int(144i64))
+    f2.set("vcodec", Json.str("avc1.4D400B"))
+    f2.set("acodec", Json.str("none"))
+    f2.set("fps", Json.num("15.0"))
+    f2.set("tbr", Json.num("139.566"))
+    f2.set("vbr", Json.num("139.566"))
+    f2.set("abr", Json.int(0i64))
+    f2.set("protocol", Json.str("m3u8_native"))
+    f2.set("dynamic_range", Json.str("SDR"))
+    f2.set("has_drm", Json.bool(false))
+    let f3: Info = Info.new()
+    f3.set("format_id", Json.str("18"))
+    f3.set("ext", Json.str("mp4"))
+    f3.set("resolution", Json.str("320x240"))
+    f3.set("width", Json.int(320i64))
+    f3.set("height", Json.int(240i64))
+    f3.set("vcodec", Json.str("avc1.42001E"))
+    f3.set("acodec", Json.str("mp4a.40.2"))
+    f3.set("fps", Json.int(15i64))
+    f3.set("audio_channels", Json.int(2i64))
+    f3.set("tbr", Json.num("266.531"))
+    f3.set("vbr", Json.Null)
+    f3.set("abr", Json.Null)
+    f3.set("asr", Json.int(44100i64))
+    f3.set("protocol", Json.str("https"))
+    f3.set("format_note", Json.str("240p"))
+    f3.set("dynamic_range", Json.str("SDR"))
+    f3.set("has_drm", Json.bool(false))
+    f3.set("filesize_approx", Json.int(635110i64))
+    info.set("formats", Json.List { items: [f1.to_json(), f2.to_json(), f3.to_json()].to_vec() })
+    let want: str = "ID  EXT RESOLUTION FPS CH |   FILESIZE  TBR PROTO | VCODEC       VBR ACODEC      ABR ASR MORE INFO\n---------------------------------------------------------------------------------------------------------\n140 m4a audio only      2 |  302.04KiB 130k https | audio only       mp4a.40.2  130k 44k medium, m4a_dash\n269 mp4 192x144     15    | ~323.70KiB 140k m3u8  | avc1.4D400B 140k video only\n18  mp4 320x240     15  2 | ≈620.22KiB 267k https | avc1.42001E      mp4a.40.2       44k 240p"
+    assert (render_formats_table(info) ?? "") == want
+}
+
+test "format table: no formats returns none" {
+    let info: Info = Info.new()
+    info.set("id", Json.str("vid"))
+    assert render_formats_table(info).is_none()
+    info.set("formats", Json.empty_list())
+    assert render_formats_table(info).is_none()
+}

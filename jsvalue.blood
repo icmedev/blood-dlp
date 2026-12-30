@@ -1,16 +1,197 @@
 namespace bdlp
 
 /// JavaScript value model for jsinterp (numbers are f64; objects keep key order).
+/// Lists and objects are reference values stored in the interpreter heap, so
+/// mutations through one alias are visible through every other alias.
 pub enum JsValue {
     Undefined,
     Null,
     Bool { v: bool },
     Number { v: f64 },
     Str { v: str },
-    List { items: Vec<JsValue> },
-    Object { keys: Vec<str>, values: Vec<JsValue> },
+    List { id: u64 },
+    Object { id: u64 },
     Function { id: u64 },
     Regex { pattern: str, flags: str },
+}
+
+pub struct JsHeap {
+    pub lists: Vec<Vec<JsValue>> = [],
+    pub objs: Vec<(Vec<str>, Vec<JsValue>)> = [],
+}
+
+pub fn JsHeap.new_list(mut h: JsHeap, items: Vec<JsValue>) -> JsValue {
+    let id = h.lists.len()
+    h.lists.push(items.clone())
+    JsValue.List { id: id }
+}
+
+pub fn JsHeap.new_obj(mut h: JsHeap, keys: Vec<str>, values: Vec<JsValue>) -> JsValue {
+    let id = h.objs.len()
+    h.objs.push((keys.clone(), values.clone()))
+    JsValue.Object { id: id }
+}
+
+pub fn JsHeap.new_obj_empty(mut h: JsHeap) -> JsValue {
+    let id = h.objs.len()
+    let keys: Vec<str> = []
+    let values: Vec<JsValue> = []
+    h.objs.push((keys.clone(), values.clone()))
+    JsValue.Object { id: id }
+}
+
+pub fn JsHeap.list_len(h: JsHeap, id: u64) -> u64 {
+    if id < h.lists.len() {
+        h.lists[id].len()
+    } else {
+        0u64
+    }
+}
+
+pub fn JsHeap.obj_len(h: JsHeap, id: u64) -> u64 {
+    if id < h.objs.len() {
+        h.objs[id].0.len()
+    } else {
+        0u64
+    }
+}
+
+pub fn JsHeap.obj_keys(h: JsHeap, id: u64) -> Vec<str> {
+    if id < h.objs.len() {
+        h.objs[id].0.clone()
+    } else {
+        []
+    }
+}
+
+pub fn JsHeap.obj_values(h: JsHeap, id: u64) -> Vec<JsValue> {
+    if id < h.objs.len() {
+        h.objs[id].1.clone()
+    } else {
+        []
+    }
+}
+
+pub fn JsHeap.list_items(h: JsHeap, id: u64) -> Vec<JsValue> {
+    if id < h.lists.len() {
+        h.lists[id].clone()
+    } else {
+        []
+    }
+}
+
+pub fn JsHeap.list_get(h: JsHeap, id: u64, i: u64) -> JsValue {
+    if id < h.lists.len() && i < h.lists[id].len() {
+        h.lists[id][i].clone()
+    } else {
+        JsValue.Undefined
+    }
+}
+
+pub fn JsHeap.list_set(mut h: JsHeap, id: u64, i: u64, val: JsValue) {
+    if id < h.lists.len() && i < h.lists[id].len() {
+        let _old: JsValue = std.Vec.replace(mut h.lists[id], i, val.clone()) ?? JsValue.Undefined
+    }
+}
+
+pub fn JsHeap.list_push(mut h: JsHeap, id: u64, val: JsValue) {
+    if id < h.lists.len() {
+        h.lists[id].push(val.clone())
+    }
+}
+
+pub fn JsHeap.list_pop(mut h: JsHeap, id: u64) -> JsValue {
+    if id < h.lists.len() {
+        let n = h.lists[id].len()
+        if n == 0u64 {
+            return JsValue.Null
+        }
+        let v: JsValue = h.lists[id][n - 1u64].clone()
+        let _r: JsValue = std.Vec.remove(mut h.lists[id], n - 1u64) ?? JsValue.Undefined
+        v
+    } else {
+        JsValue.Null
+    }
+}
+
+pub fn JsHeap.list_insert(mut h: JsHeap, id: u64, pos: u64, val: JsValue) {
+    if id < h.lists.len() {
+        let p = pos
+        if p > h.lists[id].len() {
+            p = h.lists[id].len()
+        }
+        let ins: Result<(), std.NotFound> = try h.lists[id].insert(p, val.clone())
+        match ins {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+}
+
+pub fn JsHeap.list_remove(mut h: JsHeap, id: u64, pos: u64) -> JsValue {
+    if id < h.lists.len() && pos < h.lists[id].len() {
+        let r: JsValue = std.Vec.remove(mut h.lists[id], pos) ?? JsValue.Undefined
+        r
+    } else {
+        JsValue.Undefined
+    }
+}
+
+pub fn JsHeap.list_reverse(mut h: JsHeap, id: u64) {
+    if id < h.lists.len() {
+        let n = h.lists[id].len()
+        let i = 0u64
+        while i < n / 2u64 {
+            let j = n - 1u64 - i
+            let a: JsValue = h.lists[id][i].clone()
+            let b: JsValue = h.lists[id][j].clone()
+            let _o1: JsValue = std.Vec.replace(mut h.lists[id], i, b) ?? JsValue.Undefined
+            let _o2: JsValue = std.Vec.replace(mut h.lists[id], j, a) ?? JsValue.Undefined
+            i += 1u64
+        }
+    }
+}
+
+pub fn JsHeap.obj_contains(h: JsHeap, id: u64, key: str) -> bool {
+    if id < h.objs.len() {
+        let keys = h.objs[id].0.clone()
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn JsHeap.obj_get(h: JsHeap, id: u64, key: str) -> Option<JsValue> {
+    if id < h.objs.len() {
+        let keys = h.objs[id].0.clone()
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                return .Some(h.objs[id].1[i].clone())
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn JsHeap.obj_put(mut h: JsHeap, id: u64, key: str, val: JsValue) {
+    if id < h.objs.len() {
+        let keys = h.objs[id].0.clone()
+        let found = false
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                let _o: JsValue = std.Vec.replace(mut h.objs[id].1, i, val.clone()) ?? JsValue.Undefined
+                found = true
+                break
+            }
+        }
+        if !found {
+            h.objs[id].0.push(key.clone())
+            h.objs[id].1.push(val.clone())
+        }
+    }
 }
 
 pub fn JsValue.undefined() -> JsValue {
@@ -175,15 +356,15 @@ pub fn js_truthy(v: JsValue) -> bool {
 }
 
 /// Python truthiness as used by yt_dlp's JS operators (`JS_Undefined` is truthy).
-pub fn py_truthy(v: JsValue) -> bool {
+pub fn py_truthy(h: JsHeap, v: JsValue) -> bool {
     match v {
         JsValue.Undefined => true,
         JsValue.Null => false,
         JsValue.Bool { v } => v,
         JsValue.Number { v } => v != 0.0,
         JsValue.Str { v } => v.len() > 0,
-        JsValue.List { items } => items.len() > 0,
-        JsValue.Object { keys, .. } => keys.len() > 0,
+        JsValue.List { id } => h.list_len(id) > 0u64,
+        JsValue.Object { id } => h.obj_len(id) > 0u64,
         JsValue.Function { .. } => true,
         JsValue.Regex { .. } => true,
     }
@@ -203,17 +384,25 @@ pub fn js_typeof(v: JsValue) -> str {
     }
 }
 
-pub fn js_to_string(v: JsValue) -> str {
+pub fn js_to_string(h: JsHeap, v: JsValue) -> str {
+    js_to_string_d(h, v, 0u64)
+}
+
+pub fn js_to_string_d(h: JsHeap, v: JsValue, depth: u64) -> str {
+    if depth > 6u64 {
+        return "..."
+    }
     match v.clone() {
         JsValue.Undefined => "undefined",
         JsValue.Null => "null",
         JsValue.Bool { v } => if v { "true" } else { "false" },
         JsValue.Number { v } => js_number_to_string(v),
         JsValue.Str { v } => v,
-        JsValue.List { items } => {
+        JsValue.List { id } => {
+            let items: Vec<JsValue> = h.list_items(id)
             let parts: Vec<str> = []
             for item in move items {
-                parts.push(js_to_string(item))
+                parts.push(js_to_string_d(h, item, depth + 1u64))
             }
             std.text.join(parts, ",")
         },
@@ -237,19 +426,41 @@ pub fn js_to_number(v: JsValue) -> f64 {
     }
 }
 
-pub fn js_list_eq(a: Vec<JsValue>, b: Vec<JsValue>) -> bool {
+pub fn js_list_eq(h: JsHeap, x: u64, y: u64) -> bool {
+    if x == y {
+        return true
+    }
+    let a: Vec<JsValue> = h.list_items(x)
+    let b: Vec<JsValue> = h.list_items(y)
     if a.len() != b.len() {
         return false
     }
     for i in 0..a.len() {
-        if !py_eq(a[i].clone(), b[i].clone()) {
+        if !py_eq_d(h, a[i].clone(), b[i].clone(), 1u64) {
             return false
         }
     }
     true
 }
 
-pub fn js_object_eq(k1: Vec<str>, v1: Vec<JsValue>, k2: Vec<str>, v2: Vec<JsValue>) -> bool {
+pub fn js_object_eq(h: JsHeap, id1: u64, id2: u64) -> bool {
+    js_object_eq_d(h, id1, id2, 0u64)
+}
+
+pub fn js_object_eq_d(h: JsHeap, id1: u64, id2: u64, depth: u64) -> bool {
+    if id1 == id2 {
+        return true
+    }
+    if depth > 6u64 {
+        return false
+    }
+    if id1 >= h.objs.len() || id2 >= h.objs.len() {
+        return false
+    }
+    let k1: Vec<str> = h.objs[id1].0.clone()
+    let v1: Vec<JsValue> = h.objs[id1].1.clone()
+    let k2: Vec<str> = h.objs[id2].0.clone()
+    let v2: Vec<JsValue> = h.objs[id2].1.clone()
     if k1.len() != k2.len() {
         return false
     }
@@ -257,7 +468,7 @@ pub fn js_object_eq(k1: Vec<str>, v1: Vec<JsValue>, k2: Vec<str>, v2: Vec<JsValu
         let found = false
         for j in 0..k2.len() {
             if k1[i] == k2[j] {
-                if !py_eq(v1[i].clone(), v2[j].clone()) {
+                if !py_eq_d(h, v1[i].clone(), v2[j].clone(), depth + 1u64) {
                     return false
                 }
                 found = true
@@ -272,7 +483,14 @@ pub fn js_object_eq(k1: Vec<str>, v1: Vec<JsValue>, k2: Vec<str>, v2: Vec<JsValu
 }
 
 /// Python `==` semantics on JS values (used by yt_dlp's loose equality and switch).
-pub fn py_eq(a: JsValue, b: JsValue) -> bool {
+pub fn py_eq(h: JsHeap, a: JsValue, b: JsValue) -> bool {
+    py_eq_d(h, a, b, 0u64)
+}
+
+pub fn py_eq_d(h: JsHeap, a: JsValue, b: JsValue, depth: u64) -> bool {
+    if depth > 6u64 {
+        return false
+    }
     match (a, b) {
         (JsValue.Undefined, JsValue.Undefined) => true,
         (JsValue.Null, JsValue.Null) => true,
@@ -281,70 +499,79 @@ pub fn py_eq(a: JsValue, b: JsValue) -> bool {
         (JsValue.Number { v: x }, JsValue.Bool { v: y }) => { let yn: f64 = if y { 1.0 } else { 0.0 }; x == yn },
         (JsValue.Number { v: x }, JsValue.Number { v: y }) => x == y,
         (JsValue.Str { v: x }, JsValue.Str { v: y }) => x == y,
-        (JsValue.List { items: x }, JsValue.List { items: y }) => js_list_eq(x, y),
-        (JsValue.Object { keys: k1, values: v1 }, JsValue.Object { keys: k2, values: v2 }) => js_object_eq(k1, v1, k2, v2),
+        (JsValue.List { id: x }, JsValue.List { id: y }) => {
+            if x == y {
+                true
+            } else {
+                let la: Vec<JsValue> = h.list_items(x)
+                let lb: Vec<JsValue> = h.list_items(y)
+                if la.len() != lb.len() {
+                    false
+                } else {
+                    let ok = true
+                    for i in 0..la.len() {
+                        if !py_eq_d(h, la[i].clone(), lb[i].clone(), depth + 1u64) {
+                            ok = false
+                            break
+                        }
+                    }
+                    ok
+                }
+            }
+        },
+        (JsValue.Object { id: x }, JsValue.Object { id: y }) => js_object_eq_d(h, x, y, depth),
         (JsValue.Function { id: x }, JsValue.Function { id: y }) => x == y,
         (JsValue.Regex { pattern: p1, flags: f1 }, JsValue.Regex { pattern: p2, flags: f2 }) => p1 == p2 && f1 == f2,
         _ => false,
     }
 }
 
-pub fn js_strict_eq(a: JsValue, b: JsValue) -> bool {
+pub fn js_strict_eq(h: JsHeap, a: JsValue, b: JsValue) -> bool {
     match (a, b) {
         (JsValue.Undefined, JsValue.Undefined) => true,
         (JsValue.Null, JsValue.Null) => true,
         (JsValue.Bool { v: x }, JsValue.Bool { v: y }) => x == y,
         (JsValue.Number { v: x }, JsValue.Number { v: y }) => x == y,
         (JsValue.Str { v: x }, JsValue.Str { v: y }) => x == y,
-        (JsValue.List { items: x }, JsValue.List { items: y }) => js_list_eq(x, y),
-        (JsValue.Object { keys: k1, values: v1 }, JsValue.Object { keys: k2, values: v2 }) => js_object_eq(k1, v1, k2, v2),
+        (JsValue.List { id: x }, JsValue.List { id: y }) => js_list_eq(h, x, y),
+        (JsValue.Object { id: x }, JsValue.Object { id: y }) => js_object_eq(h, x, y),
         (JsValue.Function { id: x }, JsValue.Function { id: y }) => x == y,
         (JsValue.Regex { pattern: p1, flags: f1 }, JsValue.Regex { pattern: p2, flags: f2 }) => p1 == p2 && f1 == f2,
         _ => false,
     }
 }
 
-pub fn js_eq(a: JsValue, b: JsValue) -> bool {
+pub fn js_eq(h: JsHeap, a: JsValue, b: JsValue) -> bool {
     if a.is_nullish() && b.is_nullish() {
         return true
     }
-    py_eq(a, b)
+    py_eq(h, a, b)
 }
 
-pub fn js_object_get(v: JsValue, key: str) -> Option<JsValue> {
+pub fn js_object_get(h: JsHeap, v: JsValue, key: str) -> Option<JsValue> {
     match v {
-        JsValue.Object { keys, values } => {
-            for i in 0..keys.len() {
-                if keys[i] == key {
-                    return .Some(values[i].clone())
-                }
-            }
-            Option.None
-        },
+        JsValue.Object { id } => h.obj_get(id, key),
         _ => Option.None,
     }
 }
 
-pub fn js_object_contains(v: JsValue, key: str) -> bool {
+pub fn js_object_contains(h: JsHeap, v: JsValue, key: str) -> bool {
     match v {
-        JsValue.Object { keys, .. } => {
-            for i in 0..keys.len() {
-                if keys[i] == key {
-                    return true
-                }
-            }
-            false
-        },
+        JsValue.Object { id } => h.obj_contains(id, key),
         _ => false,
     }
 }
 
-pub fn js_object_entries(v: JsValue) -> Vec<(str, JsValue)> {
+pub fn js_object_entries(h: JsHeap, v: JsValue) -> Vec<(str, JsValue)> {
     let out: Vec<(str, JsValue)> = []
     match v {
-        JsValue.Object { keys, values } => {
-            for i in 0..keys.len() {
-                out.push((keys[i].clone(), values[i].clone()))
+        JsValue.Object { id } => {
+            if id < h.objs.len() {
+                let keys: Vec<str> = h.objs[id].0.clone()
+                let values: Vec<JsValue> = h.objs[id].1.clone()
+                for i in 0..keys.len() {
+                    out.push((keys[i].clone(), values[i].clone()))
+                }
             }
         },
         _ => (),
@@ -352,14 +579,14 @@ pub fn js_object_entries(v: JsValue) -> Vec<(str, JsValue)> {
     out
 }
 
-pub fn js_object_from_entries(entries: Vec<(str, JsValue)>) -> JsValue {
+pub fn js_object_from_entries(mut h: JsHeap, entries: Vec<(str, JsValue)>) -> JsValue {
     let keys: Vec<str> = []
     let values: Vec<JsValue> = []
     for e in entries {
         let found = false
         for i in 0..keys.len() {
             if keys[i] == e.0 {
-                values[i] = e.1.clone()
+                let _o: JsValue = std.Vec.replace(mut values, i, e.1.clone()) ?? JsValue.Undefined
                 found = true
                 break
             }
@@ -369,26 +596,15 @@ pub fn js_object_from_entries(entries: Vec<(str, JsValue)>) -> JsValue {
             values.push(e.1.clone())
         }
     }
-    JsValue.Object { keys: keys, values: values }
+    h.new_obj(keys, values)
 }
 
-pub fn js_object_put(v: JsValue, key: str, val: JsValue) -> JsValue {
-    match v.clone() {
-        JsValue.Object { keys, values } => {
-            let found = false
-            for i in 0..keys.len() {
-                if keys[i] == key {
-                    values[i] = val.clone()
-                    found = true
-                    break
-                }
-            }
-            if !found {
-                keys.push(key.clone())
-                values.push(val.clone())
-            }
-            JsValue.Object { keys: keys, values: values }
+pub fn js_object_put(mut h: JsHeap, v: JsValue, key: str, val: JsValue) -> JsValue {
+    match v {
+        JsValue.Object { id } => {
+            h.obj_put(id, key.clone(), val.clone())
+            v.clone()
         },
-        _ => v,
+        _ => v.clone(),
     }
 }

@@ -237,6 +237,10 @@ test "fixture parity: yt-player-response.json extraction matches yt-info.json co
 
 test "fixture parity: n-sig and sig outputs match yt-nsig-expected.json" {
     provide { std.sys.Host } {
+        let js: str = load_fixture("yt-base.js")?
+        assert js.contains("g.Sa")
+        let ie: YoutubeIE = YoutubeIE.new()
+        ie.set_player_js(js)
         let exp_text: str = load_fixture("yt-nsig-expected.json")?
         let exp: Json = yt_parse_json(exp_text)?
         let checks: Vec<Json> = match jget(exp, "checks") {
@@ -244,7 +248,6 @@ test "fixture parity: n-sig and sig outputs match yt-nsig-expected.json" {
             .None => [],
         }
         assert checks.len() == 2u64
-        let ie: YoutubeIE = YoutubeIE.new()
         for c in checks {
             let typ: str = jget_str(c, "type") ?? ""
             let input: str = jget_str(c, "input") ?? ""
@@ -253,22 +256,23 @@ test "fixture parity: n-sig and sig outputs match yt-nsig-expected.json" {
             assert (got ?? "") == want
         }
         // Additional vectors verified against the same fixture player (yt-dlp EJS solver).
-        assert (ie.solve_nsig("abcdefg") ?? "") == "_svDx"
-        assert (ie.solve_nsig("1234567") ?? "") == "aHKeM"
-        assert (ie.solve_nsig("PvGTIxx") ?? "") == "pAA5D"
-        assert (ie.solve_nsig("zzzzzzz") ?? "") == "WECZF"
-        assert (ie.solve_nsig("A1b2C3d") ?? "") == "-GscJ"
-        assert (ie.solve_nsig("_-09aZq") ?? "") == "XP5jr"
-        assert (ie.solve_nsig("t3st!@#") ?? "") == "PIOTR"
+        // The full n vector set is exercised in nsig_tests.blood.
+        assert (ie.solve_nsig("abcdefghij") ?? "") == "GhqpzBwp"
+        assert (ie.solve_nsig("abcdefghijklmno") ?? "") == "ghxp25fDx_utB"
+        assert ie.solve_nsig("").is_none()
+        assert (ie.solve_nsig("abc") ?? "") == "s"
         assert (ie.solve_sig("abcdefg") ?? "") == "d"
         assert (ie.solve_sig("PvGTIxx") ?? "") == "T"
         assert (ie.solve_sig("A1b2C3d") ?? "") == "2"
         assert (ie.solve_sig("abcdefghij") ?? "") == "gefd"
+        assert (ie.solve_sig("0123456789") ?? "") == "6453"
         assert ie.solve_sig("abc").is_none()
         assert ie.solve_sig("abcdef").is_none()
-        assert ie.solve_nsig("abc").is_none()
-        let js: str = load_fixture("yt-base.js")?
-        assert js.contains("g.Sa")
+        assert ie.solve_sig("").is_none()
+        assert ie.solve_sig("x").is_none()
+        let plain: YoutubeIE = YoutubeIE.new()
+        assert plain.solve_nsig("test123").is_none()
+        assert plain.solve_sig("test123").is_none()
     }
 }
 

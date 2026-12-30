@@ -1,0 +1,69 @@
+namespace bdlp
+
+test "nsig: discovers n and sig entry points in fixture player" {
+    provide { std.sys.Host } {
+        let js: str = load_fixture("yt-base.js")?
+        let p: NsigPlayer = nsig_player(js.clone())
+        assert p.ok
+        assert p.pool.len() == 3591u64
+        assert p.n_fn == "gr"
+        assert p.n_a == 48i64
+        assert p.n_b == 2347i64
+        assert p.sig_fn == "rj"
+        assert p.sig_a == 32i64
+        assert p.sig_b == 4773i64
+        assert p.ota_name == "ota"
+    }
+}
+
+test "nsig: executes fixture player n transform via JSInterpreter (set 1)" {
+    provide { std.sys.Host } {
+        let js: str = load_fixture("yt-base.js")?
+        let p: NsigPlayer = nsig_player(js.clone())
+        let cases: Vec<(str, str)> = [("test123", "PvGTI"), ("abcdefg", "_svDx"), ("1234567", "aHKeM"), ("PvGTIxx", "pAA5D")].to_vec()
+        for c in cases {
+            let got: str = nsig_solve_n(js.clone(), p.clone(), c.0.clone()) ?? ""
+            assert got == c.1
+        }
+    }
+}
+
+test "nsig: executes fixture player n transform via JSInterpreter (set 2)" {
+    provide { std.sys.Host } {
+        let js: str = load_fixture("yt-base.js")?
+        let p: NsigPlayer = nsig_player(js.clone())
+        let cases: Vec<(str, str)> = [("zzzzzzz", "WECZF"), ("A1b2C3d", "-GscJ"), ("_-09aZq", "XP5jr"), ("t3st!@#", "PIOTR")].to_vec()
+        for c in cases {
+            let got: str = nsig_solve_n(js.clone(), p.clone(), c.0.clone()) ?? ""
+            assert got == c.1
+        }
+    }
+}
+
+test "nsig: executes fixture player n transform via JSInterpreter (set 3)" {
+    provide { std.sys.Host } {
+        let js: str = load_fixture("yt-base.js")?
+        let p: NsigPlayer = nsig_player(js.clone())
+        let cases: Vec<(str, str)> = [("abc", "s"), ("abcdef", "xBss"), ("abcdefghij", "GhqpzBwp"), ("abcdefghijklmno", "ghxp25fDx_utB"), ("abcdefghijklmnop", "2R_tzF2qNbwsjw")].to_vec()
+        for c in cases {
+            let got: str = nsig_solve_n(js.clone(), p.clone(), c.0.clone()) ?? ""
+            assert got == c.1
+        }
+        assert nsig_solve_n(js.clone(), p.clone(), "").is_none()
+        assert nsig_solve_n(js.clone(), p.clone(), "x").is_none()
+    }
+}
+
+test "nsig: executes fixture player sig transform via JSInterpreter" {
+    provide { std.sys.Host } {
+        let js: str = load_fixture("yt-base.js")?
+        let p: NsigPlayer = nsig_player(js.clone())
+        let cases: Vec<(str, str)> = [("test123", "t"), ("abcdefg", "d"), ("PvGTIxx", "T"), ("A1b2C3d", "2"), ("abcdefghij", "gefd"), ("_-09aZq", "9"), ("t3st!@#", "t")].to_vec()
+        for c in cases {
+            let got: str = nsig_solve_sig(js.clone(), p.clone(), c.0.clone()) ?? ""
+            assert got == c.1
+        }
+        assert nsig_solve_sig(js.clone(), p.clone(), "abc").is_none()
+        assert nsig_solve_sig(js.clone(), p.clone(), "abcdef").is_none()
+    }
+}

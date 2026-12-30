@@ -3,6 +3,65 @@ namespace bdlp
 priv enum Expect {
     Val { v: JsValue },
     Nan,
+    Arr { items: Vec<Expect> },
+    ObjEmpty,
+}
+
+priv fn en(v: f64) -> Expect {
+    Expect.Val { v: JsValue.Number { v: v } }
+}
+
+priv fn es(v: str) -> Expect {
+    Expect.Val { v: JsValue.Str { v: v.clone() } }
+}
+
+priv fn eb(v: bool) -> Expect {
+    Expect.Val { v: JsValue.Bool { v: v } }
+}
+
+priv fn eundef() -> Expect {
+    Expect.Val { v: JsValue.Undefined }
+}
+
+priv fn enull() -> Expect {
+    Expect.Val { v: JsValue.Null }
+}
+
+priv fn earr(items: [Expect]) -> Expect {
+    Expect.Arr { items: items.to_vec() }
+}
+
+priv fn eobj_empty() -> Expect {
+    Expect.ObjEmpty
+}
+
+priv fn expect_match(h: JsHeap, e: Expect, got: JsValue) -> bool {
+    match e {
+        Expect.Nan => match got {
+            JsValue.Number { v } => std.f64.is_nan(v),
+            _ => false,
+        },
+        Expect.Val { v: want } => py_eq(h, got, want),
+        Expect.Arr { items } => match got {
+            JsValue.List { id } => {
+                let n = h.list_len(id)
+                if n != items.len() {
+                    return false
+                }
+                for i in 0..items.len() {
+                    if !expect_match(h, items[i].clone(), h.list_get(id, i)) {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+        Expect.ObjEmpty => match got {
+            JsValue.Object { id } => h.obj_len(id) == 0u64,
+            _ => false,
+        },
+    }
 }
 
 priv fn n(v: f64) -> JsValue {
@@ -15,14 +74,6 @@ priv fn s(v: str) -> JsValue {
 
 priv fn b(v: bool) -> JsValue {
     JsValue.Bool { v: v }
-}
-
-priv fn lst(items: Vec<JsValue>) -> JsValue {
-    JsValue.List { items: items.clone() }
-}
-
-priv fn arr(items: [JsValue]) -> JsValue {
-    JsValue.List { items: items.to_vec() }
 }
 
 priv fn nanv() -> JsValue {
@@ -60,8 +111,14 @@ priv fn _test_jsi(mut jsi: JSInterpreter, expected: Expect, func: str, args: Vec
             assert is_nan
         },
         Expect.Val { v: want } => {
-            let ok = py_eq(got.clone(), want.clone())
+            let ok = py_eq(jsi.heap, got.clone(), want.clone())
             assert ok
+        },
+        Expect.Arr { items: want } => {
+            assert expect_match(jsi.heap, Expect.Arr { items: want.clone() }, got.clone())
+        },
+        Expect.ObjEmpty => {
+            assert expect_match(jsi.heap, Expect.ObjEmpty, got.clone())
         },
     }
 }
@@ -187,7 +244,7 @@ test "test_string_concat" {
 }
 
 test "test_array_access" {
-    t("function f(){var x = [1,2,3]; x[0] = 4; x[0] = 5; x[2.0] = 7; return x;}", ev(arr([n(5.0), n(2.0), n(7.0)])))?
+    t("function f(){var x = [1,2,3]; x[0] = 4; x[0] = 5; x[2.0] = 7; return x;}", earr([en(5.0), en(2.0), en(7.0)]))?
 }
 
 test "test_parens" {
@@ -203,7 +260,7 @@ test "test_assignments" {
     t("function f(){var x = 20; x = 30 + 1; return x;}", ev(n(31.0)))?
     t("function f(){var x = 20; x += 30 + 1; return x;}", ev(n(51.0)))?
     t("function f(){var x = 20; x -= 30 + 1; return x;}", ev(n(-11.0)))?
-    t("function f(){var x = 2; var y = [\"a\", \"b\"]; y[x%y[\"length\"]]=\"z\"; return y}", ev(arr([s("z"), s("b")])))?
+    t("function f(){var x = 2; var y = [\"a\", \"b\"]; y[x%y[\"length\"]]=\"z\"; return y}", earr([es("z"), es("b")]))?
 }
 
 @skip("Not implemented")
@@ -233,7 +290,7 @@ test "test_precedence" {
                 a[0]=a[b%a.length];
                 return a;
             }
-        "#, ev(arr([n(20.0), n(20.0), n(30.0), n(40.0), n(50.0)])))?
+        "#, earr([en(20.0), en(20.0), en(30.0), en(40.0), en(50.0)]))?
 }
 
 test "test_builtins" {
@@ -355,7 +412,7 @@ test "test_for_loop_try" {
 }
 
 test "test_literal_list" {
-    t("function f() { return [1, 2, \"asdf\", [5, 6, 7]][3] }", ev(arr([n(5.0), n(6.0), n(7.0)])))?
+    t("function f() { return [1, 2, \"asdf\", [5, 6, 7]][3] }", earr([en(5.0), en(6.0), en(7.0)]))?
 }
 
 test "test_comma" {
@@ -374,13 +431,13 @@ test "test_return_function" {
         "#)
     let fval = jsi.call_function("f", [])?
     let got = jsi.call_value(fval, [])?
-    assert py_eq(got, n(1.0))
+    assert py_eq(jsi.heap, got, n(1.0))
 }
 
 test "test_null" {
     t("function f() { return null; }", ev(nullv()))?
-    t("function f() { return [null > 0, null < 0, null == 0, null === 0]; }", ev(arr([b(false), b(false), b(false), b(false)])))?
-    t("function f() { return [null >= 0, null <= 0]; }", ev(arr([b(true), b(true)])))?
+    t("function f() { return [null > 0, null < 0, null == 0, null === 0]; }", earr([eb(false), eb(false), eb(false), eb(false)]))?
+    t("function f() { return [null >= 0, null <= 0]; }", earr([eb(true), eb(true)]))?
 }
 
 test "test_undefined" {
@@ -389,7 +446,7 @@ test "test_undefined" {
     t("function f() {return undefined ?? 42; }", ev(n(42.0)))?
     t("function f() { let v; return v; }", ev(undef()))?
     t("function f() { let v; return v**0; }", ev(n(1.0)))?
-    t("function f() { let v; return [v>42, v<=42, v&&42, 42&&v]; }", ev(arr([b(false), b(false), undef(), undef()])))?
+    t("function f() { let v; return [v>42, v<=42, v&&42, 42&&v]; }", earr([eb(false), eb(false), eundef(), eundef()]))?
 
     t(r#"
             function f() { return [
@@ -408,14 +465,15 @@ test "test_undefined" {
                 undefined < null,
                 undefined === null
             ]; }
-        "#, ev(arr([b(true), b(true), b(true), b(false), b(false), b(false), b(false), b(false), b(false), b(false), b(false), b(false), b(false), b(false)])))?
+        "#, earr([eb(true), eb(true), eb(true), eb(false), eb(false), eb(false), eb(false), eb(false), eb(false), eb(false), eb(false), eb(false), eb(false), eb(false)]))?
 
     let jsi = JSInterpreter.new(r#"
             function f() { let v; return [42+v, v+42, v**42, 42**v, 0**v]; }
         "#)
     let got = jsi.call_function("f", [])?
     match got {
-        JsValue.List { items } => {
+        JsValue.List { id } => {
+            let items = jsi.heap.list_items(id)
             assert items.len() == 5
             for i in 0..items.len() {
                 let is_nan = match items[i].clone() {
@@ -430,8 +488,8 @@ test "test_undefined" {
 }
 
 test "test_object" {
-    t("function f() { return {}; }", ev(JsValue.Object { keys: [], values: [] }))?
-    t("function f() { let a = {m1: 42, m2: 0 }; return [a[\"m1\"], a.m2]; }", ev(arr([n(42.0), n(0.0)])))?
+    t("function f() { return {}; }", eobj_empty())?
+    t("function f() { let a = {m1: 42, m2: 0 }; return [a[\"m1\"], a.m2]; }", earr([en(42.0), en(0.0)]))?
     t("function f() { let a; return a?.qq; }", ev(undef()))?
     t("function f() { let a = {m1: 42, m2: 0 }; return a?.qq; }", ev(undef()))?
     t("function f() { let a = {\"1\": 123}; return a[1]; }", ev(n(123.0)))?
@@ -486,7 +544,6 @@ test "test_packed" {
 }
 
 test "test_join" {
-    let test_input = arr([s("t"), s("e"), s("s"), s("t")])
     let tests = [
         "function f(a, b){return a.join(b)}",
         "function f(a, b){return Array.prototype.join.call(a, b)}",
@@ -494,14 +551,16 @@ test "test_join" {
     ]
     for code in tests {
         let jsi = JSInterpreter.new(code.clone())
+        let test_input = jsi.heap.new_list([s("t"), s("e"), s("s"), s("t")])
+        let empty: Vec<JsValue> = []
         _test_jsi(mut jsi, ev(s("test")), "f", [test_input.clone(), s("")])?
         _test_jsi(mut jsi, ev(s("t-e-s-t")), "f", [test_input.clone(), s("-")])?
-        _test_jsi(mut jsi, ev(s("")), "f", [arr([]), s("-")])?
+        _test_jsi(mut jsi, ev(s("")), "f", [jsi.heap.new_list(empty.clone()), s("-")])?
     }
 }
 
 test "test_split" {
-    let test_result = arr([s("t"), s("e"), s("s"), s("t")])
+    let test_result = earr([es("t"), es("e"), es("s"), es("t")])
     let tests = [
         "function f(a, b){return a.split(b)}",
         "function f(a, b){return a[\"split\"](b)}",
@@ -511,27 +570,27 @@ test "test_split" {
     ]
     for code in tests {
         let jsi = JSInterpreter.new(code.clone())
-        _test_jsi(mut jsi, ev(test_result), "f", [s("test"), s("")])?
-        _test_jsi(mut jsi, ev(test_result), "f", [s("t-e-s-t"), s("-")])?
-        _test_jsi(mut jsi, ev(arr([s("")])), "f", [s(""), s("-")])?
-        _test_jsi(mut jsi, ev(arr([])), "f", [s(""), s("")])?
+        _test_jsi(mut jsi, test_result.clone(), "f", [s("test"), s("")])?
+        _test_jsi(mut jsi, test_result.clone(), "f", [s("t-e-s-t"), s("-")])?
+        _test_jsi(mut jsi, earr([es("")]), "f", [s(""), s("-")])?
+        _test_jsi(mut jsi, earr([]), "f", [s(""), s("")])?
     }
 }
 
 test "test_slice" {
-    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice()}", ev(arr([n(0.0), n(1.0), n(2.0), n(3.0), n(4.0), n(5.0), n(6.0), n(7.0), n(8.0)])))?
-    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(0)}", ev(arr([n(0.0), n(1.0), n(2.0), n(3.0), n(4.0), n(5.0), n(6.0), n(7.0), n(8.0)])))?
-    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(5)}", ev(arr([n(5.0), n(6.0), n(7.0), n(8.0)])))?
-    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(99)}", ev(arr([])))?
-    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(-2)}", ev(arr([n(7.0), n(8.0)])))?
-    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(-99)}", ev(arr([n(0.0), n(1.0), n(2.0), n(3.0), n(4.0), n(5.0), n(6.0), n(7.0), n(8.0)])))?
-    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(0, 0)}", ev(arr([])))?
-    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(1, 0)}", ev(arr([])))?
-    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(0, 1)}", ev(arr([n(0.0)])))?
-    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(3, 6)}", ev(arr([n(3.0), n(4.0), n(5.0)])))?
-    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(1, -1)}", ev(arr([n(1.0), n(2.0), n(3.0), n(4.0), n(5.0), n(6.0), n(7.0)])))?
-    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(-1, 1)}", ev(arr([])))?
-    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(-3, -1)}", ev(arr([n(6.0), n(7.0)])))?
+    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice()}", earr([en(0.0), en(1.0), en(2.0), en(3.0), en(4.0), en(5.0), en(6.0), en(7.0), en(8.0)]))?
+    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(0)}", earr([en(0.0), en(1.0), en(2.0), en(3.0), en(4.0), en(5.0), en(6.0), en(7.0), en(8.0)]))?
+    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(5)}", earr([en(5.0), en(6.0), en(7.0), en(8.0)]))?
+    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(99)}", earr([]))?
+    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(-2)}", earr([en(7.0), en(8.0)]))?
+    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(-99)}", earr([en(0.0), en(1.0), en(2.0), en(3.0), en(4.0), en(5.0), en(6.0), en(7.0), en(8.0)]))?
+    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(0, 0)}", earr([]))?
+    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(1, 0)}", earr([]))?
+    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(0, 1)}", earr([en(0.0)]))?
+    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(3, 6)}", earr([en(3.0), en(4.0), en(5.0)]))?
+    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(1, -1)}", earr([en(1.0), en(2.0), en(3.0), en(4.0), en(5.0), en(6.0), en(7.0)]))?
+    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(-1, 1)}", earr([]))?
+    t("function f(){return [0, 1, 2, 3, 4, 5, 6, 7, 8].slice(-3, -1)}", earr([en(6.0), en(7.0)]))?
     t("function f(){return \"012345678\".slice()}", ev(s("012345678")))?
     t("function f(){return \"012345678\".slice(0)}", ev(s("012345678")))?
     t("function f(){return \"012345678\".slice(5)}", ev(s("5678")))?
@@ -548,7 +607,7 @@ test "test_slice" {
 }
 
 test "test_splice" {
-    t("function f(){var T = [\"0\", \"1\", \"2\"]; T[\"splice\"](2, 1, \"0\")[0]; return T }", ev(arr([s("0"), s("1"), s("0")])))?
+    t("function f(){var T = [\"0\", \"1\", \"2\"]; T[\"splice\"](2, 1, \"0\")[0]; return T }", earr([es("0"), es("1"), es("0")]))?
 }
 
 test "test_int_to_int32" {
@@ -595,7 +654,7 @@ test "test_extract_function" {
     let jsi = JSInterpreter.new("function a(b) { return b + 1; }")
     let func = jsi.extract_function("a")?
     let got = jsi.call_extracted(func, [n(2.0)])?
-    assert py_eq(got, n(3.0))
+    assert py_eq(jsi.heap, got, n(3.0))
 }
 
 test "test_extract_function_with_global_stack" {
@@ -610,7 +669,7 @@ test "test_extract_function_with_global_stack" {
     globals.push(g2)
     let func = jsi.extract_function_with_globals("c", globals)?
     let got = jsi.call_extracted(func, [n(1.0)])?
-    assert py_eq(got, n(1111.0))
+    assert py_eq(jsi.heap, got, n(1111.0))
 }
 
 test "test_extract_object" {
@@ -665,7 +724,7 @@ test "test_nested_function_scoping" {
                 y.push(M);
                 return y;
             }
-        "#, ev(arr([s("a"), s("b"), s("c"), s("d")])))?
+        "#, earr([es("a"), es("b"), es("c"), es("d")]))?
 
     t(r#"
             function f() {
@@ -686,7 +745,8 @@ test "test_nested_function_scoping" {
 test "test_undefined_varnames" {
     let jsi = JSInterpreter.new("function f(){ var a; return [a, b]; }")
     let got = jsi.call_function("f", [])?
-    assert py_eq(got, arr([undef(), undef()]))
+    let want = jsi.heap.new_list([undef(), undef()])
+    assert py_eq(jsi.heap, got, want)
     let names = jsi.undefined_varnames()
     assert names.len() == 1
     assert names[0] == "b"

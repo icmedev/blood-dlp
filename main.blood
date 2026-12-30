@@ -102,10 +102,56 @@ priv fn print_extractor_names() needs { std.sys.Stdio } {
     }
 }
 
-priv fn build_ydl_params(options: Options) -> Info {
+/// Builds the HTTP client config for this run: `--cookies FILE` loads a Netscape
+/// cookie jar that `HttpClient.Configured` sends on matching-domain requests
+/// (extractor webpages/APIs, subtitle fetches, and media downloads).
+pub fn http_config_from_options(options: Options) -> Result<HttpClientConfig, str> needs { std.sys.Fs, std.sys.Env } {
+    let config: HttpClientConfig = http_client_config_from_options(options.clone())
+    match options.cookiefile.clone() {
+        .Some(path_raw) => {
+            let path: str = expand_path_env({ name => std.sys.Env.var(name) }, path_raw.clone(), "")
+            let jar: YoutubeDLCookieJar = YoutubeDLCookieJar.with_filename(path.clone())
+            let res: Result<(), DlpError> = try {
+                jar.load(path.clone())?
+                .Ok(())
+            } catch {
+                DlpError { kind: _, msg } => .Err(DlpError.make(.Io, msg)),
+                std.sys.IoError { .. } => .Err(DlpError.make(.Io, "unable to read cookies file: ${path}")),
+            }
+            match res {
+                .Ok(_) => { config.cookie_jar = .Some(jar) },
+                .Err(e) => return .Err(e.msg),
+            }
+        },
+        .None => {},
+    }
+    match options.cookiesfrombrowser_raw.clone() {
+        .Some(spec) => {
+            if spec.len() > 0u64 {
+                return .Err("--cookies-from-browser is not supported yet (Blood has no SQLite dependency wired; use --cookies FILE)")
+            }
+        },
+        .None => {},
+    }
+    .Ok(config)
+}
+
+pub fn config_for_args(args: Vec<str>) -> Result<HttpClientConfig, str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let parsed: Result<ParseOutcome, DlpError> = try parse_args(args.view_of())
+    match parsed {
+        .Ok(outcome) => http_config_from_options(outcome.options),
+        .Err(_) => .Ok(HttpClientConfig.default()),
+    }
+}
+
+priv fn build_ydl_params(options: Options, list_only: bool, eff_simulate: bool) -> Info {
     let params: Info = Info.new()
     params.set("format", Json.str(options.format ?? ""))
-    params.set("simulate", Json.bool(options.simulate))
+    if list_only {
+        params.set("simulate", Json.str("list_only"))
+    } else {
+        params.set("simulate", Json.bool(eff_simulate))
+    }
     params.set("skip_download", Json.bool(options.skip_download))
     params.set("quiet", Json.bool(options.quiet))
     params.set("no_warnings", Json.bool(options.no_warnings))
@@ -130,6 +176,16 @@ priv fn build_ydl_params(options: Options) -> Info {
         .Some(loc) => params.set("ffmpeg_location", Json.str(loc.clone())),
         .None => (),
     }
+    params.set("writesubtitles", Json.bool(options.write_subs))
+    params.set("writeautomaticsub", Json.bool(options.write_auto_subs))
+    params.set("allsubtitles", Json.bool(options.sub_langs_all))
+    params.set("listsubtitles", Json.bool(options.list_subs))
+    params.set("subtitlesformat", Json.str(options.sub_format ?? "best"))
+    let slangs: Vec<Json> = []
+    for s in options.subtitleslangs.clone() {
+        slangs.push(Json.str(s.clone()))
+    }
+    params.set("subtitleslangs", Json.List { items: slangs })
     params
 }
 
@@ -261,7 +317,7 @@ priv fn process_one_url(mut ydl: YoutubeDL, options: Options, url: str, download
         }
     }
     let res: Result<Info, DlpError> = try {
-        let raw_info: Info = extract_with(ie_key.clone(), url.clone())?
+        let raw_info: Info = extract_with_opts(ie_key.clone(), url.clone(), Option.Some(ydl.params.clone()))?
         let with_defaults: Info = ytdl_add_default_extra_info(raw_info, Option.None, url.clone())
         let ie_name: str = match get_info_extractor(ie_key.clone()) {
             .Some(d) => d.name.clone(),
@@ -283,8 +339,8 @@ priv fn process_one_url(mut ydl: YoutubeDL, options: Options, url: str, download
     }
 }
 
-priv fn should_download(options: Options) -> bool {
-    if options.simulate || options.skip_download {
+priv fn should_download(options: Options, list_only: bool) -> bool {
+    if options.simulate || options.skip_download || list_only {
         return false
     }
     if options.dumpjson || options.dump_single_json || options.listformats {
@@ -465,8 +521,348 @@ priv fn run_merged_download(ydl: YoutubeDL, options: Options, info: Info, req_fo
     }
 }
 
-priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { HttpClient, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } {
-    if !should_download(options.clone()) {
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path.clone()) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn ensure_parent_dir(path: str) -> () needs { std.sys.Fs } {
+    let last: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == 47u8 {
+            last = i
+        }
+        i += 1u64
+    }
+    if last != std.u64.MAX && last > 0u64 {
+        let dir: str = path[0u64..last].clone()
+        let res: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir.clone())
+        match res {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+/// Merges concatenated WebVTT documents (HLS timedtext fragments) into one document.
+pub fn merge_vtt_documents(text: str) -> str {
+    if !text.contains("WEBVTT") {
+        return text.clone()
+    }
+    let lines: Vec<str> = text.lines()
+    let out: str = ""
+    let doc_count: u64 = 0u64
+    let skipping_header: bool = false
+    for line in lines {
+        let t: str = line.trim()
+        if t.starts_with("WEBVTT") {
+            doc_count += 1u64
+            if doc_count == 1u64 {
+                out.push(line.clone())
+                out.push("\n")
+                skipping_header = false
+            } else {
+                skipping_header = true
+            }
+            continue
+        }
+        if skipping_header {
+            if t.len() == 0u64 {
+                skipping_header = false
+            }
+            continue
+        }
+        out.push(line.clone())
+        out.push("\n")
+    }
+    out
+}
+
+priv fn vtt_to_srt(text: str) -> str {
+    let blocks: Vec<str> = text.replace("\r\n", "\n").split("\n\n")
+    let out: str = ""
+    let idx: u64 = 0u64
+    for block in blocks {
+        let b: str = block.trim().clone()
+        if b.len() == 0u64 || b.starts_with("WEBVTT") || b.starts_with("NOTE") || b.starts_with("STYLE") || b.starts_with("REGION") {
+            continue
+        }
+        let blines: Vec<str> = b.lines()
+        let time_i: i64 = -1i64
+        for i in 0..blines.len() {
+            if blines[i].contains("-->") {
+                time_i = i.to_i64()
+                break
+            }
+        }
+        if time_i < 0i64 {
+            continue
+        }
+        let ti: u64 = time_i.to_u64()
+        let tl: str = blines[ti].clone()
+        let arrow: u64 = tl.find("-->") ?? 0u64
+        let left: str = tl[0u64..arrow].clone().replace(".", ",").trim().clone()
+        let right_all: str = tl[arrow + 3u64..tl.len()].clone()
+        let right: str = right_all.trim().clone()
+        idx += 1u64
+        out.push("${idx}\n")
+        out.push("${left} --> ${right}\n")
+        for i in ti + 1u64..blines.len() {
+            out.push(blines[i].clone())
+            out.push("\n")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn subs_is_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn srt_to_vtt(text: str) -> str {
+    let blocks: Vec<str> = text.replace("\r\n", "\n").split("\n\n")
+    let out: str = "WEBVTT\n\n"
+    for block in blocks {
+        let b: str = block.trim().clone()
+        if b.len() == 0u64 {
+            continue
+        }
+        let blines: Vec<str> = b.lines()
+        let start_i: u64 = if blines.len() > 1u64 && subs_is_digits(blines[0].trim().clone()) { 1u64 } else { 0u64 }
+        for i in start_i..blines.len() {
+            let line: str = blines[i].clone()
+            if line.contains("-->") {
+                let arrow: u64 = line.find("-->") ?? 0u64
+                let left: str = line[0u64..arrow].clone().replace(",", ".")
+                let right: str = line[arrow + 3u64..line.len()].clone().replace(",", ".")
+                out.push("${left}-->${right}\n")
+            } else {
+                out.push(line.clone())
+                out.push("\n")
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Converts subtitle text between formats using the ported utils (dfxp2srt + srt/vtt transforms).
+pub fn convert_subtitle_data(data: str, from_ext: str, to_ext: str) -> Result<str, str> {
+    let src: str = from_ext
+    let src_data: str = data.clone()
+    if src == to_ext {
+        return Result.Ok(data.clone())
+    }
+    if src == "ttml" || src == "dfxp" || src == "tt" {
+        let bytes: Vec<u8> = std.bytes.of_str(data.clone())
+        let conv: Result<str, str> = dfxp2srt(bytes.view_of())
+        match conv {
+            .Ok(srt) => {
+                src = "srt"
+                src_data = srt
+            },
+            .Err(e) => return Result.Err(e),
+        }
+        if to_ext == "srt" {
+            return Result.Ok(src_data.clone())
+        }
+    }
+    if to_ext == "srt" {
+        if src == "vtt" {
+            return Result.Ok(vtt_to_srt(src_data.clone()))
+        }
+        return Result.Err("converting ${from_ext} subtitles to srt is not supported")
+    }
+    if to_ext == "vtt" {
+        if src == "srt" {
+            return Result.Ok(srt_to_vtt(src_data.clone()))
+        }
+        return Result.Err("converting ${from_ext} subtitles to vtt is not supported")
+    }
+    if to_ext == "json3" {
+        return Result.Err("converting ${from_ext} subtitles to json3 is not supported")
+    }
+    Result.Err("converting ${from_ext} subtitles to ${to_ext} is not supported")
+}
+
+priv fn write_subtitles(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { HttpClient, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let writesubs: bool = options.write_subs || options.write_auto_subs
+    if !writesubs {
+        return .Ok(())
+    }
+    let requested: Info = match info.get("requested_subtitles") {
+        .Some(v) => v.as_object() ?? Info.new(),
+        .None => Info.new(),
+    }
+    if requested.len() == 0u64 {
+        print_out("[info] There are no subtitles for the requested languages")
+        return .Ok(())
+    }
+    let sub_base_res: Result<str, DlpError> = try { .Ok(ydl.prepare_filename_type(info.clone(), "subtitle")?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Io, msg)) }
+    let sub_filename_base: str = match sub_base_res {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e.msg),
+    }
+    if sub_filename_base.len() == 0u64 {
+        print_out("[info] Skipping writing video subtitles")
+        return .Ok(())
+    }
+    let full_res: Result<str, DlpError> = try { .Ok(ydl.prepare_filename(info.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Io, msg)) }
+    let temp_filename: str = match full_res {
+        .Ok(s) => s,
+        .Err(_) => sub_filename_base.clone(),
+    }
+    let info_ext: Option<str> = match info.get("ext") {
+        .Some(v) => v.as_str(),
+        .None => Option.None,
+    }
+    let overwrites: bool = match ydl.params.get("overwrites") {
+        .Some(Json.Bool { v }) => v,
+        _ => true,
+    }
+    let convert_target: Option<str> = match options.convert_subs.clone() {
+        .Some(c) => if c.len() > 0u64 && c != "none" { .Some(c) } else { Option.None },
+        .None => Option.None,
+    }
+    for lang in requested.keys() {
+        let sub_json: Json = match requested.get(lang.clone()) {
+            .Some(v) => v.clone(),
+            .None => Json.Null,
+        }
+        let sub_info: Info = match sub_json.as_object() {
+            .Some(o) => o,
+            .None => Info.new(),
+        }
+        let ext: str = match sub_info.get("ext") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let url: str = match sub_info.get("url") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let protocol: str = match sub_info.get("protocol") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        if url.len() == 0u64 {
+            continue
+        }
+        let sub_filename: str = outtmpl_subtitles_filename(temp_filename.clone(), lang.clone(), ext.clone(), info_ext.clone())
+        let sub_filename_final: str = outtmpl_subtitles_filename(sub_filename_base.clone(), lang.clone(), ext.clone(), info_ext.clone())
+        let existing: Option<str> = if path_exists(sub_filename_final.clone()) {
+            Option.Some(sub_filename_final.clone())
+        } else if path_exists(sub_filename.clone()) {
+            Option.Some(sub_filename.clone())
+        } else {
+            Option.None
+        }
+        match existing {
+            .Some(p) => {
+                if !overwrites {
+                    print_out("[info] Video subtitle ${lang}.${ext} is already present")
+                    continue
+                }
+                let res: Result<bool, std.sys.IoError> = try { std.sys.Fs.remove(p.clone())?; .Ok(true) } catch { std.sys.IoError { .. } => .Ok(false) }
+                match res {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            },
+            .None => {},
+        }
+        print_out("[info] Writing video subtitles to: ${sub_filename}")
+        ensure_parent_dir(sub_filename.clone())
+        print_out("[download] Destination: ${sub_filename}")
+        let is_hls: bool = protocol == "m3u8_native" || url.contains(".m3u8")
+        let dl_res: Result<u64, DlpError> = if is_hls {
+            try { .Ok(FragmentFD.new().download(url.clone(), sub_filename.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
+        } else {
+            let fd: HttpFD = HttpFD.new()
+            try { .Ok(HttpFD.download(fd, url.clone(), sub_filename.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
+        }
+        let written: u64 = match dl_res {
+            .Ok(n) => n,
+            .Err(e) => {
+                let msg: str = "Unable to download video subtitles for '${lang}': ${e.msg}"
+                if options.ignoreerrors {
+                    print_err("WARNING: $msg")
+                    continue
+                }
+                return .Err(msg)
+            },
+        }
+        print_out("[download] 100% of ${written} bytes in ${sub_filename}")
+        if is_hls && ext == "vtt" {
+            let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(sub_filename.clone())?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+            match text_opt {
+                .Some(text) => {
+                    if text.contains("WEBVTT") && text.split("WEBVTT").len() > 2u64 {
+                        let merged: str = merge_vtt_documents(text.clone())
+                        let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write(sub_filename.clone(), std.bytes.of_str(merged.clone()))
+                        match wr {
+                            .Ok(_) => (),
+                            .Err(_) => (),
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        match convert_target {
+            .Some(target) => {
+                if ext != target {
+                    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(sub_filename.clone())?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+                    match text_opt {
+                        .Some(text) => {
+                            let conv: Result<str, str> = convert_subtitle_data(text.clone(), ext.clone(), target.clone())
+                            match conv {
+                                .Ok(new_text) => {
+                                    let new_file: str = outtmpl_subtitles_filename(temp_filename.clone(), lang.clone(), target.clone(), info_ext.clone())
+                                    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write(new_file.clone(), std.bytes.of_str(new_text.clone()))
+                                    match wr {
+                                        .Ok(_) => {
+                                            print_out("[info] Converting subtitles: ${sub_filename} -> ${new_file}")
+                                            let rm: Result<bool, std.sys.IoError> = try { std.sys.Fs.remove(sub_filename.clone())?; .Ok(true) } catch { std.sys.IoError { .. } => .Ok(false) }
+                                            match rm {
+                                                .Ok(_) => (),
+                                                .Err(_) => (),
+                                            }
+                                        },
+                                        .Err(e) => print_err("WARNING: Unable to write ${new_file}: ${std.text.show(e)}"),
+                                    }
+                                },
+                                .Err(e) => print_err("WARNING: ${e}"),
+                            }
+                        },
+                        .None => print_err("WARNING: Unable to read ${sub_filename} for conversion"),
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    .Ok(())
+}
+
+priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info, list_only: bool, eff_simulate: bool) -> Result<(), str> needs { HttpClient, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if !eff_simulate && !list_only {
+        match write_subtitles(ydl.clone(), options.clone(), info.clone()) {
+            .Ok(_) => {},
+            .Err(msg) => return .Err(msg),
+        }
+    }
+    if !should_download(options.clone(), list_only) {
         return .Ok(())
     }
     let req_formats: Vec<Info> = []
@@ -600,7 +996,16 @@ priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std
                 .Some(v) => v.bool_opt("quiet"),
                 .None => Option.None,
             }
+            let explicit_simulate: Option<bool> = match raw_values.clone() {
+                .Some(v) => v.bool_opt("simulate"),
+                .None => Option.None,
+            }
+            let list_only: bool = options.list_subs && explicit_simulate is .None
             let any_getting: bool = options.dumpjson || options.dump_single_json || options.get_title || options.get_id || options.get_url || options.get_duration || options.get_filename || options.get_thumbnail || options.get_description
+            let eff_simulate: bool = match explicit_simulate {
+                .Some(v) => v,
+                .None => any_getting || options.simulate,
+            }
             let eff_quiet: bool = match explicit_quiet {
                 .Some(q) => q,
                 .None => any_getting || options.dumpjson || options.dump_single_json || options.forceprint.len() > 0u64,
@@ -612,7 +1017,7 @@ priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std
             let clean_info: bool = explicit_clean ?? true
             let limits: Limits = Limits.from_options(options.clone())
             let _ = limits
-            let params: Info = build_ydl_params(options.clone())
+            let params: Info = build_ydl_params(options.clone(), list_only, eff_simulate)
             let ydl: YoutubeDL = YoutubeDL.from_params(params.clone())
             ydl.options = options.clone()
             let download: bool = true
@@ -631,8 +1036,10 @@ priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std
                             }
                             match res {
                                 .Ok(info) => {
-                                    print_downloading_line(ydl, options.clone(), eff_quiet, info.clone())
-                                    match run_downloads(ydl, options.clone(), info.clone()) {
+                                    if !list_only {
+                                        print_downloading_line(ydl, options.clone(), eff_quiet, info.clone())
+                                    }
+                                    match run_downloads(ydl, options.clone(), info.clone(), list_only, eff_simulate) {
                                         .Ok(_) => {},
                                         .Err(msg) => {
                                             print_err("ERROR: $msg")
@@ -662,8 +1069,10 @@ priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std
                     for url in outcome.urls {
                         match process_one_url(mut ydl, options.clone(), url.clone(), download) {
                             .Ok(info) => {
-                                print_downloading_line(ydl, options.clone(), eff_quiet, info.clone())
-                                match run_downloads(ydl, options.clone(), info.clone()) {
+                                if !list_only {
+                                    print_downloading_line(ydl, options.clone(), eff_quiet, info.clone())
+                                }
+                                match run_downloads(ydl, options.clone(), info.clone(), list_only, eff_simulate) {
                                     .Ok(_) => {},
                                     .Err(msg) => {
                                         print_err("ERROR: $msg")
@@ -706,19 +1115,16 @@ pub fn main() -> u8 {
             },
             .None => {
                 let args: Vec<str> = std.os.args()
-                let parsed: Result<ParseOutcome, DlpError> = try { .Ok(parse_args(args.view_of())?) } catch { err => .Err(err) }
-                match parsed {
-                    .Err(err) => {
-                        let config: HttpClientConfig = HttpClientConfig.default()
+                let cfg_res: Result<HttpClientConfig, str> = config_for_args(args.clone())
+                match cfg_res {
+                    .Ok(config) => {
                         provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, http.tls.Live, HttpClient.Configured(config) } {
-                            run_cli_parsed(.Err(err))
+                            run_cli(args)
                         }
                     },
-                    .Ok(outcome) => {
-                        let config: HttpClientConfig = http_client_config_from_options(outcome.options)
-                        provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, http.tls.Live, HttpClient.Configured(config) } {
-                            run_cli_parsed(.Ok(outcome))
-                        }
+                    .Err(msg) => {
+                        print_err("ERROR: $msg")
+                        1u8
                     },
                 }
             },

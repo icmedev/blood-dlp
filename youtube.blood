@@ -1416,7 +1416,249 @@ priv fn yt_format_duration(d: i64) -> str {
     }
 }
 
+// ============================================================================
+// Captions / subtitles (yt-dlp YoutubeIE._list_formats captions block)
+// ============================================================================
+
+priv fn yt_text_field(node: Json) -> str {
+    match jget_str(node.clone(), "simpleText") {
+        .Some(s) => return s,
+        .None => {},
+    }
+    let out: str = ""
+    for r in jget_list(node, "runs") {
+        match jget_str(r, "text") {
+            .Some(t) => out.push(t),
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn yt_remove_query_param(url: str, key: str) -> str {
+    let qpos: Option<u64> = yt_find_opt(url.clone(), "?")
+    match qpos {
+        .None => url.clone(),
+        .Some(qi) => {
+            let hash_pos: Option<u64> = yt_find_opt(url.clone(), "#")
+            let q_end: u64 = match hash_pos {
+                .Some(h) => if h > qi { h } else { url.len() },
+                .None => url.len(),
+            }
+            let base: str = url[0u64..qi].clone()
+            let query: str = url[qi + 1u64..q_end].clone()
+            let suffix: str = if q_end < url.len() { url[q_end..url.len()].clone() } else { "" }
+            let rebuilt: str = ""
+            for part in query.split("&") {
+                if part.len() == 0u64 {
+                    continue
+                }
+                let k: str = match yt_find_opt(part.clone(), "=") {
+                    .Some(ei) => part[0u64..ei].clone(),
+                    .None => part.clone(),
+                }
+                if k == key {
+                    continue
+                }
+                if rebuilt.len() > 0u64 {
+                    rebuilt.push("&")
+                }
+                rebuilt.push(part)
+            }
+            if rebuilt.len() == 0u64 {
+                "${base}${suffix}"
+            } else {
+                "${base}?${rebuilt}${suffix}"
+            }
+        },
+    }
+}
+
+priv fn yt_caption_format_url(base_url: str, fmt: str, tlang: Option<str>) -> str {
+    let u0: str = yt_remove_query_param(base_url.clone(), "xosf")
+    let u1: str = yt_query_set(u0, "fmt", fmt.clone())
+    match tlang {
+        .Some(tc) => yt_query_set(u1, "tlang", tc),
+        .None => u1,
+    }
+}
+
+priv fn yt_caption_add(mut container: Info, lang: str, base_url: str, name: str, tlang: Option<str>) {
+    for fmt in ["json3", "srv1", "srv2", "srv3", "ttml", "srt", "vtt"] {
+        let url: str = yt_caption_format_url(base_url.clone(), fmt.clone(), tlang.clone())
+        let sub: Info = Info.new()
+        sub.set("ext", Json.str(fmt.clone()))
+        sub.set("url", Json.str(url))
+        sub.set("name", Json.str(name.clone()))
+        let list: Vec<Json> = match container.get(lang.clone()) {
+            .Some(v) => v.as_list() ?? [],
+            .None => [],
+        }
+        list.push(sub.to_json())
+        container.set(lang.clone(), Json.List { items: list })
+    }
+}
+
+priv fn yt_caption_lang_code(track: Json) -> str {
+    let vss: str = jget_str(track.clone(), "vssId") ?? ""
+    let code: str = vss
+    if code.starts_with(".") {
+        code = code[1u64..code.len()].clone()
+    }
+    code = code.replace(".", "-")
+    if code.len() > 0u64 {
+        return code
+    }
+    jget_str(track, "languageCode") ?? ""
+}
+
+/// Builds `(subtitles, automatic_captions)` from `captions.playerCaptionsTracklistRenderer`.
+/// `include_translations` mirrors yt-dlp's `writeautomaticsub or listsubtitles` gate.
+pub fn yt_collect_captions(pr: Json, include_translations: bool) -> (Info, Info) {
+    let subtitles: Info = Info.new()
+    let automatic: Info = Info.new()
+    let pctr: Option<Json> = match jget(pr.clone(), "captions") {
+        .Some(c) => jget(c, "playerCaptionsTracklistRenderer"),
+        .None => Option.None,
+    }
+    let pctr_val: Json = match pctr {
+        .Some(p) => p,
+        .None => return (subtitles, automatic),
+    }
+    let translation_languages: Vec<(str, str)> = []
+    for tl in jget_list(pctr_val.clone(), "translationLanguages") {
+        match jget_str(tl.clone(), "languageCode") {
+            .Some(code) => {
+                if code.len() == 0u64 {
+                    continue
+                }
+                let nm: str = match jget(tl, "languageName") {
+                    .Some(n) => yt_text_field(n),
+                    .None => "",
+                }
+                translation_languages.push((code, nm))
+            },
+            .None => {},
+        }
+    }
+    for track in jget_list(pctr_val.clone(), "captionTracks") {
+        let base_url: str = jget_str(track.clone(), "baseUrl") ?? ""
+        if base_url.len() == 0u64 {
+            continue
+        }
+        let lang_code: str = yt_caption_lang_code(track.clone())
+        let lang_name: str = match jget(track.clone(), "name") {
+            .Some(n) => yt_text_field(n),
+            .None => "",
+        }
+        let kind: str = jget_str(track.clone(), "kind") ?? ""
+        let is_manual: bool = kind != "asr"
+        let is_translatable: bool = jget_bool(track.clone(), "isTranslatable") ?? false
+        let orig_lang: str = match yt_find_opt(base_url.clone(), "?") {
+            .Some(qi) => {
+                let rest: str = base_url[qi + 1u64..base_url.len()].clone()
+                let qend: u64 = yt_find_opt(rest.clone(), "#") ?? rest.len()
+                yt_query_get(rest[0u64..qend].clone(), "lang") ?? ""
+            },
+            .None => "",
+        }
+        if is_manual {
+            if lang_code.len() == 0u64 {
+                continue
+            }
+            yt_caption_add(mut subtitles, lang_code.clone(), base_url.clone(), lang_name.clone(), Option.None)
+            if !is_translatable {
+                continue
+            }
+        }
+        for (trans_code_raw, trans_name_raw) in translation_languages.clone() {
+            if trans_code_raw.len() == 0u64 {
+                continue
+            }
+            let orig_trans_code: str = trans_code_raw.clone()
+            let trans_code: str = trans_code_raw.clone()
+            let trans_name: str = trans_name_raw.clone()
+            if is_manual && trans_code_raw != "und" {
+                if !include_translations {
+                    continue
+                }
+                trans_code = "${trans_code_raw}-${lang_code}"
+                if lang_name.len() > 0u64 {
+                    trans_name = "${trans_name_raw} from ${lang_name}"
+                }
+            }
+            if lang_code == "a-${orig_trans_code}" {
+                yt_caption_add(mut automatic, "${trans_code}-orig", base_url.clone(), "${trans_name} (Original)", Option.None)
+            }
+            let tlang: Option<str> = if orig_lang == orig_trans_code {
+                Option.None
+            } else {
+                Option.Some(trans_code.clone())
+            }
+            yt_caption_add(mut automatic, trans_code.clone(), base_url.clone(), trans_name.clone(), tlang)
+        }
+        let alang: str = if lang_code.starts_with("a-") { lang_code[2u64..lang_code.len()].clone() } else { lang_code.clone() }
+        if is_manual || alang.len() == 0u64 || automatic.contains(alang.clone()) {
+            continue
+        }
+        let aname: str = if lang_name.ends_with(" (auto-generated)") {
+            lang_name[0u64..lang_name.len() - 17u64].clone()
+        } else {
+            lang_name.clone()
+        }
+        if is_translatable {
+            yt_caption_add(mut automatic, "${alang}-orig", base_url.clone(), "${aname} (Original)", Option.None)
+        }
+        yt_caption_add(mut automatic, alang.clone(), base_url.clone(), aname.clone(), Option.None)
+    }
+    (subtitles, automatic)
+}
+
+/// Merges HLS manifest subtitle renditions ahead of existing automatic captions
+/// (yt-dlp starts `automatic_captions` from HLS subs, then appends translated/asr entries).
+pub fn yt_merge_hls_subs(info: Info, hls_subs: Info) -> Info {
+    if hls_subs.len() == 0u64 {
+        return info.clone()
+    }
+    let existing: Info = match info.get("automatic_captions") {
+        .Some(v) => v.as_object() ?? Info.new(),
+        .None => Info.new(),
+    }
+    let merged: Info = Info.new()
+    for lang in hls_subs.keys() {
+        let hls_list: Vec<Json> = match hls_subs.get(lang.clone()) {
+            .Some(v) => v.as_list() ?? [],
+            .None => [],
+        }
+        let cur: Vec<Json> = match existing.get(lang.clone()) {
+            .Some(v) => v.as_list() ?? [],
+            .None => [],
+        }
+        let all: Vec<Json> = hls_list.clone()
+        for item in cur {
+            all.push(item.clone())
+        }
+        merged.set(lang.clone(), Json.List { items: all })
+    }
+    for lang in existing.keys() {
+        if merged.contains(lang.clone()) {
+            continue
+        }
+        match existing.get(lang.clone()) {
+            .Some(v) => merged.set(lang.clone(), v.clone()),
+            .None => {},
+        }
+    }
+    let out: Info = info.clone()
+    out.set("automatic_captions", merged.to_json())
+    out
+}
+
 pub fn yt_build_info(pr: Json, url: str, fallback_id: str) -> Info fails { DlpError } {
+    yt_build_info_opts(pr, url, fallback_id, false)?
+}
+
+pub fn yt_build_info_opts(pr: Json, url: str, fallback_id: str, include_translations: bool) -> Info fails { DlpError } {
     let vd: Json = match jget(pr.clone(), "videoDetails") { .Some(v) => v, .None => Json.Null }
     let mf: Json = yt_microformat(pr.clone())
     let id: str = match jget_str(vd.clone(), "videoId") {
@@ -1542,17 +1784,28 @@ pub fn yt_build_info(pr: Json, url: str, fallback_id: str) -> Info fails { DlpEr
     }
     info.set("is_live", Json.bool(is_live_content))
     info.set("was_live", Json.bool(false))
+    let (captions_subs, captions_auto): (Info, Info) = yt_collect_captions(pr.clone(), include_translations)
+    info.set("subtitles", captions_subs.to_json())
+    info.set("automatic_captions", captions_auto.to_json())
     info
 }
 
-pub fn YoutubeIE.extract_from_player_response(ie: YoutubeIE, url: str, pr: Json) -> Info fails { DlpError } {
+pub fn YoutubeIE.extract_from_player_response_opts(ie: YoutubeIE, url: str, pr: Json, include_translations: bool) -> Info fails { DlpError } {
     let fallback_id: str = ie.extract_id(url) ?? ""
-    yt_build_info(pr, url, fallback_id)?
+    yt_build_info_opts(pr, url, fallback_id, include_translations)?
+}
+
+pub fn YoutubeIE.extract_from_player_response(ie: YoutubeIE, url: str, pr: Json) -> Info fails { DlpError } {
+    ie.extract_from_player_response_opts(url, pr, false)?
+}
+
+pub fn YoutubeIE.extract_from_html_opts(ie: YoutubeIE, url: str, html_text: str, include_translations: bool) -> Info fails { DlpError } {
+    let pr: Json = yt_extract_player_response(html_text)?
+    ie.extract_from_player_response_opts(url, pr, include_translations)?
 }
 
 pub fn YoutubeIE.extract_from_html(ie: YoutubeIE, url: str, html_text: str) -> Info fails { DlpError } {
-    let pr: Json = yt_extract_player_response(html_text)?
-    ie.extract_from_player_response(url, pr)?
+    ie.extract_from_html_opts(url, html_text, false)?
 }
 
 priv const YT_VISIONOS_UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
@@ -1759,7 +2012,24 @@ pub fn YoutubeIE.extract_player_api(ie: YoutubeIE, video_id: str, visitor_data: 
     }
 }
 
+priv fn yt_caption_params_flag(params: Option<Info>, key: str) -> bool {
+    match params {
+        .Some(p) => match p.get(key) {
+            .Some(j) => match j {
+                Json.Bool { v } => v,
+                _ => false,
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
 pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info needs { HttpClient } fails { DlpError } {
+    ie.extract_opts(url, Option.None)?
+}
+
+pub fn YoutubeIE.extract_opts(ie: YoutubeIE, url: str, params: Option<Info>) -> Info needs { HttpClient } fails { DlpError } {
     if !ie.suitable(url) {
         fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
     }
@@ -1767,6 +2037,7 @@ pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info needs { HttpClient } f
         .Some(v) => v,
         .None => fail DlpError.make(.Extractor, "Invalid YouTube URL: $url"),
     }
+    let include_translations: bool = yt_caption_params_flag(params.clone(), "writeautomaticsub") || yt_caption_params_flag(params, "listsubtitles")
     let watch_url: str = "https://www.youtube.com/watch?v=${id}"
     let html_text: str = ie.base.download_webpage(watch_url, id, "webpage")?
     let visitor: Option<str> = yt_extract_visitor_data(html_text.clone())
@@ -1784,7 +2055,7 @@ pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info needs { HttpClient } f
                     .Some(hpr) => yt_pr_merge_fallback(pr.clone(), hpr, ["microformat", "storyboards"].to_vec()),
                     .None => pr.clone(),
                 }
-                let info: Info = ie.extract_from_player_response(url.clone(), merged_pr)?
+                let info: Info = ie.extract_from_player_response_opts(url.clone(), merged_pr, include_translations)?
                 let hls_url_opt: Option<str> = match jget(pr.clone(), "streamingData") {
                     .Some(sd) => jget_str(sd, "hlsManifestUrl"),
                     .None => Option.None,
@@ -1798,7 +2069,7 @@ pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info needs { HttpClient } f
                                     let m3u8_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { hls_url.clone() }
                                     let parsed_fmts: Result<(Vec<Info>, Info), DlpError> = try { ie.base.parse_m3u8_formats_and_subtitles_opts(doc, m3u8_url, id.clone(), Option.Some("mp4"), "m3u8_native", false, Option.None)? }
                                     match parsed_fmts {
-                                        .Ok((hls_formats, _subs)) => {
+                                        .Ok((hls_formats, hls_subs)) => {
                                             let existing: Vec<Json> = match info.get("formats") {
                                                 .Some(v) => v.as_list() ?? [],
                                                 .None => [],
@@ -1836,6 +2107,7 @@ pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info needs { HttpClient } f
                                                 }
                                             }
                                             info.set("formats", Json.List { items: existing.clone() })
+                                            info = yt_merge_hls_subs(info.clone(), hls_subs)
                                         },
                                         .Err(_) => {},
                                     }
@@ -1860,7 +2132,7 @@ pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info needs { HttpClient } f
         },
         .None => {},
     }
-    ie.extract_from_html(url, html_text)?
+    ie.extract_from_html_opts(url, html_text, include_translations)?
 }
 
 // ============================================================================

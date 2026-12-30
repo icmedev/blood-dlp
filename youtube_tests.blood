@@ -280,3 +280,137 @@ test "YoutubeIE.suitable matches watch and short urls" {
 }
 
 
+
+// ---------- captions / subtitles extraction ----------
+
+priv fn yt_sub_exts(cc: Info, lang: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match cc.get(lang.clone()) {
+        .Some(v) => {
+            for f in v.as_list() ?? [] {
+                out.push(jget_str(f, "ext") ?? "")
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn yt_sub_field(cc: Info, lang: str, ext: str, field: str) -> str {
+    match cc.get(lang.clone()) {
+        .Some(v) => {
+            for f in v.as_list() ?? [] {
+                if (jget_str(f.clone(), "ext") ?? "") == ext {
+                    return jget_str(f, field) ?? ""
+                }
+            }
+            ""
+        },
+        .None => "",
+    }
+}
+
+test "fixture parity: captions extracted from player response match yt-info.json subtitles" {
+    provide { std.sys.Host } {
+        let pr_text: str = load_fixture("yt-player-response.json")?
+        let pr: Json = yt_parse_json(pr_text)?
+        let ie: YoutubeIE = YoutubeIE.new()
+        let info: Info = ie.extract_from_player_response("https://www.youtube.com/watch?v=jNQXAC9IVRw", pr)?
+        let subs: Info = match info.get("subtitles") {
+            .Some(v) => v.as_object() ?? Info.new(),
+            .None => Info.new(),
+        }
+        assert subs.keys() == ["en", "de"]
+        assert yt_sub_exts(subs.clone(), "en") == ["json3", "srv1", "srv2", "srv3", "ttml", "srt", "vtt"]
+        assert yt_sub_exts(subs.clone(), "de") == ["json3", "srv1", "srv2", "srv3", "ttml", "srt", "vtt"]
+        assert yt_sub_field(subs.clone(), "en", "vtt", "name") == "English"
+        assert yt_sub_field(subs.clone(), "de", "vtt", "name") == "German"
+        let vtt_url: str = yt_sub_field(subs.clone(), "en", "vtt", "url")
+        assert vtt_url.contains("fmt=vtt")
+        assert !vtt_url.contains("xosf")
+        let json_url: str = yt_sub_field(subs.clone(), "en", "json3", "url")
+        assert json_url.contains("fmt=json3")
+        assert json_url.contains("lang=en")
+        // without writeautomaticsub/listsubtitles no translated entries are added
+        let auto: Info = match info.get("automatic_captions") {
+            .Some(v) => v.as_object() ?? Info.new(),
+            .None => Info.new(),
+        }
+        assert auto.len() == 0u64
+    }
+}
+
+test "captions: translated automatic captions included for writeautomaticsub/listsubtitles" {
+    provide { std.sys.Host } {
+        let pr_text: str = load_fixture("yt-player-response.json")?
+        let pr: Json = yt_parse_json(pr_text)?
+        let (subs, auto): (Info, Info) = yt_collect_captions(pr.clone(), true)
+        assert subs.keys() == ["en", "de"]
+        // 156 translation languages for each of the 2 manual tracks
+        assert auto.len() == 312u64
+        assert yt_sub_field(auto.clone(), "ab-en", "vtt", "name") == "Abkhazian from English"
+        assert yt_sub_field(auto.clone(), "ab-en", "vtt", "url").contains("tlang=ab")
+        assert yt_sub_field(auto.clone(), "ab-de", "vtt", "name") == "Abkhazian from German"
+        assert yt_sub_field(auto.clone(), "en-en", "vtt", "name") == "English from English"
+        let en_en_url: str = yt_sub_field(auto.clone(), "en-en", "vtt", "url")
+        assert en_en_url.contains("fmt=vtt")
+        assert !en_en_url.contains("tlang=")
+        assert yt_sub_exts(auto.clone(), "zu-de") == ["json3", "srv1", "srv2", "srv3", "ttml", "srt", "vtt"]
+    }
+}
+
+test "captions: asr tracks populate automatic_captions" {
+    let raw: str = "{\"captions\":{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[{\"baseUrl\":\"https://www.youtube.com/api/timedtext?v=x&lang=en&xosf=1\",\"name\":{\"runs\":[{\"text\":\"English (auto-generated)\"}]},\"vssId\":\"a.en\",\"languageCode\":\"en\",\"kind\":\"asr\",\"isTranslatable\":true}],\"translationLanguages\":[{\"languageCode\":\"en\",\"languageName\":{\"simpleText\":\"English\"}},{\"languageCode\":\"fr\",\"languageName\":{\"simpleText\":\"French\"}}]}}}"
+    let pr: Json = yt_parse_json(raw)?
+    let (subs, auto): (Info, Info) = yt_collect_captions(pr.clone(), true)
+    assert subs.len() == 0u64
+    assert auto.keys() == ["en-orig", "en", "fr"]
+    assert yt_sub_field(auto.clone(), "en-orig", "vtt", "name") == "English (Original)"
+    assert yt_sub_field(auto.clone(), "en", "vtt", "name") == "English"
+    let fr_url: str = yt_sub_field(auto.clone(), "fr", "vtt", "url")
+    assert fr_url.contains("tlang=fr")
+    assert !fr_url.contains("xosf")
+    assert yt_sub_field(auto.clone(), "fr", "srt", "url").contains("fmt=srt")
+    // without translations, the asr track is still added under its stripped language code
+    let (subs2, auto2): (Info, Info) = yt_collect_captions(pr.clone(), false)
+    assert subs2.len() == 0u64
+    assert auto2.keys() == ["en-orig", "en", "fr"]
+}
+
+test "captions: HLS subtitle renditions merge ahead of automatic captions" {
+    let info: Info = Info.new()
+    let existing: Info = Info.new()
+    let f1: Info = Info.new()
+    f1.set("ext", Json.str("vtt"))
+    f1.set("name", Json.str("English"))
+    existing.set("en", Json.list([f1.to_json()]))
+    let f2: Info = Info.new()
+    f2.set("ext", Json.str("vtt"))
+    f2.set("name", Json.str("French"))
+    existing.set("fr", Json.list([f2.to_json()]))
+    info.set("automatic_captions", existing.to_json())
+    let hls: Info = Info.new()
+    let h1: Info = Info.new()
+    h1.set("url", Json.str("https://example.test/en.m3u8"))
+    h1.set("ext", Json.str("vtt"))
+    h1.set("protocol", Json.str("m3u8_native"))
+    hls.set("en", Json.list([h1.to_json()]))
+    let h2: Info = Info.new()
+    h2.set("url", Json.str("https://example.test/de.m3u8"))
+    h2.set("ext", Json.str("vtt"))
+    h2.set("protocol", Json.str("m3u8_native"))
+    hls.set("de", Json.list([h2.to_json()]))
+    let merged: Info = yt_merge_hls_subs(info, hls)
+    let auto: Info = match merged.get("automatic_captions") {
+        .Some(v) => v.as_object() ?? Info.new(),
+        .None => Info.new(),
+    }
+    assert auto.keys() == ["en", "de", "fr"]
+    let en_list: Vec<Json> = match auto.get("en") {
+        .Some(v) => v.as_list() ?? [],
+        .None => [],
+    }
+    assert en_list.len() == 2u64
+    assert (jget_str(en_list[0].clone(), "url") ?? "") == "https://example.test/en.m3u8"
+    assert (jget_str(en_list[1].clone(), "name") ?? "") == "English"
+}

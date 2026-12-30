@@ -113,7 +113,7 @@ priv fn tc_sub_info_dict() -> Info {
     info
 }
 
-priv fn tc_sub_get(params: Info) -> Info needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError } {
+priv fn tc_sub_get(params: Info) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
     let p: Info = params.clone()
     if !p.contains("simulate") {
         p.set("simulate", Json.bool(true))
@@ -340,7 +340,7 @@ priv fn tc_mf_custom(v: Info, incomplete: bool) -> Option<str> {
     Option.Some("Video id is not 1")
 }
 
-priv fn tc_match_videos(videos: Vec<Info>, spec: Option<str>, custom: Option<fn(Info, bool) -> Option<str>>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError } {
+priv fn tc_match_videos(videos: Vec<Info>, spec: Option<str>, custom: Option<fn(Info, bool) -> Option<str>>) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
     let ydl: YoutubeDL = YoutubeDL.from_params(tc_params([("simulate", Json.bool(true))]))
     match spec {
         .Some(s) => ydl.match_filter_obj = .Some(match_filter_func([s.clone()])),
@@ -459,7 +459,7 @@ priv fn tc_pl_info() -> Info {
     pl
 }
 
-priv fn tc_pl_downloaded(params: Info, kind: u64) -> Vec<(u64, i64, i64)> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError } {
+priv fn tc_pl_downloaded(params: Info, kind: u64) -> Vec<(u64, i64, i64)> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
     let ydl: YoutubeDL = YoutubeDL.from_params(params.clone())
     let src: LazyEntries = tc_pl_source(kind)
     let _ = ydl.process_playlist_source(tc_pl_info(), src, true)?
@@ -479,7 +479,7 @@ priv fn tc_pl_evaluated(params: Info, kind: u64) -> Vec<u64> fails { DlpError } 
     src.evaluated
 }
 
-priv fn tc_pl_check(params: Info, expected_ids: Vec<i64>, evaluate_all: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError } {
+priv fn tc_pl_check(params: Info, expected_ids: Vec<i64>, evaluate_all: bool) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
     let ids: Vec<u64> = []
     for e in expected_ids.clone() {
         ids.push(e.to_u64())
@@ -891,7 +891,7 @@ priv fn tc_cookies_field(info: Info) -> str {
     }
 }
 
-priv fn tc_infojson_check(initial_info: Info, test_file: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError, std.sys.IoError, std.Malformed } {
+priv fn tc_infojson_check(initial_info: Info, test_file: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError, std.sys.IoError, std.Malformed } {
     let cookies: str = "a=b; Domain=.example.com; c=d; Domain=.example.com"
     let test_url: str = "https://example.com/example.mp4"
     let ydl: YoutubeDL = YoutubeDL.from_params(tc_params([("writeinfojson", Json.bool(true))]))
@@ -1081,4 +1081,54 @@ test "test_cache" {
             .None => (),
         }
     }
+}
+
+// ---------- subtitle listing / selection helpers ----------
+
+test "test_process_subtitles_empty_lang_list_uses_default" {
+    provide { std.sys.Host } {
+        let empty_langs: Vec<Json> = []
+        let r: Info = tc_sub_get(tc_sub_params([
+            ("writesubtitles", Json.bool(true)),
+            ("subtitleslangs", Json.list(empty_langs)),
+        ]))?
+        assert tc_sub_keys(r.clone()) == ["en"]
+        assert tc_sub_ext(r, "en") == "ass"
+    }
+}
+
+test "test_process_subtitles_format_fallback_warns" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.clear_stderr()
+            let r: Info = tc_sub_get(tc_sub_params([
+                ("writesubtitles", Json.bool(true)),
+                ("subtitlesformat", Json.str("foo")),
+            ]))?
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("No subtitle format found matching \"foo\" for language en, using ass. Use --list-subs for a list of available subtitles")
+            assert tc_sub_keys(r.clone()) == ["en"]
+            assert tc_sub_ext(r, "en") == "ass"
+        }
+    }
+}
+
+test "test_render_subtitles_table" {
+    let ydl: YoutubeDL = YoutubeDL.from_params(Info.new())
+    let subs: Info = Info.new()
+    let en_fmts: Vec<Json> = []
+    for ext in ["json3", "srt", "vtt"] {
+        let f: Info = Info.new()
+        f.set("ext", Json.str(ext.clone()))
+        f.set("name", Json.str("English"))
+        en_fmts.push(f.to_json())
+    }
+    subs.set("en", Json.list(en_fmts))
+    let de_f: Info = Info.new()
+    de_f.set("ext", Json.str("vtt"))
+    subs.set("de", Json.list([de_f.to_json()]))
+    let table: str = ydl.render_subtitles_table(subs)
+    assert table == "Language Name    Formats\nen       English vtt, srt, json3\nde               vtt"
+    let empty: Info = Info.new()
+    assert ydl.render_subtitles_table(empty) == ""
 }

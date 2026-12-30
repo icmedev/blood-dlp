@@ -3335,18 +3335,51 @@ priv fn outtmpl_trim_filename(filename: str, n: u64) -> str {
 }
 
 pub fn outtmpl_prepare_filename(info: Info, cfg: OuttmplConfig) -> str needs { std.sys.Clock, std.sys.Env } fails { DlpError } {
-    let tmpl: str = match cfg.outtmpl.get("default") {
-        .Some(Json.Str { v }) => v.clone(),
+    outtmpl_prepare_filename_type(info, cfg, "default")?
+}
+
+/// Typed `prepare_filename` (`tmpl_type` = default|temp|subtitle|thumbnail|description|...).
+pub fn outtmpl_prepare_filename_type(info: Info, cfg: OuttmplConfig, tmpl_type: str) -> str needs { std.sys.Clock, std.sys.Env } fails { DlpError } {
+    let lookup_key: str = if tmpl_type.len() == 0u64 { "default" } else { tmpl_type.clone() }
+    let tmpl_opt: Option<Json> = match cfg.outtmpl.get(lookup_key.clone()) {
         .Some(j) => match j {
-            Json.Null => outtmpl_default_template(),
-            other => outtmpl_json_py_str(other),
+            Json.Null => Option.None,
+            other => Option.Some(other),
         },
-        .None => outtmpl_default_template(),
+        .None => Option.None,
+    }
+    let tmpl: str = match tmpl_opt {
+        .Some(Json.Str { v }) => v.clone(),
+        .Some(other) => outtmpl_json_py_str(other),
+        .None => match cfg.outtmpl.get("default") {
+            .Some(Json.Str { v }) => v.clone(),
+            .Some(j) => match j {
+                Json.Null => outtmpl_default_template(),
+                other => outtmpl_json_py_str(other),
+            },
+            .None => outtmpl_default_template(),
+        },
     }
     let expanded: str = outtmpl_expand_path(tmpl)
     let filename: str = outtmpl_render(expanded, info, cfg, true)
     if filename.len() == 0u64 {
         return ""
+    }
+    let force_ext: str = if tmpl_type == "description" || tmpl_type == "pl_description" {
+        "description"
+    } else if tmpl_type == "annotation" {
+        "annotations.xml"
+    } else if tmpl_type == "infojson" || tmpl_type == "pl_infojson" {
+        "info.json"
+    } else {
+        ""
+    }
+    if force_ext.len() > 0u64 {
+        let expected_ext: Option<str> = match info.get("ext") {
+            .Some(v) => v.as_str(),
+            .None => Option.None,
+        }
+        filename = outtmpl_replace_extension(filename, force_ext.clone(), expected_ext)
     }
     match cfg.trim_filenames {
         .Some(n) => if n > 0u64 { filename = outtmpl_trim_filename(filename, n) },

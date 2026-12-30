@@ -2488,7 +2488,7 @@ pub fn YoutubeDL.match_filter_incomplete(ydl: YoutubeDL, info: Info, incomplete_
 
 // ---------- process_subtitles ----------
 
-pub fn YoutubeDL.process_subtitles(ydl: YoutubeDL, video_id: str, normal_subtitles: Option<Info>, automatic_captions: Option<Info>) -> Option<Info> fails { DlpError } {
+pub fn YoutubeDL.process_subtitles(ydl: YoutubeDL, video_id: str, normal_subtitles: Option<Info>, automatic_captions: Option<Info>) -> Option<Info> needs { std.sys.Stdio } fails { DlpError } {
     let available: Info = Info.new()
     let normal_langs: Vec<str> = []
     let writesubs: bool = ytdl_info_b_or(ydl.params, "writesubtitles", false)
@@ -2524,31 +2524,28 @@ pub fn YoutubeDL.process_subtitles(ydl: YoutubeDL, video_id: str, normal_subtitl
     let all_langs: Vec<str> = available.keys()
     let requested_langs: Vec<str> = []
     let allsubs: bool = ytdl_info_b_or(ydl.params, "allsubtitles", false)
+    let specs: Vec<str> = []
+    match ytdl_info_l(ydl.params, "subtitleslangs") {
+        .Some(specs_json) => {
+            for j in specs_json {
+                match j.as_str() {
+                    .Some(s) => specs.push(s),
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
     if allsubs {
-        for l in all_langs {
+        for l in all_langs.clone() {
+            requested_langs.push(l.clone())
+        }
+    } else if specs.len() > 0u64 {
+        let req: Vec<str> = ytdl_ordered_set_from_options(specs.clone(), all_langs.clone(), true)?
+        for l in req {
             requested_langs.push(l.clone())
         }
     } else {
-        match ytdl_info_l(ydl.params, "subtitleslangs") {
-            .Some(specs_json) => {
-                let specs: Vec<str> = []
-                for j in specs_json {
-                    match j.as_str() {
-                        .Some(s) => specs.push(s),
-                        .None => (),
-                    }
-                }
-                if specs.len() > 0 {
-                    let req: Vec<str> = ytdl_ordered_set_from_options(specs, all_langs.clone(), true)?
-                    for l in req {
-                        requested_langs.push(l.clone())
-                    }
-                }
-            },
-            .None => (),
-        }
-    }
-    if requested_langs.len() == 0 && !allsubs && ytdl_info_l(ydl.params, "subtitleslangs") is .None {
         // default: first en match
         let chosen: str = ""
         if normal_langs.contains("en") {
@@ -2583,25 +2580,31 @@ pub fn YoutubeDL.process_subtitles(ydl: YoutubeDL, video_id: str, normal_subtitl
             requested_langs.push(chosen)
         }
     }
+    if requested_langs.len() > 0u64 {
+        ydl.to_screen("[info] ${video_id}: Downloading subtitles: ${std.text.join(requested_langs, ", ")}")
+    }
     let formats_query: str = ytdl_info_s_or(ydl.params, "subtitlesformat", "best")
-    let prefs: Vec<str> = formats_query.split("/")
-    let prefs_l: Vec<str> = prefs.clone()
+    let prefs_l: Vec<str> = if formats_query.len() > 0u64 { formats_query.split("/") } else { [] }
     let subs: Info = Info.new()
-    for lang in requested_langs {
+    for lang in requested_langs.clone() {
         let formats_opt: Option<Vec<Json>> = match available.get(lang.clone()) {
             .Some(v) => v.as_list(),
             .None => Option.None,
         }
         match formats_opt {
-            .None => (),
+            .None => {
+                ydl.report_warning("${lang} subtitles not available for ${video_id}")
+            },
             .Some(formats_json) => {
                 let chosen: Option<Info> = Option.None
+                let picked: bool = false
                 for ei in 0..prefs_l.len() {
                     let ext: str = prefs_l[ei].clone()
                     if ext == "best" {
                         if formats_json.len() > 0 {
                             chosen = formats_json[formats_json.len() - 1u64].as_object()
                         }
+                        picked = true
                         break
                     }
                     let matches: Vec<Info> = []
@@ -2617,16 +2620,18 @@ pub fn YoutubeDL.process_subtitles(ydl: YoutubeDL, video_id: str, normal_subtitl
                     }
                     if matches.len() > 0 {
                         chosen = .Some(matches[matches.len() - 1u64].clone())
+                        picked = true
                         break
                     }
                 }
-                match chosen {
-                    .None => {
-                        if formats_json.len() > 0 {
-                            chosen = formats_json[formats_json.len() - 1u64].as_object()
-                        }
-                    },
-                    .Some(_) => (),
+                if !picked && formats_json.len() > 0 {
+                    match formats_json[formats_json.len() - 1u64].as_object() {
+                        .Some(f) => {
+                            ydl.report_warning("No subtitle format found matching \"${formats_query}\" for language ${lang}, using ${ytdl_info_s_or(f.clone(), "ext", "")}. Use --list-subs for a list of available subtitles")
+                            chosen = .Some(f)
+                        },
+                        .None => {},
+                    }
                 }
                 match chosen {
                     .Some(f) => {
@@ -2638,6 +2643,69 @@ pub fn YoutubeDL.process_subtitles(ydl: YoutubeDL, video_id: str, normal_subtitl
         }
     }
     .Some(subs)
+}
+
+// ---------- list_subtitles (--list-subs) ----------
+
+pub fn YoutubeDL.render_subtitles_table(ydl: YoutubeDL, subtitles: Info) -> str {
+    let _ = ydl
+    if subtitles.len() == 0u64 {
+        return ""
+    }
+    let header: Vec<str> = ["Language", "Name", "Formats"]
+    let data: Vec<Vec<str>> = []
+    for lang in subtitles.keys() {
+        let fmts: Vec<Json> = match subtitles.get(lang.clone()) {
+            .Some(v) => v.as_list() ?? [],
+            .None => [],
+        }
+        let exts: Vec<str> = []
+        let names: Vec<str> = []
+        let i: u64 = fmts.len()
+        while i > 0u64 {
+            i -= 1u64
+            let f: Info = match fmts[i].as_object() {
+                .Some(o) => o,
+                .None => Info.new(),
+            }
+            exts.push(ytdl_info_s_or(f.clone(), "ext", ""))
+            let nm: str = ytdl_info_s_or(f, "name", "")
+            if nm.len() > 0u64 {
+                names.push(nm)
+            } else {
+                names.push("unknown")
+            }
+        }
+        let all_same: bool = true
+        for j in 1..names.len() {
+            if names[j] != names[0] {
+                all_same = false
+            }
+        }
+        let out_names: Vec<str> = []
+        if all_same && names.len() > 0u64 {
+            if names[0] != "unknown" {
+                out_names.push(names[0].clone())
+            }
+        } else {
+            for nm in names.clone() {
+                out_names.push(nm.clone())
+            }
+        }
+        let row: Vec<str> = [lang.clone(), std.text.join(out_names, ", "), std.text.join(exts, ", ")]
+        data.push(row)
+    }
+    render_table(header, data, Option.None, 0u64, true)
+}
+
+pub fn YoutubeDL.list_subtitles(ydl: YoutubeDL, video_id: str, subtitles: Info, name: str) -> () needs { std.sys.Stdio } {
+    let table: str = ydl.render_subtitles_table(subtitles.clone())
+    if table.len() == 0u64 {
+        ydl.to_screen("${video_id} has no ${name}")
+        return
+    }
+    ydl.to_screen("[info] Available ${name} for ${video_id}:")
+    ydl.to_screen(table)
 }
 
 // ---------- format preprocessing (local fallback; format_select seam owns full sorting) ----------
@@ -3246,7 +3314,7 @@ pub fn YoutubeDL.match_entry(ydl: YoutubeDL, info: Info, incomplete_kind: u8, si
 
 // ---------- format preprocessing + process_video_result ----------
 
-pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, download: bool) -> Info needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError } {
+pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, download: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
     let info: Info = info_in.clone()
     let _type: str = ytdl_info_s_or(info.clone(), "_type", "video")
     if _type != "video" {
@@ -3583,6 +3651,24 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
     }
     if !single_is_info {
         info.set("formats", ytdl_info_list_json(formats.clone()))
+    }
+    if ytdl_info_b_or(ydl.params.clone(), "listsubtitles", false) {
+        let vid_id: str = ytdl_info_s_or(info.clone(), "id", "")
+        match ytdl_info_o(info.clone(), "automatic_captions") {
+            .Some(auto) => ydl.list_subtitles(vid_id.clone(), auto, "automatic captions"),
+            .None => {},
+        }
+        match ytdl_info_o(info.clone(), "subtitles") {
+            .Some(subs) => ydl.list_subtitles(vid_id.clone(), subs, "subtitles"),
+            .None => {},
+        }
+    }
+    let list_only: bool = match ydl.params.get("simulate") {
+        .Some(Json.Str { v }) => v == "list_only",
+        _ => false,
+    }
+    if list_only {
+        return info
     }
     // match filter
     let reason: Option<str> = ydl.match_entry(info.clone(), 2u8, false)
@@ -4206,7 +4292,7 @@ pub fn YoutubeDL.playlist_infodict(ydl: YoutubeDL, ie_result: Info, strict: bool
     info
 }
 
-pub fn YoutubeDL.process_playlist(mut ydl: YoutubeDL, ie_result_in: Info, download: bool, source_opt: Option<LazyEntries>) -> Info needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError } {
+pub fn YoutubeDL.process_playlist(mut ydl: YoutubeDL, ie_result_in: Info, download: bool, source_opt: Option<LazyEntries>) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
     let ie_result: Info = ie_result_in.clone()
     let common_info: Info = ydl.playlist_infodict(ie_result.clone(), true, Option.None)
     let _title: str = match ytdl_info_s(common_info.clone(), "playlist") {
@@ -4373,11 +4459,11 @@ pub fn YoutubeDL.find_fn_extractor(ydl: YoutubeDL, url: str, ie_key: Option<str>
     }
 }
 
-pub fn YoutubeDL.extract_info(mut ydl: YoutubeDL, url: str, download: bool) -> Info needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError } {
+pub fn YoutubeDL.extract_info(mut ydl: YoutubeDL, url: str, download: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
     ydl.extract_info_full(url, download, Option.None, Info.new(), true)?
 }
 
-pub fn YoutubeDL.extract_info_full(mut ydl: YoutubeDL, url: str, download: bool, ie_key: Option<str>, extra: Info, process: bool) -> Info needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError } {
+pub fn YoutubeDL.extract_info_full(mut ydl: YoutubeDL, url: str, download: bool, ie_key: Option<str>, extra: Info, process: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
     ydl.apply_header_cookies(url.clone())
     let chosen: Option<FnExtractor> = ydl.find_fn_extractor(url.clone(), ie_key.clone())
     match chosen {
@@ -4412,7 +4498,7 @@ pub fn YoutubeDL.extract_info_full(mut ydl: YoutubeDL, url: str, download: bool,
     }
 }
 
-pub fn YoutubeDL.process_ie_result(mut ydl: YoutubeDL, result: IeResult, download: bool) -> Info needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError } {
+pub fn YoutubeDL.process_ie_result(mut ydl: YoutubeDL, result: IeResult, download: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
     match result {
         IeResult.Single { info } => ydl.process_ie_result_info(info.clone(), download, Info.new())?,
         IeResult.Playlist { entries, info } => {
@@ -4458,7 +4544,7 @@ pub fn YoutubeDL.process_ie_result(mut ydl: YoutubeDL, result: IeResult, downloa
     }
 }
 
-pub fn YoutubeDL.process_ie_result_info(mut ydl: YoutubeDL, ie_result_in: Info, download: bool, extra: Info) -> Info needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError } {
+pub fn YoutubeDL.process_ie_result_info(mut ydl: YoutubeDL, ie_result_in: Info, download: bool, extra: Info) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
     let ie_result: Info = ie_result_in.clone()
     let extra_info: Info = extra.clone()
     let result_type: str = ytdl_info_s_or(ie_result.clone(), "_type", "video")
@@ -4558,7 +4644,7 @@ pub fn YoutubeDL.process_ie_result_info(mut ydl: YoutubeDL, ie_result_in: Info, 
     fail DlpError.make(.Extractor, "Invalid result type: $result_type")
 }
 
-pub fn YoutubeDL.process_playlist_source(mut ydl: YoutubeDL, ie_result: Info, source: LazyEntries, download: bool) -> Info needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DlpError } {
+pub fn YoutubeDL.process_playlist_source(mut ydl: YoutubeDL, ie_result: Info, source: LazyEntries, download: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
     let pl: Info = ytdl_fill_common_fields(ie_result.clone(), false)
     ydl.process_playlist(pl, download, .Some(source.clone()))?.clone()
 }
@@ -4641,6 +4727,10 @@ pub fn YoutubeDL.render_print(ydl: YoutubeDL, spec: str, info: Info) -> str need
 
 pub fn YoutubeDL.prepare_filename(ydl: YoutubeDL, info: Info) -> str needs { std.sys.Clock, std.sys.Env } fails { DlpError } {
     outtmpl_prepare_filename(info, OuttmplConfig.from_params(ydl.params.clone()))?
+}
+
+pub fn YoutubeDL.prepare_filename_type(ydl: YoutubeDL, info: Info, tmpl_type: str) -> str needs { std.sys.Clock, std.sys.Env } fails { DlpError } {
+    outtmpl_prepare_filename_type(info, OuttmplConfig.from_params(ydl.params.clone()), tmpl_type)?
 }
 
 pub fn YoutubeDL.evaluate_outtmpl(ydl: YoutubeDL, tmpl: str, info: Info) -> str needs { std.sys.Clock } fails { DlpError } {

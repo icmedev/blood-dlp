@@ -1,0 +1,59 @@
+namespace bdlp
+
+// Offline tests for the ARDMediathekCollection extractor (fixture: fixtures/extractors/ard/, flat playlist).
+
+test "ard: URL matching" {
+    assert ard_suitable("https://www.ardmediathek.de/serie/quiz/staffel-1-originalversion/Y3JpZDovL3dkci5kZS9vbmUvcXVpeg/1/OV")
+    assert ard_suitable("https://www.ardmediathek.de/serie/babylon-berlin/staffel-4-mit-audiodeskription/Y3JpZDovL2Rhc2Vyc3RlLmRlL2JhYnlsb24tYmVybGlu/4/AD")
+    assert ard_suitable("https://www.ardmediathek.de/serie/babylon-berlin/staffel-1/Y3JpZDovL2Rhc2Vyc3RlLmRlL2JhYnlsb24tYmVybGlu/1/")
+    assert ard_suitable("https://www.ardmediathek.de/sendung/tatort/Y3JpZDovL2Rhc2Vyc3RlLmRlL3RhdG9ydA")
+    assert ard_suitable("https://www.ardmediathek.de/sammlung/die-kirche-bleibt-im-dorf/5eOHzt8XB2sqeFXbIoJlg2")
+    assert ard_suitable("https://www.ardmediathek.de/ard/sendung/doctor-who/Y3JpZDovL3dkci5kZS9vbmUvZG9jdG9yIHdobw/")
+    assert ard_suitable("https://www.ardmediathek.de/ard/sammlung/team-muenster/5JpTzLSbWUAK8184IOvEir/")
+    assert !ard_suitable("https://www.ardmediathek.de/video/tagesschau-oder-tagesschau-20-00-uhr/das-erste/Y3JpZDovL2Rhc2Vyc3RlLmRlL3RhZ2Vzc2NoYXUvZmM4ZDUxMjgtOTE0ZC00Y2MzLTgzNzAtNDZkNGNiZWJkOTll")
+    assert !ard_suitable("https://example.com/serie/foo/abc")
+}
+
+test "ard: api url construction" {
+    let u1: str = ard_api_url("serie", "Y3JpZDovL2Rhc2Vyc3RlLmRlL2JhYnlsb24tYmVybGlu", 0u64, .Some("1"), Option.None)
+    assert u1 == "https://api.ardmediathek.de/page-gateway/widgets/ard/asset/Y3JpZDovL2Rhc2Vyc3RlLmRlL2JhYnlsb24tYmVybGlu?pageNumber=0&pageSize=100&seasoned=true&seasonNumber=1&withOriginalversion=false&withAudiodescription=false"
+    let u2: str = ard_api_url("sammlung", "5eOHzt8XB2sqeFXbIoJlg2", 2u64, Option.None, Option.None)
+    assert u2 == "https://api.ardmediathek.de/page-gateway/compilations/ard/5eOHzt8XB2sqeFXbIoJlg2?pageNumber=2&pageSize=100"
+    let u3: str = ard_api_url("serie", "X", 0u64, .Some("1"), .Some("OV"))
+    assert u3 == "https://api.ardmediathek.de/page-gateway/widgets/ard/asset/X?pageNumber=0&pageSize=100&seasoned=true&seasonNumber=1&withOriginalversion=true&withAudiodescription=false"
+    let u4: str = ard_api_url("serie", "X", 0u64, .Some("4"), .Some("AD"))
+    assert u4 == "https://api.ardmediathek.de/page-gateway/widgets/ard/asset/X?pageNumber=0&pageSize=100&seasoned=true&seasonNumber=4&withOriginalversion=false&withAudiodescription=true"
+}
+
+test "ard: extract via fixture replay layer (flat playlist)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/ard") } {
+        let info: Info = ard_extract("https://www.ardmediathek.de/serie/babylon-berlin/staffel-1/Y3JpZDovL2Rhc2Vyc3RlLmRlL2JhYnlsb24tYmVybGlu/1/")?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("Y3JpZDovL2Rhc2Vyc3RlLmRlL2JhYnlsb24tYmVybGlu_1")
+        assert info.get_str("display_id") == .Some("babylon-berlin/staffel-1")
+        assert info.get_str("title") == .Some("Staffel 1")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 8u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("_type") == .Some("url")
+                assert e0.get_str("ie_key") == .Some("ARDBetaMediathek")
+                assert e0.get_str("id") == .Some("Y3JpZDovL2FyZC5kZS9kZmM3MWZjNS1iNzRlLTRhNzktODVhYy1jOTczYjBiZWMyNWRfZ2FuemVTZW5kdW5n")
+                assert e0.get_str("title") == .Some("Folge 1 · Staffel 1 | Babylon Berlin  (S01/E01)")
+                assert e0.get_i64("duration") == .Some(2695i64)
+                assert e0.get_i64("timestamp") == .Some(1784863809i64)
+                assert e0.get_str("url") == .Some("https://www.ardmediathek.de/video/Y3JpZDovL2FyZC5kZS9kZmM3MWZjNS1iNzRlLTRhNzktODVhYy1jOTczYjBiZWMyNWRfZ2FuemVTZW5kdW5n")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "ard: registry dispatch" {
+    match suitable_extractor("https://www.ardmediathek.de/sendung/tatort/Y3JpZDovL2Rhc2Vyc3RlLmRlL3RhdG9ydA") {
+        .Some(d) => assert d.ie_key == "ARDMediathekCollection",
+        .None => assert false,
+    }
+    assert registry_suitable("ARDMediathekCollection", "https://www.ardmediathek.de/sammlung/die-kirche-bleibt-im-dorf/5eOHzt8XB2sqeFXbIoJlg2")
+    assert !registry_suitable("ARDMediathekCollection", "https://example.com/nope")
+}

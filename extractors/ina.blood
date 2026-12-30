@@ -1,0 +1,94 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Ina" name="Ina" suitable="ina_suitable" extract="ina_extract" valid_url="https?://(?:(?:www|m)\\.)?ina\\.fr/(?:[^?#]+/)(?P<id>[\\w-]+)"
+//
+// Port of yt_dlp/extractor/ina.py (InaIE).
+// Upstream test: https://www.ina.fr/video/I12055569/francois-hollande-je-crois-que-c-est-clair-video.html
+// Scrapes `asset-details-url` from the page, then fetches `<api_url>.json` for the media metadata.
+
+pub const INA_IE_KEY: str = "Ina"
+pub const INA_IE_NAME: str = "Ina"
+pub const INA_VALID_URL: str = "https?://(?:(?:www|m)\\.)?ina\\.fr/(?:[^?#]+/)(?P<id>[\\w-]+)"
+
+pub fn ina_suitable(url: str) -> bool {
+    re_is_match(INA_VALID_URL, url)
+}
+
+pub fn ina_api_json_url(api_url: str, asset_id: str) -> str {
+    api_url.replace(asset_id, "$asset_id.json")
+}
+
+// Pure extraction from the Ina asset JSON; `ina_extract` fetches it.
+pub fn ina_extract_from_api(asset_id: str, api_response: Json) -> Info fails { DlpError } {
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", asset_id)
+    match ec_jget_str(api_response.clone(), "resourceUrl") {
+        .Some(u) => if u.len() > 0u64 {
+            info_set_str(mut info, "url", u)
+        } else {
+            fail DlpError.make(.Extractor, "Unable to extract resourceUrl")
+        },
+        .None => fail DlpError.make(.Extractor, "Unable to extract resourceUrl"),
+    }
+    match ec_jget_str(api_response.clone(), "type") {
+        .Some(t) => {
+            if t == "video" {
+                info_set_str(mut info, "ext", "mp4")
+            } else if t == "audio" {
+                info_set_str(mut info, "ext", "mp3")
+            }
+        },
+        .None => {},
+    }
+    match ec_jget_str(api_response.clone(), "title") {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    match ec_jget_str(api_response.clone(), "description") {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => {},
+    }
+    match ec_jget_str(api_response.clone(), "dateOfBroadcast") {
+        .Some(d) => match unified_strdate(d) {
+            .Some(u) => info_set_str(mut info, "upload_date", u),
+            .None => {},
+        },
+        .None => {},
+    }
+    match jget_i64(api_response.clone(), "duration") {
+        .Some(dur) => if dur > 0i64 {
+            info_set_int(mut info, "duration", dur)
+        },
+        .None => {},
+    }
+    match ec_jget_str(api_response.clone(), "resourceThumbnail") {
+        .Some(t) => info_set_str(mut info, "thumbnail", t),
+        .None => {},
+    }
+    info
+}
+
+pub fn ina_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !ina_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(INA_IE_KEY, INA_IE_NAME)
+    let display_id: str = re_text_named(INA_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let webpage: str = ie.download_webpage(url.clone(), display_id, "webpage")?
+    let api_url_opt: Option<str> = ie.html_search_regex("asset-details-url\\s*=\\s*[\"'](?P<api_url>[^\"']+)", webpage, "api_url", Option.None, true)?
+    let api_url: str = match api_url_opt {
+        .Some(u) => u,
+        .None => fail DlpError.make(.Extractor, "Unable to extract api_url"),
+    }
+    let asset_id_opt: Option<str> = ie.search_regex("assets/([^?/]+)", api_url.clone(), "asset_id", Option.None, true)?
+    let asset_id: str = match asset_id_opt {
+        .Some(a) => a,
+        .None => fail DlpError.make(.Extractor, "Unable to extract asset_id"),
+    }
+    let json_url: str = ina_api_json_url(api_url, asset_id.clone())
+    let api_response: Json = ie.download_json(json_url, asset_id.clone(), "JSON metadata", Option.None)?
+    ina_extract_from_api(asset_id, api_response)?
+}

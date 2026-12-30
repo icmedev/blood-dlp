@@ -1,0 +1,234 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="BlackboardCollaborate" name="BlackboardCollaborate" suitable="blackboardcollaborate_suitable" extract="blackboardcollaborate_extract" valid_url="https?://(?P<region>[a-z]+)(?:-lti)?\\.bbcollab\\.com/(?:collab/ui/session/playback/load|recording)/(?P<id>[^/?#]+)"
+//
+// Port of yt_dlp/extractor/blackboardcollaborate.py (BlackboardCollaborateIE).
+// Upstream test: https://eu.bbcollab.com/collab/ui/session/playback/load/4bde2dee104f40289a10f8e554270600
+// Tries the token-gated `data/secure` endpoint first, then falls back to `data`.
+
+pub const BLACKBOARDCOLLABORATE_IE_KEY: str = "BlackboardCollaborate"
+pub const BLACKBOARDCOLLABORATE_IE_NAME: str = "BlackboardCollaborate"
+pub const BLACKBOARDCOLLABORATE_VALID_URL: str = "https?://(?P<region>[a-z]+)(?:-lti)?\\.bbcollab\\.com/(?:collab/ui/session/playback/load|recording)/(?P<id>[^/?#]+)"
+
+pub fn blackboardcollaborate_suitable(url: str) -> bool {
+    re_is_match(BLACKBOARDCOLLABORATE_VALID_URL, url)
+}
+
+priv fn bb_auth_token(url: str) -> Option<str> {
+    let qs: Vec<(str, Vec<str>)> = parse_qs(url.clone())
+    for pair in qs {
+        if pair.0 == "authToken" && pair.1.len() > 0u64 {
+            return .Some(pair.1[pair.1.len() - 1u64].clone())
+        }
+    }
+    Option.None
+}
+
+priv fn bb_floor_div(d: i64, scale: i64) -> i64 {
+    if d < 0i64 {
+        (d - (scale - 1i64)) / scale
+    } else {
+        d / scale
+    }
+}
+
+priv fn bb_call_api(region_name: str, video_id: str, path: Option<str>, token: Option<str>, fatal: bool) -> Option<Json> needs { HttpClient } fails { DlpError } {
+    let base: str = "https://$region_name.bbcollab.com/collab/api/csa/recordings/$video_id"
+    let url: str = match path {
+        .Some(p) => "$base/$p",
+        .None => base.clone(),
+    }
+    let req: HttpRequest = HttpRequest.get(url.clone())
+    match token {
+        .Some(t) => req = req.with_header("Authorization", "Bearer $t"),
+        .None => {},
+    }
+    let fetched: Option<HttpResponse> = try { .Some(HttpClient.fetch(req)?) } catch {
+        DlpError { .. } => .None,
+    }
+    let resp: HttpResponse = match fetched {
+        .Some(r) => r,
+        .None => {
+            if fatal {
+                fail DlpError.make(.Download, "Unable to download JSON metadata: $url")
+            }
+            return Option.None
+        },
+    }
+    if resp.status < 200u16 || resp.status > 299u16 {
+        if fatal {
+            fail DlpError.make(.Download, "Unable to download JSON metadata: HTTP Error ${resp.status}: $url")
+        }
+        return Option.None
+    }
+    let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+    let parsed: Result<Json, DlpError> = try { parse_json_local(text, true, true)? }
+    match parsed {
+        .Ok(v) => .Some(v),
+        .Err(_) => {
+            if fatal {
+                fail DlpError.make(.Extractor, "Unable to parse JSON metadata: $url")
+            }
+            Option.None
+        },
+    }
+}
+
+priv fn bb_json_is_truthy_obj(v: Json) -> bool {
+    match v {
+        Json.Object { keys, .. } => keys.len() > 0u64,
+        _ => false,
+    }
+}
+
+priv fn bb_append_subtitle(mut subtitles: Info, lang: str, sub: Json) {
+    let existing: Vec<Json> = match subtitles.get(lang.clone()) {
+        .Some(Json.List { items }) => items,
+        _ => [],
+    }
+    existing.push(sub.clone())
+    subtitles.set(lang.clone(), Json.list(existing))
+}
+
+// Pure extraction from the API JSON pair; `blackboardcollaborate_extract` fetches them.
+pub fn blackboardcollaborate_extract_from_json(video_id: str, video_info: Json, video_extra: Json) -> Info {
+    let formats: Vec<Json> = []
+    let streams: Vec<Json> = ec_jget_list(video_info.clone(), "extStreams") ?? []
+    for v in streams {
+        let stream_url: Option<str> = match ec_jget_str(v.clone(), "streamUrl") {
+            .Some(s) => url_or_none_local(.Some(s)),
+            .None => Option.None,
+        }
+        match stream_url {
+            .Some(u) => {
+                let f: Info = Info.new()
+                f.set("url", Json.str(u))
+                match ec_jget_str(v.clone(), "contentType") {
+                    .Some(ct) => match mimetype2ext_local(ct) {
+                        .Some(e) => f.set("ext", Json.str(e)),
+                        .None => {},
+                    },
+                    .None => {},
+                }
+                match jget_f64(v.clone(), "aspectRatio") {
+                    .Some(ar) => f.set("aspect_ratio", Json.float(ar)),
+                    .None => {},
+                }
+                formats.push(f.to_json())
+            },
+            .None => {},
+        }
+    }
+    let storage_size: Option<i64> = jget_i64(video_extra.clone(), "storageSize")
+    match storage_size {
+        .Some(sz) => {
+            let updated: Vec<Json> = []
+            for fj in formats.clone() {
+                let f: Info = Info.from_json(fj.clone()) ?? Info.new()
+                f.set("filesize", Json.int(sz))
+                updated.push(f.to_json())
+            }
+            formats.clear()
+            for u in updated {
+                formats.push(u.clone())
+            }
+        },
+        .None => {},
+    }
+    let subtitles: Info = Info.new()
+    let sub_list: Vec<Json> = ec_jget_list(video_info.clone(), "subtitles") ?? []
+    for s in sub_list {
+        let sub_url: Option<str> = match ec_jget_str(s.clone(), "url") {
+            .Some(u) => url_or_none_local(.Some(u)),
+            .None => Option.None,
+        }
+        match sub_url {
+            .Some(u) => {
+                let lang: str = match ec_jget_str(s.clone(), "lang") {
+                    .Some(l) => if l.len() > 0u64 { l } else { "und" },
+                    .None => "und",
+                }
+                let sub: Info = Info.new()
+                match ec_jget_str(s.clone(), "label") {
+                    .Some(lbl) => sub.set("name", Json.str(lbl)),
+                    .None => {},
+                }
+                sub.set("url", Json.str(u))
+                bb_append_subtitle(mut subtitles, lang, sub.to_json())
+            },
+            .None => {},
+        }
+    }
+    let chats: Vec<Json> = ec_jget_list(video_info.clone(), "chats") ?? []
+    for c in chats {
+        let chat_url: Option<str> = match ec_jget_str(c.clone(), "url") {
+            .Some(u) => url_or_none_local(.Some(u)),
+            .None => Option.None,
+        }
+        match chat_url {
+            .Some(u) => {
+                let sub: Info = Info.new()
+                sub.set("url", Json.str(u))
+                bb_append_subtitle(mut subtitles, "live_chat", sub.to_json())
+            },
+            .None => {},
+        }
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    match ec_jget_str(video_info.clone(), "name") {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    match ec_jget_str(video_info.clone(), "created") {
+        .Some(c) => match parse_iso8601_local(c) {
+            .Some(ts) => info_set_int(mut info, "timestamp", ts),
+            .None => {},
+        },
+        .None => {},
+    }
+    match jget_i64(video_info.clone(), "duration") {
+        .Some(d) => info_set_int(mut info, "duration", bb_floor_div(d, 1000i64)),
+        .None => {},
+    }
+    info.set("formats", Json.list(formats))
+    info.set("subtitles", subtitles.to_json())
+    info
+}
+
+pub fn blackboardcollaborate_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !blackboardcollaborate_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let region_name: str = re_text_named(BLACKBOARDCOLLABORATE_VALID_URL, url.clone(), "region") ?? ""
+    let video_id: str = re_text_named(BLACKBOARDCOLLABORATE_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let token: Option<str> = bb_auth_token(url.clone())
+    let secure_opt: Option<Json> = bb_call_api(region_name.clone(), video_id.clone(), .Some("data/secure"), token.clone(), false)?
+    let secure_ok: bool = match secure_opt.clone() {
+        .Some(v) => bb_json_is_truthy_obj(v),
+        .None => false,
+    }
+    let video_info: Json = if secure_ok {
+        match secure_opt {
+            .Some(v) => v,
+            .None => Json.Null,
+        }
+    } else {
+        match bb_call_api(region_name.clone(), video_id.clone(), .Some("data"), token.clone(), true)? {
+            .Some(v) => v,
+            .None => Json.Null,
+        }
+    }
+    let video_extra: Json = if secure_ok {
+        match bb_call_api(region_name.clone(), video_id.clone(), Option.None, token.clone(), false)? {
+            .Some(v) => v,
+            .None => Json.Null,
+        }
+    } else {
+        Json.Null
+    }
+    blackboardcollaborate_extract_from_json(video_id, video_info, video_extra)
+}

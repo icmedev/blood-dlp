@@ -1,0 +1,52 @@
+namespace bdlp
+
+// Offline tests for the Ina extractor (fixture: fixtures/extractors/ina/).
+
+test "ina: URL matching" {
+    assert ina_suitable("https://www.ina.fr/video/I12055569/francois-hollande-je-crois-que-c-est-clair-video.html")
+    assert ina_suitable("https://www.ina.fr/video/S806544_001/don-d-organes-des-avancees-mais-d-importants-besoins-video.html")
+    assert ina_suitable("https://www.ina.fr/audio/P16173408")
+    assert ina_suitable("https://www.ina.fr/video/P16173408-video.html")
+    assert ina_suitable("http://m.ina.fr/video/I12055569")
+    assert ina_suitable("https://www.ina.fr/ina-eclaire-actu/video/cpb8205116303/les-jeux-electroniques")
+    assert !ina_suitable("https://example.com/video/I12055569")
+    assert !ina_suitable("https://ina.fr/")
+}
+
+test "ina: api json url derivation" {
+    let api: str = "https://apipartner.ina.fr/assets/I12055569?sign=abc&partnerId=2"
+    assert ina_api_json_url(api, "I12055569") == "https://apipartner.ina.fr/assets/I12055569.json?sign=abc&partnerId=2"
+}
+
+test "ina: extract_from_api against captured fixture" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/ina/req-03.json")?
+        let api: Json = parse_json_local(text, true, true)?
+        let info: Info = ina_extract_from_api("I12055569", api)?
+        assert info.get_str("id") == .Some("I12055569")
+        assert info.get_str("title") == .Some("Plateau invité : François Hollande concernant le débauchage au PS par N. Sarkozy")
+        assert info.get_str("ext") == .Some("mp4")
+        assert info.get_str("upload_date") == .Some("20070712")
+        assert info.get_str("thumbnail") == .Some("https://cdn-hub.ina.fr/notice/690x517/3c4/I12055569.jpeg")
+        assert info.get_str("url") == .Some("https://media-hub.ina.fr/video/kJ5yo1lJPhTJpXsBXdCM0u4185LxhaIhMdGPUujH3P4wXwxeEE+DjwSplRRilMOIjBmTitpxppXS47dEfkvt7SfdTabnDoWzUdHB9ZwT/BacJr6o0+XauURTJk4chCK4/sl_iv/GgmtguM4THfxaO4ERtddeA==/sl_hm/wfKlfLKzBVJhRwVnEowEWqGJkfkzZbV2DvKk0Owb0SHcT3V/2KEc9UV3vA3BauIyR10ZH6rpZxZSc/nWCBbcrg==/sl_e/1799818686")
+    }
+}
+
+test "ina: extract via fixture replay layer (follows redirect)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/ina") } {
+        let info: Info = ina_extract("https://www.ina.fr/video/I12055569/francois-hollande-je-crois-que-c-est-clair-video.html")?
+        assert info.get_str("id") == .Some("I12055569")
+        assert info.get_str("ext") == .Some("mp4")
+        assert info.get_str("title") == .Some("Plateau invité : François Hollande concernant le débauchage au PS par N. Sarkozy")
+        assert info.get_str("upload_date") == .Some("20070712")
+    }
+}
+
+test "ina: registry dispatch" {
+    match suitable_extractor("https://www.ina.fr/video/I12055569/francois-hollande-je-crois-que-c-est-clair-video.html") {
+        .Some(d) => assert d.ie_key == "Ina",
+        .None => assert false,
+    }
+    assert registry_suitable("Ina", "https://www.ina.fr/audio/P16173408")
+    assert !registry_suitable("Ina", "https://example.com/nope")
+}

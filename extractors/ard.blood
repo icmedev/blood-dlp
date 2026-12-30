@@ -1,0 +1,166 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="ARDMediathekCollection" name="ARDMediathekCollection" suitable="ard_suitable" extract="ard_extract" valid_url="https?://(?:(?:beta|www)\\.)?ardmediathek\\.de/(?:[^/?#]+/)?(?P<playlist>sendung|serie|sammlung)/(?:(?P<display_id>[^?#]+?)/)?(?P<id>[a-zA-Z0-9]+)(?:/(?P<season>\\d+)(?:/(?P<version>OV|AD))?)?/?(?:[?#]|$)"
+//
+// Port of yt_dlp/extractor/ard.py (ARDMediathekCollectionIE).
+// Upstream test: https://www.ardmediathek.de/serie/babylon-berlin/staffel-1/Y3JpZDovL2Rhc2Vyc3RlLmRlL2JhYnlsb24tYmVybGlu/1/
+// Uses the page-gateway widget/compilations API with 100-item pages; yields url entries for
+// ARDBetaMediathek (videos) or ARDMediathekCollection (nested compilations).
+
+pub const ARD_IE_KEY: str = "ARDMediathekCollection"
+pub const ARD_IE_NAME: str = "ARDMediathekCollection"
+pub const ARD_VALID_URL: str = "https?://(?:(?:beta|www)\\.)?ardmediathek\\.de/(?:[^/?#]+/)?(?P<playlist>sendung|serie|sammlung)/(?:(?P<display_id>[^?#]+?)/)?(?P<id>[a-zA-Z0-9]+)(?:/(?P<season>\\d+)(?:/(?P<version>OV|AD))?)?/?(?:[?#]|$)"
+pub const ARD_PAGE_SIZE: u64 = 100u64
+
+pub fn ard_suitable(url: str) -> bool {
+    re_is_match(ARD_VALID_URL, url)
+}
+
+pub fn ard_api_url(playlist_type: str, playlist_id: str, page_num: u64, season: Option<str>, version: Option<str>) -> str {
+    let api_path: str = if playlist_type == "sammlung" { "compilations/ard" } else { "widgets/ard/asset" }
+    let pairs: Vec<(str, str)> = [("pageNumber", std.text.show(page_num)), ("pageSize", "100")]
+    match season {
+        .Some(s) => {
+            pairs.push(("seasoned", "true"))
+            pairs.push(("seasonNumber", s.clone()))
+            let ov: str = match version.clone() {
+                .Some(v) => if v == "OV" { "true" } else { "false" },
+                .None => "false",
+            }
+            let ad: str = match version {
+                .Some(v) => if v == "AD" { "true" } else { "false" },
+                .None => "false",
+            }
+            pairs.push(("withOriginalversion", ov))
+            pairs.push(("withAudiodescription", ad))
+        },
+        .None => {},
+    }
+    let query: str = urlencode_pairs(pairs)
+    "https://api.ardmediathek.de/page-gateway/$api_path/$playlist_id?$query"
+}
+
+priv fn ard_item_id(item: Json) -> str {
+    match j_obj_get(item.clone(), "links") {
+        .Some(links) => match j_obj_get(links, "target") {
+            .Some(target) => {
+                match ec_jget_str(target.clone(), "urlId") {
+                    .Some(u) => if u.len() > 0u64 { return u },
+                    .None => {},
+                }
+                match ec_jget_str(target, "id") {
+                    .Some(u) => if u.len() > 0u64 { return u },
+                    .None => {},
+                }
+                ""
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn ard_teaser_entry(item: Json, playlist_id: str) -> Option<Json> {
+    let item_id: str = ard_item_id(item.clone())
+    if item_id.len() == 0u64 {
+        item_id = ec_jget_str(item.clone(), "id") ?? ""
+    }
+    if item_id.len() == 0u64 || item_id == playlist_id {
+        return Option.None
+    }
+    let item_type: str = ec_jget_str(item.clone(), "type") ?? ""
+    let item_mode: str = if item_type == "compilation" { "sammlung" } else { "video" }
+    let ie_key: str = if item_mode == "sammlung" { "ARDMediathekCollection" } else { "ARDBetaMediathek" }
+    let e: Info = Info.new()
+    e.set("_type", Json.str("url"))
+    e.set("url", Json.str("https://www.ardmediathek.de/$item_mode/$item_id"))
+    e.set("ie_key", Json.str(ie_key))
+    match ec_jget_str(item.clone(), "id") {
+        .Some(id) => e.set("id", Json.str(id)),
+        .None => {},
+    }
+    match ec_jget_str(item.clone(), "longTitle") {
+        .Some(t) => e.set("title", Json.str(t)),
+        .None => {},
+    }
+    match jget_i64(item.clone(), "duration") {
+        .Some(d) => e.set("duration", Json.int(d)),
+        .None => {},
+    }
+    match ec_jget_str(item.clone(), "broadcastedOn") {
+        .Some(b) => match parse_iso8601_local(b) {
+            .Some(ts) => e.set("timestamp", Json.int(ts)),
+            .None => {},
+        },
+        .None => {},
+    }
+    .Some(e.to_json())
+}
+
+// Pure extraction from the first API page JSON (plus any later pages appended by the caller).
+pub fn ard_extract_from_teasers(playlist_id: str, display_id: Option<str>, season: Option<str>, version: Option<str>, page_data: Json, teaser_pages: Vec<Json>) -> Info {
+    let entries: Vec<Json> = []
+    for page in teaser_pages {
+        let teasers: Vec<Json> = ec_jget_list(page, "teasers") ?? []
+        for item in teasers {
+            match ard_teaser_entry(item, playlist_id.clone()) {
+                .Some(e) => entries.push(e),
+                .None => {},
+            }
+        }
+    }
+    let full_id: str = ec_join_nonempty([.Some(playlist_id.clone()), season.clone(), version.clone()], "_")
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", full_id)
+    match display_id {
+        .Some(d) => info_set_str(mut info, "display_id", d),
+        .None => {},
+    }
+    match ec_jget_str(page_data.clone(), "title") {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    match ec_jget_str(page_data.clone(), "synopsis") {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => {},
+    }
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn ard_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !ard_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ARD_IE_KEY, ARD_IE_NAME)
+    let playlist_id: str = re_text_named(ARD_VALID_URL, url.clone(), "id") ?? ""
+    if playlist_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: Option<str> = re_text_named(ARD_VALID_URL, url.clone(), "display_id")
+    let playlist_type: str = re_text_named(ARD_VALID_URL, url.clone(), "playlist") ?? ""
+    let season: Option<str> = re_text_named(ARD_VALID_URL, url.clone(), "season")
+    let version: Option<str> = re_text_named(ARD_VALID_URL, url.clone(), "version")
+    let pages: Vec<Json> = []
+    let page_num: u64 = 0u64
+    let done: bool = false
+    while !done && page_num < 100u64 {
+        let api_url: str = ard_api_url(playlist_type.clone(), playlist_id.clone(), page_num, season.clone(), version.clone())
+        let data: Json = ie.download_json(api_url, playlist_id.clone(), "playlist page", Option.None)?
+        pages.push(data.clone())
+        let count: u64 = match ec_jget_list(data, "teasers") {
+            .Some(list) => list.len(),
+            .None => 0u64,
+        }
+        if count < ARD_PAGE_SIZE {
+            done = true
+        } else {
+            page_num += 1u64
+        }
+    }
+    let page_data: Json = if pages.len() > 0u64 { pages[0].clone() } else { Json.Null }
+    let info: Info = ard_extract_from_teasers(playlist_id, display_id, season, version, page_data, pages)
+    info.set("webpage_url", Json.str(url))
+    info
+}

@@ -1,0 +1,65 @@
+namespace bdlp
+
+// Offline tests for the LoomFolder extractor (fixture: fixtures/extractors/loom/, flat playlist).
+
+test "loomfolder: URL matching" {
+    assert loomfolder_suitable("https://www.loom.com/share/folder/997db4db046f43e5912f10dc5f817b5c")
+    assert loomfolder_suitable("https://www.loom.com/share/folder/9a8a87f6b6f546d9a400c8e7575ff7f2")
+    assert loomfolder_suitable("https://loom.com/share/folder/bae17109a68146c7803454f2893c8cf8")
+    assert !loomfolder_suitable("https://www.loom.com/share/43d05f362f734614a2e81b4694a3a523")
+    assert !loomfolder_suitable("https://example.com/share/folder/997db4db046f43e5912f10dc5f817b5c")
+}
+
+test "loomfolder: extract_from_folder_json against captured fixture" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/loom/req-02.json")?
+        let data: Json = parse_json_local(text, true, true)?
+        let info: Info = loomfolder_extract_from_folder_json("b14bf2c5ef434bca8ab3585b0c1e97d9", data)
+        assert info.get_str("id") == .Some("b14bf2c5ef434bca8ab3585b0c1e97d9")
+        assert info.get_str("title") == .Some("List B- e, u")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 4u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("_type") == .Some("url")
+                assert e0.get_str("ie_key") == .Some("Loom")
+                assert e0.get_str("id") == .Some("239f638460d24da7b4d4ad1dad82a24b")
+                assert e0.get_str("title") == .Some("Blending Lesson 17")
+                assert e0.get_str("url") == .Some("https://www.loom.com/share/239f638460d24da7b4d4ad1dad82a24b")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "loomfolder: extract via fixture replay layer (recurses into subfolders)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/loom") } {
+        let info: Info = loomfolder_extract("https://www.loom.com/share/folder/997db4db046f43e5912f10dc5f817b5c")?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("997db4db046f43e5912f10dc5f817b5c")
+        assert info.get_str("title") == .Some("Blending Lessons")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 16u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("id") == .Some("239f638460d24da7b4d4ad1dad82a24b")
+                assert e0.get_str("title") == .Some("Blending Lesson 17")
+                let e15: Info = Info.from_json(items[15].clone()) ?? Info.new()
+                assert e15.get_str("ie_key") == .Some("Loom")
+                assert e15.get_str("id") == .Some("1854105fe04f49bc8e28a824022a35be")
+                assert e15.get_str("title") == .Some("Blending Lesson 2")
+                assert e15.get_str("url") == .Some("https://www.loom.com/share/1854105fe04f49bc8e28a824022a35be")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "loomfolder: registry dispatch" {
+    match suitable_extractor("https://www.loom.com/share/folder/997db4db046f43e5912f10dc5f817b5c") {
+        .Some(d) => assert d.ie_key == "LoomFolder",
+        .None => assert false,
+    }
+    assert registry_suitable("LoomFolder", "https://www.loom.com/share/folder/886e534218c24fd292e97e9563078cc4")
+    assert !registry_suitable("LoomFolder", "https://www.loom.com/share/43d05f362f734614a2e81b4694a3a523")
+}

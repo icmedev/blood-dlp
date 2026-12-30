@@ -1,0 +1,58 @@
+namespace bdlp
+
+// Offline tests for the BlackboardCollaborate extractor (fixture: fixtures/extractors/blackboardcollaborate/).
+
+test "blackboardcollaborate: URL matching" {
+    assert blackboardcollaborate_suitable("https://us-lti.bbcollab.com/collab/ui/session/playback/load/0a633b6a88824deb8c918f470b22b256")
+    assert blackboardcollaborate_suitable("https://eu.bbcollab.com/collab/ui/session/playback/load/4bde2dee104f40289a10f8e554270600")
+    assert blackboardcollaborate_suitable("https://eu.bbcollab.com/recording/f83be390ecff46c0bf7dccb9dddcf5f6")
+    assert blackboardcollaborate_suitable("https://us.bbcollab.com/collab/ui/session/playback/load/76761522adfe4345a0dee6794bbcabda")
+    assert blackboardcollaborate_suitable("https://ca.bbcollab.com/collab/ui/session/playback/load/b6399dcb44df4f21b29ebe581e22479d")
+    assert blackboardcollaborate_suitable("https://au.bbcollab.com/collab/ui/session/playback/load/2bccf7165d7c419ab87afc1ec3f3bb15")
+    assert !blackboardcollaborate_suitable("https://eu.bbcollab.com/launch/abc")
+    assert !blackboardcollaborate_suitable("https://example.com/recording/abc")
+}
+
+test "blackboardcollaborate: extract_from_json against captured fixture" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/blackboardcollaborate/req-02.json")?
+        let data: Json = parse_json_local(text, true, true)?
+        let info: Info = blackboardcollaborate_extract_from_json("4bde2dee104f40289a10f8e554270600", data, Json.Null)
+        assert info.get_str("id") == .Some("4bde2dee104f40289a10f8e554270600")
+        assert info.get_str("title") == .Some("Meeting - Azerbaycanca erize formasi")
+        assert info.get_i64("duration") == .Some(880i64)
+        assert info.get_i64("timestamp") == .Some(1671176868i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("ext") == .Some("mp4")
+                assert f0.get_str("url") == .Some("https://ultra-eu-prod-sms.cloudfront.cdn.bbcollab.com/content/93b2dd03-9d0a-4a3c-abcc-1ed97c3e7024/23/08/10/11/93b2dd03-9d0a-4a3c-abcc-1ed97c3e7024_1_230810T113337954Z.mp4?Expires=1798623867&Signature=XvsQlywVz7DlZvmrd8QZ07JyX-2QN66rFnOBch~l3tfchiZiTcDsH3y3kHtFZogeU6gia-iR6Nny-8UMxah-62Ge7JHCKHgZDPmO~hoUGe-POQODyKCUXo76KspKzeF3~iAOGyxtjI2WuQLobVyhhH6HPEinbfupYJgNzQjowWCrtjNsjmbBnPamPWKNL9~cdARq88vKdySHGUT5qcYraRNgE~avV1cjYsGegXpdugXQIVidXhhsnYzQlSqFwawhbMPN0UTvnT5CfLJ8JFNws~DPtTRbD4KAcd6DTaPoQe0Z0KJ2saa94acnWmJf2Qhs85FQrkqlUprAQnv1wohKpw__&Key-Pair-Id=K1WGYLWDGH4IS2")
+            },
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, .. }) => assert keys.len() == 0u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "blackboardcollaborate: extract via fixture replay layer (401 secure then fallback data)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/blackboardcollaborate") } {
+        let info: Info = blackboardcollaborate_extract("https://eu.bbcollab.com/collab/ui/session/playback/load/4bde2dee104f40289a10f8e554270600")?
+        assert info.get_str("id") == .Some("4bde2dee104f40289a10f8e554270600")
+        assert info.get_str("title") == .Some("Meeting - Azerbaycanca erize formasi")
+        assert info.get_i64("duration") == .Some(880i64)
+        assert info.get_i64("timestamp") == .Some(1671176868i64)
+    }
+}
+
+test "blackboardcollaborate: registry dispatch" {
+    match suitable_extractor("https://eu.bbcollab.com/collab/ui/session/playback/load/4bde2dee104f40289a10f8e554270600") {
+        .Some(d) => assert d.ie_key == "BlackboardCollaborate",
+        .None => assert false,
+    }
+    assert registry_suitable("BlackboardCollaborate", "https://eu.bbcollab.com/recording/f83be390ecff46c0bf7dccb9dddcf5f6")
+    assert !registry_suitable("BlackboardCollaborate", "https://example.com/nope")
+}

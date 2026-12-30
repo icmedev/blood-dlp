@@ -20,10 +20,10 @@ Status columns:
 | Framework-ready, partial helpers | 267 |
 | Needs base extractor first | 798 |
 | Base classes | 282 |
-| Framework-ready + upstream tests, unported | 666 |
-| Ported (registry) | 20 |
-| Fixtures captured | 13 |
-| Fixtures validated | 13 |
+| Framework-ready + upstream tests, unported | 661 |
+| Ported (registry) | 25 |
+| Fixtures captured | 18 |
+| Fixtures validated | 16 |
 | Supported helper names | 76 |
 
 ## Ported extractors
@@ -31,10 +31,14 @@ Status columns:
 | IE key | IE name | Module | Source file | Fixture | Fixture validated | Notes |
 |---|---|---|---|---|---|---|
 | ABC | abc.net.au | abc | extractors/abc.blood | fixtures/extractors/abc | yes | fixture-validated (36 fields) |
+| ARDMediathekCollection | ARDMediathekCollection | ard | extractors/ard.blood | fixtures/extractors/ard | pending | fixture captured (not validated yet) |
+| BlackboardCollaborate | BlackboardCollaborate | blackboardcollaborate | extractors/blackboardcollaborate.blood | fixtures/extractors/blackboardcollaborate | yes | fixture-validated (17 fields) |
 | BrightcoveLegacy | brightcove:legacy | brightcove | extractors/brightcove.blood | - | pending | - |
 | CCTV | CCTV | cctv | extractors/cctv.blood | fixtures/extractors/cctv | yes | fixture-validated (20 fields) |
 | Dumpert | Dumpert | dumpert | extractors/dumpert.blood | fixtures/extractors/dumpert | yes | fixture-validated (73 fields) |
 | Freesound | Freesound | freesound | extractors/freesound.blood | fixtures/extractors/freesound | yes | fixture-validated (28 fields) |
+| Ina | Ina | ina | extractors/ina.blood | fixtures/extractors/ina | yes | fixture-validated (9 fields) |
+| LoomFolder | loom:folder | loom | extractors/loom.blood | fixtures/extractors/loom | pending | fixture captured (not validated yet) |
 | MLSSoccer | MLSSoccer | mlssoccer | extractors/mlssoccer.blood | - | pending | - |
 | NRK | NRK | nrk | extractors/nrk.blood | fixtures/extractors/nrk | yes | base=NRKBaseIE; missing helpers: _call_api, _extract_nrk_formats, _raise_error; fixture-validated (76 fields) |
 | NRKRadioPodkast | NRKRadioPodkast | nrk | extractors/nrk.blood | - | pending | - |
@@ -47,6 +51,8 @@ Status columns:
 | RudoVideo | RudoVideo | rudovideo | extractors/rudovideo.blood | fixtures/extractors/rudovideo | yes | fixture-validated (14 fields) |
 | Servus | Servus | servus | extractors/servus.blood | fixtures/extractors/servus | yes | fixture-validated (72 fields) |
 | Soundgasm | soundgasm | soundgasm | extractors/soundgasm.blood | fixtures/extractors/soundgasm | yes | fixture-validated (8 fields) |
+| SRGSSR | SRGSSR | srgssr | - | fixtures/extractors/srgssr | yes | missing helpers: _extract_akamai_formats_and_subtitles, _merge_subtitles; fixture-validated (114 fields) |
+| SRGSSRPlay | SRGSSRPlay | srgssr | extractors/srgssr.blood | - | pending | - |
 | TMZ | TMZ | tmz | extractors/tmz.blood | fixtures/extractors/tmz | yes | fixture-validated (11 fields) |
 | Vocaroo | Vocaroo | vocaroo | extractors/vocaroo.blood | fixtures/extractors/vocaroo | yes | fixture-validated (8 fields) |
 | Wikimedia | wikimedia.org | wikimedia | extractors/wikimedia.blood | fixtures/extractors/wikimedia | yes | fixture-validated (81 fields) |
@@ -72,13 +78,8 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | NDTV | NDTV | ndtv | 1 | 10 | 0 |
 | AMCNetworks | AMCNetworks | amcnetworks | 1 | 9 | 0 |
 | UOL | uol.com.br | uol | 1 | 9 | 0 |
-| ARDMediathekCollection | ARDMediathekCollection | ard | 1 | 8 | 0 |
-| BlackboardCollaborate | BlackboardCollaborate | blackboardcollaborate | 1 | 8 | 0 |
-| Ina | Ina | ina | 1 | 8 | 0 |
-| LoomFolder | loom:folder | loom | 1 | 8 | 0 |
 | Nova | Nova | nova | 1 | 8 | 0 |
 | RumbleEmbed | RumbleEmbed | rumble | 1 | 8 | 0 |
-| SRGSSRPlay | SRGSSRPlay | srgssr | 1 | 8 | 0 |
 | YandexVideo | YandexVideo | yandexvideo | 1 | 8 | 0 |
 | AmericasTestKitchen | AmericasTestKitchen | americastestkitchen | 1 | 7 | 0 |
 | Bpb | Bpb | bpb | 1 | 7 | 0 |
@@ -107,6 +108,11 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | MirrorCoUK | MirrorCoUK | mirrorcouk | 1 | 6 | 0 |
 | Moviepilot | moviepilot | moviepilot | 1 | 6 | 0 |
 | Newgrounds | Newgrounds | newgrounds | 1 | 6 | 0 |
+| OnetPl | onet.pl | onet | 1 | 6 | 0 |
+| PhilharmonieDeParis | PhilharmonieDeParis | philharmoniedeparis | 1 | 6 | 0 |
+| Ruv | Ruv | ruv | 1 | 6 | 0 |
+| ScrippsNetworks | ScrippsNetworks | scrippsnetworks | 1 | 6 | 0 |
+| SenateISVP | senate.gov:isvp | senategov | 1 | 6 | 0 |
 
 ## Full inventory
 
@@ -196,7 +202,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | ARDAudiothekPlaylist | ARDAudiothekPlaylist | ard | 1 | 2 | 0 | needs-base | no | - | base=ARDAudiothekBaseIE; missing helpers: _graphql_query |
 | ARDBetaMediathek | ARDMediathek | ard | 1 | 11 | 0 | partial | no | - | missing helpers: _get_cookies, _merge_subtitles |
 | ARDMediathekBase | ARDMediathekBase | ard | 0 | 0 | 0 | base | no | - | base class |
-| ARDMediathekCollection | ARDMediathekCollection | ard | 1 | 8 | 0 | yes | no | - | - |
+| ARDMediathekCollection | ARDMediathekCollection | ard | 1 | 8 | 0 | yes | yes | pending | fixture captured (not validated yet) |
 | Arnes | video.arnes.si | arnes | 1 | 6 | 0 | yes | no | - | - |
 | Art19 | Art19 | art19 | 2 | 4 | 0 | yes | no | - | - |
 | Art19Show | Art19Show | art19 | 2 | 6 | 0 | yes | no | - | - |
@@ -299,7 +305,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | BitChute | BitChute | bitchute | 1 | 6 | 0 | yes | no | - | - |
 | BitChuteChannel | BitChuteChannel | bitchute | 1 | 3 | 0 | yes | no | - | - |
 | Bitmovin | Bitmovin | bitmovin | 1 | 4 | 0 | yes | no | - | - |
-| BlackboardCollaborate | BlackboardCollaborate | blackboardcollaborate | 1 | 8 | 0 | yes | no | - | - |
+| BlackboardCollaborate | BlackboardCollaborate | blackboardcollaborate | 1 | 8 | 0 | yes | yes | yes | fixture-validated (17 fields) |
 | BlackboardCollaborateLaunch | BlackboardCollaborateLaunch | blackboardcollaborate | 1 | 3 | 0 | yes | no | - | - |
 | BleacherReport | BleacherReport | bleacherreport | 1 | 2 | 0 | yes | no | - | - |
 | BleacherReportCMS | BleacherReportCMS | bleacherreport | 1 | 1 | 0 | needs-base | no | - | base=AMPIE; missing helpers: _extract_feed_info |
@@ -774,7 +780,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | ImgurBase | ImgurBase | imgur | 0 | 0 | 0 | base | no | - | base class |
 | ImgurGallery | imgur:gallery | imgur | 1 | 9 | 0 | needs-base | no | - | base=ImgurGalleryBaseIE |
 | ImgurGalleryBase | ImgurGalleryBase | imgur | 0 | 0 | 0 | base | no | - | base class; missing helpers: _call_api, _imgur_result |
-| Ina | Ina | ina | 1 | 8 | 0 | yes | no | - | - |
+| Ina | Ina | ina | 1 | 8 | 0 | yes | yes | yes | fixture-validated (9 fields) |
 | Inc | Inc | inc | 1 | 3 | 0 | yes | no | - | - |
 | IndavideoEmbed | IndavideoEmbed | indavideo | 1 | 4 | 0 | partial | no | - | missing helpers: _proto_relative_url |
 | InfoQ | InfoQ | infoq | 1 | 4 | 0 | partial | no | - | missing helpers: _form_hidden_inputs, _is_valid_url |
@@ -915,7 +921,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | LocipoPlaylist | LocipoPlaylist | locipo | 2 | 3 | 0 | needs-base | no | - | base=LocipoBaseIE; missing helpers: _call_api |
 | Loco | Loco | loco | 1 | 3 | 0 | partial | no | - | missing helpers: _get_cookies, _set_cookie |
 | Loom | loom | loom | 1 | 7 | 0 | partial | no | - | missing helpers: _extract_chapters_from_description |
-| LoomFolder | loom:folder | loom | 1 | 8 | 0 | yes | no | - | - |
+| LoomFolder | loom:folder | loom | 1 | 8 | 0 | yes | yes | pending | fixture captured (not validated yet) |
 | LoveHomePorn | LoveHomePorn | lovehomeporn | 1 | 1 | 0 | needs-base | no | - | base=NuevoBaseIE; missing helpers: _extract_nuevo |
 | LRTRadio | LRTRadio | lrt | 1 | 2 | 0 | yes | no | - | - |
 | LRTStream | LRTStream | lrt | 1 | 1 | 0 | partial | no | - | missing helpers: _merge_subtitles |
@@ -1633,8 +1639,8 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | SPWN | SPWN | spwn | 1 | 2 | 0 | needs-base | no | - | base=SPWNBaseIE; missing helpers: _call_api, _extract_formats |
 | SPWNBase | SPWNBase | spwn | 0 | 0 | 0 | base | no | - | base class; missing helpers: _refresh_token, _set_cookie |
 | SPWNCrew | SPWNCrew | spwn | 2 | 2 | 0 | needs-base | no | - | base=SPWNBaseIE; missing helpers: _call_api, _extract_formats |
-| SRGSSR | SRGSSR | srgssr | 1 | 0 | 0 | partial | no | - | missing helpers: _extract_akamai_formats_and_subtitles, _merge_subtitles |
-| SRGSSRPlay | SRGSSRPlay | srgssr | 1 | 8 | 0 | yes | no | - | - |
+| SRGSSR | SRGSSR | srgssr | 1 | 0 | 0 | partial | no | yes | missing helpers: _extract_akamai_formats_and_subtitles, _merge_subtitles; fixture-validated (114 fields) |
+| SRGSSRPlay | SRGSSRPlay | srgssr | 1 | 8 | 0 | yes | yes | - | - |
 | SRMediathek | sr:mediathek | srmediathek | 1 | 3 | 0 | needs-base | no | - | base=ARDMediathekBaseIE; missing helpers: _extract_media_info |
 | StacommuBase | StacommuBase | stacommu | 0 | 0 | 0 | base | no | - | base class; missing helpers: _call_api, _call_encrypted_api, _download_metadata, _refresh_token |
 | StacommuLive | StacommuLive | stacommu | 1 | 2 | 0 | needs-base | no | - | base=StacommuBaseIE; missing helpers: _extract_ppv |

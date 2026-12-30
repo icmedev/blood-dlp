@@ -1,0 +1,116 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="LoomFolder" name="loom:folder" suitable="loomfolder_suitable" extract="loomfolder_extract" valid_url="https?://(?:www\\.)?loom\\.com/share/folder/(?P<id>[\\da-f]{32})"
+//
+// Port of yt_dlp/extractor/loom.py (LoomFolderIE).
+// Upstream test: https://www.loom.com/share/folder/997db4db046f43e5912f10dc5f817b5c
+// Walks `https://www.loom.com/v1/folders/<id>?limit=10000`, yielding `Loom` url entries for
+// every video and recursing into subfolders (skipping the folder itself).
+
+pub const LOOMFOLDER_IE_KEY: str = "LoomFolder"
+pub const LOOMFOLDER_IE_NAME: str = "loom:folder"
+pub const LOOMFOLDER_VALID_URL: str = "https?://(?:www\\.)?loom\\.com/share/folder/(?P<id>[\\da-f]{32})"
+
+pub fn loomfolder_suitable(url: str) -> bool {
+    re_is_match(LOOMFOLDER_VALID_URL, url)
+}
+
+pub fn loomfolder_api_url(folder_id: str) -> str {
+    "https://www.loom.com/v1/folders/$folder_id?limit=10000"
+}
+
+priv fn loomfolder_video_entry(video: Json) -> Option<Json> {
+    let video_id: str = match ec_jget_str(video.clone(), "id") {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if video_id.len() == 0u64 {
+        return Option.None
+    }
+    let e: Info = Info.new()
+    e.set("_type", Json.str("url"))
+    e.set("url", Json.str("https://www.loom.com/share/$video_id"))
+    e.set("ie_key", Json.str("Loom"))
+    e.set("id", Json.str(video_id))
+    match ec_jget_str(video.clone(), "name") {
+        .Some(n) => e.set("title", Json.str(n)),
+        .None => e.set("title", Json.Null),
+    }
+    .Some(e.to_json())
+}
+
+priv fn loomfolder_collect(ie: InfoExtractor, folder_id: str, data: Json) -> Vec<Json> needs { HttpClient } fails { DlpError } {
+    let out: Vec<Json> = []
+    let videos: Vec<Json> = ec_jget_list(data.clone(), "videos") ?? []
+    for video in videos {
+        match loomfolder_video_entry(video) {
+            .Some(e) => out.push(e),
+            .None => {},
+        }
+    }
+    let folders: Vec<Json> = ec_jget_list(data.clone(), "folders") ?? []
+    for folder in folders {
+        let sub_id: str = match ec_jget_str(folder.clone(), "id") {
+            .Some(s) => s,
+            .None => "",
+        }
+        if sub_id.len() == 0u64 || sub_id == folder_id {
+            continue
+        }
+        let sub_data: Json = ie.download_json(loomfolder_api_url(sub_id.clone()), sub_id.clone(), "folder info JSON", Option.None)?
+        let sub_entries: Vec<Json> = loomfolder_collect(ie.clone(), sub_id, sub_data)?
+        for e in sub_entries {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+// Pure extraction from a folder JSON (no subfolder recursion); used by tests.
+pub fn loomfolder_extract_from_folder_json(folder_id: str, data: Json) -> Info {
+    let entries: Vec<Json> = []
+    let videos: Vec<Json> = ec_jget_list(data.clone(), "videos") ?? []
+    for video in videos {
+        match loomfolder_video_entry(video) {
+            .Some(e) => entries.push(e),
+            .None => {},
+        }
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", folder_id)
+    match j_obj_get(data.clone(), "folder") {
+        .Some(folder) => match ec_jget_str(folder, "name") {
+            .Some(n) => info_set_str(mut info, "title", n.trim().clone()),
+            .None => {},
+        },
+        .None => {},
+    }
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn loomfolder_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !loomfolder_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(LOOMFOLDER_IE_KEY, LOOMFOLDER_IE_NAME)
+    let playlist_id: str = re_text_named(LOOMFOLDER_VALID_URL, url.clone(), "id") ?? ""
+    if playlist_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let folder_data: Json = ie.download_json(loomfolder_api_url(playlist_id.clone()), playlist_id.clone(), "folder info JSON", Option.None)?
+    let entries: Vec<Json> = loomfolder_collect(ie, playlist_id.clone(), folder_data.clone())?
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", playlist_id)
+    match j_obj_get(folder_data.clone(), "folder") {
+        .Some(folder) => match ec_jget_str(folder, "name") {
+            .Some(n) => info_set_str(mut info, "title", n.trim().clone()),
+            .None => {},
+        },
+        .None => {},
+    }
+    info.set("entries", Json.list(entries))
+    info
+}

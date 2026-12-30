@@ -1,0 +1,272 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="SRGSSRPlay" name="SRGSSRPlay" suitable="srgssr_suitable" extract="srgssr_extract" valid_url="https?://(?:(?:www|play)\\.)?(?P<bu>srf|rts|rsi|rtr|swissinfo)\\.ch/play/(?:tv|radio)/(?:[^/]+/(?P<type>video|audio)/[^?]+|popup(?P<type_2>video|audio)player)\\?.*?\\b(?:id=|urn=urn:[^:]+:video:)(?P<id>[0-9a-f\\-]{36}|\\d+)"
+//
+// Port of yt_dlp/extractor/srgssr.py (SRGSSRPlayIE + SRGSSRIE media extraction).
+// Upstream test: https://www.srf.ch/play/tv/popupvideoplayer?id=c4dba0ca-e75b-43b2-a34f-f708a4932e01
+//
+// Upstream SRGSSRPlayIE is a pure URL redirector to `srgssr:<bu>:<type>:<id>` (SRGSSRIE).
+// The Blood core does not resolve `url_transparent` entries to unregistered IEs, so this
+// extractor performs the SRGSSRIE mediaComposition extraction inline and returns the final
+// video Info. `_extract_akamai_formats_and_subtitles` is not available in the framework;
+// AKAMAI-tokenized HLS/HDS streams fail with a clear Extractor error.
+
+pub const SRGSSR_IE_KEY: str = "SRGSSRPlay"
+pub const SRGSSR_IE_NAME: str = "SRGSSRPlay"
+pub const SRGSSR_VALID_URL: str = "https?://(?:(?:www|play)\\.)?(?P<bu>srf|rts|rsi|rtr|swissinfo)\\.ch/play/(?:tv|radio)/(?:[^/]+/(?P<type>video|audio)/[^?]+|popup(?P<type_2>video|audio)player)\\?.*?\\b(?:id=|urn=urn:[^:]+:video:)(?P<id>[0-9a-f\\-]{36}|\\d+)"
+
+pub fn srgssr_suitable(url: str) -> bool {
+    re_is_match(SRGSSR_VALID_URL, url)
+}
+
+priv fn srgssr_default_lang(bu: str) -> str {
+    if bu == "srf" {
+        "de"
+    } else if bu == "rts" {
+        "fr"
+    } else if bu == "rsi" {
+        "it"
+    } else if bu == "rtr" {
+        "rm"
+    } else {
+        "en"
+    }
+}
+
+priv fn srgssr_block_message(reason: str) -> Option<str> {
+    if reason == "AGERATING12" {
+        return .Some("To protect children under the age of 12, this video is only available between 8 p.m. and 6 a.m.")
+    }
+    if reason == "AGERATING18" {
+        return .Some("To protect children under the age of 18, this video is only available between 11 p.m. and 5 a.m.")
+    }
+    if reason == "GEOBLOCK" {
+        return .Some("For legal reasons, this video is only available in Switzerland.")
+    }
+    if reason == "LEGAL" {
+        return .Some("The video cannot be transmitted for legal reasons.")
+    }
+    if reason == "STARTDATE" {
+        return .Some("This video is not yet available. Please try again later.")
+    }
+    Option.None
+}
+
+priv fn srgssr_quality_json(q: Option<str>) -> Json {
+    match q {
+        .Some(v) => {
+            if v == "SD" {
+                Json.int(0)
+            } else if v == "HD" {
+                Json.int(1)
+            } else {
+                Json.Null
+            }
+        },
+        .None => Json.Null,
+    }
+}
+
+priv fn srgssr_append_subtitle(mut subtitles: Info, lang: str, sub: Json) {
+    let existing: Vec<Json> = match subtitles.get(lang.clone()) {
+        .Some(Json.List { items }) => items,
+        _ => [],
+    }
+    existing.push(sub.clone())
+    subtitles.set(lang.clone(), Json.list(existing))
+}
+
+priv fn srgssr_merge_subtitles(mut target: Info, source: Info) {
+    for lang in source.keys() {
+        let items: Vec<Json> = match source.get(lang.clone()) {
+            .Some(Json.List { items: list }) => list,
+            _ => [],
+        }
+        for item in items {
+            srgssr_append_subtitle(mut target, lang.clone(), item)
+        }
+    }
+}
+
+pub fn srgssr_media_api_url(bu: str, media_type: str, media_id: str) -> str {
+    let base: str = "https://il.srgssr.ch/integrationlayer/2.0/$bu/mediaComposition/$media_type/$media_id.json"
+    if media_type == "video" {
+        "$base?onlyChapters=True"
+    } else {
+        base
+    }
+}
+
+pub fn srgssr_extract_from_json(bu: str, media_type: str, media_id: str, api: Json) -> Info needs { HttpClient } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(SRGSSR_IE_KEY, SRGSSR_IE_NAME)
+    let chapters: Vec<Json> = ec_jget_list(api, "chapterList") ?? []
+    let media_data: Option<Json> = Option.None
+    for ch in chapters {
+        match ec_jget_str(ch.clone(), "id") {
+            .Some(cid) => if cid == media_id {
+                media_data = .Some(ch.clone())
+                break
+            },
+            .None => {},
+        }
+    }
+    let media: Json = match media_data {
+        .Some(m) => m,
+        .None => fail DlpError.make(.Extractor, "No media information found"),
+    }
+    match ec_jget_str(media.clone(), "blockReason") {
+        .Some(reason) => if reason.len() > 0u64 {
+            match srgssr_block_message(reason.clone()) {
+                .Some(msg) => {
+                    if reason == "GEOBLOCK" {
+                        fail DlpError.make(.Geo, msg)
+                    }
+                    fail DlpError.make(.Extractor, "SRGSSR said: $msg")
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let title: str = ec_jget_str(media.clone(), "title") ?? ""
+    let formats: Vec<Json> = []
+    let subtitles: Info = Info.new()
+    let resources: Vec<Json> = ec_jget_list(media.clone(), "resourceList") ?? []
+    for source in resources {
+        let format_url: str = ec_jget_str(source.clone(), "url") ?? ""
+        if format_url.len() == 0u64 {
+            continue
+        }
+        let protocol: str = ec_jget_str(source.clone(), "protocol") ?? ""
+        let encoding: Option<str> = ec_jget_str(source.clone(), "encoding")
+        let quality: Option<str> = ec_jget_str(source.clone(), "quality")
+        let format_id: str = ec_join_nonempty([.Some(protocol.clone()), encoding, quality.clone()], "-")
+        if protocol == "HDS" || protocol == "HLS" {
+            let token_type: str = ec_jget_str(source.clone(), "tokenType") ?? ""
+            if token_type == "AKAMAI" {
+                fail DlpError.make(.Extractor, "SRGSSR AKAMAI-tokenized $protocol streams require _extract_akamai_formats_and_subtitles, which the framework does not provide")
+            } else if protocol == "HLS" {
+                let handle: Option<(str, HttpResponse)> = ie.download_webpage_handle_opts(format_url.clone(), media_id.clone(), "Downloading m3u8 information", Option.None, false)?
+                match handle {
+                    .Some(pair) => {
+                        let doc: str = pair.0
+                        let resp: HttpResponse = pair.1
+                        let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { format_url.clone() }
+                        if doc.starts_with("#EXTM3U") {
+                            let (fmts, subs) = ie.parse_m3u8_formats_and_subtitles_opts(doc, final_url, media_id.clone(), .Some("mp4"), "m3u8_native", false, .Some(format_id.clone()))?
+                            for f in fmts {
+                                formats.push(f.to_json())
+                            }
+                            srgssr_merge_subtitles(mut subtitles, subs)
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        } else if protocol == "HTTP" || protocol == "HTTPS" {
+            let f: Info = Info.new()
+            f.set("format_id", Json.str(format_id))
+            f.set("url", Json.str(format_url))
+            f.set("quality", srgssr_quality_json(quality))
+            formats.push(f.to_json())
+        }
+    }
+    let position: Option<i64> = jget_i64(media.clone(), "position")
+    let at_zero: bool = match position {
+        .Some(p) => p == 0i64,
+        .None => false,
+    }
+    if at_zero {
+        let p_sd: Option<str> = ec_jget_str(media.clone(), "podcastSdUrl")
+        let p_hd: Option<str> = ec_jget_str(media.clone(), "podcastHdUrl")
+        match p_sd {
+            .Some(u) => if u.len() > 0u64 {
+                let f: Info = Info.new()
+                f.set("format_id", Json.str("PODCAST-SD"))
+                f.set("url", Json.str(u))
+                f.set("quality", srgssr_quality_json(.Some("SD")))
+                formats.push(f.to_json())
+            },
+            .None => {},
+        }
+        match p_hd {
+            .Some(u) => if u.len() > 0u64 {
+                let f: Info = Info.new()
+                f.set("format_id", Json.str("PODCAST-HD"))
+                f.set("url", Json.str(u))
+                f.set("quality", srgssr_quality_json(.Some("HD")))
+                formats.push(f.to_json())
+            },
+            .None => {},
+        }
+    }
+    if media_type == "video" {
+        let subs_list: Vec<Json> = ec_jget_list(media.clone(), "subtitleList") ?? []
+        for sub in subs_list {
+            match ec_jget_str(sub.clone(), "url") {
+                .Some(sub_url) => if sub_url.len() > 0u64 {
+                    let lang: str = match ec_jget_str(sub.clone(), "locale") {
+                        .Some(l) => if l.len() > 0u64 { l } else { srgssr_default_lang(bu.clone()) },
+                        .None => srgssr_default_lang(bu.clone()),
+                    }
+                    let s: Info = Info.new()
+                    s.set("url", Json.str(sub_url))
+                    srgssr_append_subtitle(mut subtitles, lang, s.to_json())
+                },
+                .None => {},
+            }
+        }
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", media_id.clone())
+    info_set_str(mut info, "title", title)
+    info_set_str(mut info, "webpage_url", "srgssr:$bu:$media_type:$media_id")
+    match ec_jget_str(media.clone(), "description") {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => {},
+    }
+    match ec_jget_str(media.clone(), "date") {
+        .Some(d) => match parse_iso8601_local(d) {
+            .Some(ts) => info_set_int(mut info, "timestamp", ts),
+            .None => {},
+        },
+        .None => {},
+    }
+    match ec_jget_str(media.clone(), "imageUrl") {
+        .Some(t) => info_set_str(mut info, "thumbnail", t),
+        .None => {},
+    }
+    match jget_f64(media.clone(), "duration") {
+        .Some(d) => info_set_f64(mut info, "duration", d / 1000.0),
+        .None => {},
+    }
+    info.set("subtitles", subtitles.to_json())
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn srgssr_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !srgssr_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(SRGSSR_IE_KEY, SRGSSR_IE_NAME)
+    let bu_raw: str = re_text_named(SRGSSR_VALID_URL, url.clone(), "bu") ?? ""
+    if bu_raw.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let bu: str = if bu_raw == "swissinfo" { "swi" } else { bu_raw.clone() }
+    let media_type: str = match re_text_named(SRGSSR_VALID_URL, url.clone(), "type") {
+        .Some(t) => t,
+        .None => match re_text_named(SRGSSR_VALID_URL, url.clone(), "type_2") {
+            .Some(t) => t,
+            .None => "",
+        },
+    }
+    let media_id: str = re_text_named(SRGSSR_VALID_URL, url.clone(), "id") ?? ""
+    if media_type.len() == 0u64 || media_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let api_url: str = srgssr_media_api_url(bu.clone(), media_type.clone(), media_id.clone())
+    let api: Json = ie.download_json(api_url, media_id.clone(), "JSON metadata", Option.None)?
+    srgssr_extract_from_json(bu, media_type, media_id, api)?
+}

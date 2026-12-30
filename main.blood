@@ -120,6 +120,16 @@ priv fn build_ydl_params(options: Options) -> Info {
     }
     params.set("overwrites", Json.bool(!options.no_overwrites))
     params.set("ignore_no_formats_error", Json.bool(options.ignore_no_formats_error))
+    params.set("prefer_free_formats", Json.bool(options.prefer_free_formats))
+    params.set("keepvideo", Json.bool(options.keepvideo || options.keep_video))
+    match options.merge_output_format {
+        .Some(m) => params.set("merge_output_format", Json.str(m.clone())),
+        .None => (),
+    }
+    match options.ffmpeg_location {
+        .Some(loc) => params.set("ffmpeg_location", Json.str(loc.clone())),
+        .None => (),
+    }
     params
 }
 
@@ -278,17 +288,183 @@ priv fn should_download(options: Options) -> bool {
     true
 }
 
-priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { HttpClient, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+priv fn proto_supported(proto: str) -> bool {
+    proto == "https" || proto == "http" || proto == "m3u8" || proto == "m3u8_native" || proto == "http_dash_segments"
+}
+
+priv fn download_target(options: Options, info: Info, fname: str) -> Result<u64, str> needs { HttpClient, std.sys.Fs, std.sys.Clock } {
+    let url: str = match info.get("url") {
+        .Some(u) => u.as_str() ?? "",
+        .None => "",
+    }
+    let proto: str = match info.get("protocol") {
+        .Some(p) => p.as_str() ?? "https",
+        .None => "https",
+    }
+    let resume: bool = options.continue_dl && !options.no_continue
+    let nopart: bool = options.nopart || options.no_part
+    let is_hls: bool = proto == "m3u8" || proto == "m3u8_native"
+    let is_dash: bool = proto == "http_dash_segments"
+    if !is_dash && url.len() == 0u64 {
+        return .Err("Format has no download URL")
+    }
+    let dl_res: Result<u64, DlpError> = if is_dash {
+        let ffd: FragmentFD = FragmentFD.new()
+            .with_resume(resume)
+            .with_keep_fragments(options.keep_fragments)
+            .with_fragment_retries(options.fragment_retries)
+        try { .Ok(FragmentFD.download_dash(ffd, info.clone(), fname.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
+    } else if is_hls {
+        let ffd: FragmentFD = FragmentFD.new()
+            .with_resume(resume)
+            .with_keep_fragments(options.keep_fragments)
+        try { .Ok(FragmentFD.download(ffd, url.clone(), fname.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
+    } else {
+        let hfd: HttpFD = HttpFD.new().with_resume(resume).with_nopart(nopart)
+        try { .Ok(HttpFD.download(hfd, url.clone(), fname.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
+    }
+    match dl_res {
+        .Ok(n) => .Ok(n),
+        .Err(e) => .Err(e.msg),
+    }
+}
+
+priv fn file_size_or_zero(path: str) -> u64 needs { std.sys.Fs } {
+    let exists: bool = std.sys.Fs.exists(path.clone()) ?? false
+    if !exists {
+        return 0u64
+    }
+    let fd: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)
+    match fd {
+        .Ok(f) => {
+            let n: u64 = std.sys.Fs.size(f) ?? 0u64
+            let _ = std.sys.Fs.close(f) ?? ()
+            n
+        },
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn run_merged_download(ydl: YoutubeDL, options: Options, info: Info, req_formats: Vec<Info>) -> Result<(), str> needs { HttpClient, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let full_res: Result<str, DlpError> = try { .Ok(ydl.prepare_filename(info.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Io, msg)) }
+    let full_filename: str = match full_res {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e.msg),
+    }
+    let full_exists: bool = std.sys.Fs.exists(full_filename.clone()) ?? false
+    if full_exists {
+        print_out("[download] $full_filename has already been downloaded")
+        return .Ok(())
+    }
+    let merged_ext: str = match info.get("ext") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let temp_filename: str = pp_prepend_extension(full_filename.clone(), "temp")
+    let ffbase: FFmpegPostProcessor = FFmpegPostProcessor { ffmpeg_location: options.ffmpeg_location.clone(), downloader: .Some(ydl.clone()) }
+    let can_merge: bool = FFmpegPostProcessor.available(ffbase)
+    if !can_merge {
+        if !options.ignoreerrors {
+            return .Err("You have requested merging of multiple formats but ffmpeg is not installed")
+        }
+        print_out("WARNING: You have requested merging of multiple formats but ffmpeg is not installed. The formats won't be merged")
+    }
+    let downloaded: Vec<str> = []
+    let comp_infos: Vec<Info> = []
+    for f in req_formats.clone() {
+        let new_info: Info = info.clone()
+        let _ = new_info.remove("requested_formats")
+        for e in f.entries() {
+            new_info.set(e.0.clone(), e.1.clone())
+        }
+        let comp_ext: str = match f.get("ext") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let comp_base: str = if comp_ext.len() > 0u64 && comp_ext != merged_ext {
+            pp_replace_extension(temp_filename.clone(), comp_ext.clone(), .Some(merged_ext.clone()))
+        } else {
+            temp_filename.clone()
+        }
+        let fid: str = match f.get("format_id") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let fname: str = if fid.len() > 0u64 {
+            pp_prepend_extension(comp_base, "f$fid")
+        } else {
+            comp_base
+        }
+        new_info.set("filepath", Json.str(fname.clone()))
+        comp_infos.push(new_info.clone())
+        let exists: bool = std.sys.Fs.exists(fname.clone()) ?? false
+        if exists {
+            print_out("[download] $fname has already been downloaded")
+            downloaded.push(fname)
+            continue
+        }
+        let proto: str = match new_info.get("protocol") {
+            .Some(p) => p.as_str() ?? "https",
+            .None => "https",
+        }
+        if !proto_supported(proto.clone()) {
+            return .Err("Unsupported protocol $proto for format $fid")
+        }
+        print_out("[download] Destination: $fname")
+        match download_target(options.clone(), new_info.clone(), fname.clone()) {
+            .Ok(n) => print_out("[download] 100% of ${n} bytes in $fname"),
+            .Err(msg) => return .Err(msg),
+        }
+        downloaded.push(fname)
+    }
+    if !can_merge {
+        return .Ok(())
+    }
+    let merge_info: Info = info.clone()
+    merge_info.set("filepath", Json.str(full_filename.clone()))
+    merge_info.set("requested_formats", ytdl_info_list_json(comp_infos.clone()))
+    let merge_files_json: Vec<Json> = []
+    for f in downloaded.clone() {
+        merge_files_json.push(Json.str(f.clone()))
+    }
+    merge_info.set("__files_to_merge", Json.list(merge_files_json))
+    let merger: FFmpegMergerPP = FFmpegMergerPP.new(.Some(ydl.clone()), options.ffmpeg_location.clone())
+    let merge_res: Result<(Vec<str>, Info), str> = try {
+        .Ok(FFmpegMergerPP.run_full(merger, mut merge_info.clone())?)
+    } catch {
+        DlpError { kind: _, msg } => .Err(msg),
+        std.sys.IoError { .. } => .Err("ffmpeg merge failed: I/O error"),
+    }
+    match merge_res {
+        .Ok((files, _out_info)) => {
+            print_out("[Merger] Merging formats into $full_filename")
+            let keep: bool = options.keepvideo || options.keep_video
+            if !keep {
+                for f in files {
+                    if f.len() > 0u64 {
+                        let _ = std.sys.Fs.remove(f.clone()) ?? ()
+                    }
+                }
+            }
+            let total: u64 = file_size_or_zero(full_filename.clone())
+            print_out("[download] 100% of ${total} bytes in $full_filename")
+            .Ok(())
+        },
+        .Err(msg) => .Err(msg),
+    }
+}
+
+priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { HttpClient, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } {
     if !should_download(options.clone()) {
         return .Ok(())
     }
-    let targets: Vec<Info> = []
+    let req_formats: Vec<Info> = []
     match info.get("requested_formats") {
         .Some(v) => match v.as_list() {
             .Some(items) => {
                 for it in items {
                     match it.as_object() {
-                        .Some(o) => targets.push(o),
+                        .Some(o) => req_formats.push(o),
                         .None => {},
                     }
                 }
@@ -297,23 +473,20 @@ priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info) -> Result<()
         },
         .None => {},
     }
-    if targets.len() == 0u64 {
-        targets.push(info.clone())
+    if req_formats.len() > 1u64 {
+        return run_merged_download(ydl, options, info, req_formats)
+    }
+    let targets: Vec<Info> = if req_formats.len() == 1u64 {
+        [req_formats[0].clone()]
+    } else {
+        [info.clone()]
     }
     for t in targets {
-        let url: str = match t.get("url") {
-            .Some(u) => u.as_str() ?? "",
-            .None => "",
-        }
-        if url.len() == 0u64 {
-            continue
-        }
         let proto: str = match t.get("protocol") {
             .Some(p) => p.as_str() ?? "https",
             .None => "https",
         }
-        let is_hls: bool = proto == "m3u8_native" || proto == "m3u8"
-        if proto != "https" && proto != "http" && !is_hls {
+        if !proto_supported(proto.clone()) {
             continue
         }
         let merged: Info = info.clone()
@@ -326,21 +499,15 @@ priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info) -> Result<()
             .Ok(f) => f,
             .Err(e) => return .Err(e.msg),
         }
-        let exists: bool = std.sys.Fs.exists(fname.clone()) catch { std.sys.IoError { .. } => false }
+        let exists: bool = std.sys.Fs.exists(fname.clone()) ?? false
         if exists {
             print_out("[download] $fname has already been downloaded")
             continue
         }
         print_out("[download] Destination: $fname")
-        let dl_res: Result<u64, DlpError> = if is_hls {
-            try { .Ok(FragmentFD.new().download(url.clone(), fname.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
-        } else {
-            let fd: HttpFD = HttpFD.new()
-            try { .Ok(HttpFD.download(fd, url.clone(), fname.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
-        }
-        match dl_res {
-            .Ok(n) => print_out("[download] 100% of ${n} bytes in ${fname}"),
-            .Err(e) => return .Err(e.msg),
+        match download_target(options.clone(), merged.clone(), fname.clone()) {
+            .Ok(n) => print_out("[download] 100% of ${n} bytes in $fname"),
+            .Err(msg) => return .Err(msg),
         }
     }
     .Ok(())
@@ -361,7 +528,7 @@ priv fn load_info_file(ydl: YoutubeDL, path: str) -> Result<Info, str> needs { s
     }
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, HttpClient } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, HttpClient } {
     let parsed: Result<ParseOutcome, DlpError> = try parse_args(args.view_of())
     match parsed {
         .Err(err) => {

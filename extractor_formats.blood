@@ -750,6 +750,12 @@ pub fn template_apply(tmpl: str, number: i64, bandwidth: Option<i64>, time: i64)
                         j += 1
                     }
                     let spec: str = std.text.from_utf8_lossy(sslice_bytes(b, spec_start, j).view_of())
+                    if j < b.len() {
+                        let conv: u8 = b[j]
+                        if (conv >= 65u8 && conv <= 90u8) || (conv >= 97u8 && conv <= 122u8) {
+                            j += 1
+                        }
+                    }
                     let val: i64 = if name == "Number" {
                         number
                     } else if name == "Bandwidth" {
@@ -1194,15 +1200,20 @@ pub fn InfoExtractor.parse_mpd_formats_and_subtitles_node(ie: InfoExtractor, mpd
 }
 
 pub fn InfoExtractor.parse_mpd_formats_and_subtitles(ie: InfoExtractor, mpd_doc: str, mpd_url: str, video_id: str) -> (Vec<Info>, Info) needs { std.sys.Stdio } fails { DlpError } {
+    let mpd_base: str = base_url_local(mpd_url.clone())
     match parse_xml_doc(mpd_doc) {
-        .Some(node) => ie.parse_mpd_formats_and_subtitles_node(node, mpd_url, video_id, .None, .None)?,
+        .Some(node) => ie.parse_mpd_formats_and_subtitles_node(node, mpd_url, video_id, .Some(mpd_base), .None)?,
         .None => fail DlpError.make(.Extractor, "Unable to parse MPD manifest"),
     }
 }
 
 pub fn InfoExtractor.parse_mpd_formats_and_subtitles_base(ie: InfoExtractor, mpd_doc: str, mpd_url: str, video_id: str, mpd_base_url: Option<str>) -> (Vec<Info>, Info) needs { std.sys.Stdio } fails { DlpError } {
+    let base: Option<str> = match mpd_base_url {
+        .Some(b) => .Some(b.clone()),
+        .None => .Some(base_url_local(mpd_url.clone())),
+    }
     match parse_xml_doc(mpd_doc) {
-        .Some(node) => ie.parse_mpd_formats_and_subtitles_node(node, mpd_url, video_id, mpd_base_url, .None)?,
+        .Some(node) => ie.parse_mpd_formats_and_subtitles_node(node, mpd_url, video_id, base, .None)?,
         .None => fail DlpError.make(.Extractor, "Unable to parse MPD manifest"),
     }
 }
@@ -1213,8 +1224,9 @@ pub fn InfoExtractor.extract_mpd_formats_and_subtitles(ie: InfoExtractor, mpd_ur
         .Some(t) => t,
         .None => fail DlpError.make(.Download, "Unable to download MPD manifest"),
     }
+    let mpd_base: str = base_url_local(mpd_url.clone())
     match parse_xml_doc(text) {
-        .Some(node) => ie.parse_mpd_formats_and_subtitles_node(node, mpd_url, video_id, .None, .None)?,
+        .Some(node) => ie.parse_mpd_formats_and_subtitles_node(node, mpd_url, video_id, .Some(mpd_base), .None)?,
         .None => fail DlpError.make(.Extractor, "Unable to parse MPD manifest"),
     }
 }

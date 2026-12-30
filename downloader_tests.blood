@@ -116,6 +116,78 @@ test "test_httphd_regular" {
 }
 
 @timeout(ms: 20000)
+test "test_httphd_nopart" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hfd-nopart")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/file.mp4"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/file"
+        let got_ok: bool = scope {
+            let srv = fork { dt_serve(listener, 1u64)? }
+            let res: Result<bool, DlpError> = try {
+                let fd: HttpFD = HttpFD.new().with_nopart(true)
+                let n: u64 = fd.download(url, dest)?
+                assert n == DT_SIZE
+                assert dt_file_ok(dest)
+                let part_exists: bool = std.sys.Fs.exists("${dest}.part") catch { std.sys.IoError { .. } => false }
+                assert !part_exists
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}
+
+@timeout(ms: 20000)
+test "test_httphd_no_resume_restarts_from_scratch" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hfd-noresume")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/file.mp4"
+        let part: str = "${dest}.part"
+        let prefix: Vec<u8> = []
+        for _ in 0..4096u64 {
+            prefix.push(35u8)
+        }
+        let _ = std.sys.Fs.write(part.clone(), prefix)?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/file"
+        let got_ok: bool = scope {
+            let srv = fork { dt_serve(listener, 1u64)? }
+            let res: Result<bool, DlpError> = try {
+                let fd: HttpFD = HttpFD.new().with_resume(false)
+                let n: u64 = fd.download(url, dest)?
+                assert n == DT_SIZE
+                assert dt_file_ok(dest)
+                let part_exists: bool = std.sys.Fs.exists(part.clone()) catch { std.sys.IoError { .. } => false }
+                assert !part_exists
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}
+
+@timeout(ms: 20000)
 test "test_httphd_resume" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
         let td = std.r#test.TempDir.with_prefix("bdlp-hfd-resume")?

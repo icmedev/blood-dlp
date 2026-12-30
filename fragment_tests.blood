@@ -226,7 +226,7 @@ priv fn ft_serve_hls(listener: std.os.Fd, mode: u64, total: u64) needs { std.sys
             } else {
                 ""
             }
-        } else {
+        } else if mode == 2u64 {
             if path == "/live.m3u8" {
                 playlist_hits += 1u64
                 if playlist_hits == 1u64 {
@@ -238,6 +238,18 @@ priv fn ft_serve_hls(listener: std.os.Fd, mode: u64, total: u64) needs { std.sys
                 "LIVE1"
             } else if path == "/live2.ts" {
                 "LIVE2"
+            } else {
+                ""
+            }
+        } else {
+            if path == "/media.m3u8" {
+                ft_vod_playlist()
+            } else if path == "/init.mp4" {
+                "BAD"
+            } else if path == "/seg0.m4s" {
+                "BAD"
+            } else if path == "/seg1.m4s" {
+                "SEG1"
             } else {
                 ""
             }
@@ -307,6 +319,196 @@ test "test_fragmentfd_master_selects_highest_bandwidth" {
                 let data: Vec<u8> = std.sys.Fs.read(dest.clone()) ?? []
                 let text: str = std.text.from_utf8_lossy(data.view_of())
                 assert text == "HIGH"
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}
+
+priv fn ft_dash_info(base: str) -> Info {
+    let frags: Vec<Json> = []
+    let f0: Info = Info.new()
+    f0.set("path", Json.str("init.mp4"))
+    frags.push(f0.to_json())
+    let f1: Info = Info.new()
+    f1.set("path", Json.str("seg1.m4s"))
+    f1.set("duration", Json.float(2.0))
+    frags.push(f1.to_json())
+    let f2: Info = Info.new()
+    f2.set("url", Json.str("${base}seg2.m4s"))
+    frags.push(f2.to_json())
+    let info: Info = Info.new()
+    info.set("protocol", Json.str("http_dash_segments"))
+    info.set("fragment_base_url", Json.str(base.clone()))
+    info.set("url", Json.str("${base}manifest.mpd"))
+    info.set("fragments", Json.list(frags))
+    info
+}
+
+priv fn ft_serve_dash(listener: std.os.Fd, mode: u64, total: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let served: u64 = 0u64
+    while served < total {
+        let conn: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let head: str = ft_read_head(conn)?
+        let path: str = ft_request_path(head)
+        let body_str: str = if path == "/dash/init.mp4" {
+            if mode == 1u64 { "BAD" } else { "INIT" }
+        } else if path == "/dash/seg1.m4s" {
+            "SEG1"
+        } else if path == "/dash/seg2.m4s" {
+            "SEG2"
+        } else {
+            ""
+        }
+        let body: Vec<u8> = std.bytes.of_str(body_str.clone())
+        let head_out: str = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str(head_out)
+        out.push_bytes(body.view_of())
+        let resp: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+        std.sys.Net.send(conn, resp.view_of())?
+        served += 1u64
+    }
+}
+
+@timeout(ms: 20000)
+test "test_fragmentfd_dash_loopback" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-dash")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/out.mp4"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let base: str = "http://127.0.0.1:$port/dash/"
+        let info: Info = ft_dash_info(base.clone())
+        let got_ok: bool = scope {
+            let srv = fork { ft_serve_dash(listener, 0u64, 3u64)? }
+            let res: Result<bool, DlpError> = try {
+                let n: u64 = FragmentFD.new().download_dash(info.clone(), dest.clone())?
+                assert n == 12u64
+                let data: Vec<u8> = std.sys.Fs.read(dest.clone()) ?? []
+                let text: str = std.text.from_utf8_lossy(data.view_of())
+                assert text == "INITSEG1SEG2"
+                assert !(std.sys.Fs.exists("${dest}.part") ?? false)
+                assert !(std.sys.Fs.exists("${dest}.part-Frag1") ?? false)
+                assert !(std.sys.Fs.exists("${dest}.part-Frag3") ?? false)
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}
+
+@timeout(ms: 20000)
+test "test_fragmentfd_dash_resume_skips_done_fragments" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-dash-resume")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/out.mp4"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let base: str = "http://127.0.0.1:$port/dash/"
+        let info: Info = ft_dash_info(base.clone())
+        let _ = std.sys.Fs.write("${dest}.part-Frag1", std.bytes.of_str("INIT"))?
+        let got_ok: bool = scope {
+            let srv = fork { ft_serve_dash(listener, 1u64, 2u64)? }
+            let res: Result<bool, DlpError> = try {
+                let fd: FragmentFD = FragmentFD.new().with_resume(true)
+                let n: u64 = FragmentFD.download_dash(fd, info.clone(), dest.clone())?
+                assert n == 12u64
+                let data: Vec<u8> = std.sys.Fs.read(dest.clone()) ?? []
+                let text: str = std.text.from_utf8_lossy(data.view_of())
+                assert text == "INITSEG1SEG2"
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}
+
+@timeout(ms: 20000)
+test "test_fragmentfd_hls_resume_skips_done_segments" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hls-resume")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/out.mp4"
+        let part: str = "${dest}.part"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/media.m3u8"
+        let _ = std.sys.Fs.write(part.clone(), std.bytes.of_str("INITSEG0"))?
+        let state: str = "8\n__hls_map__\nhttp://127.0.0.1:$port/seg0.m4s\n"
+        let _ = std.sys.Fs.write("${part}.frags", std.bytes.of_str(state.clone()))?
+        let got_ok: bool = scope {
+            let srv = fork { ft_serve_hls(listener, 3u64, 2u64)? }
+            let res: Result<bool, DlpError> = try {
+                let fd: FragmentFD = FragmentFD.new().with_resume(true)
+                let n: u64 = FragmentFD.download(fd, url.clone(), dest.clone())?
+                assert n == 12u64
+                let data: Vec<u8> = std.sys.Fs.read(dest.clone()) ?? []
+                let text: str = std.text.from_utf8_lossy(data.view_of())
+                assert text == "INITSEG0SEG1"
+                assert !(std.sys.Fs.exists("${part}.frags") ?? false)
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}
+
+@timeout(ms: 20000)
+test "test_fragmentfd_hls_resume_fresh_cleans_state" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hls-resume-fresh")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/out.mp4"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/media.m3u8"
+        let got_ok: bool = scope {
+            let srv = fork { ft_serve_hls(listener, 0u64, 4u64)? }
+            let res: Result<bool, DlpError> = try {
+                let fd: FragmentFD = FragmentFD.new().with_resume(true)
+                let n: u64 = FragmentFD.download(fd, url.clone(), dest.clone())?
+                assert n == 12u64
+                let data: Vec<u8> = std.sys.Fs.read(dest.clone()) ?? []
+                let text: str = std.text.from_utf8_lossy(data.view_of())
+                assert text == "INITSEG0SEG1"
+                assert !(std.sys.Fs.exists("${dest}.part.frags") ?? false)
                 true
             }
             let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)

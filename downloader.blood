@@ -18,6 +18,7 @@ pub struct HttpFD {
     pub base: FileDownloader = FileDownloader {},
     pub max_bytes: u64 = 33_554_432,
     pub resume: bool = false,
+    pub nopart: bool = false,
     pub chunk_size: u64 = 65_536,
     pub headers: Vec<(str, str)> = [],
     pub retries: u64 = 0,
@@ -30,6 +31,12 @@ pub fn HttpFD.new() -> HttpFD {
 pub fn HttpFD.with_resume(fd: HttpFD, resume: bool) -> HttpFD {
     let out: HttpFD = fd.clone()
     out.resume = resume
+    out
+}
+
+pub fn HttpFD.with_nopart(fd: HttpFD, nopart: bool) -> HttpFD {
+    let out: HttpFD = fd.clone()
+    out.nopart = nopart
     out
 }
 
@@ -70,8 +77,39 @@ priv fn hfd_open_part(path: str, append: bool) -> Result<std.os.Fd, DlpError> ne
     }
 }
 
+priv fn hfd_header_value(headers: Vec<(str, str)>, name: str) -> Option<str> {
+    for h in headers {
+        if h.0.eq_ignore_ascii_case(name) {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn hfd_range_total(content_range: str) -> Option<u64> {
+    let slash: u64 = content_range.find("/") ?? std.u64.MAX
+    if slash == std.u64.MAX || slash + 1u64 >= content_range.len() {
+        return .None
+    }
+    let total_s: str = content_range[slash + 1u64..content_range.len()].trim()
+    let parsed: Option<u64> = try std.num.parse_u64(total_s)
+    parsed
+}
+
+priv fn hfd_rename_over(part: str, dest: str) needs { std.sys.Fs } fails { DlpError } {
+    let dest_exists: bool = std.sys.Fs.exists(dest.clone()) ?? false
+    if dest_exists {
+        let _ = std.sys.Fs.remove(dest.clone()) ?? ()
+    }
+    let ren_res: Result<(), std.sys.IoError> = try std.sys.Fs.rename(part.clone(), dest.clone())
+    match ren_res {
+        .Ok(_) => (),
+        .Err(e) => fail DlpError.make(.Download, "Unable to move $part to $dest: ${std.text.show(e)}"),
+    }
+}
+
 pub fn HttpFD.download(fd: HttpFD, url: str, dest: str) -> u64 needs { HttpClient, std.sys.Fs } fails { DlpError } {
-    let part: str = "${dest}.part"
+    let part: str = if fd.nopart { dest.clone() } else { "${dest}.part" }
     let resume_len: u64 = if fd.resume { hfd_part_size(part.clone()) } else { 0u64 }
     let req: HttpRequest = HttpRequest.get(url.clone())
     req.max_bytes = fd.max_bytes
@@ -85,6 +123,21 @@ pub fn HttpFD.download(fd: HttpFD, url: str, dest: str) -> u64 needs { HttpClien
     let stream: HttpStream = HttpClient.open_stream(req)?
     let status: u16 = stream.status
     let is_resume: bool = status == 206u16 && resume_len > 0u64
+    if status == 416u16 && resume_len > 0u64 {
+        let complete: bool = match hfd_header_value(stream.headers.clone(), "Content-Range") {
+            .Some(cr) => (hfd_range_total(cr) ?? 0u64) == resume_len,
+            .None => hfd_part_size(part.clone()) == resume_len,
+        }
+        let close_res: Result<(), DlpError> = try HttpClient.close_stream(move stream)
+        let _ = close_res
+        if complete {
+            if !fd.nopart {
+                hfd_rename_over(part.clone(), dest.clone())?
+            }
+            return 0u64
+        }
+        fail DlpError.make(.Download, "HTTP Error 416")
+    }
     if status != 200u16 && status != 206u16 {
         let close_res: Result<(), DlpError> = try HttpClient.close_stream(move stream)
         let _ = close_res
@@ -136,14 +189,8 @@ pub fn HttpFD.download(fd: HttpFD, url: str, dest: str) -> u64 needs { HttpClien
         .Some(e) => fail e,
         .None => (),
     }
-    let dest_exists: bool = std.sys.Fs.exists(dest.clone()) catch { std.sys.IoError { .. } => false }
-    if dest_exists {
-        let _ = try { std.sys.Fs.remove(dest.clone())?; true } catch { std.sys.IoError { .. } => false }
-    }
-    let ren_res: Result<(), std.sys.IoError> = try std.sys.Fs.rename(part.clone(), dest.clone())
-    match ren_res {
-        .Ok(_) => (),
-        .Err(e) => fail DlpError.make(.Download, "Unable to move $part to $dest: ${std.text.show(e)}"),
+    if !fd.nopart {
+        hfd_rename_over(part.clone(), dest.clone())?
     }
     written
 }
@@ -154,6 +201,9 @@ pub struct FragmentFD {
     pub headers: Vec<(str, str)> = [],
     pub max_bytes: u64 = 33_554_432,
     pub retries: u64 = 0,
+    pub resume: bool = false,
+    pub keep_fragments: bool = false,
+    pub fragment_retries: u64 = 0,
 }
 
 pub fn FragmentFD.new() -> FragmentFD {
@@ -169,6 +219,24 @@ pub fn FragmentFD.with_header(fd: FragmentFD, name: str, value: str) -> Fragment
 pub fn FragmentFD.with_max_bytes(fd: FragmentFD, max_bytes: u64) -> FragmentFD {
     let out: FragmentFD = fd.clone()
     out.max_bytes = max_bytes
+    out
+}
+
+pub fn FragmentFD.with_resume(fd: FragmentFD, resume: bool) -> FragmentFD {
+    let out: FragmentFD = fd.clone()
+    out.resume = resume
+    out
+}
+
+pub fn FragmentFD.with_keep_fragments(fd: FragmentFD, keep: bool) -> FragmentFD {
+    let out: FragmentFD = fd.clone()
+    out.keep_fragments = keep
+    out
+}
+
+pub fn FragmentFD.with_fragment_retries(fd: FragmentFD, retries: u64) -> FragmentFD {
+    let out: FragmentFD = fd.clone()
+    out.fragment_retries = retries
     out
 }
 
@@ -440,7 +508,46 @@ priv fn hls_decrypt_segment(data: Vec<u8>, key: Vec<u8>, iv: Vec<u8>) -> Vec<u8>
     unpad_pkcs7(dec)
 }
 
-priv fn hls_download_media(fd: FragmentFD, out_fd: std.os.Fd, url: str) -> u64 needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
+priv fn hls_state_write(path: str, written: u64, seen: Vec<str>) needs { std.sys.Fs } {
+    let out: str = "${written}\n"
+    for k in seen {
+        out.push("$k\n")
+    }
+    let _ = std.sys.Fs.write(path.clone(), std.bytes.of_str(out)) ?? ()
+}
+
+priv fn hls_state_read(path: str) -> Option<(u64, Vec<str>)> needs { std.sys.Fs } {
+    let exists: bool = std.sys.Fs.exists(path.clone()) ?? false
+    if !exists {
+        return Option.None
+    }
+    let text: str = std.sys.Fs.read_text(path.clone()) ?? ""
+    if text.len() == 0u64 {
+        return Option.None
+    }
+    let lines: Vec<str> = text.lines()
+    if lines.len() == 0u64 {
+        return Option.None
+    }
+    let bytes: u64 = std.num.parse_u64(lines[0].clone().trim()) ?? 0u64
+    let keys: Vec<str> = []
+    for i in 1..lines.len() {
+        let k: str = lines[i].clone()
+        if k.len() > 0u64 {
+            keys.push(k)
+        }
+    }
+    Option.Some((bytes, keys))
+}
+
+priv fn hls_download_media(
+    fd: FragmentFD,
+    out_fd: std.os.Fd,
+    url: str,
+    state_path: str,
+    start_written: u64,
+    start_seen: Vec<str>,
+) -> u64 needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     let (first_final, first_doc): (str, str) = hls_fetch_playlist(fd.clone(), url.clone())?
     let first_pl: HlsPlaylist = parse_hls_playlist(first_doc, first_final.clone())
     let media_url: str = if first_pl.is_master {
@@ -461,9 +568,9 @@ priv fn hls_download_media(fd: FragmentFD, out_fd: std.os.Fd, url: str) -> u64 n
         first_pl.clone()
     }
     let key_cache: Vec<(str, Vec<u8>)> = []
-    let seen_segments: Vec<str> = []
-    let map_written: bool = false
-    let total_written: u64 = 0u64
+    let seen_segments: Vec<str> = start_seen.clone()
+    let map_written: bool = seen_segments.contains("__hls_map__")
+    let total_written: u64 = start_written
     let reload_errors: u64 = 0u64
     let done: bool = false
     while !done {
@@ -479,6 +586,10 @@ priv fn hls_download_media(fd: FragmentFD, out_fd: std.os.Fd, url: str) -> u64 n
                         }
                     }
                     map_written = true
+                    seen_segments.push("__hls_map__")
+                    if fd.resume {
+                        hls_state_write(state_path.clone(), total_written, seen_segments.clone())
+                    }
                 }
             },
             .None => {},
@@ -516,6 +627,9 @@ priv fn hls_download_media(fd: FragmentFD, out_fd: std.os.Fd, url: str) -> u64 n
                 }
             }
             seen_segments.push(seg_key)
+            if fd.resume {
+                hls_state_write(state_path.clone(), total_written, seen_segments.clone())
+            }
         }
         if current_pl.has_endlist {
             done = true
@@ -549,11 +663,31 @@ priv fn hls_download_media(fd: FragmentFD, out_fd: std.os.Fd, url: str) -> u64 n
 
 pub fn FragmentFD.download(fd: FragmentFD, url: str, dest: str) -> u64 needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     let part: str = "${dest}.part"
-    let out_fd: std.os.Fd = match hfd_open_part(part.clone(), false) {
+    let state_path: str = "${part}.frags"
+    let start_written: u64 = 0u64
+    let start_seen: Vec<str> = []
+    let append: bool = false
+    if fd.resume {
+        let part_size: u64 = hfd_part_size(part.clone())
+        match hls_state_read(state_path.clone()) {
+            .Some((sbytes, skeys)) => {
+                if part_size == sbytes && sbytes > 0u64 {
+                    start_written = sbytes
+                    start_seen = skeys
+                    append = true
+                }
+            },
+            .None => {},
+        }
+    }
+    let out_fd: std.os.Fd = match hfd_open_part(part.clone(), append) {
         .Ok(f) => move f,
         .Err(e) => fail e,
     }
-    let res: Result<u64, DlpError> = try hls_download_media(fd.clone(), out_fd, url.clone())
+    if !append {
+        let _ = std.sys.Fs.remove(state_path.clone()) ?? ()
+    }
+    let res: Result<u64, DlpError> = try hls_download_media(fd.clone(), out_fd, url.clone(), state_path.clone(), start_written, start_seen)
     let close_fd_res: Result<(), std.sys.IoError> = try std.sys.Fs.close(out_fd)
     let _ = close_fd_res
     match res {
@@ -561,19 +695,165 @@ pub fn FragmentFD.download(fd: FragmentFD, url: str, dest: str) -> u64 needs { H
             if n == 0u64 {
                 fail DlpError.make(.Download, "The downloaded file is empty")
             }
-            let dest_exists: bool = std.sys.Fs.exists(dest.clone()) catch { std.sys.IoError { .. } => false }
-            if dest_exists {
-                let _ = try { std.sys.Fs.remove(dest.clone())?; true } catch { std.sys.IoError { .. } => false }
-            }
-            let ren_res: Result<(), std.sys.IoError> = try std.sys.Fs.rename(part.clone(), dest.clone())
-            match ren_res {
-                .Ok(_) => (),
-                .Err(e) => fail DlpError.make(.Download, "Unable to move $part to $dest: ${std.text.show(e)}"),
-            }
+            hfd_rename_over(part.clone(), dest.clone())?
+            let _ = std.sys.Fs.remove(state_path.clone()) ?? ()
             n
         },
         .Err(e) => fail e,
     }
+}
+
+priv fn dash_fragment_urls(info: Info) -> Vec<str> {
+    let fmt_url: str = match info.get("url") {
+        .Some(v) => match v {
+            Json.Str { v } => v.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+    let base_url: str = match info.get("fragment_base_url") {
+        .Some(v) => match v {
+            Json.Str { v } => v.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+    if base_url.len() == 0u64 && fmt_url.len() > 0u64 {
+        base_url = base_url_local(fmt_url.clone())
+    }
+    let out: Vec<str> = []
+    match info.get("fragments") {
+        .Some(v) => match v {
+            Json.List { items } => {
+                for item in items {
+                    match item.as_object() {
+                        .Some(frag) => {
+                            let direct: str = match frag.get("url") {
+                                .Some(u) => match u {
+                                    Json.Str { v } => v.clone(),
+                                    _ => "",
+                                },
+                                .None => "",
+                            }
+                            if direct.len() > 0u64 {
+                                out.push(direct)
+                            } else {
+                                match frag.get("path") {
+                                    .Some(p) => match p {
+                                        Json.Str { v } => {
+                                            if v.len() > 0u64 {
+                                                out.push(urljoin_local(base_url.clone(), v.clone()))
+                                            }
+                                        },
+                                        _ => {},
+                                    },
+                                    .None => {},
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn dash_fetch_fragment(fd: FragmentFD, url: str) -> Vec<u8> needs { HttpClient } fails { DlpError } {
+    let req: HttpRequest = HttpRequest.get(url.clone())
+    req.max_bytes = fd.max_bytes
+    for h in fd.headers.clone() {
+        req.headers.push((h.0.clone(), h.1.clone()))
+    }
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    if resp.status != 200u16 && resp.status != 206u16 {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status} for $url")
+    }
+    resp.body
+}
+
+priv fn dash_fetch_with_retries(fd: FragmentFD, url: str) -> Vec<u8> needs { HttpClient, std.sys.Clock } fails { DlpError } {
+    let attempt: u64 = 0u64
+    let last_err: Option<DlpError> = Option.None
+    while attempt <= fd.fragment_retries {
+        let res: Result<Vec<u8>, DlpError> = try dash_fetch_fragment(fd.clone(), url.clone())
+        match res {
+            .Ok(data) => {
+                if data.len() > 0u64 {
+                    return data
+                }
+                last_err = .Some(DlpError.make(.Download, "Fragment is empty: $url"))
+            },
+            .Err(e) => last_err = .Some(e),
+        }
+        attempt += 1u64
+        if attempt <= fd.fragment_retries {
+            std.time.sleep(std.time.millis(200i64))
+        }
+    }
+    match last_err {
+        .Some(e) => fail e,
+        .None => fail DlpError.make(.Download, "Fragment download failed: $url"),
+    }
+}
+
+pub fn FragmentFD.download_dash(fd: FragmentFD, info: Info, dest: str) -> u64 needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
+    let urls: Vec<str> = dash_fragment_urls(info.clone())
+    if urls.len() == 0u64 {
+        fail DlpError.make(.Download, "No DASH fragments found")
+    }
+    let part: str = "${dest}.part"
+    let total: u64 = 0u64
+    for i in 0..urls.len() {
+        let frag_path: str = "${part}-Frag${i + 1u64}"
+        let existing: u64 = if fd.resume { hfd_part_size(frag_path.clone()) } else { 0u64 }
+        if existing == 0u64 {
+            let data: Vec<u8> = dash_fetch_with_retries(fd.clone(), urls[i].clone())?
+            let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write(frag_path.clone(), data)
+            match wres {
+                .Ok(_) => (),
+                .Err(e) => fail DlpError.make(.Download, "Unable to write fragment $frag_path: ${std.text.show(e)}"),
+            }
+        }
+        total += hfd_part_size(frag_path.clone())
+    }
+    if total == 0u64 {
+        fail DlpError.make(.Download, "The downloaded file is empty")
+    }
+    let out_fd: std.os.Fd = match hfd_open_part(part.clone(), false) {
+        .Ok(f) => move f,
+        .Err(e) => fail e,
+    }
+    let write_err: Option<DlpError> = Option.None
+    for i in 0..urls.len() {
+        let frag_path: str = "${part}-Frag${i + 1u64}"
+        let data: Vec<u8> = std.sys.Fs.read(frag_path.clone()) ?? []
+        let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(out_fd, data.view_of())
+        match wres {
+            .Ok(_) => (),
+            .Err(e) => {
+                write_err = .Some(DlpError.make(.Download, "Unable to write $part: ${std.text.show(e)}"))
+                break
+            },
+        }
+    }
+    let close_fd_res: Result<(), std.sys.IoError> = try std.sys.Fs.close(out_fd)
+    let _ = close_fd_res
+    match write_err {
+        .Some(e) => fail e,
+        .None => (),
+    }
+    hfd_rename_over(part.clone(), dest.clone())?
+    if !fd.keep_fragments {
+        for i in 0..urls.len() {
+            let frag_path: str = "${part}-Frag${i + 1u64}"
+            let _ = std.sys.Fs.remove(frag_path) ?? ()
+        }
+    }
+    total
 }
 
 pub struct ExternalFD {

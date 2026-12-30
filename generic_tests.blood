@@ -103,6 +103,21 @@ test "TestAllURLsMatching.test_youtube_feeds" {
     assert_match("https://www.youtube.com/feed/subscriptions", ["youtube:tab"])
 }
 
+priv fn suitable_key(url: str) -> str {
+    match suitable_extractor(url.clone()) {
+        .Some(d) => d.ie_key.clone(),
+        .None => "NONE",
+    }
+}
+
+test "URL matching parity: CLI registry suitable_extractor" {
+    assert suitable_key("https://www.youtube.com/watch?v=AV6J6_AeFEQ&playnext=1&list=PL4023E734DA416012") == "YoutubeTab"
+    assert suitable_key("http://www.youtube.com/NASAgovVideo/videos") == "YoutubeTab"
+    assert suitable_key("https://www.youtube.com/embedded") == "YoutubeTab"
+    assert suitable_key("http://www.youtube.com/results?search_query=making+mustard") == "YoutubeSearch"
+    assert suitable_key("https://www.youtube.com/results?baz=bar&search_query=youtube-dl+test+video&filters=video&lclk=video") == "YoutubeSearch"
+}
+
 test "TestAllURLsMatching.test_youtube_search_matching" {
     assert_match("http://www.youtube.com/results?search_query=making+mustard", ["youtube:search_url"])
     assert_match("https://www.youtube.com/results?baz=bar&search_query=youtube-dl+test+video&filters=video&lclk=video", ["youtube:search_url"])

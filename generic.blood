@@ -3027,9 +3027,21 @@ priv fn g_is_yt_id_at(s: str, pos: u64) -> bool {
     true
 }
 
-priv fn g_host_matches(host: str, domains: Vec<str>) -> bool {
+const G_YT_DOMAINS: [str; 12] = [
+    "youtube.com", "youtube-nocookie.com", "youtubekids.com",
+    "youtube.googleapis.com", "youtu.be", "vid.plus", "zwearz.com",
+    "cleanvideosearch.com", "invidio.us", "redirect.invidious.io",
+    "yewtu.be", "piped.video",
+]
+
+const G_YT_TAB_DOMAINS: [str; 7] = [
+    "youtube.com", "youtubekids.com", "youtube-nocookie.com",
+    "invidio.us", "redirect.invidious.io", "yewtu.be", "piped.video",
+]
+
+priv fn g_host_matches(host: str, domains: [str]) -> bool {
     for i in 0..domains.len() {
-        let d: str = domains[i].clone()
+        let d: str = domains[i]
         if host == d || host.ends_with(".${d}") {
             return true
         }
@@ -3038,32 +3050,41 @@ priv fn g_host_matches(host: str, domains: Vec<str>) -> bool {
 }
 
 priv fn g_is_yt_host(host: str) -> bool {
-    let domains: Vec<str> = [
-        "youtube.com", "youtube-nocookie.com", "youtubekids.com",
-        "youtube.googleapis.com", "youtu.be", "vid.plus", "zwearz.com",
-        "cleanvideosearch.com", "invidio.us", "redirect.invidious.io",
-        "yewtu.be", "piped.video",
-    ]
-    g_host_matches(host, domains)
+    g_host_matches(host, G_YT_DOMAINS)
 }
 
 priv fn g_is_yt_tab_host(host: str) -> bool {
-    let domains: Vec<str> = [
-        "youtube.com", "youtubekids.com", "youtube-nocookie.com",
-        "invidio.us", "redirect.invidious.io", "yewtu.be", "piped.video",
-    ]
-    g_host_matches(host, domains)
+    g_host_matches(host, G_YT_TAB_DOMAINS)
 }
 
 priv fn g_query_v_id(query: str) -> Option<str> {
-    match g_re_cap1(r#"(?:^|[&;])v=([0-9A-Za-z_-]{11})(?:$|[^0-9A-Za-z_-])"#, query) {
-        .Some(v) => .Some(v),
-        .None => Option.None,
+    let n: u64 = query.len()
+    for i in 0..n {
+        let boundary: bool = if i == 0u64 {
+            true
+        } else {
+            let prev: u8 = query.byte(i - 1u64)
+            prev == 38u8 || prev == 59u8
+        }
+        if boundary && i + 2u64 < n && query.byte(i) == 118u8 && query.byte(i + 1u64) == 61u8 {
+            let start: u64 = i + 2u64
+            if g_is_yt_id_at(query.clone(), start) {
+                let after: u64 = start + 11u64
+                if after == n || !g_is_yt_id_byte(query.byte(after)) {
+                    return .Some(query[start..after].clone())
+                }
+            }
+        }
     }
+    Option.None
+}
+
+priv fn g_is_yt_id_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
 }
 
 pub fn youtube_extract_id(url: str) -> Option<str> {
-    if g_re_match("^[0-9A-Za-z_-]{11}(?:#.*)?$", url.clone()) {
+    if url.len() >= 11u64 && g_is_yt_id_at(url.clone(), 0u64) && (url.len() == 11u64 || url.byte(11u64) == 35u8) {
         return .Some(url[0..11u64].clone())
     }
     let parts = match g_split_url(url) {
@@ -3173,16 +3194,22 @@ pub fn youtube_ie_suitable(url: str) -> bool {
     youtube_extract_id(url).is_some()
 }
 
+const G_TAB_RESERVED: [str; 37] = [
+    "channel", "c", "user", "playlist", "watch", "w", "v", "embed", "e",
+    "live", "watch_popup", "clip", "shorts", "movies", "results", "search",
+    "shared", "hashtag", "trending", "explore", "feed", "feeds", "browse",
+    "oembed", "get_video_info", "iframe_api", "s/player", "source",
+    "storefront", "oops", "index", "account", "t/terms", "about", "upload",
+    "signin", "logout",
+]
+
 priv fn g_is_tab_reserved(seg: str) -> bool {
-    let reserved: Vec<str> = [
-        "channel", "c", "user", "playlist", "watch", "w", "v", "embed", "e",
-        "live", "watch_popup", "clip", "shorts", "movies", "results", "search",
-        "shared", "hashtag", "trending", "explore", "feed", "feeds", "browse",
-        "oembed", "get_video_info", "iframe_api", "s/player", "source",
-        "storefront", "oops", "index", "account", "t/terms", "about", "upload",
-        "signin", "logout",
-    ]
-    reserved.contains(seg)
+    for i in 0..G_TAB_RESERVED.len() {
+        if seg == G_TAB_RESERVED[i] {
+            return true
+        }
+    }
+    false
 }
 
 pub fn youtube_tab_suitable(url: str) -> bool {
@@ -3263,10 +3290,34 @@ pub fn youtube_playlist_suitable(url: str) -> bool {
 }
 
 pub fn youtube_search_url_suitable(url: str) -> bool {
-    g_re_match(
-        r#"^https?://(?:www\.)?youtube\.com/(?:results|search)\?([^#]+&)?(?:search_query|q)=[^&]+(?:[&#]|$)"#,
-        url,
-    )
+    let parts = match g_split_url(url) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let scheme: str = parts.0
+    let host: str = parts.1
+    let path: str = parts.2
+    let query: str = parts.3
+    if scheme != "http" && scheme != "https" {
+        return false
+    }
+    if host != "youtube.com" && host != "www.youtube.com" {
+        return false
+    }
+    if path != "/results" && path != "/search" {
+        return false
+    }
+    for pair in query.split("&") {
+        let eq: u64 = match g_find_opt(pair.clone(), "=") {
+            .Some(v) => v,
+            .None => pair.len(),
+        }
+        let k: str = pair[0..eq].clone()
+        if (k == "search_query" || k == "q") && eq + 1u64 < pair.len() {
+            return true
+        }
+    }
+    false
 }
 
 pub fn youtube_subscriptions_suitable(url: str) -> bool {

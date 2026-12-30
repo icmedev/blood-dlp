@@ -13,48 +13,187 @@ pub const YOUTUBE_YTBE_PATTERN: str = "^https?://youtu\\.be/[0-9A-Za-z_-]{11}/*?
 pub const YOUTUBE_CLIP_PATTERN: str = "(?i)^https?://(?:www\\.)?youtube\\.com/clip/[^/?#]+"
 pub const TESTURL_PATTERN: str = "^test(?:url)?:"
 
+const EXTRACTOR_DEFS: [ExtractorDef; 8] = [
+    ExtractorDef { ie_key: "Youtube", name: "youtube" },
+    ExtractorDef { ie_key: "YoutubeTab", name: "youtube:tab" },
+    ExtractorDef { ie_key: "YoutubeSearch", name: "youtube:search" },
+    ExtractorDef { ie_key: "YoutubeFeeds", name: "youtube:feeds" },
+    ExtractorDef { ie_key: "YoutubeYtBe", name: "youtube:ytbe" },
+    ExtractorDef { ie_key: "YoutubeClip", name: "youtube:clip" },
+    ExtractorDef { ie_key: "TestURL", name: "testurl" },
+    ExtractorDef { ie_key: "Generic", name: "generic" },
+]
+
 /// Extractor registry: the ported YouTube and generic extractors plus the test URL helper.
 pub fn gen_extractors() -> Vec<ExtractorDef> {
     let out: Vec<ExtractorDef> = []
-    out.push(ExtractorDef { ie_key: "Youtube", name: "youtube" })
-    out.push(ExtractorDef { ie_key: "YoutubeTab", name: "youtube:tab" })
-    out.push(ExtractorDef { ie_key: "YoutubeSearch", name: "youtube:search" })
-    out.push(ExtractorDef { ie_key: "YoutubeFeeds", name: "youtube:feeds" })
-    out.push(ExtractorDef { ie_key: "YoutubeYtBe", name: "youtube:ytbe" })
-    out.push(ExtractorDef { ie_key: "YoutubeClip", name: "youtube:clip" })
-    out.push(ExtractorDef { ie_key: "TestURL", name: "testurl" })
-    out.push(ExtractorDef { ie_key: "Generic", name: "generic" })
+    for i in 0..EXTRACTOR_DEFS.len() {
+        out.push(ExtractorDef { ie_key: EXTRACTOR_DEFS[i].ie_key.clone(), name: EXTRACTOR_DEFS[i].name.clone() })
+    }
     out
 }
 
 pub fn get_info_extractor(ie_key: str) -> Option<ExtractorDef> {
-    let defs: Vec<ExtractorDef> = gen_extractors()
-    for def in defs {
-        if def.ie_key == ie_key {
-            return .Some(ExtractorDef { ie_key: def.ie_key.clone(), name: def.name.clone() })
+    for i in 0..EXTRACTOR_DEFS.len() {
+        if EXTRACTOR_DEFS[i].ie_key == ie_key {
+            return .Some(ExtractorDef { ie_key: EXTRACTOR_DEFS[i].ie_key.clone(), name: EXTRACTOR_DEFS[i].name.clone() })
         }
     }
     Option.None
 }
 
 pub fn find_extractor_by_name(name: str) -> Option<ExtractorDef> {
-    let defs: Vec<ExtractorDef> = gen_extractors()
-    for def in defs {
-        if def.name == name {
-            return .Some(ExtractorDef { ie_key: def.ie_key.clone(), name: def.name.clone() })
+    for i in 0..EXTRACTOR_DEFS.len() {
+        if EXTRACTOR_DEFS[i].name == name {
+            return .Some(ExtractorDef { ie_key: EXTRACTOR_DEFS[i].ie_key.clone(), name: EXTRACTOR_DEFS[i].name.clone() })
         }
     }
     Option.None
 }
 
-priv fn regex_match(pattern: str, text: str) -> bool {
-    match try regex.Matcher.compile(pattern, regex.CompileOptions {}) {
-        .Ok(re) => regex.is_match(re, text),
-        .Err(_) => match try regex.compile_pcre(pattern) {
-            .Ok(pre) => pre.is_match(std.bytes.of_str(text)),
-            .Err(_) => false,
-        },
+priv fn ex_is_id_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
+}
+
+priv fn ex_has_at(s: str, pos: u64, lit: str) -> bool {
+    if pos + lit.len() > s.len() {
+        return false
     }
+    for k in 0..lit.len() {
+        if s.byte(pos + k) != lit.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ex_find(hay: str, needle: str) -> Option<u64> {
+    let res: Result<u64, NotFound> = try hay.find(needle)
+    match res {
+        .Ok(i) => .Some(i),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn ex_is_ytsearch_url(url: str) -> bool {
+    if !ex_has_at(url, 0u64, "ytsearch") {
+        return false
+    }
+    let n: u64 = url.len()
+    let i: u64 = 8u64
+    if ex_has_at(url, i, "url") {
+        i = i + 3u64
+    }
+    if i >= n {
+        return false
+    }
+    if url.byte(i) == 58u8 {
+        return i + 1u64 < n
+    }
+    if ex_has_at(url, i, "all") {
+        i = i + 3u64
+    } else {
+        let first: u8 = url.byte(i)
+        if first < 49u8 || first > 57u8 {
+            return false
+        }
+        i = i + 1u64
+        loop {
+            if i >= n {
+                return false
+            }
+            let b: u8 = url.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                i = i + 1u64
+            } else {
+                break
+            }
+        }
+    }
+    i < n && url.byte(i) == 58u8 && i + 1u64 < n
+}
+
+priv fn ex_is_yt_feeds_url(url: str) -> bool {
+    let low: str = std.text.ascii_lower_str(url)
+    low == ":ytsubs" || low == ":ytsubscriptions" || low == ":ythistory" || low == ":ytwatch_later" || low == ":ytfavorites"
+}
+
+priv fn ex_is_ytbe_url(url: str) -> bool {
+    let rest: str = if ex_has_at(url, 0u64, "https://youtu.be/") {
+        url[17u64..].clone()
+    } else if ex_has_at(url, 0u64, "http://youtu.be/") {
+        url[16u64..].clone()
+    } else {
+        return false
+    }
+    if rest.len() < 11u64 {
+        return false
+    }
+    for k in 0..11u64 {
+        if !ex_is_id_char(rest.byte(k)) {
+            return false
+        }
+    }
+    let tail: str = rest[11u64..].clone()
+    let list_at: u64 = match ex_find(tail.clone(), "list=") {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if list_at > 0u64 && ex_is_id_char(tail.byte(list_at - 1u64)) {
+        return false
+    }
+    let val: str = tail[list_at + 5u64..].clone()
+    let prefixes: [str; 10] = ["PL", "LL", "EC", "UU", "FL", "RD", "UL", "TL", "PU", "OLAK5uy_"]
+    for k in 0..10u64 {
+        let pre: str = prefixes[k]
+        if val.starts_with(pre.clone()) {
+            let after: str = val[pre.len()..].clone()
+            let good: u64 = 0u64
+            loop (j: u64 = 0u64) {
+                if j >= after.len() || good >= 10u64 {
+                    break
+                }
+                if !ex_is_id_char(after.byte(j)) {
+                    break
+                }
+                good = good + 1u64
+                continue(j + 1u64)
+            }
+            if good >= 10u64 {
+                return true
+            }
+        }
+    }
+    val.starts_with("RDMM") || val.starts_with("WL") || val.starts_with("LL") || val.starts_with("LM")
+}
+
+priv fn ex_is_clip_url(url: str) -> bool {
+    let low: str = std.text.ascii_lower_str(url)
+    let rest: str = if low.starts_with("https://") {
+        low[8u64..].clone()
+    } else if low.starts_with("http://") {
+        low[7u64..].clone()
+    } else {
+        return false
+    }
+    let host_rest: str = if rest.starts_with("www.") {
+        rest[4u64..].clone()
+    } else {
+        rest
+    }
+    if !host_rest.starts_with("youtube.com/clip/") {
+        return false
+    }
+    let tail: str = host_rest[17u64..].clone()
+    if tail.len() == 0 {
+        return false
+    }
+    let b: u8 = tail.byte(0u64)
+    !(b == 47u8 || b == 63u8 || b == 35u8)
+}
+
+priv fn ex_is_testurl(url: str) -> bool {
+    url.starts_with("test:") || url.starts_with("testurl:")
 }
 
 /// Whether `ie_key` claims `url`.
@@ -63,35 +202,34 @@ pub fn extractor_suitable(ie_key: str, url: str) -> bool {
         return true
     }
     if ie_key == "Youtube" {
-        return YoutubeIE.new().suitable(url)
+        return youtube_ie_suitable(url)
     }
     if ie_key == "YoutubeTab" {
-        return regex_match(YOUTUBE_TAB_PATTERN, url)
+        return youtube_tab_suitable(url)
     }
     if ie_key == "YoutubeSearch" {
-        return regex_match(YOUTUBE_SEARCH_PATTERN, url)
+        return youtube_search_url_suitable(url.clone()) || ex_is_ytsearch_url(url)
     }
     if ie_key == "YoutubeFeeds" {
-        return regex_match(YOUTUBE_FEEDS_PATTERN, url)
+        return ex_is_yt_feeds_url(url)
     }
     if ie_key == "YoutubeYtBe" {
-        return regex_match(YOUTUBE_YTBE_PATTERN, url)
+        return ex_is_ytbe_url(url)
     }
     if ie_key == "YoutubeClip" {
-        return regex_match(YOUTUBE_CLIP_PATTERN, url)
+        return ex_is_clip_url(url)
     }
     if ie_key == "TestURL" {
-        return regex_match(TESTURL_PATTERN, url)
+        return ex_is_testurl(url)
     }
     false
 }
 
 /// First registered extractor that claims `url` (registry order; Generic last).
 pub fn suitable_extractor(url: str) -> Option<ExtractorDef> {
-    let defs: Vec<ExtractorDef> = gen_extractors()
-    for def in defs {
-        if extractor_suitable(def.ie_key.clone(), url) {
-            return .Some(ExtractorDef { ie_key: def.ie_key.clone(), name: def.name.clone() })
+    for i in 0..EXTRACTOR_DEFS.len() {
+        if extractor_suitable(EXTRACTOR_DEFS[i].ie_key, url.clone()) {
+            return .Some(ExtractorDef { ie_key: EXTRACTOR_DEFS[i].ie_key.clone(), name: EXTRACTOR_DEFS[i].name.clone() })
         }
     }
     Option.None

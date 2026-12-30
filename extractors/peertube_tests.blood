@@ -1,0 +1,107 @@
+namespace bdlp
+
+// Offline tests for the PeerTube extractor (fixture: fixtures/extractors/peertube/).
+
+test "peertube: URL matching" {
+    assert peertube_suitable("https://framatube.org/videos/watch/9c9de5e8-0a1e-484a-b099-e80766180a6d")
+    assert peertube_suitable("https://framatube.org/videos/embed/9c9de5e8-0a1e-484a-b099-e80766180a6d")
+    assert peertube_suitable("https://framatube.org/w/9c9de5e8-0a1e-484a-b099-e80766180a6d")
+    assert peertube_suitable("https://framatube.org/api/v1/videos/9c9de5e8-0a1e-484a-b099-e80766180a6d")
+    assert peertube_suitable("https://peertube2.cpy.re/w/9c9de5e8-0a1e-484a-b099-e80766180a6d")
+    assert !peertube_suitable("https://peertube.debian.social/w/p/hFdJoTuyhNJVa1cDWd1d12")
+    assert peertube_suitable("peertube:framatube.org:9c9de5e8-0a1e-484a-b099-e80766180a6d")
+    assert peertube_suitable("https://framatube.org/videos/watch/aaaaaaaaaaaaaaaaaaaaaa")
+    assert !peertube_suitable("https://example.com/videos/watch/9c9de5e8-0a1e-484a-b099-e80766180a6d")
+    assert !peertube_suitable("https://framatube.org/videos/watch/not-a-uuid")
+}
+
+test "peertube: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/peertube") } {
+        let info: Info = peertube_extract("https://framatube.org/videos/watch/9c9de5e8-0a1e-484a-b099-e80766180a6d")?
+        assert info.get_str("id") == .Some("9c9de5e8-0a1e-484a-b099-e80766180a6d")
+        assert info.get_str("title") == .Some("What is PeerTube?")
+        assert info.get_str("uploader") == .Some("Framasoft")
+        assert info.get_str("uploader_id") == .Some("3")
+        assert info.get_str("uploader_url") == .Some("https://framatube.org/accounts/framasoft")
+        assert info.get_str("channel") == .Some("A propos de PeerTube")
+        assert info.get_str("channel_id") == .Some("2215")
+        assert info.get_str("channel_url") == .Some("https://framatube.org/video-channels/joinpeertube")
+        assert info.get_str("language") == .Some("en")
+        assert info.get_str("license") == .Some("Attribution - Share Alike")
+        assert info.get_str("thumbnail") == .Some("https://framatube.org/lazy-static/thumbnails/2463a64d-561c-4442-9a76-15337b58a4b2.jpg")
+        assert info.get_i64("duration") == .Some(113i64)
+        assert info.get_i64("view_count") == .Some(150196i64)
+        assert info.get_i64("like_count") == .Some(40i64)
+        assert info.get_i64("dislike_count") == .Some(1i64)
+        assert info.get_i64("timestamp") == .Some(1538391166i64)
+        assert info.get_bool("is_live") == .Some(false)
+        match info.get("categories") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                assert j_as_str(items[0].clone()) == .Some("Science & Technology")
+            },
+            _ => assert false,
+        }
+        match info.get("tags") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                assert j_as_str(items[0].clone()) == .Some("framasoft")
+                assert j_as_str(items[1].clone()) == .Some("peertube")
+            },
+            _ => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 10u64
+                let found_240p: bool = false
+                let found_hls_240: bool = false
+                for it in items.clone() {
+                    let f: Info = Info.from_json(it.clone()) ?? Info.new()
+                    if f.get_str("format_id") == .Some("240p") {
+                        assert f.get_i64("height") == .Some(240i64)
+                        assert f.get_i64("filesize") == .Some(3792049i64)
+                        assert f.get_str("url") == .Some("https://framatube.org/static/streaming-playlists/hls/9c9de5e8-0a1e-484a-b099-e80766180a6d/9c9de5e8-0a1e-484a-b099-e80766180a6d-240-fragmented.mp4")
+                        found_240p = true
+                    }
+                    if f.get_str("protocol") == .Some("m3u8_native") && f.get_i64("width") == .Some(426i64) {
+                        assert f.get_str("vcodec") == .Some("avc1.64001f")
+                        assert f.get_str("acodec") == .Some("mp4a.40.2")
+                        assert f.get_i64("height") == .Some(240i64)
+                        found_hls_240 = true
+                    }
+                }
+                assert found_240p
+                assert found_hls_240
+            },
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, values }) => {
+                let _ = values
+                assert keys.len() == 0u64
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "peertube: rejects a non-PeerTube URL" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ok: bool = try {
+            let _ = peertube_extract("https://example.com/videos/watch/9c9de5e8-0a1e-484a-b099-e80766180a6d")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "peertube: registry dispatch" {
+    match suitable_extractor("https://framatube.org/videos/watch/9c9de5e8-0a1e-484a-b099-e80766180a6d") {
+        .Some(d) => assert d.ie_key == "PeerTube",
+        .None => assert false,
+    }
+    assert extractor_suitable("PeerTube", "https://peertube2.cpy.re/w/9c9de5e8-0a1e-484a-b099-e80766180a6d")
+}

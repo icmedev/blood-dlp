@@ -1,0 +1,118 @@
+namespace bdlp
+
+// Offline tests for the Bluesky extractor (fixture: fixtures/extractors/bluesky/).
+
+test "bluesky: URL matching" {
+    assert bluesky_suitable("https://bsky.app/profile/bsky.app/post/3l3vgf77uco2g")
+    assert bluesky_suitable("https://bsky.app/profile/blu3blue.bsky.social/post/3l4omssdl632g")
+    assert bluesky_suitable("https://www.bsky.app/profile/bsky.app/post/3l3vgf77uco2g")
+    assert bluesky_suitable("https://main.bsky.dev/profile/souris.moe/post/3l4qhp7bcs52c")
+    assert bluesky_suitable("https://bsky.app/profile/de1.pds.tentacle.expert/post/3l3w4tnezek2e")
+    assert bluesky_suitable("at://did:plc:ia76kvnndjutgedggx2ibrem/app.bsky.feed.post/3l6zrz6zyl2dr")
+    assert bluesky_suitable("at://bsky.app/app.bsky.feed.post/3l3vgf77uco2g")
+    assert !bluesky_suitable("https://bsky.app/profile/bsky.app")
+    assert !bluesky_suitable("https://example.com/profile/bsky.app/post/3l3vgf77uco2g")
+    assert !bluesky_suitable("at://did:plc:abc/app.bsky.feed.like/3l3vgf77uco2g")
+}
+
+test "bluesky: title truncation matches yt-dlp truncate_string(left=72)" {
+    assert bluesky_truncate_left("short title", 72u64) == "short title"
+    let long: str = "Bluesky now has video! Update your app to version 1.91 or refresh on desktop!\n\nWe've begun"
+    assert bluesky_truncate_left(long.clone(), 72u64) == "Bluesky now has video! Update your app to version 1.91 or refresh on ..."
+    assert bluesky_truncate_left("0123456789012345678901234567890123456789012345678901234567890123456789012345", 72u64) == "012345678901234567890123456789012345678901234567890123456789012345678..."
+}
+
+test "bluesky: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/bluesky") } {
+        let info: Info = bluesky_extract("https://bsky.app/profile/bsky.app/post/3l3vgf77uco2g")?
+        assert info.get_str("id") == .Some("3l3vgf77uco2g")
+        assert info.get_str("title") == .Some("Bluesky now has video! Update your app to version 1.91 or refresh on ...")
+        assert info.get_str("alt_title") == .Some("Bluesky video feature announcement")
+        assert info.get_str("uploader") == .Some("Bluesky")
+        assert info.get_str("uploader_id") == .Some("bsky.app")
+        assert info.get_str("uploader_url") == .Some("https://bsky.app/profile/bsky.app")
+        assert info.get_str("channel_id") == .Some("did:plc:z72i7hdynmk6r22z27h6tvur")
+        assert info.get_str("channel_url") == .Some("https://bsky.app/profile/did:plc:z72i7hdynmk6r22z27h6tvur")
+        assert info.get_str("thumbnail") == .Some("https://video.bsky.app/watch/did%3Aplc%3Az72i7hdynmk6r22z27h6tvur/bafkreih7qpo7ef7hhtm7ehi7paimlieddrn5argpq4eayz6teez2qbsr7m/thumbnail.jpg")
+        assert info.get_i64("timestamp") == .Some(1726074716i64)
+        assert info.get_i64("like_count") == .Some(73003i64)
+        assert info.get_i64("repost_count") == .Some(10521i64)
+        assert info.get_i64("comment_count") == .Some(2296i64)
+        match info.get("tags") {
+            .Some(Json.List { items }) => assert items.len() == 0u64,
+            _ => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                let f2: Info = Info.from_json(items[2].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("hls-655")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_i64("width") == .Some(640i64)
+                assert f0.get_i64("height") == .Some(360i64)
+                assert f1.get_str("format_id") == .Some("hls-1240")
+                assert f1.get_i64("width") == .Some(1280i64)
+                assert f1.get_i64("height") == .Some(720i64)
+                assert f2.get_str("format_id") == .Some("blob")
+                assert f2.get_i64("quality") == .Some(1i64)
+                assert f2.get_i64("width") == .Some(1920i64)
+                assert f2.get_i64("height") == .Some(1080i64)
+                assert f2.get_i64("filesize") == .Some(6688967i64)
+                assert f2.get_str("ext") == .Some("mp4")
+                assert f2.get_str("url") == .Some("https://puffball.us-east.host.bsky.network/xrpc/com.atproto.sync.getBlob?did=did%3Aplc%3Az72i7hdynmk6r22z27h6tvur&cid=bafkreih7qpo7ef7hhtm7ehi7paimlieddrn5argpq4eayz6teez2qbsr7m")
+            },
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, values }) => {
+                assert keys.len() == 1u64
+                assert keys[0] == "en"
+                match values[0].clone() {
+                    Json.List { items } => {
+                        assert items.len() == 2u64
+                        let s0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                        let s1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                        assert s0.get_str("ext") == .Some("vtt")
+                        assert s0.get_str("url") == .Some("https://video.bsky.app/watch/did%3Aplc%3Az72i7hdynmk6r22z27h6tvur/bafkreih7qpo7ef7hhtm7ehi7paimlieddrn5argpq4eayz6teez2qbsr7m/subtitles/en.m3u8")
+                        assert s1.get_str("ext") == .Some("vtt")
+                        assert s1.get_str("url") == .Some("https://puffball.us-east.host.bsky.network/xrpc/com.atproto.sync.getBlob?did=did%3Aplc%3Az72i7hdynmk6r22z27h6tvur&cid=bafkreidmznutyb2nxfndhw7czz6vngeljt6rua7hiih7tj4prsthtsqb2a")
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "bluesky: extract from an at:// URI via fixture replay" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/bluesky") } {
+        let info: Info = bluesky_extract("at://bsky.app/app.bsky.feed.post/3l3vgf77uco2g")?
+        assert info.get_str("id") == .Some("3l3vgf77uco2g")
+        assert info.get_str("uploader") == .Some("Bluesky")
+    }
+}
+
+test "bluesky: post without video raises Extractor error" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let empty_post: Json = parse_json_local("{\"uri\": \"at://did:plc:x/app.bsky.feed.post/abc\", \"record\": {\"text\": \"hi\"}}", true, true)?
+        let ok: bool = try {
+            let _ = bluesky_extract_from_post("https://bsky.app/profile/x/post/abc", "abc", empty_post.clone())?
+            false
+        } catch {
+            DlpError { kind: .Extractor, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "bluesky: registry dispatch" {
+    match suitable_extractor("https://bsky.app/profile/bsky.app/post/3l3vgf77uco2g") {
+        .Some(d) => assert d.ie_key == "Bluesky",
+        .None => assert false,
+    }
+    assert extractor_suitable("Bluesky", "at://did:plc:abc/app.bsky.feed.post/3l3vgf77uco2g")
+}

@@ -20,10 +20,10 @@ Status columns:
 | Framework-ready, partial helpers | 267 |
 | Needs base extractor first | 798 |
 | Base classes | 282 |
-| Framework-ready + upstream tests, unported | 661 |
-| Ported (registry) | 25 |
-| Fixtures captured | 18 |
-| Fixtures validated | 16 |
+| Framework-ready + upstream tests, unported | 659 |
+| Ported (registry) | 27 |
+| Fixtures captured | 20 |
+| Fixtures validated | 18 |
 | Supported helper names | 76 |
 
 ## Ported extractors
@@ -33,6 +33,7 @@ Status columns:
 | ABC | abc.net.au | abc | extractors/abc.blood | fixtures/extractors/abc | yes | fixture-validated (36 fields) |
 | ARDMediathekCollection | ARDMediathekCollection | ard | extractors/ard.blood | fixtures/extractors/ard | pending | fixture captured (not validated yet) |
 | BlackboardCollaborate | BlackboardCollaborate | blackboardcollaborate | extractors/blackboardcollaborate.blood | fixtures/extractors/blackboardcollaborate | yes | fixture-validated (17 fields) |
+| Bluesky | Bluesky | bluesky | extractors/bluesky.blood | fixtures/extractors/bluesky | yes | fixture-validated (47 fields) |
 | BrightcoveLegacy | brightcove:legacy | brightcove | extractors/brightcove.blood | - | pending | - |
 | CCTV | CCTV | cctv | extractors/cctv.blood | fixtures/extractors/cctv | yes | fixture-validated (20 fields) |
 | Dumpert | Dumpert | dumpert | extractors/dumpert.blood | fixtures/extractors/dumpert | yes | fixture-validated (73 fields) |
@@ -46,6 +47,7 @@ Status columns:
 | NRKTVDirekte | NRKTVDirekte | nrk | extractors/nrk.blood | - | pending | base=NRKTVIE |
 | NZHerald | nzherald | nzherald | extractors/nzherald.blood | - | pending | - |
 | ORFRadio | orf:radio | orf | extractors/orf.blood | fixtures/extractors/orf | yes | fixture-validated (11 fields) |
+| PeerTube | PeerTube | peertube | extractors/peertube.blood | fixtures/extractors/peertube | yes | fixture-validated (105 fields) |
 | PolskieRadioCategory | polskieradio:category | polskieradio | extractors/polskieradio.blood | - | pending | - |
 | Pyvideo | Pyvideo | pyvideo | extractors/pyvideo.blood | fixtures/extractors/pyvideo | yes | fixture-validated (10 fields) |
 | RudoVideo | RudoVideo | rudovideo | extractors/rudovideo.blood | fixtures/extractors/rudovideo | yes | fixture-validated (14 fields) |
@@ -68,13 +70,11 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | Tagesschau | Tagesschau | tagesschau | 1 | 16 | 0 |
 | Disney | Disney | disney | 1 | 12 | 0 |
 | LSMLREmbed | LSMLREmbed | lsm | 1 | 12 | 0 |
-| PeerTube | PeerTube | peertube | 1 | 12 | 0 |
 | TV2DK | TV2DK | tv2dk | 1 | 12 | 0 |
 | AmericasTestKitchenSeason | AmericasTestKitchenSeason | americastestkitchen | 1 | 11 | 0 |
 | CTVNews | CTVNews | ctvnews | 5 | 11 | 0 |
 | Vidflex | Vidflex | vidflex | 1 | 11 | 0 |
 | Yahoo | yahoo | yahoo | 1 | 11 | 0 |
-| Bluesky | Bluesky | bluesky | 2 | 10 | 0 |
 | NDTV | NDTV | ndtv | 1 | 10 | 0 |
 | AMCNetworks | AMCNetworks | amcnetworks | 1 | 9 | 0 |
 | UOL | uol.com.br | uol | 1 | 9 | 0 |
@@ -113,6 +113,8 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | Ruv | Ruv | ruv | 1 | 6 | 0 |
 | ScrippsNetworks | ScrippsNetworks | scrippsnetworks | 1 | 6 | 0 |
 | SenateISVP | senate.gov:isvp | senategov | 1 | 6 | 0 |
+| Spiegel | Spiegel | spiegel | 1 | 6 | 0 |
+| SportBox | SportBox | sportbox | 1 | 6 | 0 |
 
 ## Full inventory
 
@@ -313,7 +315,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | Blob | Blob | commonmistakes | 1 | 1 | 0 | yes | no | - | - |
 | Blogger | blogger.com | blogger | 1 | 2 | 0 | yes | no | - | - |
 | Bloomberg | Bloomberg | bloomberg | 1 | 5 | 0 | yes | no | - | - |
-| Bluesky | Bluesky | bluesky | 2 | 10 | 0 | yes | no | - | - |
+| Bluesky | Bluesky | bluesky | 2 | 10 | 0 | yes | yes | yes | fixture-validated (47 fields) |
 | BongaCams | BongaCams | bongacams | 1 | 3 | 0 | yes | no | - | - |
 | Boosty | Boosty | boosty | 1 | 4 | 0 | partial | no | - | missing helpers: _get_cookies |
 | BostonGlobe | BostonGlobe | bostonglobe | 1 | 2 | 0 | yes | no | - | - |
@@ -1280,7 +1282,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | PearVideo | PearVideo | pearvideo | 1 | 1 | 0 | yes | no | - | - |
 | PeekVids | PeekVids | peekvids | 1 | 1 | 0 | needs-base | no | - | base=PeekVidsBaseIE |
 | PeekVidsBase | PeekVidsBase | peekvids | 0 | 0 | 0 | base | no | - | base class; missing helpers: _generic_title, _login_hint |
-| PeerTube | PeerTube | peertube | 1 | 12 | 0 | yes | no | - | - |
+| PeerTube | PeerTube | peertube | 1 | 12 | 0 | yes | yes | yes | fixture-validated (105 fields) |
 | PeerTubePlaylist | PeerTube:Playlist | peertube | 1 | 4 | 0 | yes | no | - | - |
 | PeerTV | peer.tv | peertv | 1 | 2 | 0 | yes | no | - | - |
 | Peloton | peloton | peloton | 1 | 2 | 0 | partial | no | - | missing helpers: _get_login_info, _webpage_read_content |

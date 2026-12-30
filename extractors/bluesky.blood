@@ -1,0 +1,450 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Bluesky" name="Bluesky" suitable="bluesky_suitable" extract="bluesky_extract" valid_url="https?://(?:www\\.)?(?:bsky\\.app|main\\.bsky\\.dev)/profile/(?P<handle>[\\w.:%-]+)/post/(?P<id>\\w+)|at://(?P<handle_at>[\\w.:%-]+)/app\\.bsky\\.feed\\.post/(?P<id_at>\\w+)"
+//
+// Port of yt_dlp/extractor/bluesky.py (BlueskyIE).
+// Upstream test: https://bsky.app/profile/bsky.app/post/3l3vgf77uco2g
+// _VALID_URL is a two-pattern list upstream; merged into one alternation with distinct group
+// names (handle/id and handle_at/id_at) because the regex crate rejects duplicate group names.
+
+pub const BLUESKY_IE_KEY: str = "Bluesky"
+pub const BLUESKY_IE_NAME: str = "Bluesky"
+pub const BLUESKY_VALID_URL: str = "https?://(?:www\\.)?(?:bsky\\.app|main\\.bsky\\.dev)/profile/(?P<handle>[\\w.:%-]+)/post/(?P<id>\\w+)|at://(?P<handle_at>[\\w.:%-]+)/app\\.bsky\\.feed\\.post/(?P<id_at>\\w+)"
+pub const BLUESKY_BLOB_URL_TMPL: str = "{}/xrpc/com.atproto.sync.getBlob"
+
+pub fn bluesky_suitable(url: str) -> bool {
+    re_is_match(BLUESKY_VALID_URL, url)
+}
+
+pub fn bluesky_truncate_left(s: str, left: u64) -> str {
+    if s.len() <= left {
+        return s.clone()
+    }
+    let cut: u64 = left - 3u64
+    let i: u64 = cut
+    while i > 0u64 && !s.is_char_boundary(i) {
+        i -= 1u64
+    }
+    "${sslice(s, 0u64, i)}..."
+}
+
+priv fn bluesky_path_get(root: Json, path: Vec<str>) -> Option<Json> {
+    let cur: Json = root.clone()
+    for seg in path {
+        match j_obj_get(cur.clone(), seg.clone()) {
+            .Some(v) => cur = v,
+            .None => return Option.None,
+        }
+    }
+    Option.Some(cur)
+}
+
+priv fn bluesky_path_str(root: Json, path: Vec<str>) -> Option<str> {
+    match bluesky_path_get(root, path) {
+        .Some(v) => j_as_str(v),
+        .None => Option.None,
+    }
+}
+
+priv fn bluesky_path_url(root: Json, path: Vec<str>) -> Option<str> {
+    match bluesky_path_get(root, path) {
+        .Some(v) => match j_as_str(v) {
+            .Some(s) => url_or_none_local(Option.Some(s)),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn bluesky_path_i64(root: Json, path: Vec<str>) -> Option<i64> {
+    match bluesky_path_get(root, path) {
+        .Some(v) => json_int_or_none(v),
+        .None => Option.None,
+    }
+}
+
+priv fn bluesky_join_path(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in a {
+        out.push(x.clone())
+    }
+    for y in b {
+        out.push(y.clone())
+    }
+    out
+}
+
+priv fn bluesky_fetch_m3u8(ie: InfoExtractor, url: str, video_id: str, ext: Option<str>, live: bool, m3u8_id: Option<str>, fatal: bool) -> (Vec<Info>, Info) needs { HttpClient } fails { DlpError } {
+    let empty_f: Vec<Info> = []
+    let empty_s: Info = Info.new()
+    if url.len() == 0u64 {
+        return (empty_f, empty_s)
+    }
+    let fetched: Option<(str, HttpResponse)> = ie.download_webpage_handle_opts(url.clone(), video_id.clone(), "Downloading m3u8 information", Option.None, fatal)?
+    let (content, resp) = match fetched {
+        .Some(pair) => pair,
+        .None => return (empty_f, empty_s),
+    }
+    if !content.starts_with("#EXTM3U") {
+        if fatal {
+            fail DlpError.make(.Extractor, "Response data has no m3u header")
+        }
+        return (empty_f, empty_s)
+    }
+    let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { url.clone() }
+    ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, video_id, ext, "m3u8_native", live, m3u8_id)?
+}
+
+priv fn bluesky_blob_url(endpoint: str, did: str, cid: str) -> str {
+    let base: str = BLUESKY_BLOB_URL_TMPL.replace("{}", endpoint)
+    update_url_query(base, [("did", did.clone()), ("cid", cid.clone())])
+}
+
+priv fn bluesky_get_service_endpoint(ie: InfoExtractor, did: str, video_id: str) -> str needs { HttpClient } fails { DlpError } {
+    let fallback: str = "https://bsky.social"
+    let url: str = if did.starts_with("did:web:") {
+        let rest: str = sslice(did.clone(), 8u64, did.len())
+        "https://$rest/.well-known/did.json"
+    } else {
+        "https://plc.directory/$did"
+    }
+    let services_opt: Option<Json> = ie.download_json_opts(url, video_id, "Fetching service endpoint", Option.None, false)?
+    match services_opt {
+        .Some(services) => match j_obj_get(services, "service") {
+            .Some(sv) => {
+                let list: Vec<Json> = j_as_list(sv) ?? []
+                for x in list {
+                    let stype: str = ec_jget_str(x.clone(), "type") ?? ""
+                    if stype == "AtprotoPersonalDataServer" {
+                        match url_or_none_local(ec_jget_str(x, "serviceEndpoint")) {
+                            .Some(ep) => return ep,
+                            .None => {},
+                        }
+                    }
+                }
+                fallback
+            },
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn bluesky_append_subtitle(mut subtitles: Info, lang: str, sub_fmt: Info) {
+    let existing: Vec<Json> = match subtitles.get(lang.clone()) {
+        .Some(Json.List { items }) => items,
+        _ => [],
+    }
+    existing.push(sub_fmt.to_json())
+    subtitles.set(lang.clone(), Json.list(existing))
+}
+
+priv fn bluesky_extract_videos(ie: InfoExtractor, root: Json, video_id: str, embed_path: Vec<str>, record_path: Vec<str>, record_subpath: Vec<str>) -> Vec<Info> needs { HttpClient } fails { DlpError } {
+    let entries: Vec<Info> = []
+    let rec_full: Vec<str> = bluesky_join_path(record_path.clone(), record_subpath.clone())
+    let external_a: Vec<str> = bluesky_join_path(rec_full.clone(), ["external", "uri"])
+    let external_b: Vec<str> = bluesky_join_path(embed_path.clone(), ["external", "uri"])
+    let external_uri: Option<str> = bluesky_path_url(root.clone(), external_a)
+    if external_uri is .None {
+        external_uri = bluesky_path_url(root.clone(), external_b)
+    }
+    match external_uri {
+        .Some(eu) => {
+            let e: Info = Info.new()
+            e.set("_type", Json.str("url"))
+            e.set("url", Json.str(eu.clone()))
+            entries.push(e)
+        },
+        .None => {},
+    }
+    let playlist_path: Vec<str> = bluesky_join_path(embed_path.clone(), ["playlist"])
+    let playlist_opt: Option<str> = bluesky_path_url(root.clone(), playlist_path)
+    if playlist_opt is .None {
+        return entries
+    }
+    let playlist: str = playlist_opt.unwrap_or("")
+    let (hls_formats, hls_subs) = bluesky_fetch_m3u8(ie, playlist, video_id.clone(), Option.Some("mp4"), false, Option.Some("hls"), false)?
+    let formats: Vec<Info> = []
+    for hf in hls_formats {
+        formats.push(hf.clone())
+    }
+    let subtitles: Info = hls_subs
+    let cid_a: Vec<str> = bluesky_join_path(embed_path.clone(), ["cid"])
+    let cid_b: Vec<str> = bluesky_join_path(rec_full.clone(), ["video", "ref", "$$link"])
+    let video_cid: Option<str> = bluesky_path_str(root.clone(), cid_a)
+    if video_cid is .None {
+        video_cid = bluesky_path_str(root.clone(), cid_b)
+    }
+    let did: Option<str> = bluesky_path_str(root.clone(), ["author", "did"])
+    let did_ok: bool = match did.clone() {
+        .Some(d) => d.len() > 0u64,
+        .None => false,
+    }
+    let cid_ok: bool = match video_cid.clone() {
+        .Some(c) => c.len() > 0u64,
+        .None => false,
+    }
+    if did_ok && cid_ok {
+        let did_v: str = did.clone().unwrap_or("")
+        let cid_v: str = video_cid.clone().unwrap_or("")
+        let endpoint: str = bluesky_get_service_endpoint(ie, did_v.clone(), video_id.clone())?
+        let blob_f: Info = Info.new()
+        blob_f.set("format_id", Json.str("blob"))
+        blob_f.set("quality", Json.int(1))
+        blob_f.set("url", Json.str(bluesky_blob_url(endpoint.clone(), did_v.clone(), cid_v.clone())))
+        let ar_path: Vec<str> = bluesky_join_path(embed_path.clone(), ["aspectRatio"])
+        match bluesky_path_get(root.clone(), ar_path) {
+            .Some(ar) => {
+                match jget_i64(ar.clone(), "width") {
+                    .Some(w) => blob_f.set("width", Json.int(w)),
+                    .None => {},
+                }
+                match jget_i64(ar, "height") {
+                    .Some(h) => blob_f.set("height", Json.int(h)),
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        let video_path: Vec<str> = bluesky_join_path(rec_full.clone(), ["video"])
+        match bluesky_path_get(root.clone(), video_path) {
+            .Some(vid) => {
+                match jget_i64(vid.clone(), "size") {
+                    .Some(sz) => blob_f.set("filesize", Json.int(sz)),
+                    .None => {},
+                }
+                match ec_jget_str(vid, "mimeType") {
+                    .Some(mt) => match mimetype2ext_local(mt) {
+                        .Some(e) => blob_f.set("ext", Json.str(e)),
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        formats.push(blob_f)
+        let captions_path: Vec<str> = bluesky_join_path(rec_full.clone(), ["captions"])
+        let captions: Vec<Json> = match bluesky_path_get(root.clone(), captions_path) {
+            .Some(cv) => j_as_list(cv) ?? [],
+            .None => [],
+        }
+        for sub_data in captions {
+            let link: str = bluesky_path_str(sub_data.clone(), ["file", "ref", "$$link"]) ?? ""
+            if link.len() == 0u64 {
+                continue
+            }
+            let lang: str = match ec_jget_str(sub_data.clone(), "lang") {
+                .Some(l) => if l.len() > 0u64 { l } else { "und".clone() },
+                .None => "und".clone(),
+            }
+            let sub_fmt: Info = Info.new()
+            sub_fmt.set("url", Json.str(bluesky_blob_url(endpoint.clone(), did_v.clone(), link.clone())))
+            match bluesky_path_str(sub_data.clone(), ["file", "mimeType"]) {
+                .Some(mt) => match mimetype2ext_local(mt) {
+                    .Some(e) => sub_fmt.set("ext", Json.str(e)),
+                    .None => {},
+                },
+                .None => {},
+            }
+            bluesky_append_subtitle(mut subtitles, lang, sub_fmt)
+        }
+    }
+    let entry: Info = Info.new()
+    entry.set("id", Json.str(video_id.clone()))
+    let fmt_json: Vec<Json> = []
+    for f in formats {
+        fmt_json.push(f.to_json())
+    }
+    entry.set("formats", Json.list(fmt_json))
+    entry.set("subtitles", subtitles.to_json())
+    match bluesky_path_str(root.clone(), ["uri"]) {
+        .Some(uri) => entry.set("id", Json.str(url_basename(uri))),
+        .None => {},
+    }
+    match bluesky_path_url(root.clone(), bluesky_join_path(embed_path.clone(), ["thumbnail"])) {
+        .Some(t) => entry.set("thumbnail", Json.str(t)),
+        .None => {},
+    }
+    match bluesky_path_str(root.clone(), bluesky_join_path(embed_path.clone(), ["alt"])) {
+        .Some(a) => if a.len() > 0u64 {
+            entry.set("alt_title", Json.str(a))
+        },
+        .None => {},
+    }
+    match bluesky_path_str(root.clone(), ["author", "displayName"]) {
+        .Some(u) => entry.set("uploader", Json.str(u)),
+        .None => {},
+    }
+    let handle_opt: Option<str> = bluesky_path_str(root.clone(), ["author", "handle"])
+    match handle_opt.clone() {
+        .Some(h) => {
+            entry.set("uploader_id", Json.str(h.clone()))
+            if h.len() > 0u64 {
+                entry.set("uploader_url", Json.str("https://bsky.app/profile/$h"))
+            }
+        },
+        .None => {},
+    }
+    match did.clone() {
+        .Some(d) => {
+            entry.set("channel_id", Json.str(d.clone()))
+            if d.len() > 0u64 {
+                entry.set("channel_url", Json.str("https://bsky.app/profile/$d"))
+            }
+        },
+        .None => {},
+    }
+    match bluesky_path_i64(root.clone(), ["likeCount"]) {
+        .Some(v) => entry.set("like_count", Json.int(v)),
+        .None => {},
+    }
+    match bluesky_path_i64(root.clone(), ["repostCount"]) {
+        .Some(v) => entry.set("repost_count", Json.int(v)),
+        .None => {},
+    }
+    match bluesky_path_i64(root.clone(), ["replyCount"]) {
+        .Some(v) => entry.set("comment_count", Json.int(v)),
+        .None => {},
+    }
+    match bluesky_path_str(root.clone(), ["indexedAt"]) {
+        .Some(ia) => match parse_iso8601_local(ia) {
+            .Some(ts) => entry.set("timestamp", Json.int(ts)),
+            .None => {},
+        },
+        .None => {},
+    }
+    let labels: Vec<Json> = match j_obj_get(root.clone(), "labels") {
+        .Some(lv) => j_as_list(lv) ?? [],
+        .None => [],
+    }
+    let label_vals: Vec<str> = []
+    for lv in labels {
+        match ec_jget_str(lv, "val") {
+            .Some(v) => label_vals.push(v),
+            .None => {},
+        }
+    }
+    let tags: Vec<Json> = []
+    for v in ordered_set_local(label_vals.clone()) {
+        tags.push(Json.str(v.clone()))
+    }
+    entry.set("tags", Json.list(tags))
+    let age_limit: Option<i64> = Option.None
+    for v in label_vals {
+        if v == "sexual" || v == "porn" || v == "graphic-media" {
+            age_limit = Option.Some(18i64)
+        }
+    }
+    match age_limit {
+        .Some(a) => entry.set("age_limit", Json.int(a)),
+        .None => {},
+    }
+    let text_path: Vec<str> = bluesky_join_path(record_path.clone(), ["text"])
+    match bluesky_path_str(root.clone(), text_path) {
+        .Some(text) => {
+            if text.len() > 0u64 {
+                entry.set("description", Json.str(text.clone()))
+            }
+            let title: str = bluesky_truncate_left(text.replace("\n", " "), 72u64)
+            entry.set("title", Json.str(title))
+        },
+        .None => {},
+    }
+    entries.push(entry)
+    entries
+}
+
+pub fn bluesky_extract_from_post(url: str, video_id: str, post: Json) -> Info needs { HttpClient } fails { DlpError } {
+    let _ = url
+    let ie: InfoExtractor = InfoExtractor.new(BLUESKY_IE_KEY, BLUESKY_IE_NAME)
+    let entries: Vec<Info> = []
+    let embed_p: Vec<str> = ["embed"]
+    let record_p: Vec<str> = ["record"]
+    let embed_media_p: Vec<str> = ["embed", "media"]
+    let e1: Vec<Info> = bluesky_extract_videos(ie, post.clone(), video_id.clone(), embed_p.clone(), record_p.clone(), embed_p.clone())?
+    for e in e1 {
+        entries.push(e.clone())
+    }
+    let e2: Vec<Info> = bluesky_extract_videos(ie, post.clone(), video_id.clone(), embed_media_p.clone(), record_p.clone(), embed_media_p.clone())?
+    for e in e2 {
+        entries.push(e.clone())
+    }
+    let nested_opt: Option<Json> = Option.None
+    match bluesky_path_get(post.clone(), ["embed", "record", "record"]) {
+        .Some(v) => match v {
+            Json.Object { .. } => nested_opt = Option.Some(v.clone()),
+            _ => {},
+        },
+        .None => {},
+    }
+    if nested_opt is .None {
+        match bluesky_path_get(post.clone(), ["embed", "record"]) {
+            .Some(v) => match v {
+                Json.Object { .. } => nested_opt = Option.Some(v.clone()),
+                _ => {},
+            },
+            .None => {},
+        }
+    }
+    match nested_opt {
+        .Some(nested) => {
+            let embeds0: Vec<str> = ["embeds", "0"]
+            let value_p: Vec<str> = ["value"]
+            let e3: Vec<Info> = bluesky_extract_videos(ie, nested, video_id.clone(), embeds0, value_p, embed_p.clone())?
+            for e in e3 {
+                entries.push(e.clone())
+            }
+        },
+        .None => {},
+    }
+    if entries.len() == 0u64 {
+        fail DlpError.make(.Extractor, "No video could be found in this post")
+    }
+    if entries.len() == 1u64 {
+        return entries[0].clone()
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", video_id)
+    let list: Vec<Json> = []
+    for e in entries {
+        list.push(e.to_json())
+    }
+    info.set("entries", Json.list(list))
+    info
+}
+
+pub fn bluesky_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(BLUESKY_IE_KEY, BLUESKY_IE_NAME)
+    let handle: str = match re_text_named(BLUESKY_VALID_URL, url.clone(), "handle") {
+        .Some(h) => h,
+        .None => re_text_named(BLUESKY_VALID_URL, url.clone(), "handle_at") ?? "",
+    }
+    let video_id: str = match re_text_named(BLUESKY_VALID_URL, url.clone(), "id") {
+        .Some(i) => i,
+        .None => re_text_named(BLUESKY_VALID_URL, url.clone(), "id_at") ?? "",
+    }
+    if handle.len() == 0u64 || video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let thread_uri: str = "at://$handle/app.bsky.feed.post/$video_id"
+    let query: str = urlencode_pairs([("uri", thread_uri), ("depth", "0"), ("parentHeight", "0")])
+    let thread_url: str = "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?$query"
+    let data: Json = ie.download_json(thread_url, video_id.clone(), "Downloading post thread JSON", Option.None)?
+    let post: Json = match j_obj_get(data, "thread") {
+        .Some(t) => match j_obj_get(t, "post") {
+            .Some(p) => p,
+            .None => Json.Null,
+        },
+        .None => Json.Null,
+    }
+    let post_ok: bool = match post.clone() {
+        Json.Object { .. } => true,
+        _ => false,
+    }
+    if !post_ok {
+        fail DlpError.make(.Extractor, "Unable to extract post thread")
+    }
+    bluesky_extract_from_post(url, video_id, post)?
+}

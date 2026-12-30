@@ -10,10 +10,11 @@ pub struct RegistryEntry {
     pub source_file: str,
 }
 
-pub const REGISTRY_ENTRIES: [RegistryEntry; 25] = [
+pub const REGISTRY_ENTRIES: [RegistryEntry; 27] = [
     RegistryEntry { ie_key: "ABC", name: "abc.net.au", valid_url: "https?://(?:www\\.)?abc\\.net\\.au/(?:news|btn|listen)/(?:[^/?#]+/){1,4}(?P<id>\\d{5,})", source_file: "extractors/abc.blood" },
     RegistryEntry { ie_key: "ARDMediathekCollection", name: "ARDMediathekCollection", valid_url: "https?://(?:(?:beta|www)\\.)?ardmediathek\\.de/(?:[^/?#]+/)?(?P<playlist>sendung|serie|sammlung)/(?:(?P<display_id>[^?#]+?)/)?(?P<id>[a-zA-Z0-9]+)(?:/(?P<season>\\d+)(?:/(?P<version>OV|AD))?)?/?(?:[?#]|$)", source_file: "extractors/ard.blood" },
     RegistryEntry { ie_key: "BlackboardCollaborate", name: "BlackboardCollaborate", valid_url: "https?://(?P<region>[a-z]+)(?:-lti)?\\.bbcollab\\.com/(?:collab/ui/session/playback/load|recording)/(?P<id>[^/?#]+)", source_file: "extractors/blackboardcollaborate.blood" },
+    RegistryEntry { ie_key: "Bluesky", name: "Bluesky", valid_url: "https?://(?:www\\.)?(?:bsky\\.app|main\\.bsky\\.dev)/profile/(?P<handle>[\\w.:%-]+)/post/(?P<id>\\w+)|at://(?P<handle_at>[\\w.:%-]+)/app\\.bsky\\.feed\\.post/(?P<id_at>\\w+)", source_file: "extractors/bluesky.blood" },
     RegistryEntry { ie_key: "BrightcoveLegacy", name: "brightcove:legacy", valid_url: "(?:https?://.*brightcove\\.com/(services|viewer).*?\\?|brightcove:)(?P<query>.*)", source_file: "extractors/brightcove.blood" },
     RegistryEntry { ie_key: "CCTV", name: "CCTV", valid_url: "https?://(?:(?:[^/]+)\\.(?:cntv|cctv)\\.(?:com|cn)|(?:www\\.)?ncpa-classic\\.com)/(?:[^/]+/)*?(?P<id>[^/?#&]+?)(?:/index)?(?:\\.s?html|[?#&]|$)", source_file: "extractors/cctv.blood" },
     RegistryEntry { ie_key: "Dumpert", name: "Dumpert", valid_url: "(?x)(?P<protocol>https?)://(?:(?:www|legacy)\\.)?dumpert\\.nl/(?:(?:mediabase|embed|item)/|[^#]*[?&]selectedId=)(?P<id>[0-9]+[/_][0-9a-zA-Z]+)", source_file: "extractors/dumpert.blood" },
@@ -27,6 +28,7 @@ pub const REGISTRY_ENTRIES: [RegistryEntry; 25] = [
     RegistryEntry { ie_key: "NRKRadioPodkast", name: "NRKRadioPodkast", valid_url: "https?://radio\\.nrk\\.no/pod[ck]ast/(?:[^/]+/)+(?P<id>l_[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12})", source_file: "extractors/nrk.blood" },
     RegistryEntry { ie_key: "NZHerald", name: "nzherald", valid_url: "https?://(?:www\\.)?nzherald\\.co\\.nz/[\\w/-]+/(?P<id>[A-Z0-9]+)", source_file: "extractors/nzherald.blood" },
     RegistryEntry { ie_key: "ORFRadio", name: "orf:radio", valid_url: "https?://(?:(?P<station>fm4|noe|wien|burgenland|ooe|steiermark|kaernten|salzburg|tirol|vorarlberg|oe3|oe1)\\.orf\\.at/player|radiothek\\.orf\\.at/(?P<station2>fm4|noe|wien|burgenland|ooe|steiermark|kaernten|salzburg|tirol|vorarlberg|oe3|oe1))/(?P<date>[0-9]+)/(?P<show>\\w+)", source_file: "extractors/orf.blood" },
+    RegistryEntry { ie_key: "PeerTube", name: "PeerTube", valid_url: "(?:peertube:(?P<host>[^:]+):|https?://(?P<host_2>[^/?#]+)/(?:videos/(?:watch|embed)|api/v\\d/videos|w)/)(?P<id>[\\da-zA-Z]{22}|[\\da-fA-F]{8}-[\\da-fA-F]{4}-[\\da-fA-F]{4}-[\\da-fA-F]{4}-[\\da-fA-F]{12})", source_file: "extractors/peertube.blood" },
     RegistryEntry { ie_key: "PolskieRadioCategory", name: "polskieradio:category", valid_url: "https?://(?:www\\.)?polskieradio\\.pl/(?:\\d+(?:,[^/]+)?/|[^/]+/Tag)(?P<id>\\d+)", source_file: "extractors/polskieradio.blood" },
     RegistryEntry { ie_key: "Pyvideo", name: "pyvideo", valid_url: "https?://(?:www\\.)?pyvideo\\.org/(?P<category>[^/]+)/(?P<id>[^/?#&.]+)", source_file: "extractors/pyvideo.blood" },
     RegistryEntry { ie_key: "RudoVideo", name: "RudoVideo", valid_url: "https?://rudo\\.video/(?P<type>vod|podcast|live)/(?P<id>[^/?&#]+)", source_file: "extractors/rudovideo.blood" },
@@ -78,6 +80,9 @@ pub fn registry_suitable(ie_key: str, url: str) -> bool {
     if ie_key == "BlackboardCollaborate" {
         return blackboardcollaborate_suitable(url)
     }
+    if ie_key == "Bluesky" {
+        return bluesky_suitable(url)
+    }
     if ie_key == "BrightcoveLegacy" {
         return brightcove_suitable(url)
     }
@@ -116,6 +121,9 @@ pub fn registry_suitable(ie_key: str, url: str) -> bool {
     }
     if ie_key == "ORFRadio" {
         return orf_suitable(url)
+    }
+    if ie_key == "PeerTube" {
+        return peertube_suitable(url)
     }
     if ie_key == "PolskieRadioCategory" {
         return polskieradio_suitable(url)
@@ -158,6 +166,9 @@ pub fn registry_extract(ie_key: str, url: str) -> Info needs { HttpClient } fail
     if ie_key == "BlackboardCollaborate" {
         return blackboardcollaborate_extract(url)?
     }
+    if ie_key == "Bluesky" {
+        return bluesky_extract(url)?
+    }
     if ie_key == "BrightcoveLegacy" {
         return brightcove_extract(url)?
     }
@@ -196,6 +207,9 @@ pub fn registry_extract(ie_key: str, url: str) -> Info needs { HttpClient } fail
     }
     if ie_key == "ORFRadio" {
         return orf_extract(url)?
+    }
+    if ie_key == "PeerTube" {
+        return peertube_extract(url)?
     }
     if ie_key == "PolskieRadioCategory" {
         return polskieradio_extract(url)?

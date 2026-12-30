@@ -1313,6 +1313,10 @@ priv fn yt_collect_formats(pr: Json) -> Vec<Info> {
             for lst in lists {
                 let items: Vec<Json> = lst.as_list() ?? []
                 for fmt in items {
+                    match jget_int_any(fmt.clone(), "targetDurationSec") {
+                        .Some(tds) => if tds > 0i64 { continue },
+                        .None => {},
+                    }
                     match yt_build_format(fmt) {
                         .Some(f) => out.push(f),
                         .None => {},
@@ -1781,6 +1785,67 @@ pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info needs { HttpClient } f
                     .None => pr.clone(),
                 }
                 let info: Info = ie.extract_from_player_response(url.clone(), merged_pr)?
+                let hls_url_opt: Option<str> = match jget(pr.clone(), "streamingData") {
+                    .Some(sd) => jget_str(sd, "hlsManifestUrl"),
+                    .None => Option.None,
+                }
+                match hls_url_opt {
+                    .Some(hls_url) => {
+                        if hls_url.len() > 0u64 {
+                            let m3u8_fetched: Option<(HttpResponse, str)> = try { .Some(HttpClient.fetch_text(HttpRequest.get(hls_url.clone()))?) } catch { DlpError { .. } => .None }
+                            match m3u8_fetched {
+                                .Some((resp, doc)) => {
+                                    let m3u8_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { hls_url.clone() }
+                                    let parsed_fmts: Result<(Vec<Info>, Info), DlpError> = try { ie.base.parse_m3u8_formats_and_subtitles_opts(doc, m3u8_url, id.clone(), Option.Some("mp4"), "m3u8_native", false, Option.None)? }
+                                    match parsed_fmts {
+                                        .Ok((hls_formats, _subs)) => {
+                                            let existing: Vec<Json> = match info.get("formats") {
+                                                .Some(v) => v.as_list() ?? [],
+                                                .None => [],
+                                            }
+                                            let seen: Vec<str> = []
+                                            for hf in hls_formats {
+                                                let hurl: str = match hf.get("url") {
+                                                    .Some(u) => u.as_str() ?? "",
+                                                    .None => "",
+                                                }
+                                                match yt_itag_from_url(hurl) {
+                                                    .Some(itag) => {
+                                                        let lang: str = match hf.get("language") {
+                                                            .Some(l) => l.as_str() ?? "",
+                                                            .None => "",
+                                                        }
+                                                        let key: str = "${itag}|${lang}"
+                                                        if !seen.contains(key.clone()) {
+                                                            seen.push(key.clone())
+                                                            let hf_owned: Info = hf.clone()
+                                                            hf_owned.set("format_id", Json.str(itag.clone()))
+                                                            match hf_owned.get("fps") {
+                                                                .Some(fv) => {
+                                                                    let fps_num: f64 = match fv.as_f64() { .Some(x) => x, .None => 0.0 }
+                                                                    if fps_num <= 1.0 {
+                                                                        hf_owned.set("fps", Json.Null)
+                                                                    }
+                                                                },
+                                                                .None => {},
+                                                            }
+                                                            existing.push(hf_owned.to_json())
+                                                        }
+                                                    },
+                                                    .None => {},
+                                                }
+                                            }
+                                            info.set("formats", Json.List { items: existing.clone() })
+                                        },
+                                        .Err(_) => {},
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
                 let fmt_count: u64 = match info.get("formats") {
                     .Some(v) => match v.as_list() {
                         .Some(list) => list.len(),
@@ -1789,67 +1854,6 @@ pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info needs { HttpClient } f
                     .None => 0u64,
                 }
                 if fmt_count > 0u64 {
-                    let hls_url_opt: Option<str> = match jget(pr.clone(), "streamingData") {
-                        .Some(sd) => jget_str(sd, "hlsManifestUrl"),
-                        .None => Option.None,
-                    }
-                    match hls_url_opt {
-                        .Some(hls_url) => {
-                            if hls_url.len() > 0u64 {
-                                let m3u8_fetched: Option<(HttpResponse, str)> = try { .Some(HttpClient.fetch_text(HttpRequest.get(hls_url.clone()))?) } catch { DlpError { .. } => .None }
-                                match m3u8_fetched {
-                                    .Some((resp, doc)) => {
-                                        let m3u8_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { hls_url.clone() }
-                                        let parsed_fmts: Result<(Vec<Info>, Info), DlpError> = try { ie.base.parse_m3u8_formats_and_subtitles_opts(doc, m3u8_url, id.clone(), Option.Some("mp4"), "m3u8_native", false, Option.None)? }
-                                        match parsed_fmts {
-                                            .Ok((hls_formats, _subs)) => {
-                                                let existing: Vec<Json> = match info.get("formats") {
-                                                    .Some(v) => v.as_list() ?? [],
-                                                    .None => [],
-                                                }
-                                                let seen: Vec<str> = []
-                                                for hf in hls_formats {
-                                                    let hurl: str = match hf.get("url") {
-                                                        .Some(u) => u.as_str() ?? "",
-                                                        .None => "",
-                                                    }
-                                                    match yt_itag_from_url(hurl) {
-                                                        .Some(itag) => {
-                                                            let lang: str = match hf.get("language") {
-                                                                .Some(l) => l.as_str() ?? "",
-                                                                .None => "",
-                                                            }
-                                                            let key: str = "${itag}|${lang}"
-                                                            if !seen.contains(key.clone()) {
-                                                                seen.push(key.clone())
-                                                                let hf_owned: Info = hf.clone()
-                                                                hf_owned.set("format_id", Json.str(itag.clone()))
-                                                                match hf_owned.get("fps") {
-                                                                    .Some(fv) => {
-                                                                        let fps_num: f64 = match fv.as_f64() { .Some(x) => x, .None => 0.0 }
-                                                                        if fps_num <= 1.0 {
-                                                                            hf_owned.set("fps", Json.Null)
-                                                                        }
-                                                                    },
-                                                                    .None => {},
-                                                                }
-                                                                existing.push(hf_owned.to_json())
-                                                            }
-                                                        },
-                                                        .None => {},
-                                                    }
-                                                }
-                                                info.set("formats", Json.List { items: existing.clone() })
-                                            },
-                                            .Err(_) => {},
-                                        }
-                                    },
-                                    .None => {},
-                                }
-                            }
-                        },
-                        .None => {},
-                    }
                     return info
                 }
             }

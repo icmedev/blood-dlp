@@ -1,0 +1,50 @@
+namespace bdlp
+
+// Offline tests for the Soundgasm extractor (fixture: fixtures/extractors/soundgasm/).
+
+priv fn sg_fixture_html() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/soundgasm/req-02.html")?
+}
+
+test "soundgasm: URL matching" {
+    assert soundgasm_suitable("http://soundgasm.net/u/ytdl/Piano-sample")
+    assert soundgasm_suitable("https://www.soundgasm.net/u/some-user/Some_audio-1")
+    assert !soundgasm_suitable("https://soundgasm.net/u/ytdl/")
+    assert !soundgasm_suitable("https://example.com/u/ytdl/Piano-sample")
+}
+
+test "soundgasm: extract_from_html against captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = sg_fixture_html()?
+        let info: Info = soundgasm_extract_from_html("http://soundgasm.net/u/ytdl/Piano-sample", html)?
+        assert info.get_str("id") == .Some("88abd86ea000cafe98f96321b23cc1206cbcbcc9")
+        assert info.get_str("display_id") == .Some("Piano-sample")
+        assert info.get_str("title") == .Some("Piano sample")
+        assert info.get_str("description") == .Some("Royalty Free Sample Music")
+        assert info.get_str("uploader") == .Some("ytdl")
+        assert info.get_str("vcodec") == .Some("none")
+        assert info.get_str("url") == .Some("https://media.soundgasm.net/sounds/88abd86ea000cafe98f96321b23cc1206cbcbcc9.m4a")
+    }
+}
+
+test "soundgasm: extract via fixture replay layer (follows http->https redirect)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/soundgasm") } {
+        let info: Info = soundgasm_extract("http://soundgasm.net/u/ytdl/Piano-sample")?
+        assert info.get_str("id") == .Some("88abd86ea000cafe98f96321b23cc1206cbcbcc9")
+        assert info.get_str("title") == .Some("Piano sample")
+        assert info.get_str("uploader") == .Some("ytdl")
+    }
+}
+
+test "soundgasm: rejects unsupported URL" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ok: bool = try {
+            let _ = soundgasm_extract("https://example.com/nope")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}

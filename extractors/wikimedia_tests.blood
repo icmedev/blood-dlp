@@ -1,0 +1,96 @@
+namespace bdlp
+
+// Offline tests for the Wikimedia Commons extractor (fixture: fixtures/extractors/wikimedia/).
+
+priv const WM_URL: str = "https://commons.wikimedia.org/wiki/File:Die_Temperaturkurve_der_Erde_(ZDF,_Terra_X)_720p_HD_50FPS.webm"
+priv const WM_DISPLAY_ID: str = "Die_Temperaturkurve_der_Erde_(ZDF,_Terra_X)_720p_HD_50FPS.webm"
+
+priv fn wm_fixture_json() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/wikimedia/req-01.json")?
+}
+
+test "wikimedia: URL matching" {
+    assert wikimedia_suitable(WM_URL)
+    assert wikimedia_suitable("https://commons.wikimedia.org/wiki/File:Example.webm")
+    assert !wikimedia_suitable("https://commons.wikimedia.org/wiki/Category:Videos")
+    assert !wikimedia_suitable("https://example.com/wiki/File:Example.webm")
+}
+
+test "wikimedia: API URL matches yt-dlp query encoding" {
+    let u: str = wikimedia_api_url(WM_DISPLAY_ID)
+    assert u.starts_with("https://commons.wikimedia.org/w/api.php?")
+    assert u.contains("action=query")
+    assert u.contains("format=json")
+    assert u.contains("titles=File%3ADie_Temperaturkurve_der_Erde_%28ZDF%2C_Terra_X%29_720p_HD_50FPS.webm")
+    assert u.contains("prop=videoinfo")
+    assert u.contains("viprop=timestamp%7Cuser%7Curl%7Csize%7Cderivatives%7Ctimedtext%7Cextmetadata")
+}
+
+test "wikimedia: extract_from_api against captured fixture" {
+    provide { std.sys.Host } {
+        let text: str = wm_fixture_json()?
+        let api: Json = parse_json_local(text, true, true)?
+        let info: Info = wikimedia_extract_from_api(WM_DISPLAY_ID, api)?
+        assert info.get_str("id") == .Some("83227919")
+        assert info.get_str("display_id") == .Some(WM_DISPLAY_ID)
+        assert info.get_str("title") == .Some("Die Temperaturkurve der Erde (ZDF, Terra X) 720p HD 50FPS")
+        assert info.get_str("uploader") == .Some("ZDF Terra X Redaktion")
+        assert info.get_str("description") == .Some("Climate change, Temperature in history of Earth, Video of Terra X.")
+        assert info.get_str("license") == .Some("Creative Commons Attribution 4.0")
+        assert info.get_i64("timestamp") == .Some(1597848846i64)
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 45.3 && d < 45.4,
+            .None => assert false,
+        }
+        match info.get("categories") {
+            .Some(Json.List { items }) => assert items.len() == 16u64,
+            _ => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 7u64
+                let f_source: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f_source.get_str("format_id") == .Some("source")
+                assert f_source.get_i64("width") == .Some(1920i64)
+                assert f_source.get_i64("filesize") == .Some(48727669i64)
+                let f_mpd: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f_mpd.get_str("ext") == .Some("mpd")
+                assert f_mpd.get_i64("tbr") == .Some(-1i64)
+                let f_m3u8: Info = Info.from_json(items[2].clone()) ?? Info.new()
+                assert f_m3u8.get_str("ext") == .Some("m3u8")
+                let f_240: Info = Info.from_json(items[3].clone()) ?? Info.new()
+                assert f_240.get_str("ext") == .Some("webm")
+                assert f_240.get_i64("height") == .Some(240i64)
+                assert f_240.get_i64("tbr") == .Some(264i64)
+                assert f_240.get_str("vcodec") == .Some("vp9")
+                assert f_240.get_str("acodec") == .Some("opus")
+                let f_360: Info = Info.from_json(items[4].clone()) ?? Info.new()
+                assert f_360.get_str("ext") == .Some("mov")
+                assert f_360.get_str("vcodec") == .Some("mp4v")
+                assert f_360.get_str("acodec") == .Some("none")
+            },
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, .. }) => {
+                assert keys.len() == 3u64
+                assert keys.contains("de")
+                assert keys.contains("en-GB")
+                assert keys.contains("nl")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "wikimedia: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/wikimedia") } {
+        let info: Info = wikimedia_extract(WM_URL)?
+        assert info.get_str("id") == .Some("83227919")
+        assert info.get_str("title") == .Some("Die Temperaturkurve der Erde (ZDF, Terra X) 720p HD 50FPS")
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 7u64,
+            _ => assert false,
+        }
+    }
+}

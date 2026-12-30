@@ -1,0 +1,88 @@
+namespace bdlp
+
+// GENERATED FILE — do not edit by hand. Regenerate with `python3 tools/gen_registry.py`.
+// One `RegistryEntry` per `@bdlp-extractor` header in `extractors/*.blood`.
+
+pub struct RegistryEntry {
+    pub ie_key: str,
+    pub name: str,
+    pub valid_url: str,
+    pub source_file: str,
+}
+
+pub const REGISTRY_ENTRIES: [RegistryEntry; 5] = [
+    RegistryEntry { ie_key: "Freesound", name: "freesound", valid_url: "https?://(?:www\\.)?freesound\\.org/people/[^/]+/sounds/(?P<id>[^/]+)", source_file: "extractors/freesound.blood" },
+    RegistryEntry { ie_key: "Pyvideo", name: "pyvideo", valid_url: "https?://(?:www\\.)?pyvideo\\.org/(?P<category>[^/]+)/(?P<id>[^/?#&.]+)", source_file: "extractors/pyvideo.blood" },
+    RegistryEntry { ie_key: "Soundgasm", name: "soundgasm", valid_url: "https?://(?:www\\.)?soundgasm\\.net/u/(?P<user>[0-9a-zA-Z_-]+)/(?P<display_id>[0-9a-zA-Z_-]+)", source_file: "extractors/soundgasm.blood" },
+    RegistryEntry { ie_key: "Vocaroo", name: "Vocaroo", valid_url: "https?://(?:www\\.)?(?:vocaroo\\.com|voca\\.ro)/(?:embed/)?(?P<id>\\w+)", source_file: "extractors/vocaroo.blood" },
+    RegistryEntry { ie_key: "Wikimedia", name: "wikimedia.org", valid_url: "https?://commons\\.wikimedia\\.org/wiki/File:(?P<id>[^/#?]+)", source_file: "extractors/wikimedia.blood" },
+]
+
+pub fn registry_len() -> u64 {
+    REGISTRY_ENTRIES.len()
+}
+
+pub fn registry_entry(i: u64) -> RegistryEntry {
+    if i >= REGISTRY_ENTRIES.len() {
+        return RegistryEntry { ie_key: "", name: "", valid_url: "", source_file: "" }
+    }
+    RegistryEntry { ie_key: REGISTRY_ENTRIES[i].ie_key.clone(), name: REGISTRY_ENTRIES[i].name.clone(), valid_url: REGISTRY_ENTRIES[i].valid_url.clone(), source_file: REGISTRY_ENTRIES[i].source_file.clone() }
+}
+
+pub fn registry_find_by_key(ie_key: str) -> Option<RegistryEntry> {
+    for i in 0..REGISTRY_ENTRIES.len() {
+        if REGISTRY_ENTRIES[i].ie_key == ie_key {
+            return .Some(registry_entry(i))
+        }
+    }
+    Option.None
+}
+
+pub fn registry_find_by_name(name: str) -> Option<RegistryEntry> {
+    for i in 0..REGISTRY_ENTRIES.len() {
+        if REGISTRY_ENTRIES[i].name == name {
+            return .Some(registry_entry(i))
+        }
+    }
+    Option.None
+}
+
+/// Whether a registered extractor with `ie_key` claims `url`.
+pub fn registry_suitable(ie_key: str, url: str) -> bool {
+    if ie_key == "Freesound" {
+        return freesound_suitable(url)
+    }
+    if ie_key == "Pyvideo" {
+        return pyvideo_suitable(url)
+    }
+    if ie_key == "Soundgasm" {
+        return soundgasm_suitable(url)
+    }
+    if ie_key == "Vocaroo" {
+        return vocaroo_suitable(url)
+    }
+    if ie_key == "Wikimedia" {
+        return wikimedia_suitable(url)
+    }
+    false
+}
+
+/// Dispatches extraction to the registered extractor for `ie_key`.
+pub fn registry_extract(ie_key: str, url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if ie_key == "Freesound" {
+        return freesound_extract(url)?
+    }
+    if ie_key == "Pyvideo" {
+        return pyvideo_extract(url)?
+    }
+    if ie_key == "Soundgasm" {
+        return soundgasm_extract(url)?
+    }
+    if ie_key == "Vocaroo" {
+        return vocaroo_extract(url)?
+    }
+    if ie_key == "Wikimedia" {
+        return wikimedia_extract(url)?
+    }
+    fail DlpError.make(.UnsupportedUrl, "extractor $ie_key is not implemented")
+}

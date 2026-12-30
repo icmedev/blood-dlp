@@ -1,0 +1,33 @@
+namespace bdlp
+
+// Offline tests for the Vocaroo extractor (fixture: fixtures/extractors/vocaroo/, HEAD request).
+
+test "vocaroo: URL matching" {
+    assert vocaroo_suitable("https://vocaroo.com/1de8yA3LNe77")
+    assert vocaroo_suitable("https://vocaroo.com/embed/12WqtjLnpj6g?autoplay=0")
+    assert vocaroo_suitable("https://voca.ro/12D52rgpzkB0")
+    assert !vocaroo_suitable("https://example.com/1de8yA3LNe77")
+}
+
+test "vocaroo: media subdomain selection" {
+    assert vocaroo_media_url("1de8yA3LNe77") == "https://media1.vocaroo.com/mp3/1de8yA3LNe77"
+    assert vocaroo_media_url("abcdefghij") == "https://media1.vocaroo.com/mp3/abcdefghij"
+    assert vocaroo_media_url("12WqtjLnpj6g") == "https://media1.vocaroo.com/mp3/12WqtjLnpj6g"
+    assert vocaroo_media_url("2WqtjLnpj6g") == "https://media.vocaroo.com/mp3/2WqtjLnpj6g"
+    assert vocaroo_media_url("short") == "https://media.vocaroo.com/mp3/short"
+}
+
+test "vocaroo: extract via fixture replay layer (HEAD headers)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/vocaroo") } {
+        let info: Info = vocaroo_extract("https://vocaroo.com/1de8yA3LNe77")?
+        assert info.get_str("id") == .Some("1de8yA3LNe77")
+        assert info.get_str("title") == .Some("")
+        assert info.get_str("url") == .Some("https://media1.vocaroo.com/mp3/1de8yA3LNe77")
+        assert info.get_str("ext") == .Some("mp3")
+        assert info.get_str("vcodec") == .Some("none")
+        match info.get_f64("timestamp") {
+            .Some(ts) => assert ts > 1675059800.0 && ts < 1675059801.0,
+            .None => assert false,
+        }
+    }
+}

@@ -1,0 +1,101 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Freesound" name="freesound" suitable="freesound_suitable" extract="freesound_extract" valid_url="https?://(?:www\\.)?freesound\\.org/people/[^/]+/sounds/(?P<id>[^/]+)"
+//
+// Port of yt_dlp/extractor/freesound.py (FreesoundIE).
+// Upstream test: http://www.freesound.org/people/miklovan/sounds/194503/
+
+pub const FREESOUND_IE_KEY: str = "Freesound"
+pub const FREESOUND_IE_NAME: str = "freesound"
+pub const FREESOUND_VALID_URL: str = "https?://(?:www\\.)?freesound\\.org/people/[^/]+/sounds/(?P<id>[^/]+)"
+
+pub fn freesound_suitable(url: str) -> bool {
+    re_is_match(FREESOUND_VALID_URL, url)
+}
+
+priv fn freesound_strip_redirect_prefix(audio_url_raw: str) -> str {
+    match re_first_group("^https?://freesound\\.org(https?://.*)", audio_url_raw.clone()) {
+        .Some(tail) => tail,
+        .None => audio_url_raw.clone(),
+    }
+}
+
+// Pure extraction from a captured page; `freesound_extract` wraps it with the HTTP fetch.
+pub fn freesound_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(FREESOUND_IE_KEY, FREESOUND_IE_NAME)
+    let audio_id: str = re_text_named(FREESOUND_VALID_URL, url.clone(), "id") ?? ""
+    if audio_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let audio_url_opt: Option<str> = ie.og_search_property("audio", webpage.clone(), Option.None, true)?
+    let audio_url_raw: str = audio_url_opt ?? ""
+    let audio_url: str = freesound_strip_redirect_prefix(audio_url_raw)
+    let title_opt: Option<str> = ie.og_search_property("audio:title", webpage.clone(), Option.None, true)?
+    let title: str = title_opt ?? ""
+    let description: Option<str> = ie.html_search_regex("(?s)id=[\"']sound_description[\"'][^>]*>(.+?)</div>", webpage.clone(), "description", Option.None, false)?
+    let duration_ms: Option<str> = get_element_by_class("duration", webpage.clone())
+    let duration: Option<f64> = match duration_ms {
+        .Some(d) => match ec_parse_f64_opt(d.trim().clone()) {
+            .Some(v) => .Some(v / 1000.0),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let upload_date: Option<str> = match get_element_by_attribute("id", "sound_date", webpage.clone()) {
+        .Some(d) => unified_strdate(d),
+        .None => Option.None,
+    }
+    let uploader: Option<str> = ie.og_search_property("audio:artist", webpage.clone(), Option.None, false)?
+    let channels: Option<str> = ie.html_search_regex("Channels</dt><dd>(.+?)</dd>", webpage.clone(), "channels info", Option.None, false)?
+    let tags: Option<Vec<str>> = match get_element_by_class("tags", webpage.clone()) {
+        .Some(tags_str) => .Some(re_find_all_group1("<a[^>]+>([^<]+)", tags_str)),
+        .None => Option.None,
+    }
+    let audio_urls: Vec<str> = [audio_url.clone()]
+    if audio_url.contains("-lq.mp3") {
+        audio_urls.push(audio_url.replace("-lq.mp3", "-hq.mp3"))
+    }
+    let formats: Vec<Json> = []
+    for i in 0..audio_urls.len() {
+        let f: Info = Info.new()
+        f.set("url", Json.str(audio_urls[i].clone()))
+        match channels {
+            .Some(c) => f.set("format_note", Json.str(c.clone())),
+            .None => f.set("format_note", Json.Null),
+        }
+        f.set("quality", Json.int(i.to_i64()))
+        formats.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", audio_id)
+    info_set_str(mut info, "title", title)
+    match description {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => info_set_null(mut info, "description"),
+    }
+    info_set_opt_f64(mut info, "duration", duration)
+    info_set_opt_str(mut info, "uploader", uploader)
+    info_set_opt_str(mut info, "upload_date", upload_date)
+    match tags {
+        .Some(t) => {
+            let tj: Vec<Json> = []
+            for x in t {
+                tj.push(Json.str(x.clone()))
+            }
+            info.set("tags", Json.list(tj))
+        },
+        .None => info_set_null(mut info, "tags"),
+    }
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn freesound_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !freesound_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(FREESOUND_IE_KEY, FREESOUND_IE_NAME)
+    let audio_id: str = re_text_named(FREESOUND_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), audio_id, "webpage")?
+    freesound_extract_from_html(url, webpage)?
+}

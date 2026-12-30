@@ -1,0 +1,51 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Vocaroo" name="Vocaroo" suitable="vocaroo_suitable" extract="vocaroo_extract" valid_url="https?://(?:www\\.)?(?:vocaroo\\.com|voca\\.ro)/(?:embed/)?(?P<id>\\w+)"
+//
+// Port of yt_dlp/extractor/vocaroo.py (VocarooIE).
+// Upstream test: https://vocaroo.com/1de8yA3LNe77
+// Uses a HEAD request against the media CDN to read `x-bz-upload-timestamp`.
+
+pub const VOCAROO_IE_KEY: str = "Vocaroo"
+pub const VOCAROO_IE_NAME: str = "Vocaroo"
+pub const VOCAROO_VALID_URL: str = "https?://(?:www\\.)?(?:vocaroo\\.com|voca\\.ro)/(?:embed/)?(?P<id>\\w+)"
+
+pub fn vocaroo_suitable(url: str) -> bool {
+    re_is_match(VOCAROO_VALID_URL, url)
+}
+
+pub fn vocaroo_media_url(audio_id: str) -> str {
+    let media_subdomain: str = if audio_id.len() == 10u64 || (audio_id.len() == 12u64 && audio_id.byte(0u64) == 49u8) {
+        "media1"
+    } else {
+        "media"
+    }
+    "https://$media_subdomain.vocaroo.com/mp3/$audio_id"
+}
+
+pub fn vocaroo_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    let audio_id: str = re_text_named(VOCAROO_VALID_URL, url.clone(), "id") ?? ""
+    if audio_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let media_url: str = vocaroo_media_url(audio_id.clone())
+    let req: HttpRequest = HttpRequest.head(media_url.clone()).with_header("Referer", "https://vocaroo.com/")
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", audio_id)
+    info_set_str(mut info, "title", "")
+    info_set_str(mut info, "url", media_url)
+    info_set_str(mut info, "ext", "mp3")
+    match HttpResponse.header(resp, "x-bz-upload-timestamp") {
+        .Some(raw) => match ec_parse_i64_opt(raw) {
+            .Some(ms) => info_set_f64(mut info, "timestamp", ms.to_f64() / 1000.0),
+            .None => info_set_null(mut info, "timestamp"),
+        },
+        .None => info_set_null(mut info, "timestamp"),
+    }
+    info_set_str(mut info, "vcodec", "none")
+    let headers: Info = Info.new()
+    headers.set("Referer", Json.str("https://vocaroo.com/"))
+    info.set("http_headers", headers.to_json())
+    info
+}

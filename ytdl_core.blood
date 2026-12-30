@@ -2665,14 +2665,21 @@ pub fn ytdl_fill_sorting_fields(fmt_in: Info) -> Info {
     if !fmt.contains("protocol") {
         let url: str = ytdl_info_s_or(fmt.clone(), "url", "")
         let low: str = std.text.ascii_lower_str(url.clone())
-        let proto: str = if low.starts_with("https://") {
-            "https"
-        } else if low.starts_with("http://") {
-            "http"
-        } else if low.starts_with("rtmp") {
+        let det_ext: str = std.text.ascii_lower_str(ytdl_determine_ext(url.clone()))
+        let is_live: bool = ytdl_info_b_or(fmt.clone(), "is_live", false)
+        let proto: str = if low.starts_with("rtmp") {
             "rtmp"
+        } else if det_ext == "m3u8" {
+            if is_live { "m3u8" } else { "m3u8_native" }
+        } else if det_ext == "f4m" {
+            "f4m"
         } else {
-            "https"
+            let sep: u64 = low.find("://") ?? std.u64.MAX
+            if sep != std.u64.MAX {
+                sslice(low.clone(), 0u64, sep)
+            } else {
+                "https"
+            }
         }
         fmt.set("protocol", Json.str(proto))
     }

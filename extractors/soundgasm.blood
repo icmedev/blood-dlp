@@ -1,0 +1,60 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Soundgasm" name="soundgasm" suitable="soundgasm_suitable" extract="soundgasm_extract" valid_url="https?://(?:www\\.)?soundgasm\\.net/u/(?P<user>[0-9a-zA-Z_-]+)/(?P<display_id>[0-9a-zA-Z_-]+)"
+//
+// Port of yt_dlp/extractor/soundgasm.py (SoundgasmIE).
+// Upstream test: http://soundgasm.net/u/ytdl/Piano-sample
+
+pub const SOUNDGASM_IE_KEY: str = "Soundgasm"
+pub const SOUNDGASM_IE_NAME: str = "soundgasm"
+pub const SOUNDGASM_VALID_URL: str = "https?://(?:www\\.)?soundgasm\\.net/u/(?P<user>[0-9a-zA-Z_-]+)/(?P<display_id>[0-9a-zA-Z_-]+)"
+
+pub fn soundgasm_suitable(url: str) -> bool {
+    re_is_match(SOUNDGASM_VALID_URL, url)
+}
+
+// Pure extraction from a captured page; `soundgasm_extract` wraps it with the HTTP fetch.
+pub fn soundgasm_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(SOUNDGASM_IE_KEY, SOUNDGASM_IE_NAME)
+    let display_id: str = re_text_named(SOUNDGASM_VALID_URL, url.clone(), "display_id") ?? ""
+    let user: str = re_text_named(SOUNDGASM_VALID_URL, url.clone(), "user") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let audio_url: str = match ie.html_search_regex("(?s)m4a\\s*:\\s*[\"']([^\"']+)[\"']", webpage.clone(), "audio URL", Option.None, true)? {
+        .Some(u) => u,
+        .None => fail DlpError.make(.Extractor, "Unable to extract audio URL"),
+    }
+    let title: str = match ie.search_regex("<div[^>]+\\bclass=[\"']jp-title[^>]+>([^<]+)", webpage.clone(), "title", .Some(display_id.clone()), false)? {
+        .Some(t) => t,
+        .None => display_id.clone(),
+    }
+    let desc1: Option<str> = ie.html_search_regex("(?s)<div[^>]+\\bclass=[\"']jp-description[^>]+>(.+?)</div>", webpage.clone(), "description", Option.None, false)?
+    let description: Option<str> = match desc1 {
+        .Some(d) => .Some(d),
+        .None => ie.html_search_regex("(?s)<li>Description:\\s(.*?)</li>", webpage.clone(), "description", Option.None, false)?,
+    }
+    let audio_id: str = re_first_group("/([^/]+)\\.m4a", audio_url.clone()) ?? display_id.clone()
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", audio_id)
+    info_set_str(mut info, "display_id", display_id.clone())
+    info_set_str(mut info, "url", audio_url)
+    info_set_str(mut info, "vcodec", "none")
+    info_set_str(mut info, "title", title)
+    match description {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => info_set_null(mut info, "description"),
+    }
+    info_set_str(mut info, "uploader", user)
+    info
+}
+
+pub fn soundgasm_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !soundgasm_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(SOUNDGASM_IE_KEY, SOUNDGASM_IE_NAME)
+    let display_id: str = re_text_named(SOUNDGASM_VALID_URL, url.clone(), "display_id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), display_id, "webpage")?
+    soundgasm_extract_from_html(url, webpage)?
+}

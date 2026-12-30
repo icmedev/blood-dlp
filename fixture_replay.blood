@@ -1,0 +1,191 @@
+namespace bdlp
+
+/// Offline fixture replay: an `HttpClient` layer that answers requests from a captured
+/// fixture directory (`manifest.json` + recorded response files) instead of the network.
+/// `main` selects this layer when `BDLP_FIXTURE_DIR` is set; `tools/validate_extractor.py`
+/// runs the built binary with that variable to compare extraction against yt-dlp.
+pub layer HttpClient.Fixture(dir: str): HttpClient needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        fixture_fetch(dir, req)?
+    }
+
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let resp: HttpResponse = fixture_fetch(dir, req)?
+        let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+        (resp, text)
+    }
+
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let resp: HttpResponse = fixture_fetch(dir, req)?
+        let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+        let j: Json = parse_json_local(text, true, true)?
+        (resp, j)
+    }
+
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "fixture replay supports metadata extraction only (no streaming downloads)")
+    }
+
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = stream
+        let _ = max_bytes
+        fail DlpError.make(.Download, "fixture replay supports metadata extraction only (no streaming downloads)")
+    }
+
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "fixture replay supports metadata extraction only (no streaming downloads)")
+    }
+
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+        fail DlpError.make(.Download, "fixture replay supports metadata extraction only (no streaming downloads)")
+    }
+}
+
+priv fn fixture_split_fragment(url: str) -> str {
+    let h: u64 = url.find("#") ?? std.u64.MAX
+    if h == std.u64.MAX {
+        url.clone()
+    } else {
+        url[0..h].clone()
+    }
+}
+
+/// Comparison key for fixture lookup: fragment dropped, scheme/host lowercased,
+/// http and https treated alike, query parameters sorted.
+pub fn fixture_norm_url(url: str) -> str {
+    let u: str = fixture_split_fragment(url)
+    let qpos: u64 = u.find("?") ?? std.u64.MAX
+    let base: str = if qpos == std.u64.MAX { u.clone() } else { u[0..qpos].clone() }
+    let query: str = if qpos == std.u64.MAX { "" } else { u[qpos + 1u64..].clone() }
+    let ssep: u64 = base.find("://") ?? std.u64.MAX
+    let scheme: str = if ssep == std.u64.MAX { "" } else { std.text.ascii_lower_str(base[0..ssep].clone()) }
+    let rest: str = if ssep == std.u64.MAX { base.clone() } else { base[ssep + 3u64..].clone() }
+    let slash: u64 = rest.find("/") ?? std.u64.MAX
+    let host: str = if slash == std.u64.MAX { rest.clone() } else { rest[0..slash].clone() }
+    let path: str = if slash == std.u64.MAX { "" } else { rest[slash..].clone() }
+    let host_low: str = std.text.ascii_lower_str(host)
+    let scheme_norm: str = if scheme == "http" { "https" } else { scheme.clone() }
+    let out: str = "$scheme_norm://$host_low$path"
+    if query.len() == 0u64 {
+        return out
+    }
+    let parts: Vec<str> = query.split("&")
+    parts.sort()
+    let qs: str = std.text.join(parts, "&")
+    "$out?$qs"
+}
+
+pub fn fixture_load_manifest(dir: str) -> Json needs { std.sys.Fs } fails { DlpError } {
+    let path: str = "$dir/manifest.json"
+    let text: str = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => fail DlpError.make(.Download, "fixture replay: cannot read $path"),
+        std.Malformed { .. } => fail DlpError.make(.Download, "fixture replay: invalid UTF-8 in $path"),
+    }
+    parse_json_local(text, false, true)?
+}
+
+priv fn fixture_manifest_requests(manifest: Json) -> Vec<Json> {
+    match j_obj_get(manifest, "requests") {
+        .Some(v) => match j_as_list(v) {
+            .Some(l) => l,
+            .None => [],
+        },
+        .None => [],
+    }
+}
+
+pub fn fixture_find_entry(manifest: Json, method: str, url: str) -> Option<Json> {
+    let want_method: str = ascii_upper_str(method)
+    let entries: Vec<Json> = fixture_manifest_requests(manifest.clone())
+    for e in entries.clone() {
+        let e_url: str = match j_obj_get(e.clone(), "url") { .Some(v) => j_as_str(v) ?? "", .None => "" }
+        let e_method: str = match j_obj_get(e.clone(), "method") { .Some(v) => ascii_upper_str(j_as_str(v) ?? "GET"), .None => "GET" }
+        if e_method == want_method && e_url == url {
+            return .Some(e.clone())
+        }
+    }
+    let want_norm: str = fixture_norm_url(url)
+    for e in entries.clone() {
+        let e_url: str = match j_obj_get(e.clone(), "url") { .Some(v) => j_as_str(v) ?? "", .None => "" }
+        let e_method: str = match j_obj_get(e.clone(), "method") { .Some(v) => ascii_upper_str(j_as_str(v) ?? "GET"), .None => "GET" }
+        if e_method == want_method && fixture_norm_url(e_url) == want_norm {
+            return .Some(e.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn fixture_entry_headers(entry: Json) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match j_obj_get(entry, "headers") {
+        .Some(Json.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                match j_as_str(values[i].clone()) {
+                    .Some(v) => out.push((keys[i].clone(), v.clone())),
+                    .None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn fixture_build_response(dir: str, entry: Json, req_url: str, final_url: str) -> HttpResponse needs { std.sys.Fs } fails { DlpError } {
+    let status: i64 = match j_obj_get(entry.clone(), "status") { .Some(v) => j_as_i64(v) ?? 200i64, .None => 200i64 }
+    let headers: Vec<(str, str)> = fixture_entry_headers(entry.clone())
+    let file_name: str = match j_obj_get(entry.clone(), "file") { .Some(v) => j_as_str(v) ?? "", .None => "" }
+    let body: Vec<u8> = if file_name.len() > 0u64 {
+        let path: str = "$dir/$file_name"
+        try { std.sys.Fs.read(path.clone())? } catch {
+            std.sys.IoError { .. } => fail DlpError.make(.Download, "fixture replay: cannot read $path"),
+        }
+    } else {
+        []
+    }
+    HttpResponse {
+        status: status.to_u16(),
+        headers: headers,
+        body: body,
+        url: req_url.clone(),
+        final_url: final_url.clone(),
+        reason: "",
+    }
+}
+
+/// Resolves recorded redirects inside the manifest (Location chains up to 10 hops).
+pub fn fixture_fetch(dir: str, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { DlpError } {
+    let manifest: Json = fixture_load_manifest(dir)?
+    let original_url: str = req.url.clone()
+    let cur_url: str = req.url.clone()
+    let cur_method: str = ascii_upper_str(req.method.clone())
+    let hops: u32 = 0u32
+    while hops <= 10u32 {
+        let entry: Json = match fixture_find_entry(manifest.clone(), cur_method.clone(), cur_url.clone()) {
+            .Some(e) => e,
+            .None => fail DlpError.make(.Download, "fixture replay: no recorded response for $cur_method $cur_url (fixture $dir)"),
+        }
+        let resp: HttpResponse = fixture_build_response(dir, entry.clone(), original_url.clone(), cur_url.clone())?
+        let status: u16 = resp.status
+        let is_redir: bool = status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+        if is_redir {
+            match HttpResponse.header(resp.clone(), "location") {
+                .Some(loc) => {
+                    let next_url: str = urljoin_local(cur_url.clone(), loc)
+                    if status == 303u16 || ((status == 301u16 || status == 302u16) && cur_method == "POST") {
+                        cur_method = "GET"
+                    }
+                    cur_url = next_url
+                    hops += 1u32
+                    continue
+                },
+                .None => return resp,
+            }
+        }
+        return resp
+    }
+    fail DlpError.make(.Download, "fixture replay: redirect loop for $original_url")
+}

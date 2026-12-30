@@ -1,0 +1,47 @@
+namespace bdlp
+
+// Offline tests for the Freesound extractor (fixture: fixtures/extractors/freesound/).
+
+priv fn fs_fixture_html() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/freesound/req-03.html")?
+}
+
+test "freesound: URL matching" {
+    assert freesound_suitable("http://www.freesound.org/people/miklovan/sounds/194503/")
+    assert freesound_suitable("https://freesound.org/people/someone/sounds/12345")
+    assert !freesound_suitable("https://freesound.org/people/miklovan/")
+    assert !freesound_suitable("https://example.com/people/miklovan/sounds/194503/")
+}
+
+test "freesound: extract_from_html against captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = fs_fixture_html()?
+        let info: Info = freesound_extract_from_html("http://www.freesound.org/people/miklovan/sounds/194503/", html)?
+        assert info.get_str("id") == .Some("194503")
+        assert info.get_str("title") == .Some("gulls in the city.wav")
+        assert info.get_str("uploader") == .Some("miklovan")
+        assert info.get("description") is .Some(Json.Null)
+        assert info.get("tags") is .Some(Json.Null)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f0.get_str("url") == .Some("https://cdn.freesound.org/previews/194/194503_224081-lq.mp3")
+                assert f1.get_str("url") == .Some("https://cdn.freesound.org/previews/194/194503_224081-hq.mp3")
+                assert f0.get_i64("quality") == .Some(0i64)
+                assert f1.get_i64("quality") == .Some(1i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "freesound: extract via fixture replay layer (follows redirect chain)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/freesound") } {
+        let info: Info = freesound_extract("http://www.freesound.org/people/miklovan/sounds/194503/")?
+        assert info.get_str("id") == .Some("194503")
+        assert info.get_str("title") == .Some("gulls in the city.wav")
+        assert info.get_str("uploader") == .Some("miklovan")
+    }
+}

@@ -1,0 +1,104 @@
+namespace bdlp
+
+// Registry convention tests: generated registry entries, URL dispatch, and dispatch order.
+
+test "registry: generated entries are well formed" {
+    let n: u64 = registry_len()
+    assert n >= 5u64
+    let seen: Vec<str> = []
+    for i in 0..n {
+        let e: RegistryEntry = registry_entry(i)
+        assert e.ie_key.len() > 0u64
+        assert e.name.len() > 0u64
+        assert e.valid_url.len() > 0u64
+        assert e.source_file.starts_with("extractors/")
+        assert !seen.contains(e.ie_key.clone())
+        seen.push(e.ie_key.clone())
+        match registry_find_by_key(e.ie_key.clone()) {
+            .Some(f) => {
+                assert f.ie_key == e.ie_key
+                assert f.name == e.name
+                assert f.valid_url == e.valid_url
+            },
+            .None => assert false,
+        }
+        match registry_find_by_name(e.name.clone()) {
+            .Some(f) => assert f.ie_key == e.ie_key,
+            .None => assert false,
+        }
+    }
+    assert registry_entry(n).ie_key == ""
+    assert registry_find_by_key("NoSuchExtractor").is_none()
+    assert registry_find_by_name("no-such-extractor").is_none()
+}
+
+test "registry: built-ins plus generated entries with Generic last" {
+    let defs: Vec<ExtractorDef> = gen_extractors()
+    assert defs.len() == 8u64 + registry_len()
+    assert defs[0].ie_key == "Youtube"
+    assert defs[defs.len() - 1u64].ie_key == "Generic"
+    let found_vocaroo: bool = false
+    for d in defs {
+        if d.ie_key == "Vocaroo" {
+            assert d.name == "Vocaroo"
+            found_vocaroo = true
+        }
+    }
+    assert found_vocaroo
+    match get_info_extractor("Wikimedia") {
+        .Some(d) => assert d.name == "wikimedia.org",
+        .None => assert false,
+    }
+    match find_extractor_by_name("soundgasm") {
+        .Some(d) => assert d.ie_key == "Soundgasm",
+        .None => assert false,
+    }
+}
+
+test "registry: sample URLs dispatch to their extractors" {
+    assert extractor_suitable("Vocaroo", "https://vocaroo.com/1de8yA3LNe77")
+    assert extractor_suitable("Soundgasm", "http://soundgasm.net/u/ytdl/Piano-sample")
+    assert extractor_suitable("Freesound", "http://www.freesound.org/people/miklovan/sounds/194503/")
+    assert extractor_suitable("Pyvideo", "http://pyvideo.org/pygotham-2012/gloriajw-spotifywitherikbernhardsson182m4v.html")
+    assert extractor_suitable("Wikimedia", "https://commons.wikimedia.org/wiki/File:Example.webm")
+    assert !extractor_suitable("Vocaroo", "https://example.com/nope")
+    assert registry_suitable("Soundgasm", "http://soundgasm.net/u/ytdl/Piano-sample")
+    assert !registry_suitable("NoSuchExtractor", "https://example.com/nope")
+    match suitable_extractor("https://vocaroo.com/1de8yA3LNe77") {
+        .Some(d) => assert d.ie_key == "Vocaroo",
+        .None => assert false,
+    }
+    match suitable_extractor("http://soundgasm.net/u/ytdl/Piano-sample") {
+        .Some(d) => assert d.ie_key == "Soundgasm",
+        .None => assert false,
+    }
+    match suitable_extractor("https://commons.wikimedia.org/wiki/File:Example.webm") {
+        .Some(d) => assert d.ie_key == "Wikimedia",
+        .None => assert false,
+    }
+    match suitable_extractor("https://example.com/unknown-page") {
+        .Some(d) => assert d.ie_key == "Generic",
+        .None => assert false,
+    }
+}
+
+test "registry: extract_with dispatches to a registered extractor via fixture replay" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/vocaroo") } {
+        let info: Info = extract_with("Vocaroo", "https://vocaroo.com/1de8yA3LNe77")?
+        assert info.get_str("id") == .Some("1de8yA3LNe77")
+        assert info.get_str("ext") == .Some("mp3")
+    }
+}
+
+test "registry: extract_with rejects an unknown ie_key" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ok: bool = try {
+            let _ = extract_with("NoSuchExtractor", "https://example.com/nope")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}

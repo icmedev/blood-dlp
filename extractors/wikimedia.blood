@@ -1,0 +1,233 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Wikimedia" name="wikimedia.org" suitable="wikimedia_suitable" extract="wikimedia_extract" valid_url="https?://commons\\.wikimedia\\.org/wiki/File:(?P<id>[^/#?]+)"
+//
+// Port of yt_dlp/extractor/wikimedia.py (WikimediaIE).
+// Upstream test: https://commons.wikimedia.org/wiki/File:Die_Temperaturkurve_der_Erde_(ZDF,_Terra_X)_720p_HD_50FPS.webm
+// One MediaWiki API JSON request supplies formats, subtitles and extmetadata.
+
+pub const WIKIMEDIA_IE_KEY: str = "Wikimedia"
+pub const WIKIMEDIA_IE_NAME: str = "wikimedia.org"
+pub const WIKIMEDIA_VALID_URL: str = "https?://commons\\.wikimedia\\.org/wiki/File:(?P<id>[^/#?]+)"
+pub const WIKIMEDIA_API_URL: str = "https://commons.wikimedia.org/w/api.php"
+pub const WIKIMEDIA_USER_AGENT: str = "yt-dlp/2026.12.12 (https://github.com/yt-dlp/yt-dlp)"
+
+pub fn wikimedia_suitable(url: str) -> bool {
+    re_is_match(WIKIMEDIA_VALID_URL, url)
+}
+
+pub fn wikimedia_api_url(display_id: str) -> str {
+    let unquoted: str = url_percent_decode(display_id, false)
+    let query: str = urlencode_pairs([
+        ("action", "query"),
+        ("format", "json"),
+        ("titles", "File:$unquoted"),
+        ("prop", "videoinfo"),
+        ("viprop", "timestamp|user|url|size|derivatives|timedtext|extmetadata"),
+    ])
+    "$WIKIMEDIA_API_URL?$query"
+}
+
+priv fn wikimedia_headers_json() -> Json {
+    let h: Info = Info.new()
+    h.set("User-Agent", Json.str(WIKIMEDIA_USER_AGENT))
+    h.to_json()
+}
+
+priv fn wikimedia_floor_div1000(b: i64) -> i64 {
+    if b < 0i64 {
+        (b - 999i64) / 1000i64
+    } else {
+        b / 1000i64
+    }
+}
+
+priv fn wikimedia_extmetadata_value(em: Json, key: str) -> Option<str> {
+    let entry: Json = j_obj_get(em, key)?
+    let val: Json = j_obj_get(entry, "value")?
+    j_as_str(val)
+}
+
+// Applies `_parse_ext_and_codecs` to a derivative `type` string.
+priv fn wikimedia_apply_type(mut f: Info, type_str: str) {
+    let pat: str = "(?P<mime>[^;]+)(?:;\\s*codecs=\"(?P<codecs>[^\"]+)\")?"
+    if !re_is_match(pat, type_str.clone()) {
+        return
+    }
+    match re_text_named(pat, type_str.clone(), "mime") {
+        .Some(mime) => match mimetype2ext_local(mime) {
+            .Some(e) => f.set("ext", Json.str(e)),
+            .None => {},
+        },
+        .None => {},
+    }
+    match re_text_named(pat, type_str, "codecs") {
+        .Some(codecs) => {
+            let parsed: Info = parse_codecs_info(codecs)
+            match info_get_str(parsed.clone(), "vcodec") {
+                .Some(v) => f.set("vcodec", Json.str(v)),
+                .None => {},
+            }
+            match info_get_str(parsed, "acodec") {
+                .Some(a) => f.set("acodec", Json.str(a)),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+}
+
+// Pure extraction from the MediaWiki API response JSON.
+pub fn wikimedia_extract_from_api(display_id: str, api: Json) -> Info fails { DlpError } {
+    let pages: Json = match j_obj_get(api.clone(), "query") {
+        .Some(q) => match j_obj_get(q, "pages") {
+            .Some(p) => p,
+            .None => Json.Null,
+        },
+        .None => Json.Null,
+    }
+    let page: Json = match pages {
+        Json.Object { keys: _, values } => if values.len() > 0u64 { values[0].clone() } else { Json.Null },
+        _ => Json.Null,
+    }
+    let pageid: Option<i64> = jget_i64(page.clone(), "pageid")
+    let vi_list: Vec<Json> = match j_obj_get(page.clone(), "videoinfo") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    if vi_list.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract video info")
+    }
+    let vi: Json = vi_list[0].clone()
+    let formats: Vec<Json> = []
+    match ec_jget_str(vi.clone(), "url") {
+        .Some(source_url) => {
+            if source_url.len() > 0u64 {
+                let f: Info = Info.new()
+                f.set("url", Json.str(source_url.clone()))
+                f.set("format_id", Json.str("source"))
+                f.set("quality", Json.int(10))
+                match jget_i64(vi.clone(), "width") { .Some(w) => f.set("width", Json.int(w)), .None => {} }
+                match jget_i64(vi.clone(), "height") { .Some(h) => f.set("height", Json.int(h)), .None => {} }
+                match jget_i64(vi.clone(), "size") { .Some(s) => f.set("filesize", Json.int(s)), .None => {} }
+                f.set("http_headers", wikimedia_headers_json())
+                formats.push(f.to_json())
+            }
+        },
+        .None => {},
+    }
+    let derivatives: Vec<Json> = match j_obj_get(vi.clone(), "derivatives") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    for d in derivatives {
+        let src: str = match ec_jget_str(d.clone(), "src") { .Some(s) => s, .None => "" }
+        if src.len() == 0u64 {
+            continue
+        }
+        let f: Info = Info.new()
+        f.set("url", Json.str(src.clone()))
+        match jget_i64(d.clone(), "width") { .Some(w) => f.set("width", Json.int(w)), .None => {} }
+        match jget_i64(d.clone(), "height") { .Some(h) => f.set("height", Json.int(h)), .None => {} }
+        match jget_i64(d.clone(), "bandwidth") {
+            .Some(b) => f.set("tbr", Json.int(wikimedia_floor_div1000(b))),
+            .None => {},
+        }
+        f.set("http_headers", wikimedia_headers_json())
+        match ec_jget_str(d.clone(), "type") {
+            .Some(t) => wikimedia_apply_type(mut f, t),
+            .None => {},
+        }
+        formats.push(f.to_json())
+    }
+    let subtitles: Info = Info.new()
+    let timedtext: Vec<Json> = match j_obj_get(vi.clone(), "timedtext") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    for tt in timedtext {
+        let src: str = match ec_jget_str(tt.clone(), "src") { .Some(s) => s, .None => "" }
+        if src.len() == 0u64 {
+            continue
+        }
+        let lang: str = match ec_jget_str(tt.clone(), "srclang") { .Some(l) => if l.len() > 0u64 { l } else { "unk" }, .None => "unk" }
+        let sub_fmt: Info = Info.new()
+        sub_fmt.set("url", Json.str(src.clone()))
+        match ec_jget_str(tt.clone(), "type") {
+            .Some(t) => match mimetype2ext_local(t) {
+                .Some(e) => sub_fmt.set("ext", Json.str(e)),
+                .None => {},
+            },
+            .None => {},
+        }
+        sub_fmt.set("http_headers", wikimedia_headers_json())
+        let existing: Vec<Json> = match subtitles.get(lang.clone()) {
+            .Some(Json.List { items }) => items,
+            _ => [],
+        }
+        existing.push(sub_fmt.to_json())
+        subtitles.set(lang.clone(), Json.list(existing))
+    }
+    let em: Json = match j_obj_get(vi.clone(), "extmetadata") { .Some(v) => v, .None => Json.Null }
+    let info: Info = Info.new()
+    match pageid {
+        .Some(p) => info_set_str(mut info, "id", std.text.show(p)),
+        .None => info_set_null(mut info, "id"),
+    }
+    info_set_str(mut info, "display_id", display_id)
+    info.set("formats", Json.list(formats))
+    info.set("subtitles", subtitles.to_json())
+    match wikimedia_extmetadata_value(em.clone(), "ObjectName") {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    match ec_jget_str(vi.clone(), "timestamp") {
+        .Some(ts) => match parse_iso8601_local(ts) {
+            .Some(epoch) => info_set_int(mut info, "timestamp", epoch),
+            .None => {},
+        },
+        .None => {},
+    }
+    match wikimedia_extmetadata_value(em.clone(), "ImageDescription") {
+        .Some(d) => info_set_str(mut info, "description", clean_html_local(d)),
+        .None => {},
+    }
+    match ec_jget_str(vi.clone(), "user") {
+        .Some(u) => info_set_str(mut info, "uploader", u),
+        .None => {},
+    }
+    info_set_opt_f64(mut info, "duration", jget_f64(vi.clone(), "duration"))
+    match wikimedia_extmetadata_value(em.clone(), "UsageTerms") {
+        .Some(l) => info_set_str(mut info, "license", l),
+        .None => {},
+    }
+    match wikimedia_extmetadata_value(em, "Categories") {
+        .Some(cats) => {
+            let out: Vec<Json> = []
+            for part in cats.split("|") {
+                let t: str = part.trim()
+                if t.len() > 0u64 {
+                    out.push(Json.str(t.clone()))
+                }
+            }
+            info.set("categories", Json.list(out))
+        },
+        .None => {},
+    }
+    info
+}
+
+pub fn wikimedia_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !wikimedia_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(WIKIMEDIA_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let req: HttpRequest = HttpRequest.get(wikimedia_api_url(display_id.clone())).with_header("User-Agent", WIKIMEDIA_USER_AGENT)
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+    let api: Json = parse_json_local(text, true, true)?
+    wikimedia_extract_from_api(display_id, api)?
+}

@@ -1,0 +1,50 @@
+namespace bdlp
+
+// Offline tests for the PolskieRadioCategory extractor (pure page parsing).
+// Fixture validation is blocked: entries are `url` results for PolskieRadioLegacyIE
+// and the core has no flat-playlist mode yet (see NOTES.md).
+
+test "polskieradio: URL matching (legacy articles excluded)" {
+    assert polskieradio_suitable("http://www.polskieradio.pl/37,RedakcjaKatolicka/4143,Kierunek-Krakow")
+    assert polskieradio_suitable("http://www.polskieradio.pl/10,czworka/214,muzyka")
+    assert polskieradio_suitable("https://www.polskieradio.pl/8/2385")
+    assert polskieradio_suitable("https://www.polskieradio.pl/10/4930")
+    assert polskieradio_suitable("https://www.polskieradio.pl/8,dwojka/7376,nowa-mowa")
+    assert polskieradio_suitable("https://www.polskieradio.pl/Krzysztof-Dziuba/Tag175458")
+    assert polskieradio_suitable("http://www.polskieradio.pl/8,Dwojka/196,Publicystyka")
+    assert !polskieradio_suitable("https://www.polskieradio.pl/8/2382/Artykul/2534482,Zagarysci-Poezja-jak-spoiwo")
+    assert !polskieradio_suitable("https://polskieradio24.pl/130/4503/Artykul/2621876,Narusza-nasza-suwerennosc")
+    assert !polskieradio_suitable("https://example.com/8/2385")
+}
+
+test "polskieradio: page entries parser (articles + data-media players)" {
+    let html: str = "<div class='list'><article class='ID-1661642 article'><a href='/37/4143/Artykul/1661642,swieto-slowa' title='Święto słowa'><span>...</span></a></article><article class='ID-1658362 article'><a href='https://www.polskieradio.pl/37/4143/Artykul/1658362,katolik' title='Katolik = rewolucjonista?'></a></article><span data-media={\"id\":2516679,\"uid\":\"2516679\",\"file\":\"//static.prsa.pl/a.mp3\",\"title\":\"Pie%C5%9B%C5%84\",\"desc\":\"Opis\",\"length\":1430}></span></div>"
+    let entries: Vec<Json> = polskieradio_page_entries("http://www.polskieradio.pl/37,RedakcjaKatolicka/4143,Kierunek-Krakow", html)
+    assert entries.len() == 3u64
+    let e0: Json = entries[0].clone()
+    assert ec_jget_str(e0.clone(), "_type") == .Some("url")
+    assert ec_jget_str(e0.clone(), "ie_key") == .Some("PolskieRadioLegacy")
+    assert ec_jget_str(e0.clone(), "id") == .Some("1661642")
+    assert ec_jget_str(e0.clone(), "url") == .Some("http://www.polskieradio.pl/37/4143/Artykul/1661642,swieto-slowa")
+    assert ec_jget_str(e0.clone(), "title") == .Some("Święto słowa")
+    let e1: Json = entries[1].clone()
+    assert ec_jget_str(e1.clone(), "id") == .Some("1658362")
+    assert ec_jget_str(e1.clone(), "url") == .Some("https://www.polskieradio.pl/37/4143/Artykul/1658362,katolik")
+    let e2: Json = entries[2].clone()
+    assert ec_jget_str(e2.clone(), "url") == .Some("//static.prsa.pl/a.mp3")
+    assert ec_jget_str(e2.clone(), "id") == .Some("2516679")
+    assert ec_jget_str(e2.clone(), "title") == .Some("Pieśń")
+    assert ec_jget_str(e2.clone(), "description") == .Some("Opis")
+    assert jget_f64(e2, "duration") == .Some(1430.0)
+}
+
+test "polskieradio: registry dispatch" {
+    match suitable_extractor("http://www.polskieradio.pl/37,RedakcjaKatolicka/4143,Kierunek-Krakow") {
+        .Some(def) => assert def.ie_key == "PolskieRadioCategory",
+        .None => assert false,
+    }
+    match suitable_extractor("https://www.polskieradio.pl/8/2382/Artykul/2534482,Zagarysci-Poezja-jak-spoiwo") {
+        .Some(def) => assert def.ie_key != "PolskieRadioCategory",
+        .None => assert true,
+    }
+}

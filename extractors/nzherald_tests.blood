@@ -1,0 +1,68 @@
+namespace bdlp
+
+// Offline tests for the NZHerald extractor (pure page/JSON parsing; the result is a
+// `url` redirect to BrightcoveNew, which is not ported in this batch).
+
+test "nzherald: URL matching" {
+    assert nzherald_suitable("https://www.nzherald.co.nz/nz/queen-elizabeth-death-nz-public-holiday-announced-for-september-26/CEOPBSXO2JDCLNK3H7E3BIE2FA/")
+    assert nzherald_suitable("https://www.nzherald.co.nz/travel/pencarrow-coastal-trail/HDVTPJEPP46HJ2UEMK4EGD2DFI/")
+    assert nzherald_suitable("https://www.nzherald.co.nz/nz/truck-driver-captured-cutting-off-motorist-on-state-highway-1-in-canterbury/FIHNJB7PLLPHWQPK4S7ZBDUC4I/")
+    assert nzherald_suitable("https://www.nzherald.co.nz/nz/politics/reserve-bank-rejects-political-criticisms-stands-by-review/2JO5Q4WLZRCBBNWTLACZMOP4RA/")
+    assert nzherald_suitable("https://www.nzherald.co.nz/kahu/kaupapa-companies-my-taiao-supporting-maori-in-study-and-business/PQBO2J25WCG77VGRX7W7BVYEAI/")
+    assert nzherald_suitable("https://nzherald.co.nz/the-country/video/focus-nzs-first-mass-covid-19-vaccination-event/N5I7IL3BRFLZSD33TLDLYJDGK4/")
+    assert nzherald_suitable("https://www.nzherald.co.nz/the-vision-is-clear/news/tvic-damian-roper-planting-trees-an-addiction/AN2AAEPNRK5VLISDWQAJZB6ATQ")
+    assert !nzherald_suitable("https://example.com/nz/article/ABC123")
+}
+
+test "nzherald: embedUrl path returns BrightcoveNew url result" {
+    let html: str = "<html><script type=\"application/ld+json\">{\"embedUrl\":\"https://players.brightcove.net/1308227299001/enb45B5M4_default/index.html?videoId=6312191736112\"}</script></html>"
+    let info: Info = nzherald_extract_from_page("https://www.nzherald.co.nz/nz/article/CEOPBSXO2JDCLNK3H7E3BIE2FA/", html, Option.None)?
+    assert info.get_str("_type") == .Some("url")
+    assert info.get_str("ie_key") == .Some("BrightcoveNew")
+    assert info.get_str("url") == .Some("https://players.brightcove.net/1308227299001/enb45B5M4_default/index.html?videoId=6312191736112")
+}
+
+test "nzherald: iframe embed path" {
+    let html: str = "<iframe src=\"//players.brightcove.net/123/player_default/index.html?videoId=456\"></iframe>"
+    let info: Info = nzherald_extract_from_page("https://www.nzherald.co.nz/nz/article/ABC123/", html, Option.None)?
+    assert info.get_str("url") == .Some("https://players.brightcove.net/123/player_default/index.html?videoId=456")
+}
+
+test "nzherald: fusion metadata brightcoveId path" {
+    let html: str = "<html><script>Fusion.globalContent={\"id\":\"ABC\",\"video\":{\"brightcoveId\":\"6261791733001\"}};</script></html>"
+    let info: Info = nzherald_extract_from_page("https://www.nzherald.co.nz/travel/article/HDVTPJEPP46HJ2UEMK4EGD2DFI/", html, Option.None)?
+    assert info.get_str("url") == .Some("http://players.brightcove.net/1308227299001/S1BXZn8t_default/index.html?videoId=6261791733001")
+}
+
+test "nzherald: fusion content_elements referent id path" {
+    let html: str = "<html><script>Fusion.globalContent={\"id\":\"ABC\",\"video\":{},\"content_elements\":[{\"referent\":{\"id\":\"6251114530001\"}}]};</script></html>"
+    let info: Info = nzherald_extract_from_page("https://www.nzherald.co.nz/nz/article/FIHNJB7PLLPHWQPK4S7ZBDUC4I/", html, Option.None)?
+    assert info.get_str("url") == .Some("http://players.brightcove.net/1308227299001/S1BXZn8t_default/index.html?videoId=6251114530001")
+}
+
+test "nzherald: customVideo metadata (fetched by extract) and id traversal" {
+    let html: str = "<html><script>Fusion.globalContent={\"id\":\"ABC\",\"video\":{},\"customVideo\":{\"embed\":{\"id\":\"2JO5Q4WLZRCBBNWTLACZMOP4RA\"}}};</script></html>"
+    let fusion: Json = nzherald_fusion_metadata(html.clone())?
+    assert nzherald_custom_video_id(fusion) == .Some("2JO5Q4WLZRCBBNWTLACZMOP4RA")
+    let fetched: Json = parse_json_local("{\"brightcoveId\":\"6315123873112\"}", true, true)?
+    let info: Info = nzherald_extract_from_page("https://www.nzherald.co.nz/nz/politics/article/2JO5Q4WLZRCBBNWTLACZMOP4RA/", html, .Some(fetched))?
+    assert info.get_str("url") == .Some("http://players.brightcove.net/1308227299001/S1BXZn8t_default/index.html?videoId=6315123873112")
+}
+
+test "nzherald: errors for no-video and missing brightcove id" {
+    let html_novideo: str = "<html><script>Fusion.globalContent={\"id\":\"ABC\",\"video\":{}};</script></html>"
+    let failed_novideo: bool = try { let _ = nzherald_extract_from_page("https://www.nzherald.co.nz/nz/article/ABC123/", html_novideo.clone(), Option.None)?; false } catch { DlpError { .. } => true }
+    assert failed_novideo
+    let html_nobc: str = "<html><script>Fusion.globalContent={\"id\":\"ABC\"};</script></html>"
+    let failed_nobc: bool = try { let _ = nzherald_extract_from_page("https://www.nzherald.co.nz/nz/article/ABC123/", html_nobc, Option.None)?; false } catch { DlpError { .. } => true }
+    assert failed_nobc
+    let failed_url: bool = try { let _ = nzherald_extract_from_page("https://example.com/x/ABC123/", html_novideo.clone(), Option.None)?; false } catch { DlpError { .. } => true }
+    assert failed_url
+}
+
+test "nzherald: registry dispatch" {
+    match suitable_extractor("https://www.nzherald.co.nz/nz/article/CEOPBSXO2JDCLNK3H7E3BIE2FA/") {
+        .Some(def) => assert def.ie_key == "NZHerald",
+        .None => assert false,
+    }
+}

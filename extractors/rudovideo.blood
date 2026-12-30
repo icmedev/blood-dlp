@@ -1,0 +1,187 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="RudoVideo" name="RudoVideo" suitable="rudovideo_suitable" extract="rudovideo_extract" valid_url="https?://rudo\\.video/(?P<type>vod|podcast|live)/(?P<id>[^/?&#]+)"
+//
+// Port of yt_dlp/extractor/rudovideo.py (RudoVideoIE).
+// Upstream test: https://rudo.video/podcast/bQkt07
+
+pub const RUDOVIDEO_IE_KEY: str = "RudoVideo"
+pub const RUDOVIDEO_IE_NAME: str = "RudoVideo"
+pub const RUDOVIDEO_VALID_URL: str = "https?://rudo\\.video/(?P<type>vod|podcast|live)/(?P<id>[^/?&#]+)"
+
+pub fn rudovideo_suitable(url: str) -> bool {
+    re_is_match(RUDOVIDEO_VALID_URL, url)
+}
+
+// `self._search_json(r'<script>var\s+_\$_[a-zA-Z0-9]+\s*=', webpage, ..., contains_pattern=r'\[(?s:.+)\]', default=None, transform_source=js_to_json)`:
+// the token array is a JSON list, so find the balanced `[...]` after the marker and parse it.
+pub fn rudovideo_token_array(webpage: str) -> Option<Json> {
+    let pat: str = r"<script>var\s+_\$_[a-zA-Z0-9]+\s*="
+    let m = match re_compile_opt(pat) {
+        .Some(x) => x,
+        .None => return Option.None,
+    }
+    match m.captures(webpage.clone()) {
+        .Some(caps) => match caps.group(0u64) {
+            .Some((_lo, hi)) => {
+                let rest: str = sslice(webpage.clone(), hi, webpage.len())
+                match find_opt(rest, "[") {
+                    .Some(rel) => {
+                        let start: u64 = hi + rel
+                        match extract_balanced_local(webpage.clone(), start, 91u8, 93u8) {
+                            .Some(js) => {
+                                let parsed: Result<Json, DlpError> = try { parse_json_local(js, true, true)? }
+                                match parsed {
+                                    .Ok(v) => .Some(v),
+                                    .Err(_) => Option.None,
+                                }
+                            },
+                            .None => Option.None,
+                        }
+                    },
+                    .None => Option.None,
+                }
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+// Pure extraction of the page-derived fields (media url, title, creator, thumbnail).
+// Returns `_type: "url"` info when the page embeds a YouTube file instead of a stream.
+pub fn rudovideo_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(RUDOVIDEO_IE_KEY, RUDOVIDEO_IE_NAME)
+    let video_id: str = re_text_named(RUDOVIDEO_VALID_URL, url.clone(), "id") ?? ""
+    let type_: str = re_text_named(RUDOVIDEO_VALID_URL, url.clone(), "type") ?? ""
+    if video_id.len() == 0u64 || type_.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let is_live: bool = type_ == "live"
+    if webpage.contains("Streaming is not available in your area") {
+        ie.raise_geo_restricted("Streaming is not available in your area")?
+    }
+    let stream_opt: Option<str> = ie.search_regex("var\\s+streamURL\\s*=\\s*['\"]([^?'\"]+)", webpage.clone(), "stream url", Option.None, false)?
+    let source_opt: Option<str> = ie.search_regex("<source[^>]+src=['\"]([^'\"]+)", webpage.clone(), "source url", Option.None, false)?
+    let media_url_opt: Option<str> = match stream_opt {
+        .Some(u) => .Some(u),
+        .None => source_opt,
+    }
+    let media_url: str = match media_url_opt {
+        .Some(u) => u,
+        .None => {
+            let yt_opt: Option<str> = ie.search_regex("file:\\s*['\"]((?:https?:)//(?:www\\.)?youtube\\.com[^'\"]+)", webpage.clone(), "youtube url", Option.None, false)?
+            match yt_opt {
+                .Some(yu) => {
+                    let out: Info = Info.new()
+                    out.set("_type", Json.str("url"))
+                    out.set("url", Json.str(yu.clone()))
+                    out.set("ie_key", Json.str("Youtube"))
+                    return out
+                },
+                .None => fail DlpError.make(.Extractor, "Unable to extract stream url"),
+            }
+        },
+    }
+    let title_opt: Option<str> = ie.search_regex("var\\s+titleVideo\\s*=\\s*['\"]([^'\"]+)", webpage.clone(), "title", Option.None, false)?
+    let title: str = match title_opt {
+        .Some(t) => t,
+        .None => ie.og_search_title(webpage.clone(), Option.None, false)? ?? "",
+    }
+    let creator_opt: Option<str> = ie.search_regex("var\\s+videoAuthor\\s*=\\s*['\"]([^?'\"]+)", webpage.clone(), "videoAuthor", Option.None, false)?
+    let thumb_opt: Option<str> = ie.search_regex("var\\s+posterIMG\\s*=\\s*['\"]([^?'\"]+)", webpage.clone(), "thumbnail", Option.None, false)?
+    let thumbnail_opt: Option<str> = match thumb_opt {
+        .Some(t) => .Some(t),
+        .None => ie.og_search_thumbnail(webpage.clone(), Option.None, false)?,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "creator", creator_opt)
+    match thumbnail_opt {
+        .Some(t) => info_set_str(mut info, "thumbnail", sanitize_url(t)),
+        .None => {},
+    }
+    info_set_str(mut info, "url", media_url)
+    info_set_bool(mut info, "is_live", is_live)
+    info
+}
+
+pub fn rudovideo_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !rudovideo_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(RUDOVIDEO_IE_KEY, RUDOVIDEO_IE_NAME)
+    let video_id: str = re_text_named(RUDOVIDEO_VALID_URL, url.clone(), "id") ?? ""
+    let type_: str = re_text_named(RUDOVIDEO_VALID_URL, url.clone(), "type") ?? ""
+    let is_live: bool = type_ == "live"
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    let info: Info = rudovideo_extract_from_html(url.clone(), webpage.clone())?
+    let is_url_result: bool = match info.get_str("_type") {
+        .Some(t) => t == "url",
+        .None => false,
+    }
+    if is_url_result {
+        return info
+    }
+    let media_url_raw: str = info.get_str("url") ?? ""
+    let token_opt: Option<Json> = rudovideo_token_array(webpage.clone())
+    let media_url: str = match token_opt {
+        .Some(token_array) => {
+            let token_url_opt: Option<str> = match token_array {
+                Json.List { items } => {
+                    let found: Option<str> = Option.None
+                    for item in items {
+                        let s_opt: Option<str> = j_as_str(item.clone())
+                        let u_opt: Option<str> = url_or_none_local(s_opt)
+                        match u_opt {
+                            .Some(u) => {
+                                found = .Some(u)
+                                break
+                            },
+                            .None => {},
+                        }
+                    }
+                    found
+                },
+                _ => Option.None,
+            }
+            match token_url_opt {
+                .Some(token_url) => {
+                    let token_json: Json = ie.download_json(token_url, video_id.clone(), "Downloading access token", Option.None)?
+                    let auth_token: Option<str> = match j_obj_get(token_json.clone(), "data") {
+                        .Some(d) => ec_jget_str(d, "authToken"),
+                        .None => Option.None,
+                    }
+                    match auth_token {
+                        .Some(at) => update_url_query(media_url_raw.clone(), [("auth-token", at)]),
+                        .None => media_url_raw.clone(),
+                    }
+                },
+                .None => fail DlpError.make(.Extractor, "Invalid access token array"),
+            }
+        },
+        .None => media_url_raw.clone(),
+    }
+    let ext: str = determine_ext_local(media_url.clone())
+    let formats: Vec<Json> = []
+    if ext == "m3u8" {
+        let (content, resp) = ie.download_webpage_handle(media_url.clone(), video_id.clone(), "Downloading m3u8 information")?
+        let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { media_url.clone() }
+        let (mformats, _subs) = ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, video_id.clone(), Option.None, "m3u8_native", is_live, Option.None)?
+        for f in mformats {
+            formats.push(f.to_json())
+        }
+    } else if ext == "mp3" {
+        let f: Info = Info.new()
+        f.set("url", Json.str(media_url.clone()))
+        f.set("vcodec", Json.str("none"))
+        formats.push(f.to_json())
+    } else {
+        let f: Info = Info.new()
+        f.set("url", Json.str(media_url.clone()))
+        formats.push(f.to_json())
+    }
+    info.set("formats", Json.list(formats))
+    info
+}

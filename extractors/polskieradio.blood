@@ -1,0 +1,163 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="PolskieRadioCategory" name="polskieradio:category" suitable="polskieradio_suitable" extract="polskieradio_extract" valid_url="https?://(?:www\\.)?polskieradio\\.pl/(?:\\d+(?:,[^/]+)?/|[^/]+/Tag)(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/polskieradio.py (PolskieRadioCategoryIE).
+// Upstream tests: http://www.polskieradio.pl/37,RedakcjaKatolicka/4143,Kierunek-Krakow
+//                 http://www.polskieradio.pl/10,czworka/214,muzyka
+//                 https://www.polskieradio.pl/8/2385 ; https://www.polskieradio.pl/10/4930
+//                 https://www.polskieradio.pl/8,dwojka/7376,nowa-mowa ; https://www.polskieradio.pl/Krzysztof-Dziuba/Tag175458
+// Regex notes: the postback target pattern's backreferences `(?P=q1)/(?P=q2)` became `["']`;
+// the next-page pattern's `(?:(?!\1).)+` became `[^"']+`.
+// The legacy article URLs (`/\d+/\d+/Artykul/\d+`) are excluded in `suitable` like upstream's
+// `PolskieRadioCategoryIE.suitable` override (they belong to PolskieRadioLegacyIE, not ported here).
+// Gap: the billennium-tabs AJAX pagination (`TB_LoadTab` / GetTabContent) is not implemented;
+// pages using it fall through to the next-link pagination.
+
+pub const POLSKIERADIO_IE_KEY: str = "PolskieRadioCategory"
+pub const POLSKIERADIO_IE_NAME: str = "polskieradio:category"
+pub const POLSKIERADIO_VALID_URL: str = "https?://(?:www\\.)?polskieradio\\.pl/(?:\\d+(?:,[^/]+)?/|[^/]+/Tag)(?P<id>\\d+)"
+pub const POLSKIERADIO_LEGACY_VALID_URL: str = "https?://(?:www\\.)?polskieradio(?:24)?\\.pl/\\d+/\\d+/[Aa]rtykul/(?P<id>\\d+)"
+pub const POLSKIERADIO_AUDITION_VALID_URL: str = "https?://(?:[^/]+\\.)?polskieradio\\.pl/audycj[ae]/(?P<id>\\d+)"
+
+pub fn polskieradio_suitable(url: str) -> bool {
+    if re_is_match(POLSKIERADIO_LEGACY_VALID_URL, url.clone()) {
+        return false
+    }
+    re_is_match(POLSKIERADIO_VALID_URL, url)
+}
+
+priv fn polskieradio_scalar_str(v: Json) -> Option<str> {
+    match v {
+        Json.Str { v } => .Some(v.clone()),
+        Json.Num { text, .. } => .Some(text.clone()),
+        _ => Option.None,
+    }
+}
+
+// Entries yielded from one listing page: legacy article url results plus inline
+// `<span data-media=({...})>` audio/video players.
+pub fn polskieradio_page_entries(url: str, content: str) -> Vec<Json> {
+    let out: Vec<Json> = []
+    let article_pat: str = "(?s)<article[^>]+>.*?(<a[^>]+href=[\"'](?:(?:https?)?://[^/]+)?/\\d+/\\d+/Artykul/(\\d+)[^>]+>).*?</article>"
+    let tags: Vec<str> = re_find_all_group1(article_pat, content.clone())
+    for tag in tags {
+        let attrs: Vec<(str, str)> = html_attr_parse(tag)
+        match attrs_get(attrs.clone(), "href") {
+            .Some(href) => {
+                if href.len() > 0u64 {
+                    let entry_id: str = re_first_group("/Artykul/(\\d+)", href.clone()) ?? ""
+                    let entry_url: str = urljoin_local(url.clone(), href)
+                    let e: Info = Info.new()
+                    e.set("_type", Json.str("url"))
+                    e.set("url", Json.str(entry_url))
+                    e.set("ie_key", Json.str("PolskieRadioLegacy"))
+                    if entry_id.len() > 0u64 {
+                        e.set("id", Json.str(entry_id))
+                    }
+                    match attrs_get(attrs.clone(), "title") {
+                        .Some(t) => e.set("title", Json.str(t)),
+                        .None => {},
+                    }
+                    out.push(e.to_json())
+                }
+            },
+            .None => {},
+        }
+    }
+    let media_pat: str = "<span data-media=(\\{[^ ]+\\})"
+    let blocks: Vec<str> = re_find_all_group1(media_pat, content)
+    for block in blocks {
+        let parsed: Result<Json, DlpError> = try { parse_json_local(block, true, true)? }
+        match parsed {
+            .Ok(media) => {
+                let file: str = ec_jget_str(media.clone(), "file") ?? ""
+                if file.len() == 0u64 {
+                    continue
+                }
+                let e: Info = Info.new()
+                e.set("url", Json.str(file.clone()))
+                match j_obj_get(media.clone(), "uid") {
+                    .Some(uid) => match polskieradio_scalar_str(uid) {
+                        .Some(id_s) => e.set("id", Json.str(id_s)),
+                        .None => {},
+                    },
+                    .None => {},
+                }
+                match jget_f64(media.clone(), "length") {
+                    .Some(d) => e.set("duration", Json.float(d)),
+                    .None => {},
+                }
+                match ec_jget_str(media.clone(), "title") {
+                    .Some(t) => e.set("title", Json.str(url_percent_decode(t, false))),
+                    .None => {},
+                }
+                match ec_jget_str(media, "desc") {
+                    .Some(d) => e.set("description", Json.str(url_percent_decode(d, false))),
+                    .None => {},
+                }
+                out.push(e.to_json())
+            },
+            .Err(_) => {},
+        }
+    }
+    out
+}
+
+pub fn polskieradio_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !polskieradio_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(POLSKIERADIO_IE_KEY, POLSKIERADIO_IE_NAME)
+    let category_id: str = re_text_named(POLSKIERADIO_VALID_URL, url.clone(), "id") ?? ""
+    let (webpage, resp) = ie.download_webpage_handle(url.clone(), category_id.clone(), "webpage")?
+    let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { url.clone() }
+    if re_is_match(POLSKIERADIO_AUDITION_VALID_URL, final_url.clone()) {
+        let out: Info = Info.new()
+        out.set("_type", Json.str("url"))
+        out.set("url", Json.str(final_url.clone()))
+        out.set("ie_key", Json.str("PolskieRadioAudition"))
+        out.set("id", Json.str(category_id.clone()))
+        return out
+    }
+    let title_opt: Option<str> = ie.html_search_regex("<title>([^<]+)(?: - [^<]+ - [^<]+| w [Pp]olskie[Rr]adio\\.pl\\s*)</title>", webpage.clone(), "title", Option.None, false)?
+    let is_post_back: bool = webpage.contains("onclick=\"__doPostBack(")
+    let entries: Vec<Json> = []
+    let content: str = webpage.clone()
+    loop (page_num: i64 = 2i64) {
+        for e in polskieradio_page_entries(url.clone(), content.clone()) {
+            entries.push(e.clone())
+        }
+        if is_post_back {
+            let target_opt: Option<str> = ie.search_regex("onclick=[\"']__doPostBack\\([\"'](?P<target>[\\w$$]+)[\"']\\s*,\\s*[\"']Next[\"']", content.clone(), "pagination postback target", Option.None, false)?
+            match target_opt {
+                .Some(target) => {
+                    let pairs: Vec<(str, str)> = ie.hidden_inputs(content.clone())
+                    pairs.push(("__EVENTTARGET", target))
+                    pairs.push(("__EVENTARGUMENT", "Next"))
+                    let body_bytes: Vec<u8> = urlencode_postdata(pairs)
+                    let req: HttpRequest = HttpRequest.post(url.clone()).with_header("Content-Type", "application/x-www-form-urlencoded").with_body(body_bytes)
+                    let r: HttpResponse = HttpClient.fetch(req)?
+                    content = std.text.from_utf8_lossy(r.body.view_of())
+                    continue(page_num + 1i64)
+                },
+                .None => break,
+            }
+        }
+        let next_rel_opt: Option<str> = ie.search_regex("<div[^>]+class=[\"']next[\"'][^>]*>\\s*<a[^>]+href=[\"']([^\"']+)[\"']", content.clone(), "next page url", Option.None, false)?
+        match next_rel_opt {
+            .Some(rel) => {
+                let next_url: str = urljoin_local(url.clone(), rel)
+                content = ie.download_webpage(next_url, category_id.clone(), "webpage")?
+                continue(page_num + 1i64)
+            },
+            .None => break,
+        }
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", category_id)
+    info_set_opt_str(mut info, "title", title_opt)
+    info.set("entries", Json.list(entries))
+    info
+}

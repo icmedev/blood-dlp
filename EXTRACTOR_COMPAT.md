@@ -20,10 +20,10 @@ Status columns:
 | Framework-ready, partial helpers | 267 |
 | Needs base extractor first | 798 |
 | Base classes | 282 |
-| Framework-ready + upstream tests, unported | 669 |
-| Ported (registry) | 17 |
-| Fixtures captured | 12 |
-| Fixtures validated | 12 |
+| Framework-ready + upstream tests, unported | 666 |
+| Ported (registry) | 20 |
+| Fixtures captured | 13 |
+| Fixtures validated | 13 |
 | Supported helper names | 76 |
 
 ## Ported extractors
@@ -40,8 +40,11 @@ Status columns:
 | NRKRadioPodkast | NRKRadioPodkast | nrk | extractors/nrk.blood | - | pending | - |
 | NRKTV | NRKTV | nrk | extractors/nrk.blood | - | pending | - |
 | NRKTVDirekte | NRKTVDirekte | nrk | extractors/nrk.blood | - | pending | base=NRKTVIE |
+| NZHerald | nzherald | nzherald | extractors/nzherald.blood | - | pending | - |
 | ORFRadio | orf:radio | orf | extractors/orf.blood | fixtures/extractors/orf | yes | fixture-validated (11 fields) |
+| PolskieRadioCategory | polskieradio:category | polskieradio | extractors/polskieradio.blood | - | pending | - |
 | Pyvideo | Pyvideo | pyvideo | extractors/pyvideo.blood | fixtures/extractors/pyvideo | yes | fixture-validated (10 fields) |
+| RudoVideo | RudoVideo | rudovideo | extractors/rudovideo.blood | fixtures/extractors/rudovideo | yes | fixture-validated (14 fields) |
 | Servus | Servus | servus | extractors/servus.blood | fixtures/extractors/servus | yes | fixture-validated (72 fields) |
 | Soundgasm | soundgasm | soundgasm | extractors/soundgasm.blood | fixtures/extractors/soundgasm | yes | fixture-validated (8 fields) |
 | TMZ | TMZ | tmz | extractors/tmz.blood | fixtures/extractors/tmz | yes | fixture-validated (11 fields) |
@@ -85,12 +88,9 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | LA7 | la7play.it | la7 | 1 | 7 | 0 |
 | Mojevideo | Mojevideo | mojevideo | 1 | 7 | 0 |
 | N1InfoI | N1Info:article | n1 | 1 | 7 | 0 |
-| NZHerald | nzherald | nzherald | 1 | 7 | 0 |
 | Playtvak | Playtvak | playtvak | 1 | 7 | 0 |
-| PolskieRadioCategory | polskieradio:category | polskieradio | 1 | 7 | 0 |
 | RedBull | RedBull | redbulltv | 1 | 7 | 0 |
 | RedBullTV | RedBullTV | redbulltv | 1 | 7 | 0 |
-| RudoVideo | RudoVideo | rudovideo | 1 | 7 | 0 |
 | Rumble | Rumble | rumble | 1 | 7 | 0 |
 | SharePoint | SharePoint | sharepoint | 2 | 7 | 0 |
 | Arnes | video.arnes.si | arnes | 1 | 6 | 0 |
@@ -104,6 +104,9 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | Likee | likee | likee | 1 | 6 | 0 |
 | MarkizaPage | MarkizaPage | markiza | 1 | 6 | 0 |
 | MediasiteCatalog | MediasiteCatalog | mediasite | 1 | 6 | 0 |
+| MirrorCoUK | MirrorCoUK | mirrorcouk | 1 | 6 | 0 |
+| Moviepilot | moviepilot | moviepilot | 1 | 6 | 0 |
+| Newgrounds | Newgrounds | newgrounds | 1 | 6 | 0 |
 
 ## Full inventory
 
@@ -1197,7 +1200,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | NYTimesBase | NYTimesBase | nytimes | 0 | 0 | 0 | base | no | - | base class; missing helpers: _merge_subtitles |
 | NYTimesCooking | NYTimesCookingGuide | nytimes | 1 | 3 | 0 | needs-base | no | - | base=NYTimesBaseIE; missing helpers: _extract_video |
 | NYTimesCookingRecipe | NYTimesCookingRecipe | nytimes | 1 | 3 | 0 | yes | no | - | - |
-| NZHerald | nzherald | nzherald | 1 | 7 | 0 | yes | no | - | - |
+| NZHerald | nzherald | nzherald | 1 | 7 | 0 | yes | yes | - | - |
 | NZOnScreen | NZOnScreen | nzonscreen | 1 | 3 | 0 | yes | no | - | - |
 | NZZ | NZZ | nzz | 1 | 2 | 0 | partial | no | - | missing helpers: _parse_jwplayer_data |
 | OCWMIT | ocw.mit.edu | mit | 1 | 2 | 0 | yes | no | - | - |
@@ -1313,7 +1316,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | PolskieRadio | PolskieRadio | polskieradio | 1 | 6 | 0 | needs-base | no | - | base=PolskieRadioBaseIE; missing helpers: _extract_webpage_player_entries |
 | PolskieRadioAudition | polskieradio:audition | polskieradio | 1 | 4 | 0 | yes | no | - | - |
 | PolskieRadioBase | PolskieRadioBase | polskieradio | 0 | 0 | 0 | base | no | - | base class; missing helpers: _proto_relative_url |
-| PolskieRadioCategory | polskieradio:category | polskieradio | 1 | 7 | 0 | yes | no | - | - |
+| PolskieRadioCategory | polskieradio:category | polskieradio | 1 | 7 | 0 | yes | yes | - | - |
 | PolskieRadioLegacy | polskieradio:legacy | polskieradio | 1 | 3 | 0 | needs-base | no | - | base=PolskieRadioBaseIE; missing helpers: _extract_webpage_player_entries, _proto_relative_url |
 | PolskieRadioPlayer | polskieradio:player | polskieradio | 1 | 1 | 0 | partial | no | - | missing helpers: _extract_ism_formats, _proto_relative_url |
 | PolskieRadioPodcast | polskieradio:podcast | polskieradio | 1 | 1 | 0 | needs-base | no | - | base=PolskieRadioPodcastBaseIE; missing helpers: _parse_episode |
@@ -1481,7 +1484,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | RTVS | stvr | rtvs | 1 | 4 | 0 | yes | no | - | - |
 | RTVSLO | rtvslo.si | rtvslo | 1 | 5 | 0 | partial | no | - | missing helpers: _extract_wowza_formats |
 | RTVSLOShow | rtvslo.si:show | rtvslo | 1 | 1 | 0 | yes | no | - | - |
-| RudoVideo | RudoVideo | rudovideo | 1 | 7 | 0 | yes | no | - | - |
+| RudoVideo | RudoVideo | rudovideo | 1 | 7 | 0 | yes | yes | yes | fixture-validated (14 fields) |
 | Rule34Video | Rule34Video | rule34video | 1 | 2 | 0 | yes | no | - | - |
 | Rumble | Rumble | rumble | 1 | 7 | 0 | yes | no | - | - |
 | RumbleChannel | RumbleChannel | rumble | 1 | 2 | 0 | yes | no | - | - |

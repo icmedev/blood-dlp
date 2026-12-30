@@ -10,7 +10,7 @@ pub struct RegistryEntry {
     pub source_file: str,
 }
 
-pub const REGISTRY_ENTRIES: [RegistryEntry; 17] = [
+pub const REGISTRY_ENTRIES: [RegistryEntry; 20] = [
     RegistryEntry { ie_key: "ABC", name: "abc.net.au", valid_url: "https?://(?:www\\.)?abc\\.net\\.au/(?:news|btn|listen)/(?:[^/?#]+/){1,4}(?P<id>\\d{5,})", source_file: "extractors/abc.blood" },
     RegistryEntry { ie_key: "BrightcoveLegacy", name: "brightcove:legacy", valid_url: "(?:https?://.*brightcove\\.com/(services|viewer).*?\\?|brightcove:)(?P<query>.*)", source_file: "extractors/brightcove.blood" },
     RegistryEntry { ie_key: "CCTV", name: "CCTV", valid_url: "https?://(?:(?:[^/]+)\\.(?:cntv|cctv)\\.(?:com|cn)|(?:www\\.)?ncpa-classic\\.com)/(?:[^/]+/)*?(?P<id>[^/?#&]+?)(?:/index)?(?:\\.s?html|[?#&]|$)", source_file: "extractors/cctv.blood" },
@@ -21,8 +21,11 @@ pub const REGISTRY_ENTRIES: [RegistryEntry; 17] = [
     RegistryEntry { ie_key: "NRK", name: "NRK", valid_url: "(?:nrk:|https?://(?:(?:www\\.)?nrk\\.no/video/(?:PS\\*|[^_]+_)|v8[-.]psapi\\.nrk\\.no/mediaelement/))(?P<id>[^?#&]+)", source_file: "extractors/nrk.blood" },
     RegistryEntry { ie_key: "NRKTVDirekte", name: "NRKTVDirekte", valid_url: "https?://(?:tv|radio)\\.nrk\\.no/direkte/(?P<id>[^/?#&]+)", source_file: "extractors/nrk.blood" },
     RegistryEntry { ie_key: "NRKRadioPodkast", name: "NRKRadioPodkast", valid_url: "https?://radio\\.nrk\\.no/pod[ck]ast/(?:[^/]+/)+(?P<id>l_[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12})", source_file: "extractors/nrk.blood" },
+    RegistryEntry { ie_key: "NZHerald", name: "nzherald", valid_url: "https?://(?:www\\.)?nzherald\\.co\\.nz/[\\w/-]+/(?P<id>[A-Z0-9]+)", source_file: "extractors/nzherald.blood" },
     RegistryEntry { ie_key: "ORFRadio", name: "orf:radio", valid_url: "https?://(?:(?P<station>fm4|noe|wien|burgenland|ooe|steiermark|kaernten|salzburg|tirol|vorarlberg|oe3|oe1)\\.orf\\.at/player|radiothek\\.orf\\.at/(?P<station2>fm4|noe|wien|burgenland|ooe|steiermark|kaernten|salzburg|tirol|vorarlberg|oe3|oe1))/(?P<date>[0-9]+)/(?P<show>\\w+)", source_file: "extractors/orf.blood" },
+    RegistryEntry { ie_key: "PolskieRadioCategory", name: "polskieradio:category", valid_url: "https?://(?:www\\.)?polskieradio\\.pl/(?:\\d+(?:,[^/]+)?/|[^/]+/Tag)(?P<id>\\d+)", source_file: "extractors/polskieradio.blood" },
     RegistryEntry { ie_key: "Pyvideo", name: "pyvideo", valid_url: "https?://(?:www\\.)?pyvideo\\.org/(?P<category>[^/]+)/(?P<id>[^/?#&.]+)", source_file: "extractors/pyvideo.blood" },
+    RegistryEntry { ie_key: "RudoVideo", name: "RudoVideo", valid_url: "https?://rudo\\.video/(?P<type>vod|podcast|live)/(?P<id>[^/?&#]+)", source_file: "extractors/rudovideo.blood" },
     RegistryEntry { ie_key: "Servus", name: "Servus", valid_url: "https?://(?:www\\.)?(?:servus(?:tv)?\\.com/(?:(?:at|de)/p(?:age)?/?[^/]+|tv/videos)?|(?:servustv|pm-wissen)\\.com/(?:[^/]+/)?v(?:ideos)?)/(?P<id>[aA]{2}-?\\w+|\\d+-\\d+)", source_file: "extractors/servus.blood" },
     RegistryEntry { ie_key: "Soundgasm", name: "soundgasm", valid_url: "https?://(?:www\\.)?soundgasm\\.net/u/(?P<user>[0-9a-zA-Z_-]+)/(?P<display_id>[0-9a-zA-Z_-]+)", source_file: "extractors/soundgasm.blood" },
     RegistryEntry { ie_key: "TMZ", name: "TMZ", valid_url: "https?://(?:www\\.)?tmz\\.com/.*", source_file: "extractors/tmz.blood" },
@@ -91,11 +94,20 @@ pub fn registry_suitable(ie_key: str, url: str) -> bool {
     if ie_key == "NRKRadioPodkast" {
         return nrk_radio_podkast_suitable(url)
     }
+    if ie_key == "NZHerald" {
+        return nzherald_suitable(url)
+    }
     if ie_key == "ORFRadio" {
         return orf_suitable(url)
     }
+    if ie_key == "PolskieRadioCategory" {
+        return polskieradio_suitable(url)
+    }
     if ie_key == "Pyvideo" {
         return pyvideo_suitable(url)
+    }
+    if ie_key == "RudoVideo" {
+        return rudovideo_suitable(url)
     }
     if ie_key == "Servus" {
         return servus_suitable(url)
@@ -147,11 +159,20 @@ pub fn registry_extract(ie_key: str, url: str) -> Info needs { HttpClient } fail
     if ie_key == "NRKRadioPodkast" {
         return nrk_radio_podkast_extract(url)?
     }
+    if ie_key == "NZHerald" {
+        return nzherald_extract(url)?
+    }
     if ie_key == "ORFRadio" {
         return orf_extract(url)?
     }
+    if ie_key == "PolskieRadioCategory" {
+        return polskieradio_extract(url)?
+    }
     if ie_key == "Pyvideo" {
         return pyvideo_extract(url)?
+    }
+    if ie_key == "RudoVideo" {
+        return rudovideo_extract(url)?
     }
     if ie_key == "Servus" {
         return servus_extract(url)?

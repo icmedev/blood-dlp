@@ -1,0 +1,65 @@
+namespace bdlp
+
+// Offline tests for the RudoVideo extractor (fixture: fixtures/extractors/rudovideo/).
+
+test "rudovideo: URL matching" {
+    assert rudovideo_suitable("https://rudo.video/podcast/cz2wrUy8l0o")
+    assert rudovideo_suitable("https://rudo.video/podcast/bQkt07")
+    assert rudovideo_suitable("https://rudo.video/podcast/b42ZUznHX0")
+    assert rudovideo_suitable("https://rudo.video/vod/bN5AaJ")
+    assert rudovideo_suitable("https://rudo.video/live/bbtv")
+    assert rudovideo_suitable("https://rudo.video/live/c13")
+    assert rudovideo_suitable("https://rudo.video/live/t13-13cl")
+    assert !rudovideo_suitable("https://example.com/podcast/bQkt07")
+    assert !rudovideo_suitable("https://rudo.video/other/bQkt07")
+}
+
+test "rudovideo: parser against captured fixture page" {
+    provide { std.sys.Host } {
+        let html: str = std.sys.Fs.read_text("fixtures/extractors/rudovideo/req-01.html")?
+        let info: Info = rudovideo_extract_from_html("https://rudo.video/podcast/bQkt07", html)?
+        assert info.get_str("id") == .Some("bQkt07")
+        assert info.get_str("title") == .Some("Tubular Bells")
+        assert info.get_str("url") == .Some("https://redirector.rudo.video/hls-video-vod/radio-beethoven/cl/1056717/smil:bQkt07_audio.smil/playlist.m3u8")
+        match info.get_str("thumbnail") {
+            .Some(t) => assert t == "http://assets.rudo.video/upload/cl/radio-beethoven/1056717/69ccf9185358e673ad03630fd25c4571.jpg",
+            .None => assert false,
+        }
+        assert info.get("creator").is_some()
+        assert info.get_bool("is_live") == .Some(false)
+    }
+}
+
+test "rudovideo: token array parsing" {
+    let html: str = "<html><script>var _$$_abc123 = [\"https://token.example/api\"];</script></html>"
+    let arr: Json = match rudovideo_token_array(html) {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    assert j_as_str(j_at(arr.clone(), 0u64)) == .Some("https://token.example/api")
+    assert rudovideo_token_array("<html></html>").is_none()
+}
+
+test "rudovideo: extract via fixture replay layer (m3u8 redirect + variant)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/rudovideo") } {
+        let info: Info = rudovideo_extract("https://rudo.video/podcast/bQkt07")?
+        assert info.get_str("id") == .Some("bQkt07")
+        assert info.get_str("title") == .Some("Tubular Bells")
+        assert info.get_str("thumbnail") == .Some("http://assets.rudo.video/upload/cl/radio-beethoven/1056717/69ccf9185358e673ad03630fd25c4571.jpg")
+        let formats: Vec<Json> = info_get_list(info.clone(), "formats") ?? []
+        assert formats.len() == 1u64
+        let f: Json = formats[0].clone()
+        assert ec_jget_str(f.clone(), "ext") == .Some("mp4")
+        assert ec_jget_str(f.clone(), "format_id") == .Some("59")
+        assert ec_jget_str(f.clone(), "protocol") == .Some("m3u8_native")
+        assert ec_jget_str(f.clone(), "url") == .Some("https://jireh-2-vod-us-isp.dps.live/hls-video-vod/radio-beethoven/cl/1056717/smil:bQkt07_audio.smil/bQkt07.aac_chunk.m3u8?dpssid=7ba963dfec65df08a52b8acf&sid=21d814eea651ec43ee16a5a4&ndvc=1")
+        assert jget_f64(f, "tbr") == .Some(59.0)
+    }
+}
+
+test "rudovideo: registry dispatch" {
+    match suitable_extractor("https://rudo.video/podcast/bQkt07") {
+        .Some(def) => assert def.ie_key == "RudoVideo",
+        .None => assert false,
+    }
+}

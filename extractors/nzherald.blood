@@ -1,0 +1,151 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="NZHerald" name="nzherald" suitable="nzherald_suitable" extract="nzherald_extract" valid_url="https?://(?:www\\.)?nzherald\\.co\\.nz/[\\w/-]+/(?P<id>[A-Z0-9]+)"
+//
+// Port of yt_dlp/extractor/nzherald.py (NZHeraldIE).
+// Upstream test: https://www.nzherald.co.nz/nz/queen-elizabeth-death-nz-public-holiday-announced-for-september-26/CEOPBSXO2JDCLNK3H7E3BIE2FA/
+// Returns a `url` result pointing at the Brightcove player (BrightcoveNew is a separate extractor, not in this batch).
+// Regex notes: `[\w\/-]` rewritten to `[\w/-]`; the BrightcoveNew `_VALID_URL` embedUrl capture is bounded to the quoted URL.
+
+pub const NZHERALD_IE_KEY: str = "NZHerald"
+pub const NZHERALD_IE_NAME: str = "nzherald"
+pub const NZHERALD_VALID_URL: str = "https?://(?:www\\.)?nzherald\\.co\\.nz/[\\w/-]+/(?P<id>[A-Z0-9]+)"
+pub const NZHERALD_BRIGHTCOVE_URL_TEMPLATE: str = "http://players.brightcove.net/1308227299001/S1BXZn8t_default/index.html?videoId="
+
+pub fn nzherald_suitable(url: str) -> bool {
+    re_is_match(NZHERALD_VALID_URL, url)
+}
+
+pub fn nzherald_url_result(bc_url: str) -> Info {
+    let out: Info = Info.new()
+    out.set("_type", Json.str("url"))
+    out.set("url", Json.str(bc_url))
+    out.set("ie_key", Json.str("BrightcoveNew"))
+    out
+}
+
+// `BrightcoveNewIE._extract_url(webpage)` (iframe embeds) followed by NZHerald's own
+// `embedUrl` regex fallback. The upstream `<video data-video-id>` scan is not ported.
+pub fn nzherald_extract_bc_embed_url(webpage: str) -> Option<str> {
+    let iframe_urls: Vec<str> = re_find_all_group1("(?is)<iframe[^>]+src=[\"']((?:https?:)?//players\\.brightcove\\.net/\\d+/[^/]+/index\\.html[^\"']*)[\"']", webpage.clone())
+    if iframe_urls.len() > 0u64 {
+        let u: str = iframe_urls[0].clone()
+        if u.starts_with("http:") || u.starts_with("https:") {
+            return .Some(u)
+        }
+        return .Some("https:$u")
+    }
+    let pat: str = "(?:embedUrl)\"\\s*:\\s*\"(https?://players\\.brightcove\\.net/\\d+/[^/\"]+_[^/\"]+/index\\.html\\?[^\"]+)\""
+    re_first_group(pat, webpage)
+}
+
+pub fn nzherald_fusion_metadata(webpage: str) -> Json fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(NZHERALD_IE_KEY, NZHERALD_IE_NAME)
+    let fusion_text: str = ie.search_regex("(?s)Fusion\\.globalContent\\s*=\\s*(\\{.+?\\})\\s*;", webpage, "fusion metadata", Option.None, true)? ?? ""
+    parse_json_local(fusion_text, true, true)?
+}
+
+pub fn nzherald_custom_video_id(fusion: Json) -> Option<str> {
+    let cv: Json = j_obj_get(fusion, "customVideo")?
+    let embed: Json = j_obj_get(cv, "embed")?
+    let idv: Json = j_obj_get(embed, "id")?
+    j_as_str(idv)
+}
+
+pub fn nzherald_bc_video_id(data: Json) -> Option<str> {
+    match ec_jget_str(data.clone(), "brightcoveId") {
+        .Some(s) => if s.len() > 0u64 { return .Some(s) },
+        .None => {},
+    }
+    let elems: Vec<Json> = match j_obj_get(data, "content_elements") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    for el in elems {
+        let referent: Json = match j_obj_get(el, "referent") {
+            .Some(r) => r,
+            .None => continue,
+        }
+        match ec_jget_str(referent, "id") {
+            .Some(s) => if s.len() > 0u64 { return .Some(s) },
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+// Pure extraction from the article page plus optional fetched `customVideo` metadata.
+pub fn nzherald_extract_from_page(url: str, webpage: str, custom_video: Option<Json>) -> Info fails { DlpError } {
+    let article_id: str = re_text_named(NZHERALD_VALID_URL, url.clone(), "id") ?? ""
+    if article_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    match nzherald_extract_bc_embed_url(webpage.clone()) {
+        .Some(bc_url) => return nzherald_url_result(bc_url),
+        .None => {},
+    }
+    let fusion_metadata: Json = nzherald_fusion_metadata(webpage)?
+    let video_opt: Option<Json> = j_obj_get(fusion_metadata.clone(), "video")
+    let has_video: bool = match video_opt.clone() {
+        .Some(v) => ec_json_truthy(v),
+        .None => false,
+    }
+    let video_metadata: Option<Json> = if has_video { video_opt } else { custom_video }
+    let source: Json = match video_metadata.clone() {
+        .Some(v) => v,
+        .None => fusion_metadata.clone(),
+    }
+    let bc_video_id_opt: Option<str> = nzherald_bc_video_id(source)
+    match bc_video_id_opt {
+        .Some(bc_video_id) => return nzherald_url_result("${NZHERALD_BRIGHTCOVE_URL_TEMPLATE}${bc_video_id}"),
+        .None => {},
+    }
+    let is_empty_dict: bool = match video_metadata {
+        .Some(v) => match v {
+            Json.Object { keys, .. } => keys.len() == 0u64,
+            _ => false,
+        },
+        .None => false,
+    }
+    if is_empty_dict {
+        fail DlpError.make(.Extractor, "This article does not have a video.")
+    }
+    fail DlpError.make(.Extractor, "Failed to extract brightcove video id")
+}
+
+pub fn nzherald_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !nzherald_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(NZHERALD_IE_KEY, NZHERALD_IE_NAME)
+    let article_id: str = re_text_named(NZHERALD_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), article_id.clone(), "webpage")?
+    let custom_video: Option<Json> = nzherald_custom_video_metadata(article_id.clone(), webpage.clone())?
+    nzherald_extract_from_page(url, webpage, custom_video)?
+}
+
+priv fn nzherald_custom_video_metadata(article_id: str, webpage: str) -> Option<Json> needs { HttpClient } fails { DlpError } {
+    match nzherald_extract_bc_embed_url(webpage.clone()) {
+        .Some(_) => return Option.None,
+        .None => {},
+    }
+    let fusion_metadata: Json = nzherald_fusion_metadata(webpage.clone())?
+    let video_opt: Option<Json> = j_obj_get(fusion_metadata.clone(), "video")
+    let has_video: bool = match video_opt {
+        .Some(v) => ec_json_truthy(v),
+        .None => false,
+    }
+    if has_video {
+        return Option.None
+    }
+    let custom_video_id: str = match nzherald_custom_video_id(fusion_metadata) {
+        .Some(id) => id,
+        .None => return Option.None,
+    }
+    let ie: InfoExtractor = InfoExtractor.new(NZHERALD_IE_KEY, NZHERALD_IE_NAME)
+    let query_json: str = "{\"id\": \"$custom_video_id\", \"site\": \"nzh\"}"
+    let qs: str = urlencode_pairs([("query", query_json), ("_website", "nzh")])
+    let api_url: str = "https://www.nzherald.co.nz/pf/api/v3/content/fetch/full-content-by-id?$qs"
+    let j: Json = ie.download_json(api_url, article_id, "JSON metadata", Option.None)?
+    .Some(j)
+}

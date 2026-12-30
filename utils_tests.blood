@@ -1112,3 +1112,127 @@ test "test_js_to_json_common_constructors" {
     assert jcanon(js_to_json("new Date(\"123\")")) == "\"123\""
     assert jcanon(js_to_json("new Date('2023-10-19')")) == "\"2023-10-19\""
 }
+
+priv fn mv_int(v: i64) -> MatchVal {
+    MatchVal.Int { v: v }
+}
+
+priv fn mv_str(v: str) -> MatchVal {
+    MatchVal.Str { v: v.clone() }
+}
+
+priv fn mv_bool(v: bool) -> MatchVal {
+    MatchVal.Bool { v: v }
+}
+
+priv fn ms(expr: str, dct: Vec<(str, MatchVal)>) -> bool {
+    match match_str_bool(expr, dct, false) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+priv fn msi(expr: str, dct: Vec<(str, MatchVal)>, incomplete: bool) -> bool {
+    match match_str_bool(expr, dct, incomplete) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+test "test_match_str" {
+    assert !ms("xy", [("x", mv_int(1200i64))])
+    assert ms("!xy", [("x", mv_int(1200i64))])
+    assert ms("x", [("x", mv_int(1200i64))])
+    assert !ms("!x", [("x", mv_int(1200i64))])
+    assert ms("x", [("x", mv_int(0i64))])
+    assert ms("is_live", [("is_live", mv_bool(true))])
+    assert !ms("is_live", [("is_live", mv_bool(false))])
+    assert !ms("is_live", [("is_live", MatchVal.Null)])
+    assert !ms("is_live", [])
+    assert !ms("!is_live", [("is_live", mv_bool(true))])
+    assert ms("!is_live", [("is_live", mv_bool(false))])
+    assert ms("!is_live", [("is_live", MatchVal.Null)])
+    assert ms("!is_live", [])
+    assert ms("title", [("title", mv_str("abc"))])
+    assert ms("title", [("title", mv_str(""))])
+    assert !ms("!title", [("title", mv_str("abc"))])
+    assert !ms("!title", [("title", mv_str(""))])
+
+    assert !ms("x>0", [("x", mv_int(0i64))])
+    assert !ms("x>0", [])
+    assert ms("x>?0", [])
+    assert ms("x>1K", [("x", mv_int(1200i64))])
+    assert !ms("x>2K", [("x", mv_int(1200i64))])
+    assert ms("x>=1200 & x < 1300", [("x", mv_int(1200i64))])
+    assert !ms("x>=1100 & x < 1200", [("x", mv_int(1200i64))])
+    assert ms("x > 1:0:0", [("x", mv_int(3700i64))])
+
+    assert !ms("y=a212", [("y", mv_str("foobar42"))])
+    assert ms("y=foobar42", [("y", mv_str("foobar42"))])
+    assert !ms("y!=foobar42", [("y", mv_str("foobar42"))])
+    assert ms("y!=foobar2", [("y", mv_str("foobar42"))])
+    assert ms("y^=foo", [("y", mv_str("foobar42"))])
+    assert !ms("y!^=foo", [("y", mv_str("foobar42"))])
+    assert !ms("y^=bar", [("y", mv_str("foobar42"))])
+    assert ms("y!^=bar", [("y", mv_str("foobar42"))])
+    assert match_str_bool("x^=42", [("x", mv_int(42i64))], false).is_err()
+    assert ms("y*=bar", [("y", mv_str("foobar42"))])
+    assert !ms("y!*=bar", [("y", mv_str("foobar42"))])
+    assert !ms("y*=baz", [("y", mv_str("foobar42"))])
+    assert ms("y!*=baz", [("y", mv_str("foobar42"))])
+    assert ms("y$=42", [("y", mv_str("foobar42"))])
+    assert !ms("y$=43", [("y", mv_str("foobar42"))])
+
+    let f1: Vec<(str, MatchVal)> = [("like_count", mv_int(90i64)), ("description", mv_str("foo"))]
+    assert !ms("like_count > 100 & dislike_count <? 50 & description", f1)
+    let f2: Vec<(str, MatchVal)> = [("like_count", mv_int(190i64)), ("description", mv_str("foo"))]
+    assert ms("like_count > 100 & dislike_count <? 50 & description", f2)
+    let f3: Vec<(str, MatchVal)> = [("like_count", mv_int(190i64)), ("dislike_count", mv_int(60i64)), ("description", mv_str("foo"))]
+    assert !ms("like_count > 100 & dislike_count <? 50 & description", f3)
+    let f4: Vec<(str, MatchVal)> = [("like_count", mv_int(190i64)), ("dislike_count", mv_int(10i64))]
+    assert !ms("like_count > 100 & dislike_count <? 50 & description", f4)
+
+    assert ms(r"x~=\bbar", [("x", mv_str("foo bar"))])
+    assert !ms(r"x~=\bbar.+", [("x", mv_str("foo bar"))])
+    assert !ms(r"x~=^FOO", [("x", mv_str("foo bar"))])
+    assert ms(r"x~=(?i)^FOO", [("x", mv_str("foo bar"))])
+
+    assert ms("x^=\"foo\"", [("x", mv_str("foo \"bar\""))])
+    assert !ms("x^=\"foo  \"", [("x", mv_str("foo \"bar\""))])
+    assert !ms("x$=\"bar\"", [("x", mv_str("foo \"bar\""))])
+    assert ms("x$=\" \\\"bar\\\"\"", [("x", mv_str("foo \"bar\""))])
+
+    assert !ms("x=foo & bar", [("x", mv_str("foo & bar"))])
+    assert ms("x=foo \\& bar", [("x", mv_str("foo & bar"))])
+    assert ms("x=foo \\& bar & x^=foo", [("x", mv_str("foo & bar"))])
+    assert ms("x=\"foo \\& bar\" & x^=foo", [("x", mv_str("foo & bar"))])
+
+    assert ms(r"!is_live & like_count>?100 & description~='(?i)\bcats \& dogs\b'", [("description", mv_str("Raining Cats & Dogs"))])
+
+    assert !msi("id!=foo", [("id", mv_str("foo"))], true)
+    assert msi("x", [("id", mv_str("foo"))], true)
+    assert msi("!x", [("id", mv_str("foo"))], true)
+    assert !msi("x", [("id", mv_str("foo"))], false)
+}
+test "test_dfxp2srt" {
+    let data: [u8] = std.bytes.of_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n            <tt xmlns=\"http://www.w3.org/ns/ttml\" xml:lang=\"en\" xmlns:tts=\"http://www.w3.org/ns/ttml#parameter\">\n            <body>\n                <div xml:lang=\"en\">\n                    <p begin=\"0\" end=\"1\">The following line contains Chinese characters and special symbols</p>\n                    <p begin=\"1\" end=\"2\">第二行<br/>♪♪</p>\n                    <p begin=\"2\" dur=\"1\"><span>Third<br/>Line</span></p>\n                    <p begin=\"3\" end=\"-1\">Lines with invalid timestamps are ignored</p>\n                    <p begin=\"-1\" end=\"-1\">Ignore, two</p>\n                    <p begin=\"3\" dur=\"-1\">Ignored, three</p>\n                </div>\n            </body>\n            </tt>")
+    match dfxp2srt(data) {
+        .Ok(got) => assert got == "1\n00:00:00,000 --> 00:00:01,000\nThe following line contains Chinese characters and special symbols\n\n2\n00:00:01,000 --> 00:00:02,000\n第二行\n♪♪\n\n3\n00:00:02,000 --> 00:00:03,000\nThird\nLine\n\n",
+        .Err(_) => assert false,
+    }
+    let data: [u8] = std.bytes.of_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n            <tt xml:lang=\"en\" xmlns:tts=\"http://www.w3.org/ns/ttml#parameter\">\n            <body>\n                <div xml:lang=\"en\">\n                    <p begin=\"0\" end=\"1\">The first line</p>\n                </div>\n            </body>\n            </tt>")
+    match dfxp2srt(data) {
+        .Ok(got) => assert got == "1\n00:00:00,000 --> 00:00:01,000\nThe first line\n\n",
+        .Err(_) => assert false,
+    }
+    let data: [u8] = std.bytes.of_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<tt xmlns=\"http://www.w3.org/2006/10/ttaf1\" xmlns:ttp=\"http://www.w3.org/2006/10/ttaf1#parameter\" ttp:timeBase=\"media\" xmlns:tts=\"http://www.w3.org/2006/10/ttaf1#style\" xml:lang=\"en\" xmlns:ttm=\"http://www.w3.org/2006/10/ttaf1#metadata\">\n  <head>\n    <styling>\n      <style id=\"s2\" style=\"s0\" tts:color=\"cyan\" tts:fontWeight=\"bold\" />\n      <style id=\"s1\" style=\"s0\" tts:color=\"yellow\" tts:fontStyle=\"italic\" />\n      <style id=\"s3\" style=\"s0\" tts:color=\"lime\" tts:textDecoration=\"underline\" />\n      <style id=\"s0\" tts:backgroundColor=\"black\" tts:fontStyle=\"normal\" tts:fontSize=\"16\" tts:fontFamily=\"sansSerif\" tts:color=\"white\" />\n    </styling>\n  </head>\n  <body tts:textAlign=\"center\" style=\"s0\">\n    <div>\n      <p begin=\"00:00:02.08\" id=\"p0\" end=\"00:00:05.84\">default style<span tts:color=\"red\">custom style</span></p>\n      <p style=\"s2\" begin=\"00:00:02.08\" id=\"p0\" end=\"00:00:05.84\"><span tts:color=\"lime\">part 1<br /></span><span tts:color=\"cyan\">part 2</span></p>\n      <p style=\"s3\" begin=\"00:00:05.84\" id=\"p1\" end=\"00:00:09.56\">line 3<br />part 3</p>\n      <p style=\"s1\" tts:textDecoration=\"underline\" begin=\"00:00:09.56\" id=\"p2\" end=\"00:00:12.36\"><span style=\"s2\" tts:color=\"lime\">inner<br /> </span>style</p>\n    </div>\n  </body>\n</tt>")
+    match dfxp2srt(data) {
+        .Ok(got) => assert got == "1\n00:00:02,080 --> 00:00:05,840\n<font color=\"white\" face=\"sansSerif\" size=\"16\">default style<font color=\"red\">custom style</font></font>\n\n2\n00:00:02,080 --> 00:00:05,840\n<b><font color=\"cyan\" face=\"sansSerif\" size=\"16\"><font color=\"lime\">part 1\n</font>part 2</font></b>\n\n3\n00:00:05,840 --> 00:00:09,560\n<u><font color=\"lime\">line 3\npart 3</font></u>\n\n4\n00:00:09,560 --> 00:00:12,360\n<i><u><font color=\"yellow\"><font color=\"lime\">inner\n </font>style</font></u></i>\n\n",
+        .Err(_) => assert false,
+    }
+    let data: [u8] = [255u8, 254u8, 60u8, 0u8, 63u8, 0u8, 120u8, 0u8, 109u8, 0u8, 108u8, 0u8, 32u8, 0u8, 118u8, 0u8, 101u8, 0u8, 114u8, 0u8, 115u8, 0u8, 105u8, 0u8, 111u8, 0u8, 110u8, 0u8, 61u8, 0u8, 34u8, 0u8, 49u8, 0u8, 46u8, 0u8, 48u8, 0u8, 34u8, 0u8, 32u8, 0u8, 101u8, 0u8, 110u8, 0u8, 99u8, 0u8, 111u8, 0u8, 100u8, 0u8, 105u8, 0u8, 110u8, 0u8, 103u8, 0u8, 61u8, 0u8, 34u8, 0u8, 85u8, 0u8, 84u8, 0u8, 70u8, 0u8, 45u8, 0u8, 49u8, 0u8, 54u8, 0u8, 34u8, 0u8, 63u8, 0u8, 62u8, 0u8, 10u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 60u8, 0u8, 116u8, 0u8, 116u8, 0u8, 32u8, 0u8, 120u8, 0u8, 109u8, 0u8, 108u8, 0u8, 110u8, 0u8, 115u8, 0u8, 61u8, 0u8, 34u8, 0u8, 104u8, 0u8, 116u8, 0u8, 116u8, 0u8, 112u8, 0u8, 58u8, 0u8, 47u8, 0u8, 47u8, 0u8, 119u8, 0u8, 119u8, 0u8, 119u8, 0u8, 46u8, 0u8, 119u8, 0u8, 51u8, 0u8, 46u8, 0u8, 111u8, 0u8, 114u8, 0u8, 103u8, 0u8, 47u8, 0u8, 110u8, 0u8, 115u8, 0u8, 47u8, 0u8, 116u8, 0u8, 116u8, 0u8, 109u8, 0u8, 108u8, 0u8, 34u8, 0u8, 32u8, 0u8, 120u8, 0u8, 109u8, 0u8, 108u8, 0u8, 58u8, 0u8, 108u8, 0u8, 97u8, 0u8, 110u8, 0u8, 103u8, 0u8, 61u8, 0u8, 34u8, 0u8, 101u8, 0u8, 110u8, 0u8, 34u8, 0u8, 32u8, 0u8, 120u8, 0u8, 109u8, 0u8, 108u8, 0u8, 110u8, 0u8, 115u8, 0u8, 58u8, 0u8, 116u8, 0u8, 116u8, 0u8, 115u8, 0u8, 61u8, 0u8, 34u8, 0u8, 104u8, 0u8, 116u8, 0u8, 116u8, 0u8, 112u8, 0u8, 58u8, 0u8, 47u8, 0u8, 47u8, 0u8, 119u8, 0u8, 119u8, 0u8, 119u8, 0u8, 46u8, 0u8, 119u8, 0u8, 51u8, 0u8, 46u8, 0u8, 111u8, 0u8, 114u8, 0u8, 103u8, 0u8, 47u8, 0u8, 110u8, 0u8, 115u8, 0u8, 47u8, 0u8, 116u8, 0u8, 116u8, 0u8, 109u8, 0u8, 108u8, 0u8, 35u8, 0u8, 112u8, 0u8, 97u8, 0u8, 114u8, 0u8, 97u8, 0u8, 109u8, 0u8, 101u8, 0u8, 116u8, 0u8, 101u8, 0u8, 114u8, 0u8, 34u8, 0u8, 62u8, 0u8, 10u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 60u8, 0u8, 98u8, 0u8, 111u8, 0u8, 100u8, 0u8, 121u8, 0u8, 62u8, 0u8, 10u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 60u8, 0u8, 100u8, 0u8, 105u8, 0u8, 118u8, 0u8, 32u8, 0u8, 120u8, 0u8, 109u8, 0u8, 108u8, 0u8, 58u8, 0u8, 108u8, 0u8, 97u8, 0u8, 110u8, 0u8, 103u8, 0u8, 61u8, 0u8, 34u8, 0u8, 101u8, 0u8, 110u8, 0u8, 34u8, 0u8, 62u8, 0u8, 10u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 60u8, 0u8, 112u8, 0u8, 32u8, 0u8, 98u8, 0u8, 101u8, 0u8, 103u8, 0u8, 105u8, 0u8, 110u8, 0u8, 61u8, 0u8, 34u8, 0u8, 48u8, 0u8, 34u8, 0u8, 32u8, 0u8, 101u8, 0u8, 110u8, 0u8, 100u8, 0u8, 61u8, 0u8, 34u8, 0u8, 49u8, 0u8, 34u8, 0u8, 62u8, 0u8, 76u8, 0u8, 105u8, 0u8, 110u8, 0u8, 101u8, 0u8, 32u8, 0u8, 49u8, 0u8, 60u8, 0u8, 47u8, 0u8, 112u8, 0u8, 62u8, 0u8, 10u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 60u8, 0u8, 112u8, 0u8, 32u8, 0u8, 98u8, 0u8, 101u8, 0u8, 103u8, 0u8, 105u8, 0u8, 110u8, 0u8, 61u8, 0u8, 34u8, 0u8, 49u8, 0u8, 34u8, 0u8, 32u8, 0u8, 101u8, 0u8, 110u8, 0u8, 100u8, 0u8, 61u8, 0u8, 34u8, 0u8, 50u8, 0u8, 34u8, 0u8, 62u8, 0u8, 44u8, 123u8, 140u8, 78u8, 76u8, 136u8, 60u8, 0u8, 47u8, 0u8, 112u8, 0u8, 62u8, 0u8, 10u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 60u8, 0u8, 47u8, 0u8, 100u8, 0u8, 105u8, 0u8, 118u8, 0u8, 62u8, 0u8, 10u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 60u8, 0u8, 47u8, 0u8, 98u8, 0u8, 111u8, 0u8, 100u8, 0u8, 121u8, 0u8, 62u8, 0u8, 10u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 32u8, 0u8, 60u8, 0u8, 47u8, 0u8, 116u8, 0u8, 116u8, 0u8, 62u8, 0u8]
+    match dfxp2srt(data) {
+        .Ok(got) => assert got == "1\n00:00:00,000 --> 00:00:01,000\nLine 1\n\n2\n00:00:01,000 --> 00:00:02,000\n第二行\n\n",
+        .Err(_) => assert false,
+    }
+}

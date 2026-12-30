@@ -1788,11 +1788,6 @@ pub fn InAdvancePagedList.getslice(mut pl: InAdvancePagedList, start: Option<u64
     }
     out
 }
-pub fn match_str(expr: str, str_or_none: Option<str>) -> bool {
-    let _ = str_or_none
-    expr.len() > 0 && false
-}
-
 pub fn ordered_set(items: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for item in items {
@@ -2938,8 +2933,9 @@ pub fn xml_unescape(s: str) -> str {
                 }
             }
         }
-        out.push(s[i..i + 1u64])
-        i += 1u64
+        let dec_x: (u32, u64) = utf8_at(s, i)
+        out.push(s[i..i + dec_x.1])
+        i += dec_x.1
     }
     out
 }
@@ -3070,13 +3066,13 @@ pub fn parse_xml(s: str) -> Result<XmlNode, str> {
                 mut_ns.push((a.0[6u64..a.0.len()].clone(), a.1.clone()))
             }
         }
-        let resolved: (str, str, str) = xml_resolve_name(raw_name, mut_ns.clone())
+        let resolved: (str, str, str) = xml_resolve_name(raw_name, mut_ns.clone(), true)
         let resolved_attrs: Vec<(str, str)> = []
         for a in mut_attrs.clone() {
             if a.0 == "xmlns" || a.0.starts_with("xmlns:") {
                 resolved_attrs.push((a.0.clone(), a.1.clone()))
             } else {
-                let ra: (str, str, str) = xml_resolve_name(a.0, mut_ns.clone())
+                let ra: (str, str, str) = xml_resolve_name(a.0, mut_ns.clone(), false)
                 resolved_attrs.push((ra.0, a.1.clone()))
             }
         }
@@ -3109,7 +3105,7 @@ pub fn parse_xml(s: str) -> Result<XmlNode, str> {
     }
 }
 
-priv fn xml_resolve_name(raw: str, ns: Vec<(str, str)>) -> (str, str, str) {
+priv fn xml_resolve_name(raw: str, ns: Vec<(str, str)>, use_default: bool) -> (str, str, str) {
     match rfind_byte(raw, ':') {
         .Some(ci) => {
             let prefix: str = raw[0..ci].clone()
@@ -3121,7 +3117,16 @@ priv fn xml_resolve_name(raw: str, ns: Vec<(str, str)>) -> (str, str, str) {
             }
             (raw.clone(), "", raw.clone())
         },
-        .None => (raw.clone(), "", raw.clone()),
+        .None => {
+            if use_default {
+                for p in ns {
+                    if p.0 == "" {
+                        return ("{${p.1}}${raw}".clone(), p.1.clone(), raw.clone())
+                    }
+                }
+            }
+            (raw.clone(), "", raw.clone())
+        },
     }
 }
 
@@ -3326,3 +3331,612 @@ pub fn xpath_attr(node: XmlNode, xpath: str, key: str, default: Option<str>, fat
         },
     }
 }
+@derive(Eq, Show)
+pub enum MatchVal {
+    Null,
+    Bool { v: bool },
+    Int { v: i64 },
+    Str { v: str },
+}
+
+pub enum IncompleteMode {
+    None,
+    All,
+    Keys { keys: Vec<str> },
+}
+
+pub fn match_str(expr: str, dct: Vec<(str, MatchVal)>, incomplete: IncompleteMode) -> Result<bool, str> {
+    let parts: Vec<str> = split_match_parts(expr)
+    for raw_part in parts {
+        let part: str = raw_part.replace("\\&", "&")
+        match match_one(part, dct.clone(), incomplete.clone()) {
+            .Ok(v) => { if !v { return Result.Ok(false) } },
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    Result.Ok(true)
+}
+
+pub fn match_str_bool(expr: str, dct: Vec<(str, MatchVal)>, incomplete: bool) -> Result<bool, str> {
+    let mode: IncompleteMode = if incomplete { IncompleteMode.All } else { IncompleteMode.None }
+    match_str(expr, dct, mode)
+}
+
+priv fn split_match_parts(expr: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = expr
+    let start: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == '&' && !(i > 0u64 && b[i - 1u64] == '\\') {
+            out.push(expr[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(expr[start..b.len()].clone())
+    out
+}
+
+priv fn match_is_incomplete(mode: IncompleteMode, key: str) -> bool {
+    match mode {
+        IncompleteMode.None => false,
+        IncompleteMode.All => true,
+        IncompleteMode.Keys { keys } => keys.contains(key.clone()),
+    }
+}
+
+priv fn match_lookup(dct: Vec<(str, MatchVal)>, key: str) -> Option<MatchVal> {
+    for kv in dct {
+        if kv.0 == key { return Option.Some(kv.1.clone()) }
+    }
+    Option.None
+}
+
+priv fn match_skip_spaces(s: str, from: u64) -> u64 {
+    let b: [u8] = s
+    let i: u64 = from
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1u64 }
+    i
+}
+
+priv fn match_key_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || c == '_'
+}
+
+pub struct MatchParsed {
+    pub key: str,
+    pub op: str,
+    pub neg: bool,
+    pub none_incl: bool,
+    pub comp: str,
+    pub is_operator: bool,
+}
+
+pub fn match_parse(s: str) -> MatchParsed {
+    let b: [u8] = s
+    let mut_i: u64 = 0u64
+    while mut_i < b.len() && match_key_char(b[mut_i]) { mut_i += 1u64 }
+    let key: str = s[0..mut_i].clone()
+    let mut_j: u64 = match_skip_spaces(s, mut_i)
+    let mut_neg: bool = false
+    if mut_j < b.len() && b[mut_j] == '!' {
+        mut_neg = true
+        mut_j += 1u64
+        mut_j = match_skip_spaces(s, mut_j)
+    }
+    let mut_op: str = ""
+    if mut_j < b.len() {
+        let mut_two: str = ""
+        if mut_j + 1u64 < b.len() {
+            let t: str = s[mut_j..mut_j + 2u64].clone()
+            if t == "*=" || t == "^=" || t == "$=" || t == "~=" || t == "<=" || t == ">=" {
+                mut_two = t
+            }
+        }
+        if mut_two.len() > 0u64 {
+            mut_op = mut_two
+            mut_j += 2u64
+        } else if b[mut_j] == '<' || b[mut_j] == '>' || b[mut_j] == '=' {
+            mut_op = s[mut_j..mut_j + 1u64].clone()
+            mut_j += 1u64
+        }
+    }
+    if key.len() == 0u64 || mut_op.len() == 0u64 {
+        return MatchParsed { key: key.clone(), op: "", neg: false, none_incl: false, comp: "", is_operator: false }
+    }
+    mut_j = match_skip_spaces(s, mut_j)
+    let mut_none: bool = false
+    if mut_j < b.len() && b[mut_j] == '?' {
+        mut_none = true
+        mut_j += 1u64
+        mut_j = match_skip_spaces(s, mut_j)
+    }
+    let rest: str = s[mut_j..s.len()].clone()
+    let mut_comp: str = rest.clone()
+    if rest.len() >= 2u64 && (rest.byte(0u64) == '"' || rest.byte(0u64) == '\'') && rest.byte(rest.len() - 1u64) == rest.byte(0u64) {
+        let q: str = rest[0..1u64].clone()
+        let inner: str = rest[1u64..rest.len() - 1u64].clone()
+        mut_comp = inner.replace("\\${q}", q)
+    }
+    MatchParsed { key: key.clone(), op: mut_op.clone(), neg: mut_neg, none_incl: mut_none, comp: mut_comp.clone(), is_operator: true }
+}
+
+priv fn match_comp_num(comp: str) -> Option<f64> {
+    match parse_i64_opt(comp.clone()) {
+        .Some(iv) => return Option.Some(iv.to_f64()),
+        .None => {},
+    }
+    match parse_filesize(Option.Some(comp.clone())) {
+        .Some(fv) => return Option.Some(fv),
+        .None => {},
+    }
+    match parse_filesize(Option.Some("${comp}B")) {
+        .Some(fv2) => return Option.Some(fv2),
+        .None => {},
+    }
+    parse_duration(Option.Some(comp.clone()))
+}
+
+priv fn match_apply_num(a: f64, op: str, n: f64) -> bool {
+    if op == "=" { return a == n }
+    if op == "<=" { return a <= n }
+    if op == "<" { return a < n }
+    if op == ">=" { return a >= n }
+    if op == ">" { return a > n }
+    false
+}
+
+priv fn match_apply_str(a: str, op: str, comp: str) -> bool {
+    if op == "=" { return a == comp }
+    if op == "*=" { return a.contains(comp) }
+    if op == "^=" { return a.starts_with(comp) }
+    if op == "$=" { return a.ends_with(comp) }
+    if op == "~=" { return re_pcre(comp).is_match(std.bytes.of_str(a)) }
+    if op == "<" { return std.text.cmp(a, comp) is .Less }
+    if op == "<=" { return !(std.text.cmp(a, comp) is .Greater) }
+    if op == ">" { return std.text.cmp(a, comp) is .Greater }
+    if op == ">=" { return !(std.text.cmp(a, comp) is .Less) }
+    false
+}
+
+priv fn match_is_str_op(op: str) -> bool {
+    op == "*=" || op == "^=" || op == "$=" || op == "~="
+}
+
+priv fn match_eval_operator(p: MatchParsed, dct: Vec<(str, MatchVal)>, incomplete: IncompleteMode) -> Result<bool, str> {
+    let actual: Option<MatchVal> = match_lookup(dct, p.key.clone())
+    let mut_num: Option<f64> = Option.None
+    if actual is .Some(MatchVal.Int { .. }) {
+        mut_num = match_comp_num(p.comp.clone())
+    }
+    if mut_num.is_some() && match_is_str_op(p.op.clone()) {
+        return Result.Err("Operator ${p.op} only supports string values!")
+    }
+    let result: bool = match actual {
+        .None => match_is_incomplete(incomplete, p.key.clone()) || p.none_incl,
+        .Some(MatchVal.Int { v: a }) => match mut_num {
+            .Some(nv) => match_apply_num(a.to_f64(), p.op.clone(), nv),
+            .None => p.op == "=" && std.text.show(a) == p.comp,
+        },
+        .Some(MatchVal.Str { v: a }) => match mut_num {
+            .Some(_) => false,
+            .None => match_apply_str(a, p.op.clone(), p.comp.clone()),
+        },
+        .Some(MatchVal.Bool { v: bv }) => p.op == "=" && "${bv}" == p.comp,
+        .Some(MatchVal.Null) => false,
+    }
+    if p.neg { Result.Ok(!result) } else { Result.Ok(result) }
+}
+
+priv fn match_eval_unary(s: str, dct: Vec<(str, MatchVal)>, incomplete: IncompleteMode) -> Result<bool, str> {
+    let b: [u8] = s
+    let mut_k: u64 = 0u64
+    let mut_uneg: bool = false
+    if mut_k < b.len() && b[mut_k] == '!' {
+        mut_uneg = true
+        mut_k += 1u64
+    }
+    mut_k = match_skip_spaces(s, mut_k)
+    let ustart: u64 = mut_k
+    while mut_k < b.len() && match_key_char(b[mut_k]) { mut_k += 1u64 }
+    if ustart == mut_k || mut_k != b.len() {
+        return Result.Err("Invalid filter part ${s}")
+    }
+    let ukey: str = s[ustart..mut_k].clone()
+    let uval: Option<MatchVal> = match_lookup(dct, ukey.clone())
+    if match_is_incomplete(incomplete, ukey.clone()) && uval.is_none() {
+        return Result.Ok(true)
+    }
+    let mut_out: bool = false
+    if mut_uneg {
+        match uval {
+            .None => mut_out = true,
+            .Some(MatchVal.Bool { v: bv }) => mut_out = !bv,
+            .Some(MatchVal.Null) => mut_out = true,
+            .Some(_) => mut_out = false,
+        }
+    } else {
+        match uval {
+            .None => mut_out = false,
+            .Some(MatchVal.Bool { v: bv }) => mut_out = bv,
+            .Some(MatchVal.Null) => mut_out = false,
+            .Some(_) => mut_out = true,
+        }
+    }
+    Result.Ok(mut_out)
+}
+
+pub fn match_one(part: str, dct: Vec<(str, MatchVal)>, incomplete: IncompleteMode) -> Result<bool, str> {
+    let s: str = part.trim().clone()
+    let p: MatchParsed = match_parse(s.clone())
+    if p.is_operator {
+        match_eval_operator(p, dct, incomplete)
+    } else {
+        match_eval_unary(s, dct, incomplete)
+    }
+}
+
+priv fn dfxp_decode_bytes(data: [u8]) -> str {
+    if data.len() >= 2u64 && data[0] == 0xFFu8 && data[1] == 0xFEu8 {
+        if data.len() >= 4u64 && data[2] == 0x00u8 && data[3] == 0x00u8 {
+            return dfxp_decode_utf32(data, 4u64, true)
+        }
+        return dfxp_decode_utf16(data, 2u64, true)
+    }
+    if data.len() >= 2u64 && data[0] == 0xFEu8 && data[1] == 0xFFu8 {
+        return dfxp_decode_utf16(data, 2u64, false)
+    }
+    if data.len() >= 3u64 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 {
+        return std.text.from_utf8_lossy(data[3u64..data.len()])
+    }
+    std.text.from_utf8_lossy(data)
+}
+
+priv fn dfxp_decode_utf16(data: [u8], start: u64, le: bool) -> str {
+    let out: str = ""
+    let i: u64 = start
+    while i + 1u64 < data.len() {
+        let u: u32 = if le { (data[i].to_u32()) | ((data[i + 1u64].to_u32()) << 8u32) } else { ((data[i].to_u32()) << 8u32) | data[i + 1u64].to_u32() }
+        i += 2u64
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < data.len() {
+            let v: u32 = if le { (data[i].to_u32()) | ((data[i + 1u64].to_u32()) << 8u32) } else { ((data[i].to_u32()) << 8u32) | data[i + 1u64].to_u32() }
+            if v >= 0xDC00u32 && v <= 0xDFFFu32 {
+                i += 2u64
+                let cp: u32 = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (v - 0xDC00u32)
+                std.text.push_scalar(mut out, cp)
+                continue
+            }
+        }
+        std.text.push_scalar(mut out, u)
+    }
+    out
+}
+
+priv fn dfxp_decode_utf32(data: [u8], start: u64, le: bool) -> str {
+    let out: str = ""
+    let i: u64 = start
+    while i + 3u64 < data.len() {
+        let u: u32 = if le {
+            (data[i].to_u32()) | ((data[i + 1u64].to_u32()) << 8u32) | ((data[i + 2u64].to_u32()) << 16u32) | ((data[i + 3u64].to_u32()) << 24u32)
+        } else {
+            ((data[i].to_u32()) << 24u32) | ((data[i + 1u64].to_u32()) << 16u32) | ((data[i + 2u64].to_u32()) << 8u32) | data[i + 3u64].to_u32()
+        }
+        i += 4u64
+        if u < 1114112u32 && (u < 55296u32 || u > 57343u32) {
+            std.text.push_scalar(mut out, u)
+        }
+    }
+    out
+}
+
+pub fn srt_subtitles_timecode(seconds: f64) -> str {
+    let total_ms: i64 = std.f64.floor(seconds * 1000.0 + 0.5).to_i64()
+    let ms: i64 = total_ms % 1000i64
+    let secs: i64 = total_ms / 1000i64
+    let s: i64 = secs % 60i64
+    let mins: i64 = secs / 60i64
+    let m: i64 = mins % 60i64
+    let h: i64 = mins / 60i64
+    "${pad_left(std.text.show(h), 2u64, "0")}:${pad_left(std.text.show(m), 2u64, "0")}:${pad_left(std.text.show(s), 2u64, "0")},${pad_left(std.text.show(ms), 3u64, "0")}"
+}
+
+pub struct TtmlState {
+    pub out: str,
+    pub unclosed: Vec<Vec<str>>,
+    pub applied: Vec<Vec<(str, str)>>,
+    pub default_style: Vec<(str, str)>,
+    pub styles: Vec<(str, Vec<(str, str)>)>,
+}
+
+priv fn ttml_get(style: Vec<(str, str)>, key: str) -> Option<str> {
+    for kv in style {
+        if kv.0 == key { return Option.Some(kv.1.clone()) }
+    }
+    Option.None
+}
+
+priv fn ttml_set(style: Vec<(str, str)>, key: str, val: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = style.clone()
+    for i in 0..out.len() {
+        if out[i].0 == key {
+            out[i] = (key.clone(), val.clone())
+            return out
+        }
+    }
+    out.push((key.clone(), val.clone()))
+    out
+}
+
+priv fn ttml_style_merge(base: Vec<(str, str)>, extra: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = base.clone()
+    for kv in extra {
+        out = ttml_set(out, kv.0.clone(), kv.1.clone())
+    }
+    out
+}
+
+priv fn ttml_sorted_style(style: Vec<(str, str)>) -> Vec<(str, str)> {
+    let keys: [str; 6] = ["color", "fontFamily", "fontSize", "fontStyle", "fontWeight", "textDecoration"]
+    let out: Vec<(str, str)> = []
+    for k in keys {
+        for kv in style.clone() {
+            if kv.0 == k { out.push((kv.0.clone(), kv.1.clone())) }
+        }
+    }
+    out
+}
+
+priv fn ttml_node_is_br(node: XmlNode) -> bool {
+    if node.name == "br" || node.local == "br" && node.ns == "http://www.w3.org/ns/ttml" { return true }
+    false
+}
+
+priv fn ttml_style_id_attr(node: XmlNode) -> Option<str> {
+    match node.get("style") {
+        .Some(v) => { if v.len() > 0u64 { return Option.Some(v) } else { return Option.None } },
+        .None => Option.None,
+    }
+}
+
+priv fn ttml_tts_attr(node: XmlNode, prop: str) -> Option<str> {
+    let full: str = "{http://www.w3.org/ns/ttml#styling}${prop}"
+    match node.get(full) {
+        .Some(v) => { if v.len() > 0u64 { Option.Some(v) } else { Option.None } },
+        .None => Option.None,
+    }
+}
+
+priv fn ttml_start(mut st: TtmlState, node: XmlNode) {
+    if ttml_node_is_br(node) {
+        st.out.push("\n")
+        return
+    }
+    let unclosed: Vec<str> = []
+    let mut_style: Vec<(str, str)> = []
+    if st.default_style.len() > 0u64 {
+        mut_style = ttml_style_merge(mut_style, st.default_style.clone())
+    }
+    match ttml_style_id_attr(node) {
+        .Some(sid) => {
+            for entry in st.styles.clone() {
+                if entry.0 == sid {
+                    mut_style = ttml_style_merge(mut_style, entry.1.clone())
+                }
+            }
+        },
+        .None => {},
+    }
+    let props: [str; 6] = ["color", "fontFamily", "fontSize", "fontStyle", "fontWeight", "textDecoration"]
+    for prop in props {
+        match ttml_tts_attr(node, prop.clone()) {
+            .Some(v) => { mut_style = ttml_set(mut_style, prop.clone(), v.clone()) },
+            .None => {},
+        }
+    }
+    if mut_style.len() > 0u64 {
+        let font: str = ""
+        let mut_font: str = font
+        let mut_unclosed: Vec<str> = unclosed.clone()
+        for kv in ttml_sorted_style(mut_style.clone()) {
+            let k: str = kv.0.clone()
+            let v: str = kv.1.clone()
+            let prev: Option<str> = if st.applied.len() > 0u64 {
+                ttml_get(st.applied[st.applied.len() - 1u64].clone(), k.clone())
+            } else {
+                Option.None
+            }
+            let same: bool = match prev { .Some(pv) => pv == v, .None => false }
+            if same { continue }
+            if k == "color" { mut_font = "${mut_font} color=\"${v}\"" }
+            else if k == "fontSize" { mut_font = "${mut_font} size=\"${v}\"" }
+            else if k == "fontFamily" { mut_font = "${mut_font} face=\"${v}\"" }
+            else if k == "fontWeight" && v == "bold" {
+                st.out.push("<b>")
+                mut_unclosed.push("b")
+            } else if k == "fontStyle" && v == "italic" {
+                st.out.push("<i>")
+                mut_unclosed.push("i")
+            } else if k == "textDecoration" && v == "underline" {
+                st.out.push("<u>")
+                mut_unclosed.push("u")
+            }
+        }
+        if mut_font.len() > 0u64 {
+            st.out.push("<font${mut_font}>")
+            mut_unclosed.push("font")
+        }
+        let mut_applied: Vec<(str, str)> = []
+        if st.applied.len() > 0u64 {
+            mut_applied = st.applied[st.applied.len() - 1u64].clone()
+        }
+        mut_applied = ttml_style_merge(mut_applied, mut_style.clone())
+        st.applied.push(mut_applied)
+        unclosed = mut_unclosed.clone()
+    }
+    let _ = unclosed
+    let mut_unc2: Vec<str> = unclosed.clone()
+    st.unclosed.push(mut_unc2)
+}
+
+priv fn ttml_end(mut st: TtmlState, node: XmlNode) {
+    if ttml_node_is_br(node) { return }
+    if st.unclosed.len() == 0u64 { return }
+    let top: u64 = st.unclosed.len() - 1u64
+    let unc: Vec<str> = st.unclosed[top].clone()
+    let trimmed: Vec<Vec<str>> = []
+    for k in 0..top { trimmed.push(st.unclosed[k].clone()) }
+    st.unclosed = trimmed
+    let mut_i: i64 = unc.len().to_i64() - 1i64
+    while mut_i >= 0i64 {
+        st.out.push("</${unc[mut_i.to_u64()]}>")
+        mut_i -= 1i64
+    }
+    if unc.len() > 0u64 && st.applied.len() > 0u64 {
+        let ap: u64 = st.applied.len() - 1u64
+        let ta: Vec<Vec<(str, str)>> = []
+        for k in 0..ap { ta.push(st.applied[k].clone()) }
+        st.applied = ta
+    }
+}
+
+priv fn ttml_walk(mut st: TtmlState, node: XmlNode) {
+    ttml_start(mut st, node.clone())
+    for it in node.items.clone() {
+        match it {
+            XmlItem.Text { s } => st.out.push(s),
+            XmlItem.Child { node: c } => ttml_walk(mut st, c.clone()),
+        }
+    }
+    if node.items.len() == 0u64 {
+        if node.text.len() > 0u64 { st.out.push(node.text.clone()) }
+        for c in node.children.clone() { ttml_walk(mut st, c.clone()) }
+    }
+    ttml_end(mut st, node.clone())
+}
+
+pub fn dfxp2srt(dfxp_data: [u8]) -> Result<str, str> {
+    let text: str = dfxp_decode_bytes(dfxp_data)
+    text = text.replace("http://www.w3.org/2004/11/ttaf1", "http://www.w3.org/ns/ttml")
+    text = text.replace("http://www.w3.org/2006/04/ttaf1", "http://www.w3.org/ns/ttml")
+    text = text.replace("http://www.w3.org/2006/10/ttaf1", "http://www.w3.org/ns/ttml")
+    text = text.replace("http://www.w3.org/ns/ttml#style", "http://www.w3.org/ns/ttml#styling")
+    let dfxp: XmlNode = match parse_xml(text) {
+        .Ok(v) => v,
+        .Err(_) => return Result.Err("Invalid dfxp/TTML subtitle"),
+    }
+    let mut_paras: Vec<XmlNode> = xml_find_all(dfxp.clone(), ".//{http://www.w3.org/ns/ttml}p")
+    if mut_paras.len() == 0u64 {
+        mut_paras = xml_find_all(dfxp.clone(), ".//p")
+    }
+    if mut_paras.len() == 0u64 {
+        return Result.Err("Invalid dfxp/TTML subtitle")
+    }
+    let mut_styles: Vec<(str, Vec<(str, str)>)> = []
+    let mut_repeat: bool = true
+    while mut_repeat {
+        mut_repeat = false
+        for snode in xml_find_all(dfxp.clone(), ".//{http://www.w3.org/ns/ttml}style") {
+            let sid: str = match snode.get("id") {
+                .Some(v) => v,
+                .None => match snode.get("{http://www.w3.org/XML/1998/namespace}id") {
+                    .Some(v2) => v2,
+                    .None => "",
+                },
+            }
+            if sid.len() == 0u64 { continue }
+            let parent_id: Option<str> = snode.get("style")
+            let mut_skip: bool = false
+            if parent_id is .Some(pid) {
+                if pid.len() > 0u64 {
+                    match style_lookup(mut_styles.clone(), pid) {
+                        .Some(pst) => { mut_styles = styles_upsert(mut_styles, sid.clone(), pst) },
+                        .None => { mut_repeat = true; mut_skip = true },
+                    }
+                }
+            }
+            if mut_skip { continue }
+            let props: [str; 6] = ["color", "fontFamily", "fontSize", "fontStyle", "fontWeight", "textDecoration"]
+            for prop in props {
+                match ttml_tts_attr(snode.clone(), prop.clone()) {
+                    .Some(v) => {
+                        let cur: Vec<(str, str)> = match style_lookup(mut_styles.clone(), sid.clone()) { .Some(sv) => sv, .None => [] }
+                        let upd: Vec<(str, str)> = ttml_set(cur, prop.clone(), v.clone())
+                        mut_styles = styles_upsert(mut_styles, sid.clone(), upd)
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+    let mut_default: Vec<(str, str)> = []
+    let parts: [str; 2] = ["body", "div"]
+    for pname in parts {
+        let mut_found: Option<XmlNode> = xml_find(dfxp.clone(), ".//{http://www.w3.org/ns/ttml}${pname}")
+        if mut_found.is_none() {
+            mut_found = xml_find(dfxp.clone(), ".//${pname}")
+        }
+        match mut_found {
+            .Some(ele) => {
+                match ele.get("style") {
+                    .Some(sid) => {
+                        match style_lookup(mut_styles.clone(), sid) {
+                            .Some(stv) => { if stv.len() > 0u64 { mut_default = ttml_style_merge(mut_default, stv) } },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    let out: str = ""
+    let idx: i64 = 0i64
+    let mut_shared_applied: Vec<Vec<(str, str)>> = []
+    for para in mut_paras {
+        idx += 1i64
+        let begin_opt: Option<f64> = parse_dfxp_time_expr(para.get("begin"))
+        let mut_end_opt: Option<f64> = parse_dfxp_time_expr(para.get("end"))
+        let dur_opt: Option<f64> = parse_dfxp_time_expr(para.get("dur"))
+        let begin: f64 = match begin_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let end: f64 = match mut_end_opt {
+            .Some(v) => {
+                if v != 0.0 { v } else {
+                    match dur_opt { .Some(d) => { if d != 0.0 { begin + d } else { continue } }, .None => continue }
+                }
+            },
+            .None => {
+                match dur_opt { .Some(d) => { if d != 0.0 { begin + d } else { continue } }, .None => continue }
+            },
+        }
+        let _ = mut_end_opt
+        let st: TtmlState = TtmlState { out: "", unclosed: [], applied: mut_shared_applied.clone(), default_style: mut_default.clone(), styles: mut_styles.clone() }
+        ttml_walk(mut st, para.clone())
+        mut_shared_applied = st.applied.clone()
+        let rendered: str = st.out.trim().clone()
+        out.push("${std.text.show(idx)}\n${srt_subtitles_timecode(begin)} --> ${srt_subtitles_timecode(end)}\n${rendered}\n\n")
+    }
+    Result.Ok(out)
+}
+
+priv fn style_lookup(styles: Vec<(str, Vec<(str, str)>)>, key: str) -> Option<Vec<(str, str)>> {
+    for e in styles {
+        if e.0 == key { return Option.Some(e.1.clone()) }
+    }
+    Option.None
+}
+
+priv fn styles_upsert(styles: Vec<(str, Vec<(str, str)>)>, key: str, val: Vec<(str, str)>) -> Vec<(str, Vec<(str, str)>)> {
+    let out: Vec<(str, Vec<(str, str)>)> = styles.clone()
+    for i in 0..out.len() {
+        if out[i].0 == key {
+            out[i] = (key.clone(), val.clone())
+            return out
+        }
+    }
+    out.push((key.clone(), val.clone()))
+    out
+}
+

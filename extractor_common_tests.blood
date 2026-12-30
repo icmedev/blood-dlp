@@ -1,7 +1,416 @@
 namespace bdlp
 
-test "InfoExtractor.new keeps ie_key and name" {
+// Ported from test/test_InfoExtractor.py (base InfoExtractor tests) and test/test_netrc.py.
+
+priv fn t_md5(s: str) -> str {
+    std.enc.hex_str(std.crypto.md5(s))
+}
+
+priv fn t_diff(got: Json, expected: Json, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let exp: Json = expected.clone()
+    match exp {
+        Json.Str { v } => {
+            let es: str = v.clone()
+            if es.starts_with("md5:") {
+                let want: str = sslice(es.clone(), 4u64, es.len())
+                match j_as_str(got.clone()) {
+                    .Some(g) => {
+                        let h: str = t_md5(g.clone())
+                        if h != want {
+                            out.push("$path: md5 expected $want got $h")
+                        }
+                    },
+                    .None => out.push("$path: expected str for md5"),
+                }
+            } else if es.starts_with("startswith:") {
+                let want: str = sslice(es.clone(), 11u64, es.len())
+                match j_as_str(got.clone()) {
+                    .Some(g) => if !g.starts_with(want.clone()) { out.push("$path: expected startswith $want") },
+                    .None => out.push("$path: expected str"),
+                }
+            } else if es.starts_with("contains:") {
+                let want: str = sslice(es.clone(), 9u64, es.len())
+                match j_as_str(got.clone()) {
+                    .Some(g) => if !want.starts_with(g.clone()) { out.push("$path: expected contains $want got $g") },
+                    .None => out.push("$path: expected str"),
+                }
+            } else {
+                match got.clone() {
+                    Json.Str { v: gv } => if gv != es { out.push("$path: expected '$es' got '$gv'") },
+                    _ => out.push("$path: expected str '$es' got non-str"),
+                }
+            }
+        },
+        Json.Num { .. } => {
+            match got.clone() {
+                Json.Num { .. } => {
+                    let a: f64 = j_as_f64(got.clone()) ?? 0.0
+                    let b: f64 = j_as_f64(expected.clone()) ?? 0.0
+                    if a != b {
+                        out.push("$path: expected num ${fmt_f64(b)} got ${fmt_f64(a)}")
+                    }
+                },
+                _ => out.push("$path: expected num got non-num"),
+            }
+        },
+        Json.Bool { v: ev } => {
+            match got.clone() {
+                Json.Bool { v: gv } => if gv != ev { out.push("$path: expected bool $ev got $gv") },
+                _ => out.push("$path: expected bool"),
+            }
+        },
+        Json.Null => {
+            match got.clone() {
+                Json.Null => {},
+                _ => out.push("$path: expected null got non-null"),
+            }
+        },
+        Json.List { items } => {
+            let exp_items: Vec<Json> = items.clone()
+            match got.clone() {
+                Json.List { items: got_items } => {
+                    if got_items.len() != exp_items.len() {
+                        out.push("$path: expected list len ${exp_items.len()} got ${got_items.len()}")
+                    } else {
+                        for i in 0..exp_items.len() {
+                            let sub: Vec<str> = t_diff(got_items[i].clone(), exp_items[i].clone(), "$path.$i")
+                            for m in sub { out.push(m.clone()) }
+                        }
+                    }
+                },
+                _ => out.push("$path: expected list"),
+            }
+        },
+        Json.Object { keys, values } => {
+            let exp_keys: Vec<str> = keys.clone()
+            let exp_values: Vec<Json> = values.clone()
+            match got.clone() {
+                Json.Object { .. } => {
+                    for i in 0..exp_keys.len() {
+                        match j_obj_get(got, exp_keys[i].clone()) {
+                            .Some(gv) => {
+                                let sub: Vec<str> = t_diff(gv, exp_values[i].clone(), "$path.${exp_keys[i]}")
+                                for m in sub { out.push(m.clone()) }
+                            },
+                            .None => out.push("$path: missing key ${exp_keys[i]}"),
+                        }
+                    }
+                },
+                _ => out.push("$path: expected object"),
+            }
+        },
+    }
+    out
+}
+
+priv fn t_expect_dict(got: Json, expected: Json) {
+    let msgs: Vec<str> = t_diff(got, expected, "")
+    if msgs.len() > 0 {
+        dbg("mismatches: ${std.text.join(msgs, " | ")}")
+    }
+    assert msgs.len() == 0
+}
+
+priv fn t_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/yt_dlp_testdata/$name")?
+}
+
+priv fn t_opt_is(v: Option<str>, want: str) -> bool {
+    match v {
+        .Some(s) => s == want,
+        .None => false,
+    }
+}
+
+priv fn t_http_fetch(req: HttpRequest) -> HttpResponse needs { http.Client } fails { DlpError } {
+    let creq = http.ClientRequest.get(req.url)
+    let res = try { http.Client.execute(creq)? } catch { e => fail DlpError.make(.Download, "http failed: $e") }
+    let body: Vec<u8> = res.bytes().to_vec()
+    HttpResponse { status: res.status, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer TestHttpClient: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        t_http_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r = t_http_fetch(req)?
+        let t = r.text()?
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r = t_http_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by TestHttpClient")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by TestHttpClient")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by TestHttpClient")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+priv fn data_jsonld_cases() -> str {
+    r#"[["<script type=\"application/ld+json\">\n{\n\"@context\": \"http://schema.org/\",\n\"@type\": \"VideoObject\",\n\"name\": \"1 On 1 With Kleio\",\n\"url\": \"https://www.eporner.com/hd-porn/xN49A1cT3eB/1-On-1-With-Kleio/\",\n\"duration\": \"PT0H12M23S\",\n\"thumbnailUrl\": [\"https://static-eu-cdn.eporner.com/thumbs/static4/7/78/780/780814/9_360.jpg\", \"https://imggen.eporner.com/780814/1920/1080/9.jpg\"],\n\"contentUrl\": \"https://gvideo.eporner.com/xN49A1cT3eB/xN49A1cT3eB.mp4\",\n\"embedUrl\": \"https://www.eporner.com/embed/xN49A1cT3eB/1-On-1-With-Kleio/\",\n\"image\": \"https://static-eu-cdn.eporner.com/thumbs/static4/7/78/780/780814/9_360.jpg\",\n\"width\": \"1920\",\n\"height\": \"1080\",\n\"encodingFormat\": \"mp4\",\n\"bitrate\": \"6617kbps\",\n\"isFamilyFriendly\": \"False\",\n\"description\": \"Kleio Valentien\",\n\"uploadDate\": \"2015-12-05T21:24:35+01:00\",\n\"interactionStatistic\": {\n\"@type\": \"InteractionCounter\",\n\"interactionType\": { \"@type\": \"http://schema.org/WatchAction\" },\n\"userInteractionCount\": 1120958\n}, \"aggregateRating\": {\n\"@type\": \"AggregateRating\",\n\"ratingValue\": \"88\",\n\"ratingCount\": \"630\",\n\"bestRating\": \"100\",\n\"worstRating\": \"0\"\n}, \"actor\": [{\n\"@type\": \"Person\",\n\"name\": \"Kleio Valentien\",\n\"url\": \"https://www.eporner.com/pornstar/kleio-valentien/\"\n}]}\n                </script>", {"title": "1 On 1 With Kleio", "description": "Kleio Valentien", "url": "https://gvideo.eporner.com/xN49A1cT3eB/xN49A1cT3eB.mp4", "timestamp": 1449347075, "duration": 743.0, "view_count": 1120958, "width": 1920, "height": 1080}, {}], ["<script type=\"application/ld+json\">\n      {\n      \"@context\": \"https://schema.org\",\n      \"@graph\": [\n      {\n      \"@type\": \"NewsArticle\",\n      \"mainEntityOfPage\": {\n      \"@type\": \"WebPage\",\n      \"@id\": \"https://www.ant1news.gr/Society/article/620286/symmoria-anilikon-dikigoros-thymaton-ithelan-na-toys-apoteleiosoyn\"\n      },\n      \"headline\": \"Συμμορία ανηλίκων – δικηγόρος θυμάτων: ήθελαν να τους αποτελειώσουν\",\n      \"name\": \"Συμμορία ανηλίκων – δικηγόρος θυμάτων: ήθελαν να τους αποτελειώσουν\",\n      \"description\": \"Τα παιδιά δέχθηκαν την επίθεση επειδή αρνήθηκαν να γίνουν μέλη της συμμορίας, ανέφερε ο Γ. Ζαχαρόπουλος.\",\n      \"image\": {\n      \"@type\": \"ImageObject\",\n      \"url\": \"https://ant1media.azureedge.net/imgHandler/1100/a635c968-be71-447c-bf9c-80d843ece21e.jpg\",\n      \"width\": 1100,\n      \"height\": 756            },\n      \"datePublished\": \"2021-11-10T08:50:00+03:00\",\n      \"dateModified\": \"2021-11-10T08:52:53+03:00\",\n      \"author\": {\n      \"@type\": \"Person\",\n      \"@id\": \"https://www.ant1news.gr/\",\n      \"name\": \"Ant1news\",\n      \"image\": \"https://www.ant1news.gr/images/logo-e5d7e4b3e714c88e8d2eca96130142f6.png\",\n      \"url\": \"https://www.ant1news.gr/\"\n      },\n      \"publisher\": {\n      \"@type\": \"Organization\",\n      \"@id\": \"https://www.ant1news.gr#publisher\",\n      \"name\": \"Ant1news\",\n      \"url\": \"https://www.ant1news.gr\",\n      \"logo\": {\n      \"@type\": \"ImageObject\",\n      \"url\": \"https://www.ant1news.gr/images/logo-e5d7e4b3e714c88e8d2eca96130142f6.png\",\n      \"width\": 400,\n      \"height\": 400                },\n      \"sameAs\": [\n      \"https://www.facebook.com/Ant1news.gr\",\n      \"https://twitter.com/antennanews\",\n      \"https://www.youtube.com/channel/UC0smvAbfczoN75dP0Hw4Pzw\",\n      \"https://www.instagram.com/ant1news/\"\n      ]\n      },\n\n      \"keywords\": \"μαχαίρωμα,συμμορία ανηλίκων,ΕΙΔΗΣΕΙΣ,ΕΙΔΗΣΕΙΣ ΣΗΜΕΡΑ,ΝΕΑ,Κοινωνία - Ant1news\",\n\n\n      \"articleSection\": \"Κοινωνία\"\n      }\n      ]\n      }\n                </script>", {"timestamp": 1636523400, "title": "md5:91fe569e952e4d146485740ae927662b"}, {"expected_type": "NewsArticle"}], ["<script type=\"application/ld+json\">\n                {\"url\":\"/vrtnu/a-z/het-journaal/2021/het-journaal-het-journaal-19u-20211231/\",\n                \"name\":\"Het journaal 19u\",\n                \"description\":\"Het journaal 19u van vrijdag 31 december 2021.\",\n                \"potentialAction\":{\"url\":\"https://vrtnu.page.link/pfVy6ihgCAJKgHqe8\",\"@type\":\"ShareAction\"},\n                \"mainEntityOfPage\":{\"@id\":\"1640092242445\",\"@type\":\"WebPage\"},\n                \"publication\":[{\n                    \"startDate\":\"2021-12-31T19:00:00.000+01:00\",\n                    \"endDate\":\"2022-01-30T23:55:00.000+01:00\",\n                    \"publishedBy\":{\"name\":\"een\",\"@type\":\"Organization\"},\n                    \"publishedOn\":{\"url\":\"https://www.vrt.be/vrtnu/\",\"name\":\"VRT NU\",\"@type\":\"BroadcastService\"},\n                    \"@id\":\"pbs-pub-3a7ec233-da95-4c1e-9b2b-cf5fdfebcbe8\",\n                    \"@type\":\"BroadcastEvent\"\n                    }],\n                \"video\":{\n                    \"name\":\"Het journaal - Aflevering 365 (Seizoen 2021)\",\n                    \"description\":\"Het journaal 19u van vrijdag 31 december 2021. Bekijk aflevering 365 van seizoen 2021 met VRT NU via de site of app.\",\n                    \"thumbnailUrl\":\"//images.vrt.be/width1280/2021/12/31/80d5ed00-6a64-11ec-b07d-02b7b76bf47f.jpg\",\n                    \"expires\":\"2022-01-30T23:55:00.000+01:00\",\n                    \"hasPart\":[\n                        {\"name\":\"Explosie Turnhout\",\"startOffset\":70,\"@type\":\"Clip\"},\n                        {\"name\":\"Jaarwisseling\",\"startOffset\":440,\"@type\":\"Clip\"},\n                        {\"name\":\"Natuurbranden Colorado\",\"startOffset\":1179,\"@type\":\"Clip\"},\n                        {\"name\":\"Klimaatverandering\",\"startOffset\":1263,\"@type\":\"Clip\"},\n                        {\"name\":\"Zacht weer\",\"startOffset\":1367,\"@type\":\"Clip\"},\n                        {\"name\":\"Financiële balans\",\"startOffset\":1383,\"@type\":\"Clip\"},\n                        {\"name\":\"Club Brugge\",\"startOffset\":1484,\"@type\":\"Clip\"},\n                        {\"name\":\"Mentale gezondheid bij topsporters\",\"startOffset\":1575,\"@type\":\"Clip\"},\n                        {\"name\":\"Olympische Winterspelen\",\"startOffset\":1728,\"@type\":\"Clip\"},\n                        {\"name\":\"Sober oudjaar in Nederland\",\"startOffset\":1873,\"@type\":\"Clip\"}\n                        ],\n                    \"duration\":\"PT34M39.23S\",\n                    \"uploadDate\":\"2021-12-31T19:00:00.000+01:00\",\n                    \"@id\":\"vid-9457d0c6-b8ac-4aba-b5e1-15aa3a3295b5\",\n                    \"@type\":\"VideoObject\"\n                },\n                \"genre\":[\"Nieuws en actua\"],\n                \"episodeNumber\":365,\n                \"partOfSeries\":{\"name\":\"Het journaal\",\"@id\":\"222831405527\",\"@type\":\"TVSeries\"},\n                \"partOfSeason\":{\"name\":\"Seizoen 2021\",\"@id\":\"961809365527\",\"@type\":\"TVSeason\"},\n                \"@context\":\"https://schema.org\",\"@id\":\"961685295527\",\"@type\":\"TVEpisode\"}</script>\n                ", {"chapters": [{"title": "Explosie Turnhout", "start_time": 70, "end_time": 440}, {"title": "Jaarwisseling", "start_time": 440, "end_time": 1179}, {"title": "Natuurbranden Colorado", "start_time": 1179, "end_time": 1263}, {"title": "Klimaatverandering", "start_time": 1263, "end_time": 1367}, {"title": "Zacht weer", "start_time": 1367, "end_time": 1383}, {"title": "Financiële balans", "start_time": 1383, "end_time": 1484}, {"title": "Club Brugge", "start_time": 1484, "end_time": 1575}, {"title": "Mentale gezondheid bij topsporters", "start_time": 1575, "end_time": 1728}, {"title": "Olympische Winterspelen", "start_time": 1728, "end_time": 1873}, {"title": "Sober oudjaar in Nederland", "start_time": 1873, "end_time": 2079.23}], "title": "Het journaal - Aflevering 365 (Seizoen 2021)"}, {}], ["\n<script type=\"application/ld+json\">\n{\"@context\":\"https://schema.org\",\n\"@type\":\"VideoObject\",\n\"thumbnailUrl\":[\"https://www.rainews.it/cropgd/640x360/dl/img/2021/12/30/1640886376927_GettyImages.jpg\"]}\n</script>", {"thumbnails": [{"url": "https://www.rainews.it/cropgd/640x360/dl/img/2021/12/30/1640886376927_GettyImages.jpg"}]}, {}], ["\n<script type=\"application/ld+json\">\n{\"@context\":\"https://schema.org\",\n\"@type\":\"VideoObject\",\n\"thumbnailUrl\":\"https://www.rainews.it/cropgd/640x360/dl/img/2021/12/30/1640886376927_GettyImages.jpg\"}\n</script>", {"thumbnails": [{"url": "https://www.rainews.it/cropgd/640x360/dl/img/2021/12/30/1640886376927_GettyImages.jpg"}]}, {}], ["\n<script type=\"application/ld+json\">\n{\n\"@context\": \"https://schema.org\",\n\"@type\": \"VideoObject\",\n\"thumbnail_url\": \"//www.nobelprize.org/images/12693-landscape-medium-gallery.jpg\"\n}</script>", {"thumbnails": [{"url": "https://www.nobelprize.org/images/12693-landscape-medium-gallery.jpg"}]}, {}]]"#
+}
+
+priv fn data_nuxt_valid_data() -> str {
+    r#""\n            [\"ShallowReactive\",1],\n            {\"data\":2,\"state\":21,\"once\":25,\"_errors\":28,\"_server_errors\":30},\n            [\"ShallowReactive\",3],\n            {\"$abcdef123456\":4},\n            {\"podcast\":5,\"activeEpisodeData\":7},\n            {\"podcast\":6,\"seasons\":14},\n            {\"title\":10,\"id\":11},\n            [\"Reactive\",8],\n            {\"episode\":9,\"creators\":18,\"empty_list\":20},\n            {\"title\":12,\"id\":13,\"refs\":34,\"empty_refs\":35},\n            \"Series Title\",\n            \"podcast-id-01\",\n            \"Episode Title\",\n            \"episode-id-99\",\n            [15,16,17],\n            1,\n            2,\n            3,\n            [19],\n            \"Podcast Creator\",\n            [],\n            {\"$ssite-config\":22},\n            {\"env\":23,\"name\":24,\"map\":26,\"numbers\":14},\n            \"production\",\n            \"podcast-website\",\n            [\"Set\"],\n            [\"Reactive\",27],\n            [\"Map\"],\n            [\"ShallowReactive\",29],\n            {},\n            [\"NuxtError\",31],\n            {\"status\":32,\"message\":33},\n            503,\n            \"Service Unavailable\",\n            [36,37],\n            [38,39],\n            [\"Ref\",40],\n            [\"ShallowRef\",41],\n            [\"EmptyRef\",42],\n            [\"EmptyShallowRef\",43],\n            \"ref\",\n            \"shallow_ref\",\n            \"{\\\"ref\\\":1}\",\n            \"{\\\"shallow_ref\\\":2}\"\n        ""#
+}
+
+priv fn data_nuxt_payload() -> str {
+    r#"{"data": {"$abcdef123456": {"podcast": {"podcast": {"title": "Series Title", "id": "podcast-id-01"}, "seasons": [1, 2, 3]}, "activeEpisodeData": {"episode": {"title": "Episode Title", "id": "episode-id-99", "refs": ["ref", "shallow_ref"], "empty_refs": [{"ref": 1}, {"shallow_ref": 2}]}, "creators": ["Podcast Creator"], "empty_list": []}}}, "state": {"$ssite-config": {"env": "production", "name": "podcast-website", "map": [], "numbers": [1, 2, 3]}}, "once": [], "_errors": {}, "_server_errors": {"status": 503, "message": "Service Unavailable"}}"#
+}
+
+priv fn data_nuxt_partially_invalid() -> str {
+    r#"[["\n            {\"data\":1},\n            {\"invalid_raw_list\":2},\n            [15,16,17]\n            ", {"data": {"invalid_raw_list": [null, null, null]}}], ["\n            {\"data\":1},\n            [\"EmptyRef\",2],\n            \"not valid JSON\"\n            ", {"data": null}], ["\n            {\"data\":1},\n            [\"EmptyShallowRef\",2],\n            \"not valid JSON\"\n            ", {"data": null}]]"#
+}
+
+priv fn data_nuxt_invalid() -> str {
+    r#"["\n                []\n            ", "\n                [\"unsupported\",1],\n                {\"data\":2},\n                {}\n            "]"#
+}
+
+priv fn data_nuxt_html_tmpl() -> str {
+    r#""<script data-ssr=\"true\" id=\"__NUXT_DATA__\" type=\"application/json\">[{}]</script>""#
+}
+
+priv fn data_common_strings() -> str {
+    r#"{"og_html": "\n            <meta name=\"og:title\" content='Foo'/>\n            <meta content=\"Some video's description \" name=\"og:description\"/>\n            <meta property='og:image' content='http://domain.com/pic.jpg?key1=val1&amp;key2=val2'/>\n            <meta content='application/x-shockwave-flash' property='og:video:type'>\n            <meta content='Foo' property=og:foobar>\n            <meta name=\"og:test1\" content='foo > < bar'/>\n            <meta name=\"og:test2\" content=\"foo >//< bar\"/>\n            <meta property=og-test3 content='Ill-formatted opengraph'/>\n            <meta property=og:test4 content=unquoted-value/>\n            ", "meta_html": "\n            <meta name=\"a\" content=\"1\" />\n            <meta name='b' content='2'>\n            <meta name=\"c\" content='3'>\n            <meta name=d content='4'>\n            <meta property=\"e\" content='5' >\n            <meta content=\"6\" name=\"f\">\n        ", "hsr_html": "<p id=\"foo\">Watch this <a href=\"http://www.youtube.com/watch?v=BaW_jenozKc\">video</a></p>", "v13_html": "\n            <script>(self.__next_f=self.__next_f||[]).push([0])</script>\n            <script>self.__next_f.push([2,\"0:[\\\"$\\\",\\\"$L0\\\",null,{\\\"do_not_add_this\\\":\\\"fail\\\"}]\\n\"])</script>\n            <script>self.__next_f.push([1,\"1:I[46975,[],\\\"HTTPAccessFallbackBoundary\\\"]\\n2:I[32630,[\\\"8183\\\",\\\"static/chunks/8183-768193f6a9e33cdd.js\\\"]]\\n\"])</script>\n            <script nonce=\"abc123\">self.__next_f.push([1,\"e:[false,[\\\"$\\\",\\\"div\\\",null,{\\\"children\\\":[\\\"$\\\",\\\"$L18\\\",null,{\\\"foo\\\":\\\"bar\\\"}]}],false]\\n    \"])</script>\n            <script>self.__next_f.push([1,\"2a:[[\\\"$\\\",\\\"div\\\",null,{\\\"className\\\":\\\"flex flex-col\\\",\\\"children\\\":[]}],[\\\"$\\\",\\\"$L16\\\",null,{\\\"meta\\\":{\\\"dateCreated\\\":1730489700,\\\"uuid\\\":\\\"40cac41d-8d29-4ef5-aa11-75047b9f0907\\\"}}]]\\n\"])</script>\n            <script>self.__next_f.push([1,\"df:[\\\"$undefined\\\",[\\\"$\\\",\\\"div\\\",null,{\\\"children\\\":[\\\"$\\\",\\\"$L17\\\",null,{}],\\\"do_not_include_this_field\\\":\\\"fail\\\"}],[\\\"$\\\",\\\"div\\\",null,{\\\"children\\\":[[\\\"$\\\",\\\"$L19\\\",null,{\\\"duplicated_field_name\\\":{\\\"x\\\":1}}],[\\\"$\\\",\\\"$L20\\\",null,{\\\"duplicated_field_name\\\":{\\\"y\\\":2}}]]}],\\\"$undefined\\\"]\\n\"])</script>\n            <script>self.__next_f.push([3,\"MzM6WyIkIiwiJEwzMiIsbnVsbCx7ImRlY29kZWQiOiJzdWNjZXNzIn1d\"])</script>\n            ", "v13_expected": {"18": {"foo": "bar"}, "16": {"meta": {"dateCreated": 1730489700, "uuid": "40cac41d-8d29-4ef5-aa11-75047b9f0907"}}, "19": {"duplicated_field_name": {"x": 1}}, "20": {"duplicated_field_name": {"y": 2}}}}"#
+}
+
+
+test "test_ie_key" {
+    let y: YoutubeIE = YoutubeIE.new()
+    let key: str = y.base.ie_key.clone()
+    match get_info_extractor(key) {
+        .Some(def) => assert def.ie_key == "Youtube",
+        .None => assert false,
+    }
+}
+
+test "test_get_netrc_login_info" {
+    provide { std.sys.Host } {
+        for mode in 0..2 {
+            let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+            if mode == 0u64 {
+                ie.usenetrc = true
+                ie.netrc_location = Option.Some("fixtures/yt_dlp_testdata/netrc/netrc")
+            } else {
+                ie.netrc_cmd = Option.Some(r#"python3 -c "print(open('fixtures/yt_dlp_testdata/netrc/netrc', encoding='utf-8').read())""#)
+            }
+            let r1 = ie.get_netrc_login_info("normal_use")?
+            assert t_opt_is(r1.0, "user") && t_opt_is(r1.1, "pass")
+            let r2 = ie.get_netrc_login_info("empty_user")?
+            assert t_opt_is(r2.0, "") && t_opt_is(r2.1, "pass")
+            let r3 = ie.get_netrc_login_info("empty_pass")?
+            assert t_opt_is(r3.0, "user") && t_opt_is(r3.1, "")
+            let r4 = ie.get_netrc_login_info("both_empty")?
+            assert t_opt_is(r4.0, "") && t_opt_is(r4.1, "")
+            let r5 = ie.get_netrc_login_info("nonexistent")?
+            assert r5.0.is_none() && r5.1.is_none()
+            let failed: bool = try { let _ = ie.get_netrc_login_info(";echo rce")?; false } catch { DlpError { .. } => true }
+            assert failed
+        }
+    }
+}
+
+test "test_html_search_regex" {
     let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
-    assert ie.ie_key == "Generic"
-    assert ie.name == "generic"
+    let cs: Json = parse_json_local(data_common_strings(), true, false)?
+    let html: str = ec_jget_str(cs, "hsr_html") ?? ""
+    let res: Option<str> = ie.html_search_regex(r#"<p id="foo">(.+?)</p>"#, html, "foo", Option.None, true)?
+    assert t_opt_is(res, "Watch this video")
+}
+
+test "test_opengraph" {
+    let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+    let cs: Json = parse_json_local(data_common_strings(), true, false)?
+    let html: str = ec_jget_str(cs, "og_html") ?? ""
+    assert t_opt_is(ie.og_search_title(html.clone(), Option.None, false)?, "Foo")
+    assert t_opt_is(ie.og_search_description(html.clone(), Option.None, false)?, "Some video's description ")
+    assert t_opt_is(ie.og_search_thumbnail(html.clone(), Option.None, false)?, "http://domain.com/pic.jpg?key1=val1&key2=val2")
+    let vid: Option<str> = ie.og_search_video_url(html.clone(), Option.None, false)?
+    assert vid.is_none()
+    assert t_opt_is(ie.og_search_property("foobar", html.clone(), Option.None, false)?, "Foo")
+    assert t_opt_is(ie.og_search_property("test1", html.clone(), Option.None, false)?, "foo > < bar")
+    assert t_opt_is(ie.og_search_property("test2", html.clone(), Option.None, false)?, "foo >//< bar")
+    assert t_opt_is(ie.og_search_property("test3", html.clone(), Option.None, false)?, "Ill-formatted opengraph")
+    assert t_opt_is(ie.og_search_property_any(["test0", "test1"], html.clone(), Option.None, false)?, "foo > < bar")
+    let failed1: bool = try { let _ = ie.og_search_property("test0", html.clone(), Option.None, true)?; false } catch { DlpError { .. } => true }
+    assert failed1
+    let failed2: bool = try { let _ = ie.og_search_property_any(["test0", "test00"], html.clone(), Option.None, true)?; false } catch { DlpError { .. } => true }
+    assert failed2
+    assert t_opt_is(ie.og_search_property("test4", html.clone(), Option.None, false)?, "unquoted-value")
+}
+
+test "test_html_search_meta" {
+    let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+    let cs: Json = parse_json_local(data_common_strings(), true, false)?
+    let html: str = ec_jget_str(cs, "meta_html") ?? ""
+    assert t_opt_is(ie.html_search_meta("a", html.clone(), Option.None, false)?, "1")
+    assert t_opt_is(ie.html_search_meta("b", html.clone(), Option.None, false)?, "2")
+    assert t_opt_is(ie.html_search_meta("c", html.clone(), Option.None, false)?, "3")
+    assert t_opt_is(ie.html_search_meta("d", html.clone(), Option.None, false)?, "4")
+    assert t_opt_is(ie.html_search_meta("e", html.clone(), Option.None, false)?, "5")
+    assert t_opt_is(ie.html_search_meta("f", html.clone(), Option.None, false)?, "6")
+    assert t_opt_is(ie.html_search_meta_any(["a", "b", "c"], html.clone(), Option.None, false)?, "1")
+    assert t_opt_is(ie.html_search_meta_any(["c", "b", "a"], html.clone(), Option.None, false)?, "3")
+    assert t_opt_is(ie.html_search_meta_any(["z", "x", "c"], html.clone(), Option.None, false)?, "3")
+    let failed1: bool = try { let _ = ie.html_search_meta("z", html.clone(), Option.None, true)?; false } catch { DlpError { .. } => true }
+    assert failed1
+    let failed2: bool = try { let _ = ie.html_search_meta_any(["z", "x"], html.clone(), Option.None, true)?; false } catch { DlpError { .. } => true }
+    assert failed2
+}
+
+test "test_search_json_ld_realworld" {
+    let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+    let cases_v: Json = parse_json_local(data_jsonld_cases(), true, false)?
+    let cases: Vec<Json> = j_as_list(cases_v) ?? []
+    for c in cases {
+        let html: str = j_as_str(j_at(c.clone(), 0u64).clone()) ?? ""
+        let expected_type: Option<str> = ec_jget_str(j_at(c.clone(), 2u64).clone(), "expected_type")
+        let got: Json = ie.search_json_ld_opts(html, "", expected_type, true)?
+        t_expect_dict(got, j_at(c.clone(), 1u64).clone())
+    }
+}
+
+test "test_download_json" {
+    provide { http.Client.Stub(.empty()), TestHttpClient } {
+        let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+        let uri1: str = "data:application/json;base64,eyJmb28iOiAiYmxhaCJ9"
+        let expected: Json = parse_json_local(r#"{"foo": "blah"}"#, true, false)?
+        let j1: Json = ie.download_json(uri1, "", "", Option.None)?
+        t_expect_dict(j1, expected.clone())
+        let uri2: str = "data:application/javascript;base64,Y2FsbGJhY2soeyJmb28iOiAiYmxhaCJ9KQ=="
+        let j2: Option<Json> = ie.download_json_opts(uri2, "", "", Option.Some("strip_jsonp"), true)?
+        match j2 {
+            .Some(v) => t_expect_dict(v, expected.clone()),
+            .None => assert false,
+        }
+        let uri3: str = "data:application/json;base64,eyJmb28iOiBpbnZhbGlkfQ=="
+        let failed: bool = try { let _ = ie.download_json(uri3.clone(), "", "", Option.None)?; false } catch { DlpError { .. } => true }
+        assert failed
+        let j4: Option<Json> = ie.download_json_opts(uri3, "", "", Option.None, false)?
+        assert j4.is_none()
+    }
+}
+
+test "test_response_with_expected_status_returns_content" {
+    provide { http.Client.Stub(.empty()), TestHttpClient } {
+        let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+        http.ClientStubCtrl.on_get("/teapot", 418u16, "<h1>418 I'm a teapot</h1>")
+        let r = ie.download_webpage_handle_opts("http://127.0.0.1:9/teapot", "", "", Option.Some(418u16), true)?
+        match r {
+            .Some(pair) => assert pair.0 == "<h1>418 I'm a teapot</h1>",
+            .None => assert false,
+        }
+    }
+}
+
+test "test_search_nextjs_data" {
+    let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+    let data: str = r#"<script id="__NEXT_DATA__" type="application/json">{"props":{}}</script>"#
+    let expected: Json = parse_json_local(r#"{"props":{}}"#, true, false)?
+    t_expect_dict(ie.search_nextjs_data_opts(data, "", true, Option.None)?, expected.clone())
+    let empty: Json = parse_json_local(r#"{}"#, true, false)?
+    t_expect_dict(ie.search_nextjs_data_opts("", "", false, Option.None)?, empty.clone())
+    t_expect_dict(ie.search_nextjs_data_opts("", "", false, Option.Some(Json.Null))?, Json.Null)
+    t_expect_dict(ie.search_nextjs_data_opts("", "", false, Option.Some(empty.clone()))?, empty.clone())
+    t_expect_dict(ie.search_nextjs_data_opts("", "", false, Option.Some(Json.str("{}")))?, empty.clone())
+}
+
+test "test_search_nextjs_v13_data" {
+    let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+    let cs: Json = parse_json_local(data_common_strings(), true, false)?
+    let html: str = ec_jget_str(cs.clone(), "v13_html") ?? ""
+    let expected: Json = j_obj_get(cs.clone(), "v13_expected") ?? Json.Null
+    let got: Json = ie.search_nextjs_v13_data_opts(html, "", true)?
+    t_expect_dict(got, expected)
+    let empty: Json = parse_json_local(r#"{}"#, true, false)?
+    t_expect_dict(ie.search_nextjs_v13_data_opts("", "", false)?, empty.clone())
+}
+
+test "test_search_nuxt_json" {
+    let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+    let tmpl: str = j_as_str(parse_json_local(data_nuxt_html_tmpl(), true, false)?) ?? ""
+    let valid_data: str = j_as_str(parse_json_local(data_nuxt_valid_data(), true, false)?) ?? ""
+    let payload: Json = parse_json_local(data_nuxt_payload(), true, false)?
+    let html_valid: str = tmpl.replace("{}", valid_data)
+    t_expect_dict(ie.search_nuxt_json_opts(html_valid, "", true, Option.None)?, payload)
+    let empty: Json = parse_json_local(r#"{}"#, true, false)?
+    t_expect_dict(ie.search_nuxt_json_opts("", "", false, Option.None)?, empty.clone())
+    let sentinel: Json = Json.str("DEFAULT_SENTINEL")
+    t_expect_dict(ie.search_nuxt_json_opts("", "", false, Option.Some(sentinel.clone()))?, sentinel.clone())
+    let partial_v: Json = parse_json_local(data_nuxt_partially_invalid(), true, false)?
+    for case in (j_as_list(partial_v) ?? []) {
+        let data: str = j_as_str(j_at(case.clone(), 0u64).clone()) ?? ""
+        let expected: Json = j_at(case.clone(), 1u64).clone()
+        let html: str = tmpl.replace("{}", data)
+        t_expect_dict(ie.search_nuxt_json_opts(html, "", false, Option.None)?, expected)
+    }
+    let invalid_v: Json = parse_json_local(data_nuxt_invalid(), true, false)?
+    for data_v in (j_as_list(invalid_v) ?? []) {
+        let data: str = j_as_str(data_v.clone()) ?? ""
+        let html: str = tmpl.replace("{}", data)
+        t_expect_dict(ie.search_nuxt_json_opts(html, "", false, Option.Some(sentinel.clone()))?, sentinel)
+    }
+}
+
+test "test_extract_m3u8_formats" {
+    provide { std.sys.Host } {
+        let fixture: str = t_fixture("m3u8/bipbop_16x9.m3u8")?
+        provide { http.Client.Stub(.empty()), TestHttpClient, std.sys.Stdio.Capture } {
+            let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+            http.ClientStubCtrl.on_get("/bipbop.m3u8", 200u16, fixture)
+            std.sys.Stdio.Capture.clear_stderr()
+            let r1 = ie.extract_m3u8_formats_and_subtitles_opts("http://127.0.0.1:9/bipbop.m3u8", "", Option.None, false)?
+            let err1: str = std.sys.Stdio.Capture.stderr_text()?
+            assert !err1.contains("WARNING")
+            assert r1.0.len() > 0u64
+            assert r1.1.len() > 0u64
+        }
+    }
+}
+
+test "test_extract_m3u8_formats_warning" {
+    provide { std.sys.Host } {
+        let fake: str = ""
+        for _ in 0..1024 {
+            fake.push("\u{0}")
+        }
+        provide { http.Client.Stub(.empty()), TestHttpClient, std.sys.Stdio.Capture } {
+            let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+            http.ClientStubCtrl.on_get("/fake.m3u8", 200u16, fake)
+            std.sys.Stdio.Capture.clear_stderr()
+            let r2 = ie.extract_m3u8_formats_and_subtitles_opts("http://127.0.0.1:9/fake.m3u8", "", Option.None, false)?
+            let err2: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err2.contains("WARNING")
+            assert r2.0.len() == 0u64
+            assert r2.1.len() == 0u64
+        }
+    }
+}
+
+test "test_netrc_present" {
+    let defs: Vec<ExtractorDef> = gen_extractors()
+    let checked: u64 = 0u64
+    for def in defs {
+        let ie: InfoExtractor = InfoExtractor.new(def.ie_key.clone(), def.name.clone())
+        if ie.supports_login {
+            assert ie.netrc_machine.len() > 0u64
+        }
+        checked += 1u64
+    }
+    assert checked == defs.len()
 }

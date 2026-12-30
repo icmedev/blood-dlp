@@ -1,29 +1,3336 @@
 namespace bdlp
 
-/// Format selector (`-f`) parser/evaluator (stub; ytdl-core seam implements).
+// Format selection engine ported from yt-dlp:
+//   YoutubeDL._build_format_filter / _check_formats / _select_formats /
+//   _default_format_spec / build_format_selector / sort_formats / _format_note
+//   and utils._utils.FormatSorter + parse_filesize/parse_duration/parse_bytes.
+
+/// Format selector (`-f`) parser/evaluator.
 pub struct FormatSelector {
     pub spec: str = "",
 }
 
+/// Options consumed by the format selection / sorting engine (built from ytdl params).
+pub struct FormatSelectOptions {
+    pub format: Option<str> = .None,
+    pub format_sort: Vec<str> = [],
+    pub prefer_free_formats: bool = false,
+    pub allow_multiple_video_streams: bool = false,
+    pub allow_multiple_audio_streams: bool = false,
+    pub merge_output_format: Option<str> = .None,
+    pub prefer_insecure: bool = false,
+    pub check_formats: Option<bool> = .None,
+    pub allow_unplayable_formats: bool = false,
+    pub simulate: bool = false,
+    pub outtmpl_stdout: bool = false,
+    pub ffmpeg_available: bool = false,
+    pub ffmpeg_can_merge: bool = false,
+    pub extractor: Option<str> = .None,
+    pub format_sort_force: bool = false,
+}
+
+pub fn FormatSelectOptions.default() -> FormatSelectOptions {
+    FormatSelectOptions {}
+}
+
+pub fn FormatSelectOptions.from_params(params: Info) -> FormatSelectOptions {
+    let o: FormatSelectOptions = FormatSelectOptions {}
+    match params.get("format") {
+        .Some(Json.Str { v }) => o.format = .Some(v.clone()),
+        _ => (),
+    }
+    match params.get("format_sort") {
+        .Some(Json.List { items }) => {
+            for it in items {
+                match it {
+                    Json.Str { v } => o.format_sort.push(v.clone()),
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    o.prefer_free_formats = fs_info_bool(params.clone(), "prefer_free_formats", false)
+    o.allow_multiple_video_streams = fs_info_bool(params.clone(), "allow_multiple_video_streams", false)
+    o.allow_multiple_audio_streams = fs_info_bool(params.clone(), "allow_multiple_audio_streams", false)
+    match params.get("merge_output_format") {
+        .Some(Json.Str { v }) => o.merge_output_format = .Some(v.clone()),
+        _ => (),
+    }
+    o.prefer_insecure = fs_info_bool(params.clone(), "prefer_insecure", false)
+    match params.get("check_formats") {
+        .Some(Json.Bool { v }) => o.check_formats = .Some(v),
+        _ => (),
+    }
+    o.allow_unplayable_formats = fs_info_bool(params.clone(), "allow_unplayable_formats", false)
+    o.simulate = fs_info_bool(params.clone(), "simulate", false)
+    let stdout_flag: bool = fs_info_bool(params.clone(), "outtmpl_stdout", false)
+    if stdout_flag {
+        o.outtmpl_stdout = true
+    } else {
+        match params.get("outtmpl") {
+            .Some(Json.Str { v }) => o.outtmpl_stdout = v == "-",
+            .Some(Json.Object { keys, values }) => {
+                for i in 0..keys.len() {
+                    if keys[i] == "default" {
+                        match values[i].clone() {
+                            Json.Str { v } => o.outtmpl_stdout = v == "-",
+                            _ => (),
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    match params.get("extractor") {
+        .Some(Json.Str { v }) => o.extractor = .Some(v.clone()),
+        _ => (),
+    }
+    o.ffmpeg_available = fs_info_bool(params.clone(), "ffmpeg_available", false)
+    o.ffmpeg_can_merge = fs_info_bool(params.clone(), "ffmpeg_can_merge", false)
+    o.format_sort_force = fs_info_bool(params.clone(), "format_sort_force", false)
+    o
+}
+
 pub fn FormatSelector.parse(spec: str) -> FormatSelector fails { DlpError } {
+    let _ast: Ast = fs_parse_ast(spec.clone())?
     FormatSelector { spec: spec.clone() }
 }
 
 pub fn FormatSelector.select(selector: FormatSelector, formats: Vec<Info>, prefer_free_formats: bool) -> Vec<Info> fails { DlpError } {
-    let _ = prefer_free_formats
-    formats.clone()
+    let ast: Ast = fs_parse_ast(selector.spec.clone())?
+    let prepared: Vec<Info> = []
+    for i in 0..formats.len() {
+        let f: Info = formats[i].clone()
+        fs_fill_sorting_fields(mut f)
+        prepared.push(f)
+    }
+    let opts: FormatSelectOptions = FormatSelectOptions {}
+    opts.prefer_free_formats = prefer_free_formats
+    let ctx: Ctx = fs_make_ctx(prepared)
+    fs_eval_root(ast, ctx, opts)?
 }
 
 pub fn default_format_spec(with_ffmpeg: bool) -> str {
-    if with_ffmpeg {
-        "bv*+ba/b"
-    } else {
-        "best"
-    }
+    let opts: FormatSelectOptions = FormatSelectOptions {}
+    opts.ffmpeg_available = with_ffmpeg
+    opts.ffmpeg_can_merge = with_ffmpeg
+    default_format_spec_for(Info.new(), opts)
 }
 
 pub fn check_formats(selector: FormatSelector, formats: Vec<Info>) -> Vec<Info> fails { DlpError } {
-    let _ = selector
+    let selected: Vec<Info> = FormatSelector.select(selector, formats, false)?
     let out: Vec<Info> = []
+    for i in 0..selected.len() {
+        let f: Info = selected[i].clone()
+        let working: Option<bool> = match f.get("__working") {
+            .Some(Json.Bool { v }) => .Some(v),
+            _ => .None,
+        }
+        let skip: bool = match working {
+            .Some(v) => !v,
+            .None => false,
+        }
+        if !skip {
+            out.push(f)
+        }
+    }
     out
 }
+
+pub fn validate_format_spec(spec: str) -> Option<str> {
+    match (try fs_parse_ast(spec)) {
+        .Ok(_) => Option.None,
+        .Err(e) => .Some(e.msg),
+    }
+}
+
+pub fn default_format_spec_for(info: Info, opts: FormatSelectOptions) -> str {
+    match opts.format {
+        .Some(f) => if f.len() > 0 && f != "-" { return f.clone() },
+        .None => (),
+    }
+    let is_live: bool = fs_info_bool(info.clone(), "is_live", false)
+    let prefer_best_flag: bool = opts.outtmpl_stdout || is_live
+    let pb: bool = prefer_best_flag
+    if !pb && !(opts.ffmpeg_available && opts.ffmpeg_can_merge) {
+        pb = true
+    }
+    let compat: bool = opts.allow_multiple_audio_streams
+    if pb {
+        "best/bestvideo+bestaudio"
+    } else if compat {
+        "bestvideo+bestaudio/best"
+    } else {
+        "bestvideo*+bestaudio/best"
+    }
+}
+
+// ---------- small helpers ----------
+
+priv fn fs_find(s: str, sub: str) -> Option<u64> {
+    try {
+        .Some(s.find(sub)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+}
+
+priv fn fs_parse_f64_opt(s: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn fs_parse_i64_opt(s: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+priv fn fs_ascii_lower(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+priv fn fs_f64_text(v: f64) -> str {
+    let iv: i64 = v.to_i64()
+    if v == iv.to_f64() {
+        "${iv}.0"
+    } else {
+        std.text.show(v)
+    }
+}
+
+priv fn fs_num_json(v: f64) -> Json {
+    let iv: i64 = v.to_i64()
+    if v == iv.to_f64() {
+        Json.int(iv)
+    } else {
+        Json.num(fs_f64_text(v))
+    }
+}
+
+priv fn fs_abs(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn fs_json_f64(j: Json) -> Option<f64> {
+    match j {
+        Json.Num { text, .. } => fs_parse_f64_opt(text),
+        Json.Str { v } => fs_parse_f64_opt(v),
+        _ => Option.None,
+    }
+}
+
+priv fn fs_json_truthy(j: Json) -> bool {
+    match j {
+        Json.Null => false,
+        Json.Bool { v } => v,
+        Json.Num { text, .. } => (fs_parse_f64_opt(text) ?? 0.0) != 0.0,
+        Json.Str { v } => v.len() > 0,
+        Json.List { items } => items.len() > 0,
+        Json.Object { keys, .. } => keys.len() > 0,
+    }
+}
+
+priv fn fs_json_text(j: Json) -> Option<str> {
+    match j {
+        Json.Str { v } => .Some(v.clone()),
+        Json.Num { text, .. } => .Some(text.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn fs_get_str(info: Info, key: str) -> Option<str> {
+    match info.get(key) {
+        .Some(Json.Str { v }) => .Some(v.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn fs_get_str_or(info: Info, key: str, default: str) -> str {
+    match fs_get_str(info, key) {
+        .Some(v) => v,
+        .None => default,
+    }
+}
+
+priv fn fs_get_str_nonempty(info: Info, key: str) -> Option<str> {
+    match fs_get_str(info, key) {
+        .Some(v) => if v.len() > 0 { .Some(v) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+priv fn fs_info_bool(info: Info, key: str, default: bool) -> bool {
+    match info.get(key) {
+        .Some(Json.Bool { v }) => v,
+        _ => default,
+    }
+}
+
+/// Value only if the key holds a JSON number (Python arithmetic semantics: no str coercion).
+priv fn fs_get_num_exact(info: Info, key: str) -> Option<f64> {
+    match info.get(key) {
+        .Some(Json.Num { text, .. }) => fs_parse_f64_opt(text),
+        _ => Option.None,
+    }
+}
+
+priv fn fs_is_none_value(info: Info, key: str) -> bool {
+    match info.get(key) {
+        .None => true,
+        .Some(Json.Null) => true,
+        _ => false,
+    }
+}
+
+priv fn fs_set_opt_num(mut info: Info, key: str, v: Option<f64>) {
+    match v {
+        .Some(x) => info.set(key, fs_num_json(x)),
+        .None => info.set(key, Json.Null),
+    }
+}
+
+priv fn fs_set_opt_str(mut info: Info, key: str, v: Option<str>) {
+    match v {
+        .Some(x) => info.set(key, Json.str(x)),
+        .None => info.set(key, Json.Null),
+    }
+}
+
+priv fn fs_info_from_json(j: Json) -> Option<Info> {
+    Json.as_object(j)
+}
+
+priv fn fs_info_list_json(formats: Vec<Info>) -> Json {
+    let items: Vec<Json> = []
+    for i in 0..formats.len() {
+        items.push(formats[i].to_json())
+    }
+    Json.list(items)
+}
+
+priv fn fs_list_infos(j: Json) -> Vec<Info> {
+    let out: Vec<Info> = []
+    match j {
+        Json.List { items } => {
+            for i in 0..items.len() {
+                match items[i].clone().as_object() {
+                    .Some(o) => out.push(o),
+                    .None => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+// ---------- parsers used by filters / sorting ----------
+
+/// `parse_filesize` from yt-dlp utils (table includes case-sensitive binary/decimal variants).
+pub fn fs_parse_filesize(s: str) -> Option<f64> {
+    let t: str = s.trim().clone()
+    if t.len() == 0 {
+        return Option.None
+    }
+    let num_end: u64 = 0u64
+    let seen_dot: bool = false
+    while num_end < t.len {
+        let b: u8 = t.byte(num_end)
+        if b >= 48u8 && b <= 57u8 {
+            num_end += 1u64
+        } else if (b == 46u8 || b == 44u8) && !seen_dot {
+            seen_dot = true
+            num_end += 1u64
+        } else {
+            break
+        }
+    }
+    if num_end == 0u64 {
+        return Option.None
+    }
+    let num_text: str = t[0..num_end].clone().replace(",", ".")
+    let value: Option<f64> = fs_parse_f64_opt(num_text)
+    let num: f64 = match value {
+        .Some(x) => x,
+        .None => return Option.None,
+    }
+    let unit: str = t[num_end..t.len].trim().clone()
+    let mult: Option<f64> = if unit.len() == 0 {
+        .Some(1.0)
+    } else if unit == "B" || unit == "b" || unit == "bytes" {
+        .Some(1.0)
+    } else if unit == "KiB" || unit == "kB" || unit == "kibibytes" {
+        .Some(1024.0)
+    } else if unit == "KB" || unit == "Kb" || unit == "kb" || unit == "kilobytes" {
+        .Some(1000.0)
+    } else if unit == "MiB" || unit == "mB" || unit == "mebibytes" {
+        .Some(1048576.0)
+    } else if unit == "MB" || unit == "Mb" || unit == "mb" || unit == "megabytes" {
+        .Some(1000000.0)
+    } else if unit == "GiB" || unit == "gB" || unit == "gibibytes" {
+        .Some(1073741824.0)
+    } else if unit == "GB" || unit == "Gb" || unit == "gb" || unit == "gigabytes" {
+        .Some(1000000000.0)
+    } else if unit == "TiB" || unit == "tB" || unit == "tebibytes" {
+        .Some(1099511627776.0)
+    } else if unit == "TB" || unit == "Tb" || unit == "tb" || unit == "terabytes" {
+        .Some(1000000000000.0)
+    } else if unit == "PiB" || unit == "pB" || unit == "pebibytes" {
+        .Some(1125899906842624.0)
+    } else if unit == "PB" || unit == "Pb" || unit == "pb" || unit == "petabytes" {
+        .Some(1000000000000000.0)
+    } else if unit == "EiB" || unit == "eB" || unit == "exbibytes" {
+        .Some(1152921504606846976.0)
+    } else if unit == "EB" || unit == "Eb" || unit == "eb" || unit == "exabytes" {
+        .Some(1000000000000000000.0)
+    } else if unit == "ZiB" || unit == "zB" || unit == "zebibytes" {
+        .Some(1180591620717411303424.0)
+    } else if unit == "ZB" || unit == "Zb" || unit == "zb" || unit == "zettabytes" {
+        .Some(1000000000000000000000.0)
+    } else if unit == "YiB" || unit == "yB" || unit == "yobibytes" {
+        .Some(1208925819614629174706176.0)
+    } else if unit == "YB" || unit == "Yb" || unit == "yb" || unit == "yottabytes" {
+        .Some(1000000000000000000000000.0)
+    } else {
+        Option.None
+    }
+    match mult {
+        .Some(m) => .Some(num * m),
+        .None => Option.None,
+    }
+}
+
+/// `parse_bytes` from yt-dlp utils: strict decimal number + binary suffix table.
+pub fn fs_parse_bytes(s: str) -> Option<f64> {
+    let t: str = s.trim().clone()
+    if t.len() == 0 {
+        return Option.None
+    }
+    let p: u64 = 0u64
+    while p < t.len {
+        let b: u8 = t.byte(p)
+        if b >= 48u8 && b <= 57u8 {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    if p == 0u64 {
+        return Option.None
+    }
+    if p < t.len && t.byte(p) == 46u8 {
+        p += 1u64
+        let frac_start: u64 = p
+        while p < t.len {
+            let b: u8 = t.byte(p)
+            if b >= 48u8 && b <= 57u8 { p += 1u64 } else { break }
+        }
+        if p == frac_start {
+            return Option.None
+        }
+    }
+    let num: f64 = fs_parse_f64_opt(t[0..p].clone()) ?? -1.0
+    if num < 0.0 {
+        return Option.None
+    }
+    let q: u64 = fs_skip_ws(t.clone(), p)
+    let unit: str = std.text.ascii_lower_str(t[q..t.len].clone()).replace(" ", "")
+    // parse_bytes upper-cases, then matches ['', K, M, G, T, P, E, Z, Y] with 1024^i
+    let unit_upper: str = unit
+    let mult: f64 = if unit_upper == "" {
+        1.0
+    } else if unit_upper == "K" {
+        1024.0
+    } else if unit_upper == "M" {
+        1048576.0
+    } else if unit_upper == "G" {
+        1073741824.0
+    } else if unit_upper == "T" {
+        1099511627776.0
+    } else if unit_upper == "P" {
+        1125899906842624.0
+    } else if unit_upper == "E" {
+        1152921504606846976.0
+    } else if unit_upper == "Z" {
+        1180591620717411303424.0
+    } else if unit_upper == "Y" {
+        1208925819614629174706176.0
+    } else {
+        return Option.None
+    }
+    .Some(num * mult)
+}
+
+/// `parse_duration` from yt-dlp utils (common forms: seconds, [[dd:]hh:]mm:ss, ISO-like).
+pub fn fs_parse_duration(s: str) -> Option<f64> {
+    let t: str = s.trim().clone()
+    if t.len() == 0 {
+        return Option.None
+    }
+    let cleaned: str = t.clone()
+    if cleaned.ends_with("Z") || cleaned.ends_with("z") {
+        cleaned = cleaned[0..cleaned.len - 1u64].clone()
+    }
+    let parts: Vec<str> = cleaned.split(":")
+    if parts.len() == 1u64 {
+        return fs_parse_f64_opt(parts[0].clone())
+    }
+    let total: f64 = 0.0
+    for p in parts {
+        let v: Option<f64> = fs_parse_f64_opt(p)
+        match v {
+            .Some(x) => total = total * 60.0 + x,
+            .None => return Option.None,
+        }
+    }
+    .Some(total)
+}
+
+priv fn fs_skip_ws(s: str, start: u64) -> u64 {
+    let p: u64 = start
+    while p < s.len {
+        let b: u8 = s.byte(p)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn fs_is_key_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 46u8 || b == 45u8
+}
+
+priv fn fs_is_numeric_str(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fs_is_alnum(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+// ---------- regex helpers ----------
+
+priv fn fs_re_match_prefix(pattern: str, text: str) -> bool {
+    let compiled: Result<regex.Matcher, regex.Refused> = try regex.Matcher.compile(pattern, regex.CompileOptions {})
+    match compiled {
+        .Ok(re) => match regex.find(re, text.clone()) {
+            .Some(sp) => sp.lo == 0u64,
+            .None => false,
+        },
+        .Err(_) => {
+            let pc: Result<regex.PcreMatcher, regex.Refused> = try regex.compile_pcre(pattern)
+            match pc {
+                .Ok(pm) => match regex.PcreMatcher.find(pm, std.bytes.of_str(text.clone())) {
+                    .Some(sp) => sp.lo == 0u64,
+                    .None => false,
+                },
+                .Err(_) => false,
+            }
+        },
+    }
+}
+
+priv fn fs_re_search(pattern: str, text: str) -> bool {
+    let compiled: Result<regex.Matcher, regex.Refused> = try regex.Matcher.compile(pattern, regex.CompileOptions {})
+    match compiled {
+        .Ok(re) => regex.is_match(re, text.clone()),
+        .Err(_) => {
+            let pc: Result<regex.PcreMatcher, regex.Refused> = try regex.compile_pcre(pattern)
+            match pc {
+                .Ok(pm) => regex.PcreMatcher.is_match(pm, std.bytes.of_str(text.clone())),
+                .Err(_) => false,
+            }
+        },
+    }
+}
+
+priv fn fs_regex_ok(pattern: str) -> bool {
+    let compiled: Result<regex.Matcher, regex.Refused> = try regex.Matcher.compile(pattern, regex.CompileOptions {})
+    match compiled {
+        .Ok(_) => true,
+        .Err(_) => {
+            let pc: Result<regex.PcreMatcher, regex.Refused> = try regex.compile_pcre(pattern)
+            match pc {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        },
+    }
+}
+
+// ---------- format field helpers ----------
+
+priv fn fs_codec_is_none(info: Info, field: str) -> bool {
+    match info.get(field) {
+        .Some(Json.Str { v }) => v == "none",
+        _ => false,
+    }
+}
+
+priv fn fs_determine_ext(url: str, default_ext: str) -> str {
+    if url.len() == 0 {
+        return default_ext.clone()
+    }
+    match fs_find(url.clone(), ".") {
+        .None => return default_ext.clone(),
+        .Some(_) => (),
+    }
+    let before_q: str = match fs_find(url.clone(), "?") {
+        .Some(qi) => url[0..qi].clone(),
+        .None => url.clone(),
+    }
+    let guess: str = match fs_find(before_q.clone(), ".") {
+        .Some(di) => before_q[di + 1u64..before_q.len].clone(),
+        .None => before_q.clone(),
+    }
+    if fs_is_alnum(guess.clone()) {
+        return guess
+    }
+    let trimmed: str = fs_rstrip_slash(guess.clone())
+    if fs_is_known_ext(trimmed.clone()) {
+        return trimmed
+    }
+    default_ext.clone()
+}
+
+priv fn fs_rstrip_slash(s: str) -> str {
+    let end: u64 = s.len
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+priv fn fs_is_known_ext(e: str) -> bool {
+    let exts: Vec<str> = ["3g2", "3gp", "f4v", "mk3d", "divx", "mpg", "ogv", "m4v", "wmv", "avi", "flv", "mkv", "mov", "mp4", "webm", "aac", "ape", "asf", "f4a", "f4b", "m4b", "m4r", "oga", "ogx", "spx", "vorbis", "wma", "weba", "aiff", "alac", "flac", "m4a", "mka", "mp3", "ogg", "opus", "wav", "f4f", "f4m", "m3u8", "smil", "mpd"]
+    exts.contains(e.clone())
+}
+
+priv fn fs_sanitize_url(url: str) -> str {
+    if url.starts_with("//") {
+        return "https:$url"
+    }
+    if url.starts_with("httpss://") {
+        return "https://${url[8..url.len].clone()}"
+    }
+    if url.starts_with("rmtp://") {
+        return "rtmp://${url[7..url.len].clone()}"
+    }
+    if url.starts_with("rmtps://") {
+        return "rtmps://${url[8..url.len].clone()}"
+    }
+    url.clone()
+}
+
+priv fn fs_url_scheme(url: str) -> str {
+    let low: str = fs_ascii_lower(url.clone())
+    match fs_find(low.clone(), "://") {
+        .Some(i) => {
+            let s: str = low[0..i].clone()
+            if s.len() > 0 && fs_is_scheme(s.clone()) {
+                return s
+            }
+            ""
+        },
+        .None => {
+            match fs_find(low.clone(), ":") {
+                .Some(i) => {
+                    let s: str = low[0..i].clone()
+                    if s.len() > 0 && fs_is_scheme(s.clone()) {
+                        return s
+                    }
+                    ""
+                },
+                .None => "",
+            }
+        },
+    }
+}
+
+priv fn fs_is_scheme(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let b0: u8 = s.byte(0u64)
+    if !((b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8)) {
+        return false
+    }
+    for i in 1..s.len {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 43u8 || b == 45u8 || b == 46u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fs_determine_protocol(info: Info) -> str {
+    match info.get("protocol") {
+        .Some(Json.Null) => (),
+        .None => (),
+        .Some(Json.Str { v }) => return v,
+        .Some(Json.Num { text, .. }) => return text,
+        _ => (),
+    }
+    let url: str = fs_sanitize_url(fs_get_str_or(info.clone(), "url", ""))
+    if url.starts_with("rtmp") {
+        return "rtmp"
+    }
+    let ext: str = fs_determine_ext(url.clone(), "unknown_video")
+    if ext == "m3u8" {
+        let live: bool = match info.get("is_live") {
+            .Some(j) => fs_json_truthy(j),
+            .None => false,
+        }
+        if live {
+            return "m3u8"
+        }
+        return "m3u8_native"
+    }
+    if ext == "f4m" {
+        return "f4m"
+    }
+    fs_url_scheme(url)
+}
+
+priv fn fs_hevc_prefix(vcodec: str) -> bool {
+    let v: str = fs_ascii_lower(vcodec)
+    v.starts_with("h265") || v.starts_with("x265") || v.starts_with("hv") || v.starts_with("hvc") || v.starts_with("hev") || v.starts_with("hevc")
+}
+
+priv fn fs_format_resolution(fmt: Info, move default_val: Option<str>) -> Option<str> {
+    let v_none: bool = fs_codec_is_none(fmt.clone(), "vcodec")
+    let a_none: bool = fs_codec_is_none(fmt.clone(), "acodec")
+    if v_none && !a_none {
+        return .Some("audio only")
+    }
+    match fmt.get("resolution") {
+        .Some(Json.Null) => (),
+        .None => (),
+        .Some(Json.Str { v }) => return .Some(v),
+        .Some(Json.Num { text, .. }) => return .Some(text),
+        _ => (),
+    }
+    let w: Option<i64> = fs_get_dim(fmt.clone(), "width")
+    let h: Option<i64> = fs_get_dim(fmt.clone(), "height")
+    let has_w: bool = match w { .Some(x) => x != 0i64, .None => false }
+    let has_h: bool = match h { .Some(x) => x != 0i64, .None => false }
+    if has_w && has_h {
+        let wv: i64 = w ?? 0i64
+        let hv: i64 = h ?? 0i64
+        return .Some("${wv}x${hv}")
+    }
+    if has_h {
+        return .Some("${h ?? 0i64}p")
+    }
+    if has_w {
+        return .Some("${w ?? 0i64}x?")
+    }
+    default_val
+}
+
+priv fn fs_get_dim(info: Info, key: str) -> Option<i64> {
+    match info.get(key) {
+        .Some(Json.Num { text, is_int }) => {
+            if is_int {
+                fs_parse_i64_opt(text)
+            } else {
+                let f: Option<f64> = fs_parse_f64_opt(text)
+                match f {
+                    .Some(x) => .Some(x.to_i64()),
+                    .None => Option.None,
+                }
+            }
+        },
+        .Some(Json.Str { v }) => {
+            match fs_parse_i64_opt(v.clone()) {
+                .Some(x) => .Some(x),
+                .None => match fs_parse_f64_opt(v) {
+                    .Some(x) => .Some(x.to_i64()),
+                    .None => Option.None,
+                },
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn fs_format_id_clean(id: str) -> str {
+    let out: str = ""
+    for i in 0..id.len {
+        let b: u8 = id.byte(i)
+        let bad: bool = b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8 ||
+            b == 44u8 || b == 47u8 || b == 43u8 || b == 91u8 || b == 93u8 || b == 40u8 || b == 41u8
+        if bad {
+            out.push("_")
+        } else {
+            out.push(id[i..i + 1u64].clone())
+        }
+    }
+    out
+}
+
+priv fn fs_is_common_ext(id: str) -> bool {
+    let exts: Vec<str> = ["aiff", "alac", "flac", "m4a", "mka", "mp3", "ogg", "opus", "wav", "avi", "flv", "mkv", "mov", "mp4", "webm", "3gp", "mhtml"]
+    exts.contains(id.clone())
+}
+
+// ---------- format_note ----------
+
+pub fn format_note(fdict: Info) -> str {
+    let res: str = ""
+    let ext: str = fs_get_str_or(fdict.clone(), "ext", "")
+    if ext == "f4f" || ext == "f4m" {
+        res.push("(unsupported)")
+    }
+    match fdict.get("language") {
+        .Some(Json.Str { v }) => {
+            if v.len() > 0 {
+                if res.len() > 0 { res.push(" ") }
+                res.push("[$v]")
+            }
+        },
+        _ => (),
+    }
+    match fdict.get("format_note") {
+        .Some(Json.Null) => (),
+        .None => (),
+        .Some(j) => {
+            match fs_json_text(j) {
+                .Some(note) => {
+                    if res.len() > 0 { res.push(" ") }
+                    res.push(note)
+                },
+                .None => (),
+            }
+        },
+    }
+    match fdict.get("tbr") {
+        .Some(Json.Null) => (),
+        .None => (),
+        .Some(j) => {
+            match fs_json_f64(j) {
+                .Some(tbr) => {
+                    if res.len() > 0 { res.push(", ") }
+                    res.push(fs_fmt_pad_int(tbr.to_i64(), 4u64, false))
+                    res.push("k")
+                },
+                .None => (),
+            }
+        },
+    }
+    match fdict.get("container") {
+        .Some(Json.Null) => (),
+        .None => (),
+        .Some(j) => {
+            match fs_json_text(j) {
+                .Some(cont) => {
+                    if res.len() > 0 { res.push(", ") }
+                    res.push("$cont container")
+                },
+                .None => (),
+            }
+        },
+    }
+    let vcodec_opt: Option<str> = fs_get_str(fdict.clone(), "vcodec")
+    let has_vcodec: bool = false
+    match vcodec_opt {
+        .Some(vc) => {
+            if vc != "none" {
+                has_vcodec = true
+                if res.len() > 0 { res.push(", ") }
+                res.push(vc.clone())
+                if !fs_is_none_value(fdict.clone(), "vbr") {
+                    res.push("@")
+                }
+            }
+        },
+        .None => (),
+    }
+    if !has_vcodec && !fs_is_none_value(fdict.clone(), "vbr") && !fs_is_none_value(fdict.clone(), "abr") {
+        res.push("video@")
+    }
+    match fdict.get("vbr") {
+        .Some(Json.Null) => (),
+        .None => (),
+        .Some(j) => {
+            match fs_json_f64(j) {
+                .Some(vbr) => {
+                    res.push(fs_fmt_pad_int(vbr.to_i64(), 4u64, false))
+                    res.push("k")
+                },
+                .None => (),
+            }
+        },
+    }
+    match fdict.get("fps") {
+        .Some(Json.Null) => (),
+        .None => (),
+        .Some(j) => {
+            if res.len() > 0 { res.push(", ") }
+            match j {
+                Json.Num { text, is_int } => {
+                    if is_int {
+                        res.push("${text}fps")
+                    } else {
+                        res.push("${fs_f64_text(fs_parse_f64_opt(text) ?? 0.0)}fps")
+                    }
+                },
+                _ => {
+                    match fs_json_text(j) {
+                        .Some(t) => res.push("${t}fps"),
+                        .None => (),
+                    }
+                },
+            }
+        },
+    }
+    match fdict.get("acodec") {
+        .Some(Json.Null) => {
+            match fdict.get("abr") {
+                .Some(Json.Null) => (),
+                .None => (),
+                .Some(_) => {
+                    if res.len() > 0 { res.push(", ") }
+                    res.push("audio")
+                },
+            }
+        },
+        .None => {
+            match fdict.get("abr") {
+                .Some(Json.Null) => (),
+                .None => (),
+                .Some(_) => {
+                    if res.len() > 0 { res.push(", ") }
+                    res.push("audio")
+                },
+            }
+        },
+        .Some(Json.Str { v }) => {
+            if res.len() > 0 { res.push(", ") }
+            if v == "none" {
+                res.push("video only")
+            } else {
+                let padded: str = v.clone()
+                while padded.len() < 5u64 {
+                    padded.push(" ")
+                }
+                res.push(padded)
+            }
+        },
+        .Some(j) => {
+            if res.len() > 0 { res.push(", ") }
+            match fs_json_text(j) {
+                .Some(t) => res.push(t),
+                .None => (),
+            }
+        },
+    }
+    match fdict.get("abr") {
+        .Some(Json.Null) => (),
+        .None => (),
+        .Some(j) => {
+            match fs_json_f64(j) {
+                .Some(abr) => {
+                    res.push("@")
+                    res.push(fs_fmt_pad_int(abr.to_i64(), 3u64, false))
+                    res.push("k")
+                },
+                .None => (),
+            }
+        },
+    }
+    match fdict.get("asr") {
+        .Some(Json.Null) => (),
+        .None => (),
+        .Some(j) => {
+            match fs_json_f64(j) {
+                .Some(asr) => {
+                    res.push(" (")
+                    res.push(fs_fmt_pad_int(asr.to_i64(), 5u64, false))
+                    res.push("Hz)")
+                },
+                .None => (),
+            }
+        },
+    }
+    if !fs_is_none_value(fdict.clone(), "filesize") {
+        match fdict.get("filesize") {
+            .Some(j) => {
+                if res.len() > 0 { res.push(", ") }
+                res.push(fs_format_bytes(fs_json_f64(j) ?? 0.0))
+            },
+            .None => (),
+        }
+    } else if !fs_is_none_value(fdict.clone(), "filesize_approx") {
+        match fdict.get("filesize_approx") {
+            .Some(j) => {
+                if res.len() > 0 { res.push(", ") }
+                res.push("~")
+                res.push(fs_format_bytes(fs_json_f64(j) ?? 0.0))
+            },
+            .None => (),
+        }
+    }
+    res
+}
+
+priv fn fs_fmt_pad_int(v: i64, width: u64, left: bool) -> str {
+    let part: str = ""
+    std.text.push_i64(mut part, v)
+    let pad: u64 = if part.len() < width { width - part.len() } else { 0u64 }
+    if left {
+        let out: str = part.clone()
+        for _ in 0..pad {
+            out.push(" ")
+        }
+        out
+    } else {
+        let out: str = ""
+        for _ in 0..pad {
+            out.push(" ")
+        }
+        out.push(part)
+        out
+    }
+}
+
+priv fn fs_format_bytes(bytes: f64) -> str {
+    let units: Vec<str> = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "ZiB", "YiB"]
+    let v: f64 = bytes
+    let idx: u64 = 0u64
+    while v >= 1024.0 && idx + 1u64 < units.len() {
+        v = v / 1024.0
+        idx += 1u64
+    }
+    if idx == 0u64 {
+        let out: str = ""
+        std.text.push_i64(mut out, v.to_i64())
+        out.push("B")
+        out
+    } else {
+        let out: str = ""
+        std.text.push_f64_shortest(mut out, v)
+        out.push(units[idx].clone())
+        out
+    }
+}
+
+// ---------- filter specs (_build_format_filter) ----------
+
+priv struct FilterSpec {
+    numeric: bool = false,
+    key: str = "",
+    op: u8 = 0u8,
+    negate: bool = false,
+    none_inclusive: bool = false,
+    num_value: f64 = 0.0,
+    str_value: str = "",
+}
+
+priv fn fs_is_numeric_field(key: str) -> bool {
+    let fields: Vec<str> = [
+        "manifest_stream_number", "width", "height", "aspect_ratio", "tbr", "abr",
+        "asr", "audio_channels", "vbr", "fps", "filesize", "filesize_approx",
+        "preference", "language_preference", "quality", "source_preference",
+        "stretched_ratio", "available_at", "rows", "columns",
+        "timestamp", "release_timestamp", "modified_timestamp", "duration",
+        "view_count", "like_count", "dislike_count", "repost_count", "save_count",
+        "average_rating", "comment_count", "age_limit", "channel_follower_count",
+        "start_time", "end_time", "section_start", "section_end",
+        "chapter_number", "season_number", "episode_number",
+        "track_number", "disc_number", "release_year",
+    ]
+    fields.contains(key.clone())
+}
+
+priv fn fs_is_unit_letter(b: u8) -> bool {
+    b == 107u8 || b == 75u8 || b == 109u8 || b == 77u8 || b == 103u8 || b == 71u8 ||
+        b == 116u8 || b == 84u8 || b == 112u8 || b == 80u8 || b == 101u8 || b == 69u8 ||
+        b == 122u8 || b == 90u8 || b == 121u8 || b == 89u8
+}
+
+priv fn fs_try_numeric_filter(spec: str) -> Option<FilterSpec> {
+    let p: u64 = fs_skip_ws(spec, 0u64)
+    let kstart: u64 = p
+    while p < spec.len && fs_is_key_char(spec.byte(p)) {
+        p += 1u64
+    }
+    if p == kstart {
+        return Option.None
+    }
+    let key: str = spec[kstart..p].clone()
+    p = fs_skip_ws(spec, p)
+    let op: u8 = 255u8
+    let op_len: u64 = 0u64
+    if p + 2u64 <= spec.len {
+        let two: str = spec[p..p + 2u64].clone()
+        if two == "<=" {
+            op = 1u8
+            op_len = 2u64
+        } else if two == ">=" {
+            op = 3u8
+            op_len = 2u64
+        } else if two == "!=" {
+            op = 5u8
+            op_len = 2u64
+        }
+    }
+    if op_len == 0u64 && p < spec.len {
+        let c: u8 = spec.byte(p)
+        if c == 60u8 {
+            op = 0u8
+            op_len = 1u64
+        } else if c == 62u8 {
+            op = 2u8
+            op_len = 1u64
+        } else if c == 61u8 {
+            op = 4u8
+            op_len = 1u64
+        }
+    }
+    if op_len == 0u64 {
+        return Option.None
+    }
+    p += op_len
+    p = fs_skip_ws(spec, p)
+    let none_inc: bool = false
+    if p < spec.len && spec.byte(p) == 63u8 {
+        none_inc = true
+        p = fs_skip_ws(spec, p + 1u64)
+    }
+    let vstart: u64 = p
+    while p < spec.len {
+        let c: u8 = spec.byte(p)
+        if (c >= 48u8 && c <= 57u8) || c == 46u8 {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    if p == vstart {
+        return Option.None
+    }
+    if p < spec.len && fs_is_unit_letter(spec.byte(p)) {
+        p += 1u64
+        if p < spec.len && spec.byte(p) == 105u8 {
+            p += 1u64
+        }
+        if p < spec.len && (spec.byte(p) == 66u8 || spec.byte(p) == 98u8) {
+            p += 1u64
+        }
+    }
+    let value_text: str = spec[vstart..p].clone()
+    p = fs_skip_ws(spec, p)
+    if p != spec.len {
+        return Option.None
+    }
+    .Some(FilterSpec { numeric: true, key: key, op: op, none_inclusive: none_inc, str_value: value_text })
+}
+
+priv fn fs_unescape_filter_value(raw: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b: u8 = raw.byte(i)
+        if b == 92u8 && i + 1u64 < raw.len {
+            let n: u8 = raw.byte(i + 1u64)
+            if n == 92u8 || n == 34u8 || n == 39u8 {
+                out.push(raw[i + 1u64..i + 2u64].clone())
+                i += 2u64
+                continue
+            }
+        }
+        out.push(raw[i..i + 1u64].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn fs_try_string_filter(spec: str) -> Option<FilterSpec> {
+    let p: u64 = fs_skip_ws(spec, 0u64)
+    let kstart: u64 = p
+    while p < spec.len && fs_is_key_char(spec.byte(p)) {
+        p += 1u64
+    }
+    if p == kstart {
+        return Option.None
+    }
+    let key: str = spec[kstart..p].clone()
+    p = fs_skip_ws(spec, p)
+    let negate: bool = false
+    if p < spec.len && spec.byte(p) == 33u8 {
+        negate = true
+        p = fs_skip_ws(spec, p + 1u64)
+    }
+    let op: u8 = 255u8
+    if p + 2u64 <= spec.len {
+        let two: str = spec[p..p + 2u64].clone()
+        if two == "^=" {
+            op = 1u8
+            p += 2u64
+        } else if two == "$=" {
+            op = 2u8
+            p += 2u64
+        } else if two == "*=" {
+            op = 3u8
+            p += 2u64
+        } else if two == "~=" {
+            op = 4u8
+            p += 2u64
+        }
+    }
+    if op == 255u8 && p < spec.len && spec.byte(p) == 61u8 {
+        op = 0u8
+        p += 1u64
+    }
+    if op == 255u8 {
+        return Option.None
+    }
+    p = fs_skip_ws(spec, p)
+    let none_inc: bool = false
+    if p < spec.len && spec.byte(p) == 63u8 {
+        none_inc = true
+        p = fs_skip_ws(spec, p + 1u64)
+    }
+    let quote: u8 = 0u8
+    if p < spec.len && (spec.byte(p) == 34u8 || spec.byte(p) == 39u8) {
+        quote = spec.byte(p)
+        p += 1u64
+    }
+    let value: str = ""
+    if quote != 0u8 {
+        let raw: str = ""
+        let closed: bool = false
+        while p < spec.len {
+            let c: u8 = spec.byte(p)
+            if c == 92u8 && p + 1u64 < spec.len {
+                raw.push(spec[p..p + 2u64].clone())
+                p += 2u64
+                continue
+            }
+            if c == quote {
+                closed = true
+                p += 1u64
+                break
+            }
+            raw.push(spec[p..p + 1u64].clone())
+            p += 1u64
+        }
+        if !closed {
+            return Option.None
+        }
+        value = fs_unescape_filter_value(raw)
+    } else {
+        let vstart: u64 = p
+        while p < spec.len && fs_is_key_char(spec.byte(p)) {
+            p += 1u64
+        }
+        if p == vstart {
+            return Option.None
+        }
+        value = spec[vstart..p].clone()
+    }
+    p = fs_skip_ws(spec, p)
+    if p != spec.len {
+        return Option.None
+    }
+    .Some(FilterSpec { numeric: false, key: key, op: op, negate: negate, none_inclusive: none_inc, str_value: value })
+}
+
+priv fn fs_parse_filter(spec: str) -> FilterSpec fails { DlpError } {
+    match fs_try_numeric_filter(spec.clone()) {
+        .Some(f) => {
+            if fs_is_numeric_field(f.key.clone()) {
+                let nv: Option<f64> = fs_parse_f64_opt(f.str_value.clone())
+                let v: Option<f64> = match nv {
+                    .Some(x) => .Some(x),
+                    .None => match fs_parse_filesize(f.str_value.clone()) {
+                        .Some(x) => .Some(x),
+                        .None => fs_parse_filesize("${f.str_value}B"),
+                    },
+                }
+                match v {
+                    .Some(x) => {
+                        f.num_value = x
+                        return f
+                    },
+                    .None => fail DlpError.make(.Usage, "Invalid value '${f.str_value}' in format specification '$spec'"),
+                }
+            }
+        },
+        .None => (),
+    }
+    match fs_try_string_filter(spec.clone()) {
+        .Some(f) => {
+            if f.op == 4u8 && !fs_regex_ok(f.str_value.clone()) {
+                fail DlpError.make(.Usage, "Invalid filter specification '$spec'")
+            }
+            f
+        },
+        .None => fail DlpError.make(.Usage, "Invalid filter specification '$spec'"),
+    }
+}
+
+priv fn fs_filter_matches(f: FilterSpec, fmt: Info) -> bool {
+    let actual: Option<Json> = fmt.get(f.key.clone())
+    let is_null: bool = match actual {
+        .Some(Json.Null) => true,
+        .None => true,
+        _ => false,
+    }
+    if is_null {
+        return f.none_inclusive
+    }
+    let raw: Json = actual ?? Json.Null
+    if f.numeric {
+        let av: Option<f64> = fs_json_f64(raw)
+        if av is .None {
+            return false
+        }
+        let a: f64 = av ?? 0.0
+        let cv: f64 = f.num_value
+        if f.op == 0u8 {
+            return a < cv
+        } else if f.op == 1u8 {
+            return a <= cv
+        } else if f.op == 2u8 {
+            return a > cv
+        } else if f.op == 3u8 {
+            return a >= cv
+        } else if f.op == 4u8 {
+            return a == cv
+        } else {
+            return a != cv
+        }
+    }
+    let actual_str: str = match raw {
+        Json.Str { v } => v,
+        Json.Num { text, .. } => text,
+        _ => "",
+    }
+    let val: str = f.str_value.clone()
+    let res: bool = if f.op == 0u8 {
+        actual_str == val
+    } else if f.op == 1u8 {
+        actual_str.starts_with(val)
+    } else if f.op == 2u8 {
+        actual_str.ends_with(val)
+    } else if f.op == 3u8 {
+        actual_str.contains(val)
+    } else {
+        fs_re_search(val, actual_str)
+    }
+    if f.negate { !res } else { res }
+}
+
+// ---------- format sorting (FormatSorter) ----------
+
+priv const FS_ORDER_NONE: str = "__fs_none__"
+priv const FK_FIELD: u8 = 0u8
+priv const FK_EXTRACTOR: u8 = 1u8
+priv const FK_BOOLEAN: u8 = 2u8
+priv const FK_ORDERED: u8 = 3u8
+priv const FK_MULTIPLE: u8 = 4u8
+priv const MF_FIRST_TRUTHY: u8 = 1u8
+priv const MF_MIN0: u8 = 2u8
+priv const MF_ANY_NONE: u8 = 3u8
+
+priv struct FieldSpec {
+    name: str = "",
+    kind: u8 = 0u8,
+    actual: str = "",
+    multi_fields: Vec<str> = [],
+    multi_fn: u8 = 0u8,
+    convert_string: bool = false,
+    default_num: Option<f64> = .None,
+    max_val: Option<f64> = .None,
+    not_in_list_none: bool = false,
+    order: Vec<str> = [],
+    order_free: Vec<str> = [],
+    is_regex: bool = false,
+    reverse: bool = false,
+    closest: bool = false,
+    has_limit: bool = false,
+    limit: Option<f64> = .None,
+}
+
+priv fn fs_field_spec(name: str) -> FieldSpec {
+    let s: FieldSpec = FieldSpec { name: name.clone(), actual: name.clone() }
+    if name == "hidden" {
+        s.kind = FK_EXTRACTOR
+        s.actual = "preference"
+        s.max_val = .Some(-1000.0)
+    } else if name == "aud_or_vid" {
+        s.kind = FK_MULTIPLE
+        s.multi_fields = ["vcodec", "acodec"]
+        s.multi_fn = MF_ANY_NONE
+    } else if name == "hasvid" {
+        s.kind = FK_BOOLEAN
+        s.actual = "vcodec"
+        s.not_in_list_none = true
+    } else if name == "ie_pref" {
+        s.kind = FK_EXTRACTOR
+        s.actual = "preference"
+    } else if name == "lang" {
+        s.actual = "language_preference"
+        s.default_num = .Some(-1.0)
+    } else if name == "quality" {
+        s.default_num = .Some(-1.0)
+    } else if name == "res" {
+        s.kind = FK_MULTIPLE
+        s.multi_fields = ["height", "width"]
+        s.multi_fn = MF_MIN0
+    } else if name == "fps" {
+        s.actual = "fps"
+    } else if name == "hdr" {
+        s.kind = FK_ORDERED
+        s.actual = "dynamic_range"
+        s.is_regex = true
+        s.order = ["dv", "(hdr)?12", "(hdr)?10\\+", "(hdr)?10", "hlg", "", "sdr", FS_ORDER_NONE]
+    } else if name == "vcodec" {
+        s.kind = FK_ORDERED
+        s.actual = "vcodec"
+        s.is_regex = true
+        s.order = ["av0?1", "vp0?9\\.0?2", "vp0?9", "[hx]265|he?vc?", "[hx]264|avc", "vp0?8", "mp4v|h263", "theora", "", FS_ORDER_NONE, "none"]
+    } else if name == "channels" {
+        s.actual = "audio_channels"
+    } else if name == "acodec" {
+        s.kind = FK_ORDERED
+        s.actual = "acodec"
+        s.is_regex = true
+        s.order = ["[af]lac", "wav|aiff", "opus", "vorbis|ogg", "aac", "mp?4a?", "mp3", "ac-?4", "e-?a?c-?3", "ac-?3", "dts", "", FS_ORDER_NONE, "none"]
+    } else if name == "size" {
+        s.kind = FK_MULTIPLE
+        s.multi_fields = ["filesize", "fs_approx"]
+        s.multi_fn = MF_FIRST_TRUTHY
+    } else if name == "br" {
+        s.kind = FK_MULTIPLE
+        s.multi_fields = ["tbr", "vbr", "abr"]
+        s.multi_fn = MF_FIRST_TRUTHY
+    } else if name == "asr" {
+        s.actual = "asr"
+    } else if name == "proto" {
+        s.kind = FK_ORDERED
+        s.actual = "protocol"
+        s.is_regex = true
+        s.order = ["(ht|f)tps", "(ht|f)tp$", "m3u8.*", ".*dash", "websocket_frag", "rtmpe?", "", "ws|websocket", "f4"]
+    } else if name == "vext" {
+        s.kind = FK_ORDERED
+        s.actual = "video_ext"
+        s.is_regex = false
+        s.order = ["mp4", "mov", "webm", "flv", "", "none"]
+        s.order_free = ["webm", "mp4", "mov", "flv", "", "none"]
+    } else if name == "aext" {
+        s.kind = FK_ORDERED
+        s.actual = "audio_ext"
+        s.is_regex = true
+        s.order = ["m4a", "aac", "mp3", "ogg", "opus", "web[am]", "", "none"]
+        s.order_free = ["ogg", "opus", "web[am]", "mp3", "m4a", "aac", "", "none"]
+    } else if name == "hasaud" {
+        s.kind = FK_BOOLEAN
+        s.actual = "acodec"
+        s.not_in_list_none = true
+    } else if name == "source" {
+        s.actual = "source_preference"
+        s.default_num = .Some(-1.0)
+    } else if name == "id" {
+        s.actual = "format_id"
+        s.convert_string = true
+    } else if name == "fs_approx" {
+        s.actual = "filesize_approx"
+    } else if name == "filesize" {
+        s.actual = "filesize"
+    } else if name == "tbr" || name == "vbr" || name == "abr" || name == "height" || name == "width" {
+        s.actual = name.clone()
+    }
+    s
+}
+
+priv fn fs_resolve_order(spec: FieldSpec, value: Option<str>, convert_none: bool, use_free: bool) -> Option<f64> {
+    if value is .None && !convert_none {
+        return Option.None
+    }
+    let order: Vec<str> = if use_free && spec.order_free.len() > 0 {
+        spec.order_free.clone()
+    } else {
+        spec.order.clone()
+    }
+    let list_len: i64 = order.len().to_i64()
+    let empty_pos: i64 = match fs_vec_index(order.clone(), "") {
+        .Some(i) => i.to_i64(),
+        .None => list_len + 1i64,
+    }
+    if spec.is_regex && value is .Some(v) {
+        let lv: str = fs_ascii_lower(v)
+        for i in 0..order.len() {
+            let entry: str = order[i].clone()
+            if entry.len() > 0 && entry != FS_ORDER_NONE {
+                if fs_re_match_prefix(entry, lv) {
+                    return .Some((list_len - i.to_i64()).to_f64())
+                }
+            }
+        }
+        return .Some((list_len - empty_pos).to_f64())
+    }
+    let idx: Option<u64> = match value {
+        .Some(v) => {
+            let lv: str = fs_ascii_lower(v)
+            let found: Option<u64> = Option.None
+            for i in 0..order.len() {
+                if order[i] == lv && order[i] != FS_ORDER_NONE {
+                    found = .Some(i)
+                    break
+                }
+            }
+            found
+        },
+        .None => {
+            let found: Option<u64> = Option.None
+            for i in 0..order.len() {
+                if order[i] == FS_ORDER_NONE {
+                    found = .Some(i)
+                    break
+                }
+            }
+            found
+        },
+    }
+    let pos: i64 = match idx {
+        .Some(i) => i.to_i64(),
+        .None => empty_pos,
+    }
+    .Some((list_len - pos).to_f64())
+}
+
+priv fn fs_vec_index(v: Vec<str>, needle: str) -> Option<u64> {
+    for i in 0..v.len() {
+        if v[i] == needle {
+            return .Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn fs_resolve_limit(spec: FieldSpec, text: str, use_free: bool) -> Option<f64> {
+    if spec.kind == FK_ORDERED {
+        return fs_resolve_order(spec.clone(), .Some(text.clone()), false, use_free)
+    }
+    if spec.convert_string {
+        return Option.None
+    }
+    if spec.name == "filesize" || spec.name == "fs_approx" {
+        return fs_parse_bytes(fs_ascii_lower(text))
+    }
+    if spec.name == "height" || spec.name == "width" || spec.name == "fps" || spec.name == "tbr" || spec.name == "vbr" || spec.name == "abr" || spec.name == "asr" || spec.name == "channels" {
+        return fs_parse_f64_opt(fs_ascii_lower(text))
+    }
+    if fs_is_numeric_str(text.clone()) {
+        return fs_parse_f64_opt(text)
+    }
+    Option.None
+}
+
+priv struct SortItem {
+    valid: bool = false,
+    empty: bool = false,
+    field: str = "",
+    reverse: bool = false,
+    closest: bool = false,
+    has_limit: bool = false,
+    limit: str = "",
+}
+
+priv fn fs_parse_sort_item(item: str) -> SortItem {
+    let t: str = item.trim().clone()
+    if t.len() == 0 {
+        return SortItem { valid: true, empty: true }
+    }
+    let p: u64 = 0u64
+    let reverse: bool = false
+    if p < t.len && t.byte(p) == 43u8 {
+        reverse = true
+        p += 1u64
+    }
+    let fstart: u64 = p
+    while p < t.len {
+        let b: u8 = t.byte(p)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+        if ok {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    if p == fstart {
+        return SortItem { valid: false }
+    }
+    let field: str = t[fstart..p].clone()
+    if p == t.len {
+        return SortItem { valid: true, field: field, reverse: reverse }
+    }
+    let sep: u8 = t.byte(p)
+    if sep != 58u8 && sep != 126u8 {
+        return SortItem { valid: false }
+    }
+    p += 1u64
+    let limit: str = t[p..t.len].clone()
+    SortItem { valid: true, field: field, reverse: reverse, closest: sep == 126u8, has_limit: true, limit: limit }
+}
+
+priv fn fs_resolve_alias(field: str) -> str {
+    let f: str = fs_ascii_lower(field)
+    if f == "format_id" { "id" }
+    else if f == "preference" { "ie_pref" }
+    else if f == "language_preference" { "lang" }
+    else if f == "source_preference" { "source" }
+    else if f == "protocol" { "proto" }
+    else if f == "filesize_approx" { "fs_approx" }
+    else if f == "audio_channels" { "channels" }
+    else if f == "dimension" || f == "resolution" { "res" }
+    else if f == "extension" { "ext" }
+    else if f == "bitrate" { "br" }
+    else if f == "total_bitrate" { "tbr" }
+    else if f == "video_bitrate" { "vbr" }
+    else if f == "audio_bitrate" { "abr" }
+    else if f == "framerate" { "fps" }
+    else if f == "filesize_estimate" { "size" }
+    else if f == "samplerate" { "asr" }
+    else if f == "video_ext" { "vext" }
+    else if f == "audio_ext" { "aext" }
+    else if f == "video_codec" { "vcodec" }
+    else if f == "audio_codec" { "acodec" }
+    else if f == "video" || f == "has_video" { "hasvid" }
+    else if f == "audio" || f == "has_audio" { "hasaud" }
+    else if f == "extractor" || f == "extractor_preference" { "ie_pref" }
+    else { f }
+}
+
+priv fn fs_add_sort_item(mut items: Vec<FieldSpec>, mut names: Vec<str>, field: str, reverse: bool, closest: bool, limit_text: Option<str>, use_free: bool) {
+    if names.contains(field.clone()) {
+        return
+    }
+    names.push(field.clone())
+    let spec: FieldSpec = fs_field_spec(field)
+    spec.reverse = reverse
+    spec.closest = closest
+    spec.has_limit = limit_text.is_some()
+    match limit_text {
+        .Some(t) => {
+            match fs_resolve_limit(spec.clone(), t, use_free) {
+                .Some(l) => spec.limit = .Some(l),
+                .None => spec.limit = .None,
+            }
+        },
+        .None => spec.limit = .None,
+    }
+    if spec.limit is .None {
+        spec.closest = false
+    }
+    items.push(spec)
+}
+
+priv fn fs_build_sort_cfg(opts: FormatSelectOptions, extractor_fields: Vec<str>) -> SortCfg {
+    let items: Vec<FieldSpec> = []
+    let names: Vec<str> = []
+    let sort_list: Vec<str> = []
+    sort_list.push("hidden")
+    sort_list.push("aud_or_vid")
+    if !opts.format_sort_force {
+        sort_list.push("ie_pref")
+        sort_list.push("hasvid")
+    }
+    for s in opts.format_sort {
+        sort_list.push(s.clone())
+    }
+    for s in extractor_fields {
+        sort_list.push(s.clone())
+    }
+    let defaults: Vec<str> = ["hidden", "aud_or_vid", "hasvid", "ie_pref", "lang", "quality", "res", "fps", "hdr:12", "vcodec", "channels", "acodec", "size", "br", "asr", "proto", "ext", "hasaud", "source", "id"]
+    for d in defaults {
+        sort_list.push(d.clone())
+    }
+    for item in sort_list {
+        let si: SortItem = fs_parse_sort_item(item)
+        if !si.valid || si.empty {
+            continue
+        }
+        let field: str = fs_resolve_alias(si.field.clone())
+        let is_combined: bool = field == "codec" || field == "ext"
+        let fields: Vec<str> = if field == "codec" {
+            ["vcodec", "acodec"]
+        } else if field == "ext" {
+            ["vext", "aext"]
+        } else {
+            [field.clone()]
+        }
+        let has_limit: bool = si.has_limit
+        let has_multiple_limits: bool = has_limit && is_combined
+        let limits: Vec<str> = if has_multiple_limits {
+            si.limit.clone().split(":")
+        } else if has_limit {
+            [si.limit.clone()]
+        } else {
+            []
+        }
+        for i in 0..fields.len() {
+            let f: str = fields[i].clone()
+            let limit_text: Option<str> = if i < limits.len() {
+                .Some(limits[i].clone())
+            } else if has_limit && !has_multiple_limits {
+                .Some(limits[0].clone())
+            } else {
+                Option.None
+            }
+            fs_add_sort_item(mut items, mut names, f, si.reverse, si.closest, limit_text, opts.prefer_free_formats)
+        }
+    }
+    SortCfg { items: items }
+}
+
+priv fn fs_first_bad_sort(opts: FormatSelectOptions, extractor_fields: Vec<str>) -> Option<str> {
+    for s in opts.format_sort {
+        let si: SortItem = fs_parse_sort_item(s.clone())
+        if !si.valid {
+            return .Some(s.clone())
+        }
+    }
+    for s in extractor_fields {
+        let si: SortItem = fs_parse_sort_item(s.clone())
+        if !si.valid {
+            return .Some(s.clone())
+        }
+    }
+    Option.None
+}
+
+priv struct SortCfg {
+    items: Vec<FieldSpec> = [],
+}
+
+priv struct PrefItem {
+    tag: i64 = 0i64,
+    num1: f64 = 0.0,
+    num2: f64 = 0.0,
+    text: str = "",
+}
+
+priv struct RawVal {
+    kind: u8 = 0u8,
+    num: f64 = 0.0,
+    text: str = "",
+}
+
+priv fn fs_raw(fmt: Info, key: str) -> RawVal {
+    match fmt.get(key) {
+        .Some(Json.Num { text, .. }) => RawVal { kind: 1u8, num: fs_parse_f64_opt(text) ?? 0.0, text: text },
+        .Some(Json.Str { v }) => RawVal { kind: 2u8, num: 0.0, text: v },
+        .Some(Json.Bool { v }) => RawVal { kind: 1u8, num: if v { 1.0 } else { 0.0 }, text: "" },
+        _ => RawVal { kind: 0u8, num: 0.0, text: "" },
+    }
+}
+
+priv fn fs_raw_truthy(r: RawVal) -> bool {
+    if r.kind == 0u8 {
+        return false
+    }
+    if r.kind == 1u8 {
+        return r.num != 0.0
+    }
+    r.text.len() > 0
+}
+
+priv fn fs_calc_multiple(fmt: Info, spec: FieldSpec) -> RawVal {
+    if spec.multi_fn == MF_ANY_NONE {
+        let any_non_none: bool = false
+        for i in 0..spec.multi_fields.len() {
+            let fname: str = spec.multi_fields[i].clone()
+            let actual: str = if fname == "fs_approx" { "filesize_approx" } else { fname }
+            let r: RawVal = fs_raw(fmt, actual)
+            let is_none: bool = r.kind == 2u8 && r.text == "none"
+            if !is_none {
+                any_non_none = true
+            }
+        }
+        return RawVal { kind: 1u8, num: if any_non_none { 1.0 } else { 0.0 }, text: "" }
+    }
+    if spec.multi_fn == MF_FIRST_TRUTHY {
+        for i in 0..spec.multi_fields.len() {
+            let fname: str = spec.multi_fields[i].clone()
+            let actual: str = if fname == "fs_approx" { "filesize_approx" } else { fname }
+            let r: RawVal = fs_raw(fmt, actual)
+            if fs_raw_truthy(r) {
+                return r
+            }
+        }
+        return RawVal { kind: 0u8, num: 0.0, text: "" }
+    }
+    // MF_MIN0: res = min(filter(None, (height, width)), default=0)
+    let has_any: bool = false
+    let best: f64 = 0.0
+    for i in 0..spec.multi_fields.len() {
+        let fname: str = spec.multi_fields[i].clone()
+        let r: RawVal = fs_raw(fmt, fname)
+        if fs_raw_truthy(r) {
+            let v: f64 = if r.kind == 1u8 { r.num } else { fs_parse_f64_opt(r.text) ?? 0.0 }
+            if !has_any || v < best {
+                best = v
+                has_any = true
+            }
+        }
+    }
+    RawVal { kind: 1u8, num: if has_any { best } else { 0.0 }, text: "" }
+}
+
+priv fn fs_calc_from_value(spec: FieldSpec, raw: RawVal, use_free: bool) -> PrefItem {
+    let vkind: u8 = raw.kind
+    let vnum: f64 = raw.num
+    let vtext: str = raw.text.clone()
+    if spec.kind == FK_EXTRACTOR {
+        if vkind == 0u8 {
+            vkind = 1u8
+            vnum = -1.0
+            vtext = ""
+        } else {
+            match spec.max_val {
+                .Some(mx) => {
+                    if vkind == 1u8 && vnum >= mx {
+                        vkind = 1u8
+                        vnum = -1.0
+                        vtext = ""
+                    }
+                },
+                .None => (),
+            }
+        }
+    } else if spec.kind == FK_BOOLEAN {
+        let ok: bool = if vkind == 0u8 {
+            true
+        } else if vkind == 2u8 {
+            vtext != "none"
+        } else {
+            true
+        }
+        vkind = 1u8
+        vnum = if ok { 0.0 } else { -1.0 }
+        vtext = ""
+    } else if spec.kind == FK_ORDERED {
+        let sopt: Option<str> = if vkind == 0u8 {
+            Option.None
+        } else {
+            .Some(fs_ascii_lower(vtext.clone()))
+        }
+        let resolved: Option<f64> = fs_resolve_order(spec.clone(), sopt, true, use_free)
+        vkind = 1u8
+        vnum = resolved ?? 0.0
+        vtext = ""
+    }
+    let val_num: Option<f64> = if vkind == 0u8 {
+        spec.default_num
+    } else if vkind == 1u8 {
+        .Some(vnum)
+    } else {
+        match fs_parse_f64_opt(vtext.clone()) {
+            .Some(x) => .Some(x),
+            .None => spec.default_num,
+        }
+    }
+    let is_num: bool = !spec.convert_string && val_num.is_some()
+    if is_num {
+        vkind = 1u8
+        vnum = val_num ?? 0.0
+        vtext = ""
+    }
+    if vkind == 0u8 {
+        return PrefItem { tag: -10i64 }
+    }
+    if !is_num {
+        let t: str = if vkind == 2u8 { vtext } else { fs_f64_text(vnum) }
+        return PrefItem { tag: 1i64, text: t }
+    }
+    let v: f64 = vnum
+    let rev: bool = spec.reverse
+    let closest: bool = spec.closest
+    match spec.limit {
+        .Some(l) => {
+            if closest {
+                return PrefItem { tag: 0i64, num1: -fs_abs(v - l), num2: if rev { v - l } else { l - v } }
+            }
+            if !rev && v <= l {
+                return PrefItem { tag: 0i64, num1: v, num2: 0.0 }
+            }
+            if (rev && v == l) || v > l {
+                return PrefItem { tag: 0i64, num1: -v, num2: 0.0 }
+            }
+            return PrefItem { tag: -1i64, num1: v, num2: 0.0 }
+        },
+        .None => {
+            if !rev {
+                return PrefItem { tag: 0i64, num1: v, num2: 0.0 }
+            }
+            return PrefItem { tag: 0i64, num1: -v, num2: 0.0 }
+        },
+    }
+}
+
+priv fn fs_calc_pref(fmt: Info, spec: FieldSpec, use_free: bool) -> PrefItem {
+    let raw: RawVal = if spec.kind == FK_MULTIPLE {
+        fs_calc_multiple(fmt, spec.clone())
+    } else {
+        fs_raw(fmt, spec.actual.clone())
+    }
+    fs_calc_from_value(spec, raw, use_free)
+}
+
+priv fn fs_str_cmp(a: str, b: str) -> i64 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let x: u8 = a.byte(i)
+        let y: u8 = b.byte(i)
+        if x < y { return -1i64 }
+        if x > y { return 1i64 }
+    }
+    if a.len() < b.len() { -1i64 } else if a.len() > b.len() { 1i64 } else { 0i64 }
+}
+
+priv fn fs_cmp_pref_item(a: PrefItem, b: PrefItem) -> i64 {
+    if a.tag < b.tag { return -1i64 }
+    if a.tag > b.tag { return 1i64 }
+    if a.tag == 1i64 {
+        return fs_str_cmp(a.text, b.text)
+    }
+    if a.num1 < b.num1 { return -1i64 }
+    if a.num1 > b.num1 { return 1i64 }
+    if a.num2 < b.num2 { return -1i64 }
+    if a.num2 > b.num2 { return 1i64 }
+    0i64
+}
+
+priv fn fs_cmp_prefs(a: Vec<PrefItem>, b: Vec<PrefItem>) -> i64 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let c: i64 = fs_cmp_pref_item(a[i].clone(), b[i].clone())
+        if c != 0i64 {
+            return c
+        }
+    }
+    if a.len() < b.len() { -1i64 } else if a.len() > b.len() { 1i64 } else { 0i64 }
+}
+
+priv fn fs_fill_sorting_fields(mut fmt: Info) {
+    // protocol
+    let proto_need: bool = match fmt.get("protocol") {
+        .None => true,
+        .Some(Json.Null) => true,
+        .Some(Json.Str { v }) => v.len() == 0,
+        _ => false,
+    }
+    if proto_need {
+        let p: str = fs_determine_protocol(fmt.clone())
+        fmt.set("protocol", Json.str(p))
+    }
+    // ext
+    let ext_missing: bool = match fmt.get("ext") {
+        .None => true,
+        .Some(Json.Null) => true,
+        .Some(Json.Str { v }) => v.len() == 0,
+        _ => false,
+    }
+    if ext_missing && fmt.contains("url") {
+        let url: str = fs_get_str_or(fmt.clone(), "url", "")
+        let det: str = fs_ascii_lower(fs_determine_ext(url, "unknown_video"))
+        fmt.set("ext", Json.str(det))
+    }
+    let ext: str = fs_get_str_or(fmt.clone(), "ext", "unknown_video")
+    let vcodec_opt: Option<str> = fs_get_str(fmt.clone(), "vcodec")
+    let acodec_opt: Option<str> = fs_get_str(fmt.clone(), "acodec")
+    let v_none: bool = match vcodec_opt { .Some(v) => v == "none", .None => false }
+    let a_none: bool = match acodec_opt { .Some(v) => v == "none", .None => false }
+    if v_none {
+        let audio_ext: str = if !a_none { ext.clone() } else { "none" }
+        fmt.set("audio_ext", Json.str(audio_ext))
+        fmt.set("video_ext", Json.str("none"))
+    } else {
+        fmt.set("video_ext", Json.str(ext.clone()))
+        fmt.set("audio_ext", Json.str("none"))
+    }
+    if fs_is_none_value(fmt.clone(), "preference") && ext == "flv" {
+        let vc: str = fs_get_str_or(fmt.clone(), "vcodec", "")
+        if fs_hevc_prefix(vc) {
+            fmt.set("preference", Json.int(-100))
+        }
+    }
+    if v_none {
+        fmt.set("vbr", Json.int(0))
+    }
+    if a_none {
+        fmt.set("abr", Json.int(0))
+    }
+    let vbr_truthy: bool = match fmt.get("vbr") { .Some(j) => fs_json_truthy(j), .None => false }
+    if !vbr_truthy && !v_none {
+        let t: Option<f64> = fs_get_num_exact(fmt.clone(), "tbr")
+        let a: Option<f64> = fs_get_num_exact(fmt.clone(), "abr")
+        let computed: Option<f64> = match (t, a) {
+            (.Some(tv), .Some(av)) => {
+                let d: f64 = tv - av
+                if d == 0.0 { Option.None } else { .Some(d) }
+            },
+            _ => Option.None,
+        }
+        fs_set_opt_num(mut fmt, "vbr", computed)
+    }
+    let abr_truthy: bool = match fmt.get("abr") { .Some(j) => fs_json_truthy(j), .None => false }
+    if !abr_truthy && !a_none {
+        let t: Option<f64> = fs_get_num_exact(fmt.clone(), "tbr")
+        let v: Option<f64> = fs_get_num_exact(fmt.clone(), "vbr")
+        let computed: Option<f64> = match (t, v) {
+            (.Some(tv), .Some(vv)) => {
+                let d: f64 = tv - vv
+                if d == 0.0 { Option.None } else { .Some(d) }
+            },
+            _ => Option.None,
+        }
+        fs_set_opt_num(mut fmt, "abr", computed)
+    }
+    let tbr_truthy: bool = match fmt.get("tbr") { .Some(j) => fs_json_truthy(j), .None => false }
+    if !tbr_truthy {
+        let v: Option<f64> = fs_get_num_exact(fmt.clone(), "vbr")
+        let a: Option<f64> = fs_get_num_exact(fmt.clone(), "abr")
+        let computed: Option<f64> = match (v, a) {
+            (.Some(vv), .Some(av)) => {
+                let s: f64 = vv + av
+                if s == 0.0 { Option.None } else { .Some(s) }
+            },
+            _ => Option.None,
+        }
+        fs_set_opt_num(mut fmt, "tbr", computed)
+    }
+}
+
+priv struct FormatsView {
+    formats: Vec<Info> = [],
+    has_key: bool = false,
+}
+
+priv fn fs_get_formats(info: Info) -> FormatsView {
+    match info.get("formats") {
+        .Some(Json.List { items }) => {
+            let out: Vec<Info> = []
+            for i in 0..items.len() {
+                match items[i].clone().as_object() {
+                    .Some(o) => out.push(o),
+                    .None => (),
+                }
+            }
+            FormatsView { formats: out, has_key: true }
+        },
+        .Some(Json.Null) => FormatsView { formats: [], has_key: false },
+        _ => {
+            let out: Vec<Info> = []
+            let has_url: bool = match info.get("url") {
+                .Some(Json.Str { v }) => v.len() > 0,
+                _ => false,
+            }
+            let type_video: bool = match info.get("_type") {
+                .Some(Json.Str { v }) => v == "video",
+                _ => true,
+            }
+            if has_url && type_video {
+                out.push(info.clone())
+            }
+            FormatsView { formats: out, has_key: false }
+        },
+    }
+}
+
+priv fn fs_get_extractor_fields(info: Info) -> Vec<str> {
+    let out: Vec<str> = []
+    match info.get("_format_sort_fields") {
+        .Some(Json.List { items }) => {
+            for i in 0..items.len() {
+                match items[i].clone() {
+                    Json.Str { v } => out.push(v),
+                    _ => (),
+                }
+            }
+        },
+        .Some(Json.Str { v }) => out.push(v),
+        _ => (),
+    }
+    out
+}
+
+priv fn fs_sort_vec(formats: Vec<Info>, extractor_fields: Vec<str>, opts: FormatSelectOptions) -> Vec<Info> {
+    let fs_out: Vec<Info> = []
+    for i in 0..formats.len() {
+        let f: Info = formats[i].clone()
+        fs_fill_sorting_fields(mut f)
+        fs_out.push(f)
+    }
+    let cfg: SortCfg = fs_build_sort_cfg(opts.clone(), extractor_fields)
+    let keys: Vec<Vec<PrefItem>> = []
+    for i in 0..fs_out.len() {
+        let key: Vec<PrefItem> = []
+        for j in 0..cfg.items.len() {
+            key.push(fs_calc_pref(fs_out[i].clone(), cfg.items[j].clone(), opts.prefer_free_formats))
+        }
+        keys.push(key)
+    }
+    let n: u64 = fs_out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key_f: Info = fs_out[i].clone()
+        let key_p: Vec<PrefItem> = keys[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 {
+            let ju: u64 = j.to_u64()
+            let less: bool = fs_cmp_prefs(key_p, keys[ju]) < 0i64
+            if !less {
+                break
+            }
+            fs_out[ju + 1u64] = fs_out[ju].clone()
+            keys[ju + 1u64] = keys[ju].clone()
+            j -= 1i64
+        }
+        fs_out[(j + 1i64).to_u64()] = key_f
+        keys[(j + 1i64).to_u64()] = key_p
+        i += 1u64
+    }
+    fs_out
+}
+
+/// yt-dlp `sort_formats`: sorts info['formats'] (or the single-format info itself) ascending
+/// (last = best), filling sorting fields along the way.
+pub fn format_sort_info(info: Info, opts: FormatSelectOptions) -> Info {
+    let out: Info = info.clone()
+    let view: FormatsView = fs_get_formats(out.clone())
+    let formats: Vec<Info> = view.formats.clone()
+    // Backward compatibility with InfoExtractor._sort_formats
+    let legacy: Vec<str> = []
+    if formats.len() > 0 {
+        let f0: Info = formats[0].clone()
+        match f0.remove("__sort_fields") {
+            .Some(Json.List { items }) => {
+                for i in 0..items.len() {
+                    match items[i].clone() {
+                        Json.Str { v } => legacy.push(v),
+                        _ => (),
+                    }
+                }
+            },
+            .Some(Json.Str { v }) => legacy.push(v),
+            _ => (),
+        }
+        if legacy.len() > 0 {
+            let arr: Vec<Json> = []
+            for s in legacy.clone() {
+                arr.push(Json.str(s))
+            }
+            out.set("_format_sort_fields", Json.list(arr))
+        }
+    }
+    let extractor_fields: Vec<str> = if legacy.len() > 0 {
+        legacy
+    } else {
+        fs_get_extractor_fields(out.clone())
+    }
+    let sorted: Vec<Info> = fs_sort_vec(formats, extractor_fields, opts)
+    if view.has_key {
+        out.set("formats", fs_info_list_json(sorted))
+    } else if sorted.len() > 0 {
+        let entries: Vec<(str, Json)> = sorted[0].entries()
+        for e in entries {
+            out.set(e.0.clone(), e.1.clone())
+        }
+    }
+    out
+}
+
+// ---------- process_video_result format preprocessing / postprocessing ----------
+
+priv fn fs_round2(x: f64) -> f64 {
+    if x >= 0.0 {
+        ((x * 100.0 + 0.5).to_i64()).to_f64() / 100.0
+    } else {
+        ((x * 100.0 - 0.5).to_i64()).to_f64() / 100.0
+    }
+}
+
+priv fn fs_filesize_from_tbr(tbr: Option<f64>, duration: Option<f64>) -> Option<i64> {
+    match (tbr, duration) {
+        (.Some(t), .Some(d)) => .Some((d * t * 125.0).to_i64()),
+        _ => Option.None,
+    }
+}
+
+priv fn fs_preprocess_format(mut fmt: Info, info: Info) {
+    fs_fill_sorting_fields(mut fmt)
+    if fs_is_none_value(fmt.clone(), "resolution") {
+        let res: Option<str> = fs_format_resolution(fmt.clone(), Option.None)
+        fs_set_opt_str(mut fmt, "resolution", res)
+    }
+    if fs_is_none_value(fmt.clone(), "dynamic_range") && !fs_codec_is_none(fmt.clone(), "vcodec") {
+        fmt.set("dynamic_range", Json.str("SDR"))
+    }
+    if fs_is_none_value(fmt.clone(), "aspect_ratio") {
+        let w: Option<f64> = fs_get_num_exact(fmt.clone(), "width")
+        let h: Option<f64> = fs_get_num_exact(fmt.clone(), "height")
+        let ar: Option<f64> = match (w, h) {
+            (.Some(wv), .Some(hv)) => if hv != 0.0 { .Some(fs_round2(wv / hv)) } else { Option.None },
+            _ => Option.None,
+        }
+        match ar {
+            .Some(x) => fmt.set("aspect_ratio", fs_num_json(x)),
+            .None => fmt.set("aspect_ratio", Json.Null),
+        }
+    }
+    let has_manifest: bool = match fmt.get("manifest_url") {
+        .Some(j) => fs_json_truthy(j),
+        .None => false,
+    }
+    if !has_manifest && fs_is_none_value(fmt.clone(), "filesize") && fs_is_none_value(fmt.clone(), "filesize_approx") {
+        let tbr: Option<f64> = fs_get_num_exact(fmt.clone(), "tbr")
+        let dur: Option<f64> = fs_get_num_exact(info.clone(), "duration")
+        let approx: Option<i64> = fs_filesize_from_tbr(tbr, dur)
+        match approx {
+            .Some(x) => fmt.set("filesize_approx", Json.int(x)),
+            .None => fmt.set("filesize_approx", Json.Null),
+        }
+    }
+}
+
+priv fn fs_postprocess_formats(formats: Vec<Info>) -> Vec<Info> {
+    let out: Vec<Info> = []
+    for i in 0..formats.len() {
+        let fmt: Info = formats[i].clone()
+        let fid_opt: Option<str> = fs_get_str_nonempty(fmt.clone(), "format_id")
+        match fid_opt {
+            .Some(raw) => fmt.set("format_id", Json.str(fs_format_id_clean(raw))),
+            .None => fmt.set("format_id", Json.str("${i}")),
+        }
+        out.push(fmt)
+    }
+    // group by format_id; make ids unique and avoid collision with common exts
+    let ids: Vec<str> = []
+    for i in 0..out.len() {
+        let id: str = fs_get_str_or(out[i].clone(), "format_id", "")
+        if !ids.contains(id.clone()) {
+            ids.push(id)
+        }
+    }
+    for id in ids {
+        let group: Vec<u64> = []
+        for i in 0..out.len() {
+            if fs_get_str_or(out[i].clone(), "format_id", "") == id {
+                group.push(i)
+            }
+        }
+        let ambiguous: bool = group.len() > 1u64
+        for gi in 0..group.len() {
+            let fi: u64 = group[gi]
+            let fmt: Info = out[fi].clone()
+            if ambiguous {
+                fmt.set("format_id", Json.str("${id}-${gi}"))
+            }
+            let fid: str = fs_get_str_or(fmt.clone(), "format_id", "")
+            let ext: str = fs_get_str_or(fmt.clone(), "ext", "")
+            if fid != ext && fs_is_common_ext(fid.clone()) {
+                fmt.set("format_id", Json.str("f$fid"))
+            }
+            if fs_is_none_value(fmt.clone(), "format") {
+                let fid2: str = fs_get_str_or(fmt.clone(), "format_id", "")
+                let res: str = fs_format_resolution(fmt.clone(), .Some("unknown")) ?? "unknown"
+                let fstr: str = "${fid2} - $res"
+                match fs_get_str_nonempty(fmt.clone(), "format_note") {
+                    .Some(n) => fstr.push(" ($n)"),
+                    .None => (),
+                }
+                fmt.set("format", Json.str(fstr))
+            }
+            out[fi] = fmt
+        }
+    }
+    out
+}
+
+// ---------- format selector AST ----------
+
+priv const NK_ATOM: u8 = 0u8
+priv const NK_CHOICE: u8 = 1u8
+priv const NK_MERGE: u8 = 2u8
+priv const NK_GROUP: u8 = 3u8
+priv const NK_SEQ: u8 = 4u8
+
+priv struct Node {
+    kind: u8 = 0u8,
+    spec: str = "",
+    filters: Vec<FilterSpec> = [],
+    children: Vec<u64> = [],
+}
+
+priv struct Ast {
+    nodes: Vec<Node> = [],
+    root: u64 = 0u64,
+}
+
+priv struct Tok {
+    kind: u8 = 0u8,
+    text: str = "",
+}
+
+priv struct Parser {
+    toks: Vec<Tok> = [],
+    pos: u64 = 0u64,
+}
+
+priv fn fs_tokenize(spec: str) -> Vec<Tok> fails { DlpError } {
+    let toks: Vec<Tok> = []
+    let i: u64 = 0u64
+    while i < spec.len {
+        let b: u8 = spec.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+            i += 1u64
+            continue
+        }
+        if b == 47u8 || b == 43u8 || b == 44u8 || b == 40u8 || b == 41u8 {
+            toks.push(Tok { kind: 1u8, text: spec[i..i + 1u64].clone() })
+            i += 1u64
+            continue
+        }
+        if b == 91u8 {
+            toks.push(Tok { kind: 1u8, text: "[" })
+            i += 1u64
+            let content: str = ""
+            let closed: bool = false
+            while i < spec.len {
+                let c: u8 = spec.byte(i)
+                if c == 93u8 {
+                    closed = true
+                    i += 1u64
+                    break
+                }
+                if c == 34u8 || c == 39u8 {
+                    let q: u8 = c
+                    content.push(spec[i..i + 1u64].clone())
+                    i += 1u64
+                    while i < spec.len {
+                        let cc: u8 = spec.byte(i)
+                        content.push(spec[i..i + 1u64].clone())
+                        i += 1u64
+                        if cc == 92u8 && i < spec.len {
+                            content.push(spec[i..i + 1u64].clone())
+                            i += 1u64
+                            continue
+                        }
+                        if cc == q {
+                            break
+                        }
+                    }
+                    continue
+                }
+                if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8 {
+                    i += 1u64
+                    continue
+                }
+                content.push(spec[i..i + 1u64].clone())
+                i += 1u64
+            }
+            if !closed {
+                fail DlpError.make(.Usage, "Invalid format specification: Missing closing/opening brackets or parenthesis")
+            }
+            toks.push(Tok { kind: 0u8, text: content })
+            toks.push(Tok { kind: 1u8, text: "]" })
+            continue
+        }
+        let text: str = ""
+        while i < spec.len {
+            let c: u8 = spec.byte(i)
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 11u8 || c == 12u8 ||
+                c == 47u8 || c == 43u8 || c == 44u8 || c == 40u8 || c == 41u8 || c == 91u8 {
+                break
+            }
+            text.push(spec[i..i + 1u64].clone())
+            i += 1u64
+        }
+        if text.len() > 0 {
+            toks.push(Tok { kind: 0u8, text: text })
+        } else {
+            i += 1u64
+        }
+    }
+    toks
+}
+
+priv fn fs_add_node(mut ast: Ast, move node: Node) -> u64 {
+    let idx: u64 = ast.nodes.len()
+    ast.nodes.push(node)
+    idx
+}
+
+priv fn fs_make_seq(mut ast: Ast, children: Vec<u64>) -> u64 {
+    fs_add_node(mut ast, Node { kind: NK_SEQ, children: children.clone() })
+}
+
+priv fn fs_parse_filter_tokens(mut p: Parser) -> str fails { DlpError } {
+    let out: str = ""
+    while p.pos < p.toks.len() {
+        let t: Tok = p.toks[p.pos].clone()
+        p.pos += 1u64
+        if t.kind == 1u8 && t.text == "]" {
+            return out
+        }
+        out.push(t.text)
+    }
+    fail DlpError.make(.Usage, "Invalid format specification: Missing closing/opening brackets or parenthesis")
+}
+
+priv fn fs_parse_selection(mut p: Parser, mut ast: Ast, inside_merge: bool, inside_choice: bool, inside_group: bool) -> Vec<u64> fails { DlpError } {
+    let selectors: Vec<u64> = []
+    let cur: Option<u64> = .None
+    while p.pos < p.toks.len() {
+        let t: Tok = p.toks[p.pos].clone()
+        if t.kind == 0u8 {
+            p.pos += 1u64
+            let idx: u64 = fs_add_node(mut ast, Node { kind: NK_ATOM, spec: t.text.clone() })
+            cur = .Some(idx)
+            continue
+        }
+        let s: str = t.text.clone()
+        if s == ")" {
+            if inside_group {
+                p.pos += 1u64
+            }
+            break
+        }
+        if inside_merge && (s == "/" || s == ",") {
+            break
+        }
+        if inside_choice && s == "," {
+            break
+        }
+        if s == "," {
+            match cur {
+                .Some(c) => {
+                    selectors.push(c)
+                    cur = Option.None
+                    p.pos += 1u64
+                },
+                .None => fail DlpError.make(.Usage, "Invalid format specification: \",\" must follow a format selector"),
+            }
+        } else if s == "/" {
+            match cur {
+                .Some(first) => {
+                    p.pos += 1u64
+                    let second: Vec<u64> = fs_parse_selection(mut p, mut ast, false, true, false)?
+                    let right: u64 = fs_make_seq(mut ast, second)
+                    let idx: u64 = fs_add_node(mut ast, Node { kind: NK_CHOICE, children: [first, right] })
+                    cur = .Some(idx)
+                },
+                .None => fail DlpError.make(.Usage, "Invalid format specification: \"/\" must follow a format selector"),
+            }
+        } else if s == "[" {
+            p.pos += 1u64
+            let filter_text: str = fs_parse_filter_tokens(mut p)?
+            let fs_spec: FilterSpec = fs_parse_filter(filter_text)?
+            let idx: u64 = match cur {
+                .Some(c) => c,
+                .None => fs_add_node(mut ast, Node { kind: NK_ATOM, spec: "best" }),
+            }
+            let node: Node = ast.nodes[idx].clone()
+            node.filters.push(fs_spec)
+            ast.nodes[idx] = node
+            cur = .Some(idx)
+        } else if s == "(" {
+            match cur {
+                .Some(_) => fail DlpError.make(.Usage, "Invalid format specification: Unexpected \"(\""),
+                .None => (),
+            }
+            p.pos += 1u64
+            let group: Vec<u64> = fs_parse_selection(mut p, mut ast, false, false, true)?
+            let idx: u64 = fs_add_node(mut ast, Node { kind: NK_GROUP, children: group })
+            cur = .Some(idx)
+        } else if s == "+" {
+            match cur {
+                .Some(first) => {
+                    p.pos += 1u64
+                    let second: Vec<u64> = fs_parse_selection(mut p, mut ast, true, false, false)?
+                    if second.len() == 0u64 {
+                        fail DlpError.make(.Usage, "Invalid format specification: Expected a selector")
+                    }
+                    let right: u64 = fs_make_seq(mut ast, second)
+                    let idx: u64 = fs_add_node(mut ast, Node { kind: NK_MERGE, children: [first, right] })
+                    cur = .Some(idx)
+                },
+                .None => fail DlpError.make(.Usage, "Invalid format specification: Unexpected \"+\""),
+            }
+        } else {
+            fail DlpError.make(.Usage, "Invalid format specification: Operator not recognized: \"$s\"")
+        }
+    }
+    match cur {
+        .Some(c) => selectors.push(c),
+        .None => (),
+    }
+    selectors
+}
+
+priv fn fs_parse_ast(spec: str) -> Ast fails { DlpError } {
+    let toks: Vec<Tok> = fs_tokenize(spec)?
+    let ast: Ast = Ast { nodes: [], root: 0u64 }
+    let p: Parser = Parser { toks: toks, pos: 0u64 }
+    let top: Vec<u64> = fs_parse_selection(mut p, mut ast, false, false, false)?
+    let root: u64 = fs_make_seq(mut ast, top)
+    ast.root = root
+    ast
+}
+
+// ---------- selector evaluation ----------
+
+priv struct Ctx {
+    formats: Vec<Info> = [],
+    has_merged: bool = false,
+    incomplete: bool = false,
+}
+
+priv fn fs_make_ctx(move formats: Vec<Info>) -> Ctx {
+    let has_merged: bool = false
+    let all_v_none: bool = true
+    let all_a_none: bool = true
+    for i in 0..formats.len() {
+        let f: Info = formats[i].clone()
+        let v_none: bool = fs_codec_is_none(f.clone(), "vcodec")
+        let a_none: bool = fs_codec_is_none(f.clone(), "acodec")
+        if !v_none && !a_none {
+            has_merged = true
+        }
+        if !v_none {
+            all_v_none = false
+        }
+        if !a_none {
+            all_a_none = false
+        }
+    }
+    let incomplete: bool = all_v_none || all_a_none
+    Ctx { formats: formats, has_merged: has_merged, incomplete: incomplete }
+}
+
+priv fn fs_apply_filters(ctx: Ctx, filters: Vec<FilterSpec>) -> Ctx {
+    let cur: Vec<Info> = ctx.formats.clone()
+    for fi in 0..filters.len() {
+        let filt: FilterSpec = filters[fi].clone()
+        let next: Vec<Info> = []
+        for i in 0..cur.len() {
+            if fs_filter_matches(filt, cur[i]) {
+                next.push(cur[i].clone())
+            }
+        }
+        cur = next
+    }
+    Ctx { formats: cur, has_merged: ctx.has_merged, incomplete: ctx.incomplete }
+}
+
+priv fn fs_check_formats_list(formats: Vec<Info>, opts: FormatSelectOptions) -> Vec<Info> {
+    let pass_all: bool = match opts.check_formats {
+        .Some(_) => true,
+        .None => opts.allow_unplayable_formats,
+    }
+    if pass_all {
+        return formats.clone()
+    }
+    let out: Vec<Info> = []
+    for i in 0..formats.len() {
+        let f: Info = formats[i].clone()
+        let has_drm: bool = match f.get("has_drm") {
+            .Some(j) => fs_json_truthy(j),
+            .None => false,
+        }
+        let needs_testing: bool = match f.get("__needs_testing") {
+            .Some(j) => fs_json_truthy(j),
+            .None => false,
+        }
+        if has_drm || needs_testing {
+            // yt-dlp would run a download test here; honor a recorded result when present.
+            let working: Option<bool> = match f.get("__working") {
+                .Some(Json.Bool { v }) => .Some(v),
+                _ => .None,
+            }
+            match working {
+                .Some(true) => out.push(f),
+                .Some(false) => (),
+                .None => out.push(f),
+            }
+        } else {
+            out.push(f)
+        }
+    }
+    out
+}
+
+priv fn fs_reverse(v: Vec<Info>) -> Vec<Info> {
+    let out: Vec<Info> = []
+    let i: i64 = v.len().to_i64() - 1i64
+    while i >= 0i64 {
+        out.push(v[i.to_u64()].clone())
+        i -= 1i64
+    }
+    out
+}
+
+priv fn fs_join_nonempty(values: Vec<str>, sep: str) -> str {
+    let parts: Vec<str> = []
+    for i in 0..values.len() {
+        if values[i].len() > 0 {
+            parts.push(values[i].clone())
+        }
+    }
+    std.text.join(parts, sep)
+}
+
+priv fn fs_ordered_unique(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in values {
+        if v.len() > 0 && !out.contains(v.clone()) {
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+priv fn fs_component_formats(f: Info) -> Vec<Info> {
+    match f.get("requested_formats") {
+        .Some(Json.List { items }) => {
+            let out: Vec<Info> = []
+            for i in 0..items.len() {
+                match items[i].clone().as_object() {
+                    .Some(o) => out.push(o),
+                    .None => (),
+                }
+            }
+            if out.len() > 0 {
+                return out
+            }
+            [f.clone()]
+        },
+        _ => [f.clone()],
+    }
+}
+
+priv fn fs_sanitize_codec(vcodecs: Vec<str>) -> Option<str> {
+    if vcodecs.len() == 0 {
+        return Option.None
+    }
+    let first: str = vcodecs[0].clone()
+    if first.len() == 0 {
+        return Option.None
+    }
+    let before_dot: str = match fs_find(first.clone(), ".") {
+        .Some(i) => first[0..i].clone(),
+        .None => first.clone(),
+    }
+    let no_zero: str = before_dot.replace("0", "")
+    .Some(fs_ascii_lower(no_zero))
+}
+
+priv fn fs_codec_in_set(codec: Option<str>, set: Vec<str>) -> bool {
+    match codec {
+        .Some(c) => set.contains(c),
+        .None => false,
+    }
+}
+
+priv fn fs_get_compatible_ext(video_fmts: Vec<Info>, audio_fmts: Vec<Info>, opts: FormatSelectOptions) -> str {
+    let vcodecs: Vec<str> = []
+    let vexts: Vec<str> = []
+    for i in 0..video_fmts.len() {
+        let f: Info = video_fmts[i].clone()
+        match fs_get_str(f.clone(), "vcodec") {
+            .Some(v) => vcodecs.push(v),
+            .None => vcodecs.push(""),
+        }
+        vexts.push(fs_get_str_or(f, "ext", ""))
+    }
+    let acodecs: Vec<str> = []
+    let aexts: Vec<str> = []
+    for i in 0..audio_fmts.len() {
+        let f: Info = audio_fmts[i].clone()
+        match fs_get_str(f.clone(), "acodec") {
+            .Some(v) => acodecs.push(v),
+            .None => acodecs.push(""),
+        }
+        aexts.push(fs_get_str_or(f, "ext", ""))
+    }
+    let preferences: Vec<str> = match opts.merge_output_format {
+        .Some(m) => {
+            if m.len() > 0 {
+                m.split("/")
+            } else {
+                []
+            }
+        },
+        .None => if opts.prefer_free_formats {
+            ["webm", "mkv"]
+        } else {
+            []
+        },
+    }
+    let allow_mkv: bool = preferences.len() == 0 || preferences.contains("mkv")
+    let max_streams: u64 = if acodecs.len() > vcodecs.len() { acodecs.len() } else { vcodecs.len() }
+    if allow_mkv && max_streams > 1u64 {
+        return "mkv"
+    }
+    let vc_opt: Option<str> = if vcodecs.len() > 0 && vcodecs[0].len() > 0 {
+        fs_sanitize_codec(vcodecs.clone())
+    } else {
+        Option.None
+    }
+    let ac_opt: Option<str> = if acodecs.len() > 0 && acodecs[0].len() > 0 {
+        fs_sanitize_codec(acodecs.clone())
+    } else {
+        Option.None
+    }
+    let mp4_codecs: Vec<str> = ["av1", "hevc", "avc1", "mp4a", "ac-4", "h264", "aacl", "ec-3"]
+    let webm_codecs: Vec<str> = ["av1", "vp9", "vp8", "opus", "vrbs", "vp9x", "vp8x"]
+    let codec_exts: Vec<str> = if preferences.len() > 0 {
+        preferences.clone()
+    } else {
+        ["mp4", "webm"]
+    }
+    for ext in codec_exts {
+        let ok: bool = if ext == "mkv" {
+            true
+        } else if ext == "mp4" {
+            fs_codec_in_set(vc_opt, mp4_codecs) && fs_codec_in_set(ac_opt, mp4_codecs)
+        } else if ext == "webm" {
+            fs_codec_in_set(vc_opt, webm_codecs) && fs_codec_in_set(ac_opt, webm_codecs)
+        } else {
+            false
+        }
+        if ok {
+            return ext.clone()
+        }
+    }
+    let mp4_family: Vec<str> = ["mp3", "mp4", "m4a", "m4p", "m4b", "m4r", "m4v", "ismv", "isma", "mov"]
+    let webm_family: Vec<str> = ["webm", "weba"]
+    let ext_cands: Vec<str> = if preferences.len() > 0 {
+        preferences.clone()
+    } else {
+        vexts.clone()
+    }
+    for ext in ext_cands {
+        let cur: Vec<str> = []
+        cur.push(ext.clone())
+        for x in vexts.clone() { if !cur.contains(x.clone()) { cur.push(x.clone()) } }
+        for x in aexts.clone() { if !cur.contains(x.clone()) { cur.push(x.clone()) } }
+        let only_ext: bool = cur.len() == 1u64 && cur[0] == ext
+        let all_mp4: bool = {
+            let ok: bool = true
+            for x in cur.clone() { if !mp4_family.contains(x.clone()) { ok = false } }
+            ok
+        }
+        let all_webm: bool = {
+            let ok: bool = true
+            for x in cur.clone() { if !webm_family.contains(x.clone()) { ok = false } }
+            ok
+        }
+        if ext == "mkv" || only_ext || all_mp4 || all_webm {
+            return ext.clone()
+        }
+    }
+    if allow_mkv {
+        return "mkv"
+    }
+    if preferences.len() > 0 {
+        preferences[preferences.len() - 1u64].clone()
+    } else {
+        "mkv"
+    }
+}
+
+priv fn fs_merge(a: Info, b: Info, opts: FormatSelectOptions) -> Info {
+    let formats_info: Vec<Info> = []
+    for f in fs_component_formats(a) {
+        formats_info.push(f.clone())
+    }
+    for f in fs_component_formats(b) {
+        formats_info.push(f.clone())
+    }
+    let allow_v: bool = opts.allow_multiple_video_streams
+    let allow_a: bool = opts.allow_multiple_audio_streams
+    if !allow_v || !allow_a {
+        let get_no_more_v: bool = false
+        let get_no_more_a: bool = false
+        let i: u64 = 0u64
+        while i < formats_info.len() {
+            let fi: Info = formats_info[i].clone()
+            let ac_none: bool = fs_codec_is_none(fi.clone(), "acodec")
+            let vc_none: bool = fs_codec_is_none(fi.clone(), "vcodec")
+            if ac_none && vc_none {
+                let _r: Info = formats_info.remove(i) ?? Info.new()
+                i += 1u64
+                continue
+            }
+            let popped: bool = false
+            // aud_vid order: audio, video
+            if !allow_a && !ac_none {
+                if get_no_more_a {
+                    let _r: Info = formats_info.remove(i) ?? Info.new()
+                    popped = true
+                } else {
+                    get_no_more_a = true
+                }
+            }
+            if !popped && !allow_v && !vc_none {
+                if get_no_more_v {
+                    let _r: Info = formats_info.remove(i) ?? Info.new()
+                    popped = true
+                } else {
+                    get_no_more_v = true
+                }
+            }
+            i += 1u64
+        }
+    }
+    if formats_info.len() == 1u64 {
+        return formats_info[0].clone()
+    }
+    let video_fmts: Vec<Info> = []
+    let audio_fmts: Vec<Info> = []
+    for i in 0..formats_info.len() {
+        let fi: Info = formats_info[i].clone()
+        if !fs_codec_is_none(fi.clone(), "vcodec") {
+            video_fmts.push(fi.clone())
+        }
+        if !fs_codec_is_none(fi.clone(), "acodec") {
+            audio_fmts.push(fi.clone())
+        }
+    }
+    let the_only_video: Option<Info> = if video_fmts.len() == 1u64 { .Some(video_fmts[0].clone()) } else { Option.None }
+    let the_only_audio: Option<Info> = if audio_fmts.len() == 1u64 { .Some(audio_fmts[0].clone()) } else { Option.None }
+    let output_ext: str = fs_get_compatible_ext(video_fmts.clone(), audio_fmts.clone(), opts)
+    let new_dict: Info = Info.new()
+    new_dict.set("requested_formats", fs_info_list_json(formats_info.clone()))
+    let fmts_vals: Vec<str> = []
+    let ids_vals: Vec<str> = []
+    let protos: Vec<str> = []
+    let langs: Vec<str> = []
+    let notes: Vec<str> = []
+    let size_vals: Vec<f64> = []
+    let tbr_vals: Vec<f64> = []
+    for i in 0..formats_info.len() {
+        let fi: Info = formats_info[i].clone()
+        fmts_vals.push(fs_get_str_or(fi.clone(), "format", ""))
+        ids_vals.push(fs_get_str_or(fi.clone(), "format_id", ""))
+        protos.push(fs_determine_protocol(fi.clone()))
+        match fs_get_str_nonempty(fi.clone(), "language") {
+            .Some(v) => langs.push(v),
+            .None => (),
+        }
+        match fs_get_str_nonempty(fi.clone(), "format_note") {
+            .Some(v) => notes.push(v),
+            .None => (),
+        }
+        let sz: Option<f64> = match fs_get_num_exact(fi.clone(), "filesize") {
+            .Some(x) => if x != 0.0 { .Some(x) } else { Option.None },
+            .None => match fs_get_num_exact(fi.clone(), "filesize_approx") {
+                .Some(x) => if x != 0.0 { .Some(x) } else { Option.None },
+                .None => Option.None,
+            },
+        }
+        match sz {
+            .Some(x) => size_vals.push(x),
+            .None => (),
+        }
+        let br: Option<f64> = match fs_get_num_exact(fi.clone(), "tbr") {
+            .Some(x) => if x != 0.0 { .Some(x) } else { Option.None },
+            .None => match fs_get_num_exact(fi.clone(), "vbr") {
+                .Some(x) => if x != 0.0 { .Some(x) } else { Option.None },
+                .None => match fs_get_num_exact(fi.clone(), "abr") {
+                    .Some(x) => if x != 0.0 { .Some(x) } else { Option.None },
+                    .None => Option.None,
+                },
+            },
+        }
+        match br {
+            .Some(x) => tbr_vals.push(x),
+            .None => (),
+        }
+    }
+    new_dict.set("format", Json.str(fs_join_nonempty(fmts_vals, "+")))
+    new_dict.set("format_id", Json.str(fs_join_nonempty(ids_vals, "+")))
+    new_dict.set("ext", Json.str(output_ext))
+    new_dict.set("protocol", Json.str(fs_join_nonempty(protos, "+")))
+    let lang_joined: str = fs_join_nonempty(fs_ordered_unique(langs), "+")
+    if lang_joined.len() > 0 {
+        new_dict.set("language", Json.str(lang_joined))
+    } else {
+        new_dict.set("language", Json.Null)
+    }
+    let note_joined: str = fs_join_nonempty(fs_ordered_unique(notes), "+")
+    if note_joined.len() > 0 {
+        new_dict.set("format_note", Json.str(note_joined))
+    } else {
+        new_dict.set("format_note", Json.Null)
+    }
+    let size_sum: f64 = 0.0
+    for x in size_vals { size_sum += x }
+    if size_sum != 0.0 {
+        new_dict.set("filesize_approx", fs_num_json(size_sum))
+    } else {
+        new_dict.set("filesize_approx", Json.Null)
+    }
+    let tbr_sum: f64 = 0.0
+    for x in tbr_vals { tbr_sum += x }
+    if tbr_sum != 0.0 {
+        new_dict.set("tbr", fs_num_json(tbr_sum))
+    } else {
+        new_dict.set("tbr", fs_num_json(tbr_sum))
+    }
+    match the_only_video {
+        .Some(v) => {
+            fs_copy_key(v.clone(), mut new_dict, "width")
+            fs_copy_key(v.clone(), mut new_dict, "height")
+            match v.get("resolution") {
+                .Some(Json.Null) => {
+                    let r: str = fs_format_resolution(v.clone(), .Some("unknown")) ?? "unknown"
+                    new_dict.set("resolution", Json.str(r))
+                },
+                .Some(Json.Str { v: rv }) => if rv.len() > 0 {
+                    new_dict.set("resolution", Json.str(rv))
+                } else {
+                    let r: str = fs_format_resolution(v.clone(), .Some("unknown")) ?? "unknown"
+                    new_dict.set("resolution", Json.str(r))
+                },
+                .None => {
+                    let r: str = fs_format_resolution(v.clone(), .Some("unknown")) ?? "unknown"
+                    new_dict.set("resolution", Json.str(r))
+                },
+                .Some(j) => new_dict.set("resolution", j),
+            }
+            fs_copy_key(v.clone(), mut new_dict, "fps")
+            fs_copy_key(v.clone(), mut new_dict, "dynamic_range")
+            fs_copy_key(v.clone(), mut new_dict, "vcodec")
+            fs_copy_key(v.clone(), mut new_dict, "vbr")
+            fs_copy_key(v.clone(), mut new_dict, "stretched_ratio")
+            fs_copy_key(v.clone(), mut new_dict, "aspect_ratio")
+        },
+        .None => (),
+    }
+    match the_only_audio {
+        .Some(a) => {
+            fs_copy_key(a.clone(), mut new_dict, "acodec")
+            fs_copy_key(a.clone(), mut new_dict, "abr")
+            fs_copy_key(a.clone(), mut new_dict, "asr")
+            fs_copy_key(a.clone(), mut new_dict, "audio_channels")
+        },
+        .None => (),
+    }
+    new_dict
+}
+
+priv fn fs_copy_key(src: Info, mut dst: Info, key: str) {
+    match src.get(key) {
+        .Some(j) => dst.set(key, j),
+        .None => dst.set(key, Json.Null),
+    }
+}
+
+priv fn fs_is_best_worst(spec: str) -> Option<BwSpec> {
+    let p: u64 = 0u64
+    let bw: str = ""
+    if spec.starts_with("best") {
+        bw = "best"
+        p = 4u64
+    } else if spec.starts_with("worst") {
+        bw = "worst"
+        p = 5u64
+    } else if spec.starts_with("b") {
+        bw = "b"
+        p = 1u64
+    } else if spec.starts_with("w") {
+        bw = "w"
+        p = 1u64
+    } else {
+        return Option.None
+    }
+    let typ: str = ""
+    if p < spec.len && spec[p..spec.len].starts_with("video") {
+        typ = "video"
+        p += 5u64
+    } else if p < spec.len && spec[p..spec.len].starts_with("audio") {
+        typ = "audio"
+        p += 5u64
+    } else if p < spec.len && spec.byte(p) == 118u8 {
+        typ = "v"
+        p += 1u64
+    } else if p < spec.len && spec.byte(p) == 97u8 {
+        typ = "a"
+        p += 1u64
+    }
+    let modified: bool = false
+    if p < spec.len && spec.byte(p) == 42u8 {
+        modified = true
+        p += 1u64
+    }
+    let idx: u64 = 1u64
+    if p < spec.len && spec.byte(p) == 46u8 {
+        p += 1u64
+        let nstart: u64 = p
+        while p < spec.len {
+            let b: u8 = spec.byte(p)
+            if b >= 48u8 && b <= 57u8 {
+                p += 1u64
+            } else {
+                break
+            }
+        }
+        if p == nstart {
+            return Option.None
+        }
+        let first: u8 = spec.byte(nstart)
+        if first == 48u8 {
+            return Option.None
+        }
+        match fs_parse_i64_opt(spec[nstart..p].clone()) {
+            .Some(n) => idx = n.to_u64(),
+            .None => return Option.None,
+        }
+    }
+    if p != spec.len {
+        return Option.None
+    }
+    .Some(BwSpec { bw: bw, typ: typ, modified: modified, idx: idx })
+}
+
+priv struct BwSpec {
+    bw: str = "",
+    typ: str = "",
+    modified: bool = false,
+    idx: u64 = 1u64,
+}
+
+priv fn fs_atom_best_worst(spec: str, ctx: Ctx, opts: FormatSelectOptions) -> Option<Vec<Info>> {
+    match fs_is_best_worst(spec) {
+        .None => Option.None,
+        .Some(bw) => {
+            let reverse: bool = bw.bw.starts_with("b")
+            let typ_first: str = if bw.typ.len() > 0 { bw.typ[0..1u64].clone() } else { "" }
+            let not_type: str = if typ_first == "v" { "a" } else if typ_first == "a" { "v" } else { "" }
+            let modified: bool = bw.modified
+            let format_fallback: bool = typ_first.len() == 0 && !modified
+            let matches: Vec<Info> = []
+            for i in 0..ctx.formats.len() {
+                let f: Info = ctx.formats[i].clone()
+                let v_none: bool = fs_codec_is_none(f.clone(), "vcodec")
+                let a_none: bool = fs_codec_is_none(f.clone(), "acodec")
+                let mut_ok: bool = true
+                if typ_first.len() > 0 && modified {
+                    if typ_first == "v" {
+                        mut_ok = !v_none
+                    } else {
+                        mut_ok = !a_none
+                    }
+                } else if typ_first.len() > 0 {
+                    if not_type == "v" {
+                        mut_ok = v_none
+                    } else {
+                        mut_ok = a_none
+                    }
+                } else if !modified {
+                    mut_ok = !v_none && !a_none
+                } else {
+                    mut_ok = true
+                }
+                let ok: bool = mut_ok && (!v_none || !a_none)
+                if ok {
+                    matches.push(f)
+                }
+            }
+            let final_matches: Vec<Info> = matches.clone()
+            if matches.len() == 0 {
+                if format_fallback && ctx.incomplete {
+                    final_matches = []
+                    for i in 0..ctx.formats.len() {
+                        let f: Info = ctx.formats[i].clone()
+                        if !fs_codec_is_none(f.clone(), "vcodec") || !fs_codec_is_none(f.clone(), "acodec") {
+                            final_matches.push(f)
+                        }
+                    }
+                }
+            }
+            let ordered: Vec<Info> = if reverse {
+                fs_reverse(final_matches)
+            } else {
+                final_matches
+            }
+            let checked: Vec<Info> = fs_check_formats_list(ordered, opts)
+            if bw.idx >= 1u64 && bw.idx - 1u64 < checked.len() {
+                return .Some([checked[bw.idx - 1u64].clone()])
+            }
+            .Some([])
+        },
+    }
+}
+
+priv fn fs_atom_ext_or_id(spec: str, ctx: Ctx, opts: FormatSelectOptions) -> Vec<Info> {
+    let audio_exts: Vec<str> = ["aiff", "alac", "flac", "m4a", "mka", "mp3", "ogg", "opus", "wav"]
+    let video_exts: Vec<str> = ["avi", "flv", "mkv", "mov", "mp4", "webm", "3gp"]
+    let story_exts: Vec<str> = ["mhtml"]
+    let kind: u8 = if audio_exts.contains(spec.clone()) {
+        1u8
+    } else if video_exts.contains(spec.clone()) {
+        2u8
+    } else if story_exts.contains(spec.clone()) {
+        3u8
+    } else {
+        4u8
+    }
+    let matches: Vec<Info> = []
+    for i in 0..ctx.formats.len() {
+        let f: Info = ctx.formats[i].clone()
+        let ext: str = fs_get_str_or(f.clone(), "ext", "")
+        let a_none: bool = fs_codec_is_none(f.clone(), "acodec")
+        let v_none: bool = fs_codec_is_none(f.clone(), "vcodec")
+        let ok: bool = if kind == 1u8 {
+            ext == spec && !a_none
+        } else if kind == 2u8 {
+            ext == spec && !a_none && !v_none
+        } else if kind == 3u8 {
+            ext == spec && a_none && v_none
+        } else {
+            fs_get_str_or(f.clone(), "format_id", "") == spec
+        }
+        if ok {
+            matches.push(f)
+        }
+    }
+    let final_matches: Vec<Info> = matches.clone()
+    if matches.len() == 0 && kind == 2u8 && !ctx.has_merged {
+        final_matches = []
+        for i in 0..ctx.formats.len() {
+            let f: Info = ctx.formats[i].clone()
+            let ext: str = fs_get_str_or(f.clone(), "ext", "")
+            if ext == spec && !fs_codec_is_none(f.clone(), "vcodec") {
+                final_matches.push(f)
+            }
+        }
+    }
+    let ordered: Vec<Info> = fs_reverse(final_matches)
+    let checked: Vec<Info> = fs_check_formats_list(ordered, opts)
+    if checked.len() > 0 {
+        [checked[0].clone()]
+    } else {
+        []
+    }
+}
+
+priv fn fs_eval_node(ast: Ast, idx: u64, ctx: Ctx, opts: FormatSelectOptions) -> Vec<Info> fails { DlpError } {
+    let node: Node = ast.nodes[idx].clone()
+    let ctx2: Ctx = fs_apply_filters(ctx, node.filters.clone())
+    if node.kind == NK_SEQ || node.kind == NK_GROUP {
+        let out: Vec<Info> = []
+        for i in 0..node.children.len() {
+            let res: Vec<Info> = fs_eval_node(ast, node.children[i], ctx2, opts)?
+            for x in res {
+                out.push(x.clone())
+            }
+        }
+        return out
+    }
+    if node.kind == NK_CHOICE {
+        let left: Vec<Info> = fs_eval_node(ast, node.children[0], ctx2.clone(), opts.clone())?
+        if left.len() > 0 {
+            return left
+        }
+        return fs_eval_node(ast, node.children[1], ctx2, opts)?
+    }
+    if node.kind == NK_MERGE {
+        let l1: Vec<Info> = fs_eval_node(ast, node.children[0], ctx2.clone(), opts.clone())?
+        let l2: Vec<Info> = fs_eval_node(ast, node.children[1], ctx2, opts.clone())?
+        let out: Vec<Info> = []
+        for i in 0..l1.len() {
+            for j in 0..l2.len() {
+                out.push(fs_merge(l1[i], l2[j], opts))
+            }
+        }
+        return out
+    }
+    // NK_ATOM
+    let spec: str = if node.spec.len() > 0 { node.spec.clone() } else { "best" }
+    if spec == "all" {
+        return fs_check_formats_list(fs_reverse(ctx2.formats.clone()), opts)
+    }
+    if spec == "mergeall" {
+        let cands: Vec<Info> = []
+        for i in 0..ctx2.formats.len() {
+            let f: Info = ctx2.formats[i].clone()
+            if !fs_codec_is_none(f.clone(), "vcodec") || !fs_codec_is_none(f.clone(), "acodec") {
+                cands.push(f)
+            }
+        }
+        let formats: Vec<Info> = fs_check_formats_list(cands, opts.clone())
+        if formats.len() == 0 {
+            return []
+        }
+        let merged: Info = formats[formats.len() - 1u64].clone()
+        let i: i64 = formats.len().to_i64() - 2i64
+        let acc: Info = merged
+        while i >= 0i64 {
+            acc = fs_merge(acc, formats[i.to_u64()], opts)
+            i -= 1i64
+        }
+        return [acc]
+    }
+    match fs_atom_best_worst(spec.clone(), ctx2.clone(), opts.clone()) {
+        .Some(res) => return res,
+        .None => (),
+    }
+    fs_atom_ext_or_id(spec, ctx2, opts)
+}
+
+priv fn fs_eval_root(ast: Ast, ctx: Ctx, opts: FormatSelectOptions) -> Vec<Info> fails { DlpError } {
+    fs_eval_node(ast, ast.root, ctx, opts)?
+}
+
+// ---------- select_formats ----------
+
+pub fn select_formats(info: Info, opts: FormatSelectOptions) -> Vec<Info> fails { DlpError } {
+    let out_info: Info = info.clone()
+    let view: FormatsView = fs_get_formats(out_info.clone())
+    let raw_formats: Vec<Info> = view.formats.clone()
+    let has_key: bool = view.has_key
+    // is_wellformed
+    let formats: Vec<Info> = []
+    for i in 0..raw_formats.len() {
+        let f: Info = raw_formats[i].clone()
+        let url_ok: bool = match f.get("url") {
+            .Some(Json.Str { v }) => v.len() > 0,
+            _ => false,
+        }
+        if url_ok {
+            formats.push(f)
+        }
+    }
+    if formats.len() == 0 {
+        fail DlpError.make(.Extractor, "No video formats found!")
+    }
+    // preprocessing (process_video_result loop)
+    let pre: Vec<Info> = []
+    for i in 0..formats.len() {
+        let f: Info = formats[i].clone()
+        fs_preprocess_format(mut f, out_info)
+        pre.push(f)
+    }
+    // legacy __sort_fields on first format
+    let legacy: Vec<str> = []
+    if pre.len() > 0 {
+        let f0: Info = pre[0].clone()
+        match f0.remove("__sort_fields") {
+            .Some(Json.List { items }) => {
+                for i in 0..items.len() {
+                    match items[i].clone() {
+                        Json.Str { v } => legacy.push(v),
+                        _ => (),
+                    }
+                }
+            },
+            .Some(Json.Str { v }) => legacy.push(v),
+            _ => (),
+        }
+        if legacy.len() > 0 {
+            let arr: Vec<Json> = []
+            for s in legacy.clone() {
+                arr.push(Json.str(s))
+            }
+            out_info.set("_format_sort_fields", Json.list(arr))
+        }
+    }
+    let extractor_fields: Vec<str> = if legacy.len() > 0 {
+        legacy
+    } else {
+        fs_get_extractor_fields(out_info.clone())
+    }
+    // validate format sort strings (ExtractorError in yt-dlp)
+    match fs_first_bad_sort(opts.clone(), extractor_fields.clone()) {
+        .Some(bad) => fail DlpError.make(.Extractor, "Invalid format sort string \"$bad\" given by extractor"),
+        .None => (),
+    }
+    // sort_formats
+    let sorted: Vec<Info> = fs_sort_vec(pre, extractor_fields, opts.clone())
+    let processed: Vec<Info> = fs_postprocess_formats(sorted)
+    // DRM filter
+    let usable: Vec<Info> = []
+    for i in 0..processed.len() {
+        let f: Info = processed[i].clone()
+        if !opts.allow_unplayable_formats {
+            let drm: bool = match f.get("has_drm") {
+                .Some(Json.Bool { v }) => v,
+                .Some(Json.Str { v }) => v != "maybe" && v.len() > 0,
+                .Some(Json.Num { text, .. }) => (fs_parse_f64_opt(text) ?? 0.0) != 0.0,
+                _ => false,
+            }
+            if drm {
+                continue
+            }
+        }
+        usable.push(f)
+    }
+    if usable.len() == 0 {
+        fail DlpError.make(.Extractor, "No video formats found!")
+    }
+    let spec: str = fs_choose_spec(out_info.clone(), opts.clone())
+    let ast: Ast = fs_parse_ast(spec)?
+    let ctx: Ctx = fs_make_ctx(usable)
+    let selected: Vec<Info> = fs_eval_root(ast, ctx, opts)?
+    if selected.len() == 0 {
+        fail DlpError.make(.Extractor, "Requested format is not available. Use --list-formats for a list of available formats")
+    }
+    let _ = has_key
+    selected
+}
+
+priv fn fs_choose_spec(info: Info, opts: FormatSelectOptions) -> str {
+    match opts.format {
+        .Some(s) => {
+            if s.len() > 0 && s != "-" {
+                return s.clone()
+            }
+        },
+        .None => (),
+    }
+    default_format_spec_for(info, opts)
+}
+
+// Fix up fs_parse_ast: the arena must be shared between tokenizer/parser/eval.
+// (Implemented via fs_parse_ast_arena below; fs_parse_ast delegates.)

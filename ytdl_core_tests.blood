@@ -1,10 +1,1104 @@
 namespace bdlp
 
-test "cache stores and loads a value" {
-    let cache: Cache = Cache.new(Option.None)
-    cache.store("k", Json.str("v"))
-    match cache.load("k") {
-        .Some(v) => assert (v.as_str() ?? "") == "v",
-        .None => assert false,
+// Ports of yt-dlp test/test_YoutubeDL.py::TestYoutubeDL (12 cases not covered by
+// format_select_tests.blood / outtmpl_tests.blood) and test/test_cache.py (1 case).
+// TestFormatSelection (17) lives in format_select_tests.blood (+ test_format_note);
+// test_parse_outtmpl / test_prepare_outtmpl_and_filename live in outtmpl_tests.blood.
+
+priv const TC_URL: str = "http://localhost/sample.mp4"
+
+priv fn tc_params(pairs: Vec<(str, Json)>) -> Info {
+    let p: Info = Info.new()
+    for i in 0..pairs.len() {
+        p.set(pairs[i].0.clone(), pairs[i].1.clone())
+    }
+    p
+}
+
+priv fn tc_str(info: Info, key: str) -> str {
+    match info.get(key) {
+        .Some(Json.Str { v }) => v.clone(),
+        _ => "",
+    }
+}
+
+priv fn tc_bool(info: Info, key: str) -> bool {
+    match info.get(key) {
+        .Some(Json.Bool { v }) => v,
+        _ => false,
+    }
+}
+
+priv fn tc_is_nullish(info: Info, key: str) -> bool {
+    match info.get(key) {
+        .Some(Json.Null) => true,
+        .None => true,
+        _ => false,
+    }
+}
+
+priv fn tc_json_obj(pairs: Vec<(str, Json)>) -> Json {
+    let keys: Vec<str> = []
+    let values: Vec<Json> = []
+    for p in pairs {
+        keys.push(p.0.clone())
+        values.push(p.1.clone())
+    }
+    Json.Object { keys: keys, values: values }
+}
+
+priv fn tc_obj_info(j: Json) -> Info {
+    match j.as_object() {
+        .Some(o) => o,
+        .None => Info.new(),
+    }
+}
+
+priv fn tc_sorted_keys(o: Info) -> Vec<str> {
+    let ks: Vec<str> = o.keys()
+    ks.sort()
+    ks
+}
+
+priv fn tc_make_result(formats: Vec<Info>, extra: Info) -> Info {
+    let res: Info = Info.new()
+    let items: Vec<Json> = []
+    for f in formats {
+        items.push(f.to_json())
+    }
+    res.set("formats", Json.list(items))
+    res.set("id", Json.str("testid"))
+    res.set("title", Json.str("testttitle"))
+    res.set("extractor", Json.str("testex"))
+    res.set("extractor_key", Json.str("TestEx"))
+    res.set("webpage_url", Json.str("http://example.com/watch?v=shenanigans"))
+    let entries: Vec<(str, Json)> = extra.entries()
+    for e in entries {
+        res.set(e.0.clone(), e.1.clone())
+    }
+    res
+}
+
+// ---------- test_subtitles ----------
+
+priv fn tc_sub_formats(lang: str, autocaption: bool) -> Json {
+    let items: Vec<Json> = []
+    for ext in ["vtt", "srt", "ass"] {
+        let f: Info = Info.new()
+        f.set("ext", Json.str(ext))
+        f.set("url", Json.str("http://localhost/video.$lang.$ext"))
+        f.set("_auto", Json.bool(autocaption))
+        items.push(f.to_json())
+    }
+    Json.list(items)
+}
+
+priv fn tc_sub_info_dict() -> Info {
+    let subtitles: Info = Info.new()
+    for l in ["en", "fr", "es"] {
+        subtitles.set(l, tc_sub_formats(l, false))
+    }
+    let auto: Info = Info.new()
+    for l in ["it", "pt", "es"] {
+        auto.set(l, tc_sub_formats(l, true))
+    }
+    let info: Info = Info.new()
+    info.set("id", Json.str("test"))
+    info.set("title", Json.str("Test"))
+    info.set("url", Json.str("http://localhost/video.mp4"))
+    info.set("subtitles", subtitles.to_json())
+    info.set("automatic_captions", auto.to_json())
+    info.set("extractor", Json.str("TEST"))
+    info.set("webpage_url", Json.str("http://example.com/watch?v=shenanigans"))
+    info
+}
+
+priv fn tc_sub_get(params: Info) -> Info needs { std.sys.Fs, std.sys.Clock } fails { DlpError } {
+    let p: Info = params.clone()
+    if !p.contains("simulate") {
+        p.set("simulate", Json.bool(true))
+    }
+    let ydl: YoutubeDL = YoutubeDL.from_params(p)
+    ydl.process_video_result(tc_sub_info_dict(), false)?
+}
+
+priv fn tc_sub_keys(result: Info) -> Vec<str> {
+    match result.get("requested_subtitles") {
+        .Some(j) => {
+            let o: Info = tc_obj_info(j)
+            tc_sorted_keys(o)
+        },
+        .None => [],
+    }
+}
+
+priv fn tc_sub_ext(result: Info, lang: str) -> str {
+    match result.get("requested_subtitles") {
+        .Some(j) => {
+            let o: Info = tc_obj_info(j)
+            match o.get(lang) {
+                .Some(f) => tc_str(tc_obj_info(f), "ext"),
+                .None => "",
+            }
+        },
+        .None => "",
+    }
+}
+
+priv fn tc_sub_auto(result: Info, lang: str) -> bool {
+    match result.get("requested_subtitles") {
+        .Some(j) => {
+            let o: Info = tc_obj_info(j)
+            match o.get(lang) {
+                .Some(f) => tc_bool(tc_obj_info(f), "_auto"),
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn tc_sub_data_is_none(result: Info, lang: str) -> bool {
+    match result.get("requested_subtitles") {
+        .Some(j) => {
+            let o: Info = tc_obj_info(j)
+            match o.get(lang) {
+                .Some(f) => {
+                    let fo: Info = tc_obj_info(f)
+                    match fo.get("data") {
+                        .Some(Json.Null) => true,
+                        .None => true,
+                        _ => false,
+                    }
+                },
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn tc_sub_params(pairs: Vec<(str, Json)>) -> Info {
+    tc_params(pairs)
+}
+
+priv fn tc_strs(items: Vec<str>) -> Json {
+    let out: Vec<Json> = []
+    for s in items {
+        out.push(Json.str(s))
+    }
+    Json.list(out)
+}
+
+test "test_subtitles" {
+    provide { std.sys.Host } {
+        let result0: Info = tc_sub_get(Info.new())?
+        assert tc_is_nullish(result0, "requested_subtitles")
+        let info0: Info = tc_sub_info_dict()
+        match (result0.get("subtitles"), info0.get("subtitles")) {
+            (.Some(a), .Some(b)) => assert ytdl_json_eq(a, b),
+            _ => assert false,
+        }
+        match (result0.get("automatic_captions"), info0.get("automatic_captions")) {
+            (.Some(a), .Some(b)) => assert ytdl_json_eq(a, b),
+            _ => assert false,
+        }
+
+        let r1: Info = tc_sub_get(tc_sub_params([("writesubtitles", Json.bool(true))]))?
+        assert tc_sub_keys(r1) == ["en"]
+        assert tc_sub_data_is_none(r1, "en")
+        assert tc_sub_ext(r1, "en") == "ass"
+
+        let r2: Info = tc_sub_get(tc_sub_params([
+            ("writesubtitles", Json.bool(true)),
+            ("subtitlesformat", Json.str("foo/srt")),
+        ]))?
+        assert tc_sub_ext(r2, "en") == "srt"
+
+        let r3: Info = tc_sub_get(tc_sub_params([
+            ("writesubtitles", Json.bool(true)),
+            ("subtitleslangs", tc_strs(["es", "fr", "it"])),
+        ]))?
+        assert tc_sub_keys(r3) == ["es", "fr"]
+
+        let r4: Info = tc_sub_get(tc_sub_params([
+            ("writesubtitles", Json.bool(true)),
+            ("subtitleslangs", tc_strs(["all", "-en"])),
+        ]))?
+        assert tc_sub_keys(r4) == ["es", "fr"]
+
+        let r5: Info = tc_sub_get(tc_sub_params([
+            ("writesubtitles", Json.bool(true)),
+            ("subtitleslangs", tc_strs(["en", "fr", "-en"])),
+        ]))?
+        assert tc_sub_keys(r5) == ["fr"]
+
+        let r6: Info = tc_sub_get(tc_sub_params([
+            ("writesubtitles", Json.bool(true)),
+            ("subtitleslangs", tc_strs(["-en", "en"])),
+        ]))?
+        assert tc_sub_keys(r6) == ["en"]
+
+        let r7: Info = tc_sub_get(tc_sub_params([
+            ("writesubtitles", Json.bool(true)),
+            ("subtitleslangs", tc_strs(["e.+"])),
+        ]))?
+        assert tc_sub_keys(r7) == ["en", "es"]
+
+        let r8: Info = tc_sub_get(tc_sub_params([
+            ("writesubtitles", Json.bool(true)),
+            ("writeautomaticsub", Json.bool(true)),
+            ("subtitleslangs", tc_strs(["es", "pt"])),
+        ]))?
+        assert tc_sub_keys(r8) == ["es", "pt"]
+        assert !tc_sub_auto(r8, "es")
+        assert tc_sub_auto(r8, "pt")
+
+        let r9: Info = tc_sub_get(tc_sub_params([
+            ("writeautomaticsub", Json.bool(true)),
+            ("subtitleslangs", tc_strs(["es", "pt"])),
+        ]))?
+        assert tc_sub_keys(r9) == ["es", "pt"]
+        assert tc_sub_auto(r9, "es")
+        assert tc_sub_auto(r9, "pt")
+    }
+}
+
+// ---------- test_add_extra_info ----------
+
+test "test_add_extra_info" {
+    let test_dict: Info = Info.new()
+    test_dict.set("extractor", Json.str("Foo"))
+    let extra_info: Info = Info.new()
+    extra_info.set("extractor", Json.str("Bar"))
+    extra_info.set("playlist", Json.str("funny videos"))
+    let merged: Info = YoutubeDL.add_extra_info(test_dict, extra_info)
+    assert tc_str(merged.clone(), "extractor") == "Foo"
+    assert tc_str(merged, "playlist") == "funny videos"
+}
+
+// ---------- test_postprocessors ----------
+
+priv fn tc_pp_simple(info: Info) -> (Vec<str>, Info) {
+    let files: Vec<str> = [tc_str(info.clone(), "filepath")]
+    (files, info.clone())
+}
+
+priv fn tc_pp_modifier(info: Info) -> (Vec<str>, Info) {
+    let files: Vec<str> = []
+    (files, info.clone())
+}
+
+test "test_postprocessors" {
+    provide { std.sys.Host } {
+        let filename: str = "post-processor-testfile.mp4"
+        let audiofile: str = "${filename}.mp3"
+
+        // SimplePP: writes audiofile, returns [filepath]
+        let _ = std.sys.write_text(filename.clone(), "EXAMPLE")?
+        let _ = std.sys.write_text(audiofile.clone(), "EXAMPLE")?
+        let ydl1: YoutubeDL = YoutubeDL.from_params(tc_params([("keepvideo", Json.bool(true))]))
+        ydl1.add_post_processor(PostProcessorFn.new("SimplePP", tc_pp_simple))
+        let info1: Info = Info.new()
+        info1.set("filepath", Json.str(filename.clone()))
+        let _ = ydl1.post_process(filename.clone(), info1)?
+        assert (std.sys.Fs.exists(filename.clone()) catch { _ => false })
+        assert (std.sys.Fs.exists(audiofile.clone()) catch { _ => false })
+        let _ = std.sys.Fs.remove(filename.clone()) catch { _ => () }
+        let _ = std.sys.Fs.remove(audiofile.clone()) catch { _ => () }
+
+        let _ = std.sys.write_text(filename.clone(), "EXAMPLE")?
+        let _ = std.sys.write_text(audiofile.clone(), "EXAMPLE")?
+        let ydl2: YoutubeDL = YoutubeDL.from_params(tc_params([("keepvideo", Json.bool(false))]))
+        ydl2.add_post_processor(PostProcessorFn.new("SimplePP", tc_pp_simple))
+        let info2: Info = Info.new()
+        info2.set("filepath", Json.str(filename.clone()))
+        let _ = ydl2.post_process(filename.clone(), info2)?
+        assert !(std.sys.Fs.exists(filename.clone()) catch { _ => false })
+        assert (std.sys.Fs.exists(audiofile.clone()) catch { _ => false })
+        let _ = std.sys.Fs.remove(audiofile.clone()) catch { _ => () }
+
+        // ModifierPP: returns [], info -> original file is kept
+        let _ = std.sys.write_text(filename.clone(), "EXAMPLE")?
+        let ydl3: YoutubeDL = YoutubeDL.from_params(tc_params([("keepvideo", Json.bool(false))]))
+        ydl3.add_post_processor(PostProcessorFn.new("ModifierPP", tc_pp_modifier))
+        let info3: Info = Info.new()
+        info3.set("filepath", Json.str(filename.clone()))
+        let _ = ydl3.post_process(filename.clone(), info3)?
+        assert (std.sys.Fs.exists(filename.clone()) catch { _ => false })
+        let _ = std.sys.Fs.remove(filename.clone()) catch { _ => () }
+    }
+}
+
+// ---------- test_match_filter ----------
+
+priv fn tc_mf_custom(v: Info, incomplete: bool) -> Option<str> {
+    let _ = incomplete
+    if tc_str(v, "id") == "1" {
+        return Option.None
+    }
+    Option.Some("Video id is not 1")
+}
+
+priv fn tc_match_videos(videos: Vec<Info>, spec: Option<str>, custom: Option<fn(Info, bool) -> Option<str>>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { DlpError } {
+    let ydl: YoutubeDL = YoutubeDL.from_params(tc_params([("simulate", Json.bool(true))]))
+    match spec {
+        .Some(s) => ydl.match_filter_obj = .Some(match_filter_func([s.clone()])),
+        .None => (),
+    }
+    match custom {
+        .Some(f) => ydl.custom_match_filter = .Some(f),
+        .None => (),
+    }
+    for v in videos {
+        let _ = ydl.process_ie_result_info(v.clone(), true, Info.new())?
+    }
+    let ids: Vec<str> = []
+    for d in ydl.downloaded_info_dicts {
+        ids.push(tc_str(d, "id"))
+    }
+    ids
+}
+
+test "test_match_filter" {
+    provide { std.sys.Host } {
+        let first: Info = Info.new()
+        first.set("id", Json.str("1"))
+        first.set("url", Json.str(TC_URL))
+        first.set("title", Json.str("one"))
+        first.set("extractor", Json.str("TEST"))
+        first.set("duration", Json.int(30))
+        first.set("filesize", Json.int(10i64 * 1024i64))
+        first.set("playlist_id", Json.str("42"))
+        first.set("uploader", Json.str("變態妍字幕版 太妍 тест"))
+        first.set("creator", Json.str("тест ' 123 ' тест--"))
+        first.set("webpage_url", Json.str("http://example.com/watch?v=shenanigans"))
+
+        let second: Info = Info.new()
+        second.set("id", Json.str("2"))
+        second.set("url", Json.str(TC_URL))
+        second.set("title", Json.str("two"))
+        second.set("extractor", Json.str("TEST"))
+        second.set("duration", Json.int(10))
+        second.set("description", Json.str("foo"))
+        second.set("filesize", Json.int(5i64 * 1024i64))
+        second.set("playlist_id", Json.str("43"))
+        second.set("uploader", Json.str("тест 123"))
+        second.set("webpage_url", Json.str("http://example.com/watch?v=SHENANIGANS"))
+
+        let videos: Vec<Info> = [first, second]
+
+        assert tc_match_videos(videos.clone(), Option.None, Option.None)? == ["1", "2"]
+        assert tc_match_videos(videos.clone(), Option.None, .Some(tc_mf_custom))? == ["1"]
+        assert tc_match_videos(videos.clone(), .Some("duration < 30"), Option.None)? == ["2"]
+        assert tc_match_videos(videos.clone(), .Some("description = foo"), Option.None)? == ["2"]
+        assert tc_match_videos(videos.clone(), .Some("description =? foo"), Option.None)? == ["1", "2"]
+        assert tc_match_videos(videos.clone(), .Some("filesize > 5KiB"), Option.None)? == ["1"]
+        assert tc_match_videos(videos.clone(), .Some("playlist_id = 42"), Option.None)? == ["1"]
+        assert tc_match_videos(videos.clone(), .Some("uploader = \"變態妍字幕版 太妍 тест\""), Option.None)? == ["1"]
+        assert tc_match_videos(videos.clone(), .Some("uploader != \"變態妍字幕版 太妍 тест\""), Option.None)? == ["2"]
+        assert tc_match_videos(videos.clone(), .Some("creator = \"тест ' 123 ' тест--\""), Option.None)? == ["1"]
+        assert tc_match_videos(videos.clone(), .Some("creator = 'тест \\' 123 \\' тест--'"), Option.None)? == ["1"]
+        assert tc_match_videos(videos.clone(), .Some(r"creator = 'тест \' 123 \' тест--' & duration > 30"), Option.None)? == []
+    }
+}
+
+// ---------- test_playlist_items_selection ----------
+
+priv fn tc_pl_entry(i: u64) -> Info {
+    let info: Info = Info.new()
+    info.set("id", Json.str(std.text.show(i)))
+    info.set("title", Json.str(std.text.show(i)))
+    info.set("url", Json.str(TC_URL))
+    info
+}
+
+priv fn tc_pl_gen(i: u64) -> Option<Info> {
+    if i < 10u64 {
+        return .Some(tc_pl_entry(i + 1u64))
+    }
+    Option.None
+}
+
+priv fn tc_pl_page(n: u64) -> Vec<Info> {
+    let out: Vec<Info> = []
+    let start: u64 = 3u64 * n
+    for k in 0..3u64 {
+        if start + k < 10u64 {
+            out.push(tc_pl_entry(start + k + 1u64))
+        }
+    }
+    out
+}
+
+priv fn tc_pl_list() -> LazyEntries {
+    let items: Vec<Info> = []
+    for i in 1u64..=10u64 {
+        items.push(tc_pl_entry(i))
+    }
+    LazyEntries.from_list(items)
+}
+
+priv fn tc_pl_source(kind: u64) -> LazyEntries {
+    if kind == 0u64 {
+        return tc_pl_list()
+    }
+    if kind == 1u64 {
+        return LazyEntries.generator(tc_pl_gen)
+    }
+    LazyEntries.paged(tc_pl_page, 3u64)
+}
+
+priv fn tc_pl_info() -> Info {
+    let pl: Info = Info.new()
+    pl.set("_type", Json.str("playlist"))
+    pl.set("id", Json.str("test"))
+    pl.set("extractor", Json.str("test:playlist"))
+    pl.set("extractor_key", Json.str("test:playlist"))
+    pl.set("webpage_url", Json.str("http://example.com"))
+    pl
+}
+
+priv fn tc_sort_u64(items: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = items.clone()
+    let n: u64 = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: u64 = out[i]
+        let j: u64 = i
+        while j > 0u64 && out[j - 1u64] > key {
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+        i += 1u64
+    }
+    out
+}
+
+priv fn tc_pl_downloaded(params: Info, kind: u64) -> Vec<(u64, i64, i64)> needs { std.sys.Fs, std.sys.Clock } fails { DlpError } {
+    let ydl: YoutubeDL = YoutubeDL.from_params(params.clone())
+    let src: LazyEntries = tc_pl_source(kind)
+    let _ = ydl.process_playlist_source(tc_pl_info(), src, true)?
+    let out: Vec<(u64, i64, i64)> = []
+    for v in ydl.downloaded_info_dicts {
+        let autonum: i64 = ytdl_info_i_or(v.clone(), "playlist_autonumber", 1i64)
+        let idx: i64 = ytdl_info_i_or(v.clone(), "playlist_index", 0i64)
+        let id_i: i64 = ytdl_parse_i64(tc_str(v, "id")) ?? 0i64
+        out.push((autonum.to_u64() - 1u64, id_i, idx))
+    }
+    out
+}
+
+priv fn tc_pl_evaluated(params: Info, kind: u64) -> Vec<u64> fails { DlpError } {
+    let src: LazyEntries = tc_pl_source(kind)
+    let _ = src.requested_items(params.clone())?
+    src.evaluated
+}
+
+priv fn tc_pl_check(params: Info, expected_ids: Vec<i64>, evaluate_all: bool) -> () needs { std.sys.Fs, std.sys.Clock } fails { DlpError } {
+    let ids: Vec<u64> = []
+    for e in expected_ids.clone() {
+        ids.push(e.to_u64())
+    }
+    let page_size: u64 = 3u64
+    let gen_eval: Vec<u64> = []
+    let paged_eval: Vec<u64> = []
+    if evaluate_all {
+        for i in 1u64..=10u64 {
+            gen_eval.push(i)
+            paged_eval.push(i)
+        }
+    } else if ids.len() > 0 {
+        let mut_max: u64 = 0u64
+        let mut_min: u64 = 1000u64
+        for id in ids.clone() {
+            if id > mut_max { mut_max = id }
+            if id < mut_min { mut_min = id }
+        }
+        for i in 1u64..=mut_max {
+            gen_eval.push(i)
+        }
+        let page_num_min: u64 = (mut_min + page_size - 1u64) / page_size
+        let page_num_max: u64 = (mut_max + page_size - 1u64) / page_size
+        let lo: u64 = page_size * page_num_min - page_size + 1u64
+        let hi: u64 = page_size * page_num_max
+        if hi > 10u64 {
+            hi = 10u64
+        }
+        for i in lo..=hi {
+            paged_eval.push(i)
+        }
+    }
+    // evaluation (laziness)
+    let gen_got: Vec<u64> = tc_sort_u64(tc_pl_evaluated(params.clone(), 1u64)?)
+    assert gen_got == gen_eval
+    let paged_got: Vec<u64> = tc_sort_u64(tc_pl_evaluated(params.clone(), 2u64)?)
+    assert paged_got == paged_eval
+    let list_got: Vec<u64> = tc_pl_evaluated(params.clone(), 0u64)?
+    let all10: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    assert list_got == all10
+    // results
+    for kind in 0u64..3u64 {
+        let got: Vec<(u64, i64, i64)> = tc_pl_downloaded(params.clone(), kind)?
+        assert got.len() == expected_ids.len()
+        for i in 0..expected_ids.len() {
+            assert got[i].0 == i
+            assert got[i].1 == expected_ids[i]
+            assert got[i].2 == expected_ids[i]
+        }
+    }
+}
+
+priv fn tc_int(v: i64) -> Json {
+    Json.int(v)
+}
+
+priv fn tc_pl_params(pairs: Vec<(str, Json)>) -> Info {
+    tc_params(pairs)
+}
+
+priv fn tc_int_list(items: Vec<i64>) -> Json {
+    let out: Vec<Json> = []
+    for i in items {
+        out.push(Json.int(i))
+    }
+    Json.list(out)
+}
+
+test "test_playlist_items_selection" {
+    provide { std.sys.Host } {
+        let all: Vec<i64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        let rev: Vec<i64> = [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+
+        tc_pl_check(tc_pl_params([]), all.clone(), false)?
+        tc_pl_check(tc_pl_params([("playlistend", tc_int(20))]), all.clone(), true)?
+        tc_pl_check(tc_pl_params([("playlistend", tc_int(2))]), [1, 2], false)?
+        tc_pl_check(tc_pl_params([("playliststart", tc_int(11))]), [], true)?
+        tc_pl_check(tc_pl_params([("playliststart", tc_int(2))]), [2, 3, 4, 5, 6, 7, 8, 9, 10], false)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("2-4"))]), [2, 3, 4], false)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("2,4"))]), [2, 4], false)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("20"))]), [], true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("0"))]), [], false)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("2-4,3-4,3"))]), [2, 3, 4], false)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("4,2"))]), [4, 2], false)?
+        tc_pl_check(tc_pl_params([("playlistreverse", Json.bool(true))]), rev.clone(), false)?
+        tc_pl_check(tc_pl_params([("playliststart", tc_int(2)), ("playlistreverse", Json.bool(true))]), [10, 9, 8, 7, 6, 5, 4, 3, 2], false)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("2,4")), ("playlistreverse", Json.bool(true))]), [4, 2], false)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("4,2"))]), [4, 2], false)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str(":"))]), all.clone(), true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("::1"))]), all.clone(), true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("::-1"))]), rev.clone(), true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str(":6"))]), [1, 2, 3, 4, 5, 6], false)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str(":-6"))]), [1, 2, 3, 4, 5], true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("-1:6:-2"))]), [10, 8, 6], true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("9:-6:-2"))]), [9, 7, 5], true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("1:inf:2"))]), [1, 3, 5, 7, 9], true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("-2:inf"))]), [9, 10], true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str(":inf:-1"))]), [], true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("0-2:2"))]), [2], false)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("1-:2"))]), [1, 3, 5, 7, 9], true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("0--2:2"))]), [2, 4, 6, 8], true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("10::3"))]), [10], true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("-1::3"))]), [10], true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("11::3"))]), [], true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("-15::2"))]), [2, 4, 6, 8, 10], true)?
+        tc_pl_check(tc_pl_params([("playlist_items", Json.str("-15::15"))]), [], true)?
+    }
+}
+
+// ---------- test_do_not_override_ie_key_in_url_transparent ----------
+
+priv fn tc_foo1_extract(url: str) -> FnExtractResult {
+    let _ = url
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url_transparent"))
+    info.set("url", Json.str("foo2:"))
+    info.set("ie_key", Json.str("Foo2"))
+    info.set("title", Json.str("foo1 title"))
+    info.set("id", Json.str("foo1_id"))
+    FnExtractResult.ok(info)
+}
+
+priv fn tc_foo2_extract(url: str) -> FnExtractResult {
+    let _ = url
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url"))
+    info.set("url", Json.str("foo3:"))
+    info.set("ie_key", Json.str("Foo3"))
+    FnExtractResult.ok(info)
+}
+
+priv fn tc_foo3_extract(url: str) -> FnExtractResult {
+    let _ = url
+    let fmt: Info = Info.new()
+    fmt.set("url", Json.str(TC_URL))
+    let info: Info = tc_make_result([fmt], Info.new())
+    info.set("title", Json.str("foo3 title"))
+    FnExtractResult.ok(info)
+}
+
+test "test_do_not_override_ie_key_in_url_transparent" {
+    provide { std.sys.Host } {
+        let ydl: YoutubeDL = YoutubeDL.from_params(Info.new())
+        ydl.add_fn_extractor("Foo1", "Foo1", "foo1:", tc_foo1_extract)
+        ydl.add_fn_extractor("Foo2", "Foo2", "foo2:", tc_foo2_extract)
+        ydl.add_fn_extractor("Foo3", "Foo3", "foo3:", tc_foo3_extract)
+        let _ = ydl.extract_info("foo1:", true)?
+        assert ydl.downloaded_info_dicts.len() == 1u64
+        let downloaded: Info = ydl.downloaded_info_dicts[0].clone()
+        assert tc_str(downloaded.clone(), "url") == TC_URL
+        assert tc_str(downloaded.clone(), "title") == "foo1 title"
+        assert tc_str(downloaded.clone(), "id") == "testid"
+        assert tc_str(downloaded.clone(), "extractor") == "testex"
+        assert tc_str(downloaded, "extractor_key") == "TestEx"
+    }
+}
+
+// ---------- test_ignoreerrors_for_playlist_with_url_transparent_iterable_entries ----------
+
+priv fn tc_video_extract(url: str) -> FnExtractResult {
+    let vid: str = if url.starts_with("video:") { url[6u64..url.len].clone() } else { url.clone() }
+    if vid == "0" {
+        return FnExtractResult.err("foo")
+    }
+    let fmts: Vec<Json> = []
+    let f0: Info = Info.new()
+    f0.set("format_id", Json.str("default"))
+    f0.set("url", Json.str("url:"))
+    fmts.push(f0.to_json())
+    if vid == "2" {
+        let f1: Info = Info.new()
+        f1.set("format_id", Json.str("extra"))
+        f1.set("url", Json.str(TC_URL))
+        fmts.push(f1.to_json())
+    }
+    let info: Info = Info.new()
+    info.set("id", Json.str(vid.clone()))
+    info.set("title", Json.str("Video $vid"))
+    info.set("formats", Json.list(fmts))
+    FnExtractResult.ok(info)
+}
+
+priv fn tc_playlist_extract(url: str) -> FnExtractResult {
+    let _ = url
+    let entries: Vec<Json> = []
+    for n in 0..3u64 {
+        let e: Info = Info.new()
+        e.set("_type", Json.str("url_transparent"))
+        e.set("ie_key", Json.str("Video"))
+        e.set("id", Json.str(std.text.show(n)))
+        e.set("url", Json.str("video:${std.text.show(n)}"))
+        e.set("title", Json.str("Video Transparent ${std.text.show(n)}"))
+        entries.push(e.to_json())
+    }
+    let pl: Info = Info.new()
+    pl.set("_type", Json.str("playlist"))
+    pl.set("id", Json.str("test"))
+    pl.set("title", Json.str("test"))
+    pl.set("entries", Json.list(entries))
+    FnExtractResult.ok(pl)
+}
+
+test "test_ignoreerrors_for_playlist_with_url_transparent_iterable_entries" {
+    provide { std.sys.Host } {
+        let ydl: YoutubeDL = YoutubeDL.from_params(tc_params([
+            ("format", Json.str("extra")),
+            ("ignoreerrors", Json.bool(true)),
+        ]))
+        ydl.add_fn_extractor("Video", "Video", "video:", tc_video_extract)
+        ydl.add_fn_extractor("Playlist", "Playlist", "playlist:", tc_playlist_extract)
+        let info: Info = ydl.extract_info("playlist:", true)?
+        let entries: Vec<Json> = ytdl_info_l(info.clone(), "entries") ?? []
+        assert entries.len() == 3u64
+        assert entries[0] is Json.Null
+        assert entries[1] is Json.Null
+        assert ydl.downloaded_info_dicts.len() == 1u64
+        let downloaded: Info = ydl.downloaded_info_dicts[0].clone()
+        let entry2: Info = tc_obj_info(entries[2].clone())
+        let _ = entry2.remove("requested_downloads")
+        assert ytdl_info_eq(entry2.clone(), downloaded.clone())
+        assert tc_str(downloaded.clone(), "url") == TC_URL
+        assert tc_str(downloaded.clone(), "title") == "Video Transparent 2"
+        assert tc_str(downloaded.clone(), "id") == "2"
+        assert tc_str(downloaded.clone(), "extractor") == "Video"
+        assert tc_str(downloaded, "extractor_key") == "Video"
+    }
+}
+
+// ---------- test_header_cookies ----------
+
+priv fn tc_cookie(name: str, value: str, domain: str, path: str, secure: bool, expires: Option<i64>) -> YdlCookie {
+    let c: YdlCookie = YdlCookie { name: name.clone(), value: value.clone() }
+    c.domain = domain.clone()
+    c.domain_specified = domain.len() > 0
+    c.domain_initial_dot = domain.len() > 0
+    c.path = path.clone()
+    c.path_specified = path.len() > 0
+    c.secure = secure
+    c.expires = expires
+    c
+}
+
+priv fn tc_cookie_fields_eq(a: YdlCookie, b: YdlCookie) -> bool {
+    a.name == b.name && a.value == b.value && a.domain == b.domain && a.path == b.path &&
+        a.secure == b.secure && a.expires == b.expires
+}
+
+priv fn tc_jar_eq(jar: YdlCookieJar, expected: Vec<YdlCookie>) -> bool {
+    if jar.cookies.len() != expected.len() {
+        return false
+    }
+    for e in expected {
+        let found: bool = false
+        for c in jar.cookies.clone() {
+            if tc_cookie_fields_eq(c, e.clone()) {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tc_cookie_header_load(encoded: str, headers: bool, test_url: str) -> (YdlCookieJar, str) fails { DlpError } {
+    let ydl: YoutubeDL = YoutubeDL.from_params(Info.new())
+    ydl.cookiejar_clear()
+    let autoscope: u8 = if headers { 1u8 } else { 0u8 }
+    ydl.load_cookies(.Some(encoded.clone()), autoscope, "")?
+    if headers {
+        ydl.apply_header_cookies(test_url.clone())
+    }
+    let data: Info = Info.new()
+    data.set("url", Json.str(test_url.clone()))
+    let _ = ydl.calc_headers(mut data, true)?
+    let cookies: str = match data.get("cookies") {
+        .Some(Json.Str { v }) => v.clone(),
+        _ => "",
+    }
+    (ydl.cookie_jar.clone(), cookies)
+}
+
+priv fn tc_cookie_load_err(encoded: str, headers: bool, deprecated: bool) -> Option<str> {
+    let ydl: YoutubeDL = YoutubeDL.from_params(Info.new())
+    ydl.cookiejar_clear()
+    ydl.deprecated_is_error = deprecated
+    let autoscope: u8 = if headers { 1u8 } else { 0u8 }
+    let res: Result<(), DlpError> = try ydl.load_cookies(.Some(encoded.clone()), autoscope, "")
+    match res {
+        .Ok(_) => Option.None,
+        .Err(e) => .Some(e.msg),
+    }
+}
+
+test "test_header_cookies" {
+    provide { std.sys.Host } {
+        let test_url: str = "https://yt.dlp/test"
+
+        let r1: (YdlCookieJar, str) = tc_cookie_header_load("test=value; Domain=.yt.dlp", false, test_url.clone())?
+        assert tc_jar_eq(r1.0, [tc_cookie("test", "value", ".yt.dlp", "", false, Option.None)])
+        assert r1.1 == "test=value; Domain=.yt.dlp"
+
+        let err1: Option<str> = tc_cookie_load_err("test=value", false, false)
+        match err1 {
+            .Some(m) => assert m.contains("Unscoped cookies are not allowed"),
+            .None => assert false,
+        }
+
+        let r2: (YdlCookieJar, str) = tc_cookie_header_load("cookie1=value1; Domain=.yt.dlp; Path=/test; cookie2=value2; Domain=.yt.dlp; Path=/", false, test_url.clone())?
+        assert tc_jar_eq(r2.0, [
+            tc_cookie("cookie1", "value1", ".yt.dlp", "/test", false, Option.None),
+            tc_cookie("cookie2", "value2", ".yt.dlp", "/", false, Option.None),
+        ])
+
+        let r3: (YdlCookieJar, str) = tc_cookie_header_load("test=value; Domain=.yt.dlp; Path=/test; Secure; Expires=9999999999", false, test_url.clone())?
+        assert tc_jar_eq(r3.0, [tc_cookie("test", "value", ".yt.dlp", "/test", true, .Some(9999999999i64))])
+
+        let r4: (YdlCookieJar, str) = tc_cookie_header_load("test=\"value; \"; path=/test; domain=.yt.dlp", false, test_url.clone())?
+        assert tc_jar_eq(r4.0, [tc_cookie("test", "value; ", ".yt.dlp", "/test", false, Option.None)])
+        assert r4.1 == "test=\"value\\073 \"; Domain=.yt.dlp; Path=/test"
+
+        let r5: (YdlCookieJar, str) = tc_cookie_header_load("name=; Domain=.yt.dlp", false, test_url.clone())?
+        assert tc_jar_eq(r5.0, [tc_cookie("name", "", ".yt.dlp", "", false, Option.None)])
+        assert r5.1 == "name=\"\"; Domain=.yt.dlp"
+
+        let r6: (YdlCookieJar, str) = tc_cookie_header_load("test=value", true, test_url.clone())?
+        assert tc_jar_eq(r6.0, [tc_cookie("test", "value", ".yt.dlp", "", false, Option.None)])
+
+        let err2: Option<str> = tc_cookie_load_err("cookie1=value; Domain=.yt.dlp; cookie2=value", true, false)
+        match err2 {
+            .Some(m) => assert m.contains("Invalid syntax"),
+            .None => assert false,
+        }
+
+        let err3: Option<str> = tc_cookie_load_err("test=value", true, true)
+        match err3 {
+            .Some(m) => assert m.contains("Passing cookies as a header is a potential security risk"),
+            .None => assert false,
+        }
+    }
+}
+
+// ---------- test_infojson_cookies ----------
+
+priv fn tc_cookie_header_const() -> Json {
+    tc_json_obj([("Cookie", Json.str("a=b; c=d"))])
+}
+
+priv fn tc_infojson_make(info_hdr: bool, fmt_hdr: bool, cookies_field: bool) -> Info {
+    let fmt: Info = Info.new()
+    fmt.set("url", Json.str("https://example.com/example.mp4"))
+    if fmt_hdr {
+        fmt.set("http_headers", tc_cookie_header_const())
+    }
+    if cookies_field {
+        fmt.set("cookies", Json.str("a=b; Domain=.example.com; c=d; Domain=.example.com"))
+    }
+    let extra: Info = Info.new()
+    if info_hdr {
+        extra.set("http_headers", tc_cookie_header_const())
+    }
+    tc_make_result([fmt], extra)
+}
+
+priv fn tc_no_cookie_header(info: Info) -> bool {
+    match info.get("http_headers") {
+        .Some(h) => {
+            let ho: Info = tc_obj_info(h)
+            for k in ho.keys() {
+                if std.text.eq_ignore_ascii_case(k, "Cookie") {
+                    return false
+                }
+            }
+        },
+        .None => (),
+    }
+    match info.get("formats") {
+        .Some(j) => match j.as_list() {
+            .Some(items) => {
+                if items.len() > 0u64 {
+                    let f: Info = tc_obj_info(items[0].clone())
+                    match f.get("http_headers") {
+                        .Some(h) => {
+                            let ho: Info = tc_obj_info(h)
+                            for k in ho.keys() {
+                                if std.text.eq_ignore_ascii_case(k, "Cookie") {
+                                    return false
+                                }
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    true
+}
+
+priv fn tc_cookies_field(info: Info) -> str {
+    match info.get("cookies") {
+        .Some(Json.Str { v }) => v.clone(),
+        _ => "",
+    }
+}
+
+priv fn tc_infojson_check(initial_info: Info, test_file: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { DlpError, std.sys.IoError, std.Malformed } {
+    let cookies: str = "a=b; Domain=.example.com; c=d; Domain=.example.com"
+    let test_url: str = "https://example.com/example.mp4"
+    let p: Info = Info.new()
+    p.set("writeinfojson", Json.bool(true))
+    p.set("overwrites", Json.bool(true))
+    let ydl: YoutubeDL = YoutubeDL.from_params(p.clone())
+    ydl.process_info_write_json = .Some(test_file.clone())
+    let processed: Info = ydl.process_ie_result_info(initial_info, true, Info.new())?
+    assert ydl.cookiejar_has_for_url(test_url.clone())
+    ydl.cookiejar_clear()
+    let text: str = std.sys.Fs.read_text(test_file.clone())?
+    let parsed: Json = ytdl_json_parse(text)?
+    let loaded_raw: Info = tc_obj_info(parsed)
+    let loaded: Info = ytdl_sanitize_info(loaded_raw, true)
+    let ydl2: YoutubeDL = YoutubeDL.from_params(Info.new())
+    let final: Info = ydl2.process_ie_result_info(loaded.clone(), false, Info.new())?
+    assert ydl2.cookiejar_has_for_url(test_url.clone())
+    ydl2.cookiejar_clear()
+    for res in [processed.clone(), loaded.clone(), final.clone()] {
+        assert tc_no_cookie_header(res.clone())
+        assert tc_cookies_field(res.clone()) == cookies
+    }
+    let _ = processed
+    let _ = final
+}
+
+test "test_infojson_cookies" {
+    provide { std.sys.Host } {
+        let test_file: str = "test_infojson_cookies.info.json"
+        let test_url: str = "https://example.com/example.mp4"
+
+        let no_fmts: Info = Info.new()
+        no_fmts.set("url", Json.str(test_url.clone()))
+        no_fmts.set("http_headers", tc_cookie_header_const())
+        no_fmts.set("id", Json.str("1"))
+        no_fmts.set("title", Json.str("x"))
+        tc_infojson_check(no_fmts, test_file.clone())?
+
+        tc_infojson_check(tc_infojson_make(true, false, false), test_file.clone())?
+        tc_infojson_check(tc_infojson_make(false, true, false), test_file.clone())?
+        tc_infojson_check(tc_infojson_make(true, true, false), test_file.clone())?
+        tc_infojson_check(tc_infojson_make(true, true, true), test_file.clone())?
+        tc_infojson_check(tc_infojson_make(false, false, true), test_file.clone())?
+
+        let only_field: Info = Info.new()
+        only_field.set("url", Json.str(test_url.clone()))
+        only_field.set("cookies", Json.str("a=b; Domain=.example.com; c=d; Domain=.example.com"))
+        only_field.set("id", Json.str("1"))
+        only_field.set("title", Json.str("x"))
+        tc_infojson_check(only_field, test_file.clone())?
+
+        let _ = std.sys.Fs.remove(test_file.clone()) catch { _ => () }
+    }
+}
+
+// ---------- test_add_headers_cookie ----------
+
+priv fn tc_has_cookie_header(result: Info) -> bool {
+    let found: bool = false
+    match result.get("http_headers") {
+        .Some(h) => {
+            let ho: Info = tc_obj_info(h)
+            for k in ho.keys() {
+                if std.text.eq_ignore_ascii_case(k, "Cookie") { found = true }
+            }
+        },
+        .None => (),
+    }
+    match result.get("formats") {
+        .Some(j) => match j.as_list() {
+            .Some(items) => {
+                if items.len() > 0u64 {
+                    let f: Info = tc_obj_info(items[0].clone())
+                    match f.get("http_headers") {
+                        .Some(h) => {
+                            let ho: Info = tc_obj_info(h)
+                            for k in ho.keys() {
+                                if std.text.eq_ignore_ascii_case(k, "Cookie") { found = true }
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    found
+}
+
+test "test_add_headers_cookie" {
+    provide { std.sys.Host } {
+        let headers: Info = Info.new()
+        headers.set("Cookie", Json.str("a=b"))
+        let params: Info = Info.new()
+        params.set("http_headers", headers.to_json())
+        let ydl: YoutubeDL = YoutubeDL.from_params(params)
+        ydl.apply_header_cookies("http://example.com/watch?v=shenanigans")
+
+        let fmt: Info = Info.new()
+        fmt.set("url", Json.str("https://example.com/video.mp4"))
+        let result: Info = ydl.process_ie_result_info(tc_make_result([fmt.clone()], Info.new()), false, Info.new())?
+        assert !tc_has_cookie_header(result.clone())
+        assert tc_cookies_field(result.clone()) == "a=b; Domain=.example.com"
+        assert ydl.cookiejar_header("https://example.com/video.mp4").contains("a=b")
+
+        let fmt2: Info = Info.new()
+        fmt2.set("url", Json.str("https://wrong.com/video.mp4"))
+        let result2: Info = ydl.process_ie_result_info(tc_make_result([fmt2.clone()], Info.new()), false, Info.new())?
+        assert !tc_has_cookie_header(result2.clone())
+        assert tc_cookies_field(result2.clone()) == ""
+        assert ydl.cookiejar_header("https://wrong.com/video.mp4") == ""
+    }
+}
+
+// ---------- test_load_plugins_compat / test_close_hooks ----------
+
+priv fn tc_close_hook_one() -> () {
+}
+
+priv fn tc_close_hook_two() -> () {
+}
+
+test "test_load_plugins_compat" {
+    let loader: PluginLoader = PluginLoader.new()
+    assert !loader.is_loaded()
+    let ydl: YoutubeDL = YoutubeDL.with_plugins(Info.new(), loader)
+    assert ydl.plugins.is_loaded()
+
+    let loader2: PluginLoader = PluginLoader.new()
+    let ydl2: YoutubeDL = YoutubeDL { params: Info.new(), plugins: loader2 }
+    assert !ydl2.plugins.is_loaded()
+    let _ = ydl2.load_plugins()
+    assert ydl2.plugins.is_loaded()
+}
+
+test "test_close_hooks" {
+    let ydl: YoutubeDL = YoutubeDL.from_params(Info.new())
+    ydl.add_close_hook(tc_close_hook_one)
+    ydl.add_close_hook(tc_close_hook_two)
+    assert ydl.close_hooks.len() == 2u64
+    ydl.close()
+}
+
+// ---------- test_cache (test/test_cache.py) ----------
+
+test "test_cache" {
+    provide { std.sys.Host } {
+        let test_dir: str = testdata_path("cache_test")
+        let _ = std.sys.Fs.make_dir_all(testdata_path("")) catch { _ => () }
+        let exists0: bool = std.sys.Fs.exists(test_dir.clone()) catch { _ => false }
+        if exists0 {
+            let _ = std.sys.Fs.remove_tree(test_dir.clone()) catch { _ => () }
+        }
+        let params: Info = Info.new()
+        params.set("cachedir", Json.str(test_dir.clone()))
+        let cache: Cache = Cache.from_params(params)
+        let obj: Json = tc_json_obj([
+            ("x", Json.int(1)),
+            ("y", Json.list([Json.str("ä"), Json.str("\\a"), Json.bool(true)])),
+        ])
+        match Cache.load_section(cache.clone(), "test_cache", "k.", Option.None) {
+            .Some(_) => assert false,
+            .None => (),
+        }
+        cache.store_section("test_cache", "k.", obj.clone())
+        match Cache.load_section(cache.clone(), "test_cache", "k2", Option.None) {
+            .Some(_) => assert false,
+            .None => (),
+        }
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(test_dir.clone()) catch { _ => [] }
+        assert entries.len() > 0u64
+        match Cache.load_section(cache.clone(), "test_cache", "k.", Option.None) {
+            .Some(v) => assert ytdl_json_eq(v, obj.clone()),
+            .None => assert false,
+        }
+        match Cache.load_section(cache.clone(), "test_cache", "y", Option.None) {
+            .Some(_) => assert false,
+            .None => (),
+        }
+        match Cache.load_section(cache.clone(), "test_cache2", "k.", Option.None) {
+            .Some(_) => assert false,
+            .None => (),
+        }
+        let _ = cache.remove_all()?
+        assert !(std.sys.Fs.exists(test_dir.clone()) catch { _ => false })
+        match Cache.load_section(cache.clone(), "test_cache", "k.", Option.None) {
+            .Some(_) => assert false,
+            .None => (),
+        }
     }
 }

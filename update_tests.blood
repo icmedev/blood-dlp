@@ -1,0 +1,368 @@
+namespace bdlp
+
+// Port of test/test_update.py (TEST_UPDATE_SOURCES, TEST_API_DATA, TEST_LOCKFILE_*,
+// FakeUpdater, TestUpdate.test_update_spec, test_query_update, test_make_label).
+
+fn update_test_char40(c: str) -> str {
+    let out: str = ""
+    for _ in 0..40u64 {
+        out.push(c)
+    }
+    out
+}
+
+fn update_test_lockfile_comment() -> str {
+    "# This file is used for regulating self-update"
+}
+
+fn update_test_lockfile_v1_body() -> str {
+    let lines: Vec<str> = [
+        update_test_lockfile_comment(),
+        r"lock 2022.08.18.36 .+ Python 3\.6",
+        r"lock 2023.11.16 (?!win_x86_exe).+ Python 3\.7",
+        r"lock 2023.11.16 win_x86_exe .+ Windows-(?:Vista|2008Server)",
+        r"lock 2024.10.22 py2exe .+",
+        r"lock 2024.10.22 linux_(?:armv7l|aarch64)_exe .+-glibc2\.(?:[12]?\d|30)\b",
+        r"lock 2024.10.22 zip Python 3\.8",
+        r"lock 2024.10.22 win(?:_x86)?_exe Python 3\.[78].+ Windows-(?:7-|2008ServerR2)",
+        r"lock 2025.08.11 darwin_legacy_exe .+",
+    ]
+    std.text.join(lines, "\n")
+}
+
+fn update_test_lockfile_v2_body() -> str {
+    let lines: Vec<str> = [
+        r"lockV2 yt-dlp/yt-dlp 2022.08.18.36 .+ Python 3\.6",
+        r"lockV2 yt-dlp/yt-dlp 2023.11.16 (?!win_x86_exe).+ Python 3\.7",
+        r"lockV2 yt-dlp/yt-dlp 2023.11.16 win_x86_exe .+ Windows-(?:Vista|2008Server)",
+        r"lockV2 yt-dlp/yt-dlp 2024.10.22 py2exe .+",
+        r"lockV2 yt-dlp/yt-dlp 2024.10.22 linux_(?:armv7l|aarch64)_exe .+-glibc2\.(?:[12]?\d|30)\b",
+        r"lockV2 yt-dlp/yt-dlp 2024.10.22 zip Python 3\.8",
+        r"lockV2 yt-dlp/yt-dlp 2024.10.22 win(?:_x86)?_exe Python 3\.[78].+ Windows-(?:7-|2008ServerR2)",
+        r"lockV2 yt-dlp/yt-dlp 2025.08.11 darwin_legacy_exe .+",
+        r"lockV2 yt-dlp/yt-dlp-nightly-builds 2023.11.15.232826 (?!win_x86_exe).+ Python 3\.7",
+        r"lockV2 yt-dlp/yt-dlp-nightly-builds 2023.11.15.232826 win_x86_exe .+ Windows-(?:Vista|2008Server)",
+        r"lockV2 yt-dlp/yt-dlp-nightly-builds 2024.10.22.051025 py2exe .+",
+        r"lockV2 yt-dlp/yt-dlp-nightly-builds 2024.10.22.051025 linux_(?:armv7l|aarch64)_exe .+-glibc2\.(?:[12]?\d|30)\b",
+        r"lockV2 yt-dlp/yt-dlp-nightly-builds 2024.10.22.051025 zip Python 3\.8",
+        r"lockV2 yt-dlp/yt-dlp-nightly-builds 2024.10.22.051025 win(?:_x86)?_exe Python 3\.[78].+ Windows-(?:7-|2008ServerR2)",
+        r"lockV2 yt-dlp/yt-dlp-nightly-builds 2025.08.12.233030 darwin_legacy_exe .+",
+        r"lockV2 yt-dlp/yt-dlp-master-builds 2023.11.15.232812 (?!win_x86_exe).+ Python 3\.7",
+        r"lockV2 yt-dlp/yt-dlp-master-builds 2023.11.15.232812 win_x86_exe .+ Windows-(?:Vista|2008Server)",
+        r"lockV2 yt-dlp/yt-dlp-master-builds 2024.10.22.045052 py2exe .+",
+        r"lockV2 yt-dlp/yt-dlp-master-builds 2024.10.22.060347 linux_(?:armv7l|aarch64)_exe .+-glibc2\.(?:[12]?\d|30)\b",
+        r"lockV2 yt-dlp/yt-dlp-master-builds 2024.10.22.060347 zip Python 3\.8",
+        r"lockV2 yt-dlp/yt-dlp-master-builds 2024.10.22.060347 win(?:_x86)?_exe Python 3\.[78].+ Windows-(?:7-|2008ServerR2)",
+        r"lockV2 yt-dlp/yt-dlp-master-builds 2025.08.12.232447 darwin_legacy_exe .+",
+    ]
+    let out: str = std.text.join(lines, "\n")
+    out.push("\n")
+    out
+}
+
+fn update_test_lockfile_v1() -> str {
+    let out: str = update_test_lockfile_v1_body()
+    out.push("\n")
+    out
+}
+
+fn update_test_lockfile_v2() -> str {
+    let out: str = "${update_test_lockfile_comment()}\n${update_test_lockfile_v2_body()}"
+    out
+}
+
+fn update_test_lockfile_actual() -> str {
+    let out: str = "${update_test_lockfile_v1_body()}\n${update_test_lockfile_v2_body()}"
+    out
+}
+
+fn update_test_lockfile_fork() -> str {
+    let out: str = update_test_lockfile_actual()
+    out.push("# Test if a fork blocks updates to non-numeric tags\n")
+    out.push("lockV2 fork/yt-dlp pr0000 .+ Python 3.6\n")
+    out.push(r"lockV2 fork/yt-dlp pr1234 (?!win_x86_exe).+ Python 3\.7")
+    out.push("\n")
+    out.push(r"lockV2 fork/yt-dlp pr1234 win_x86_exe .+ Windows-(?:Vista|2008Server)")
+    out.push("\n")
+    out.push("lockV2 fork/yt-dlp pr9999 .+ Python 3.11\n")
+    out
+}
+
+fn update_test_commit_body(hash: str) -> str {
+    "Generated from: https://github.com/yt-dlp/yt-dlp/commit/${hash}"
+}
+
+fn update_test_api_entry(tag_name: str, target_commitish: str, name: str, body: str) -> Info {
+    let info: Info = Info.new()
+    info.set("tag_name", Json.str(tag_name))
+    info.set("target_commitish", Json.str(target_commitish))
+    info.set("name", Json.str(name))
+    info.set("body", Json.str(body))
+    info
+}
+
+fn update_test_api_data() -> Map<str, Info> {
+    let m: Map<str, Info> = Map.new<str, Info>()
+    m.insert("yt-dlp/yt-dlp/latest", update_test_api_entry(
+        "2023.12.31", update_test_char40("b"), "yt-dlp 2023.12.31", "BODY"))
+    m.insert("yt-dlp/yt-dlp-nightly-builds/latest", update_test_api_entry(
+        "2023.12.31.123456", "master", "yt-dlp nightly 2023.12.31.123456",
+        update_test_commit_body(update_test_char40("c"))))
+    m.insert("yt-dlp/yt-dlp-master-builds/latest", update_test_api_entry(
+        "2023.12.31.987654", "master", "yt-dlp master 2023.12.31.987654",
+        update_test_commit_body(update_test_char40("d"))))
+    m.insert("yt-dlp/yt-dlp/tags/testing", update_test_api_entry(
+        "testing", update_test_char40("9"), "testing", "BODY"))
+    m.insert("fork/yt-dlp/latest", update_test_api_entry(
+        "2050.12.31", update_test_char40("e"), "2050.12.31", "BODY"))
+    m.insert("fork/yt-dlp/tags/pr0000", update_test_api_entry(
+        "pr0000", update_test_char40("f"), "pr1234 2023.11.11.000000", "BODY"))
+    m.insert("fork/yt-dlp/tags/pr1234", update_test_api_entry(
+        "pr1234", update_test_char40("0"), "pr1234 2023.12.31.555555", "BODY"))
+    m.insert("fork/yt-dlp/tags/pr9999", update_test_api_entry(
+        "pr9999", update_test_char40("1"), "pr9999", "BODY"))
+    m.insert("fork/yt-dlp-satellite/tags/pr987", update_test_api_entry(
+        "pr987", "master", "pr987",
+        update_test_commit_body(update_test_char40("2"))))
+    m
+}
+
+fn update_test_fake_updater(target: str) -> Updater {
+    let u: Updater = Updater.new(target)
+    u.current_version = "2022.01.01"
+    u.current_commit = update_test_char40("a")
+    u.channel = "stable"
+    u.origin = "yt-dlp/yt-dlp"
+    u.update_sources = update_sources()
+    u.update_spec = Option.Some(update_test_lockfile_actual())
+    u.api_data = update_test_api_data()
+    u
+}
+
+fn update_test_spec_case(
+    mut updater: Updater, lockfile: str, identifier: str, input_tag: str,
+    expect_tag: Option<str>, exact: bool, repo: str)
+{
+    updater.identifier = identifier.clone()
+    updater.exact = exact
+    updater.requested_repo = repo.clone()
+    let result: Option<str> = updater.process_update_spec(lockfile, input_tag)
+    match (result, expect_tag) {
+        (.None, .None) => (),
+        (.Some(got), .Some(want)) => assert got == want,
+        _ => assert false,
+    }
+}
+
+fn update_test_ui(
+    tag: str, version: Option<str>, requested_version: Option<str>, commit: Option<str>) -> UpdateInfo
+{
+    UpdateInfo { tag: tag.clone(), version: version.clone(), requested_version: requested_version.clone(), commit: commit.clone() }
+}
+
+fn update_test_query_case(
+    target: str, expected: Option<UpdateInfo>,
+    current_version: Option<str>, current_commit: Option<str>, identifier: Option<str>)
+{
+    let updater: Updater = update_test_fake_updater(target)
+    match current_version {
+        .Some(v) => if v.len() > 0u64 { updater.current_version = v.clone() },
+        .None => (),
+    }
+    match current_commit {
+        .Some(v) => if v.len() > 0u64 { updater.current_commit = v.clone() },
+        .None => (),
+    }
+    match identifier {
+        .Some(v) => if v.len() > 0u64 { updater.identifier = v.clone() } else { updater.identifier = "zip" },
+        .None => updater.identifier = "zip",
+    }
+    let result: Option<UpdateInfo> = updater.query_update(true)
+    match (result, expected) {
+        (.None, .None) => (),
+        (.Some(got), .Some(want)) => {
+            assert got.tag == want.tag
+            assert got.version == want.version
+            assert got.requested_version == want.requested_version
+            assert got.commit == want.commit
+        },
+        _ => assert false,
+    }
+}
+
+fn update_test_label_case(origin: str, tag: str, version: Option<str>, expected: str) {
+    let result: str = update_make_label(origin, tag, version)
+    assert result == expected
+}
+
+test "test_update_spec" {
+    let updater: Updater = update_test_fake_updater("stable")
+    let lockfiles: Vec<str> = [
+        update_test_lockfile_v1(),
+        update_test_lockfile_v2(),
+        update_test_lockfile_actual(),
+        update_test_lockfile_fork(),
+    ]
+    for lockfile in lockfiles {
+        // Normal operation
+        update_test_spec_case(mut updater, lockfile, "zip Python 3.12.0", "2023.12.31", Option.Some("2023.12.31"), false, "yt-dlp/yt-dlp")
+        update_test_spec_case(mut updater, lockfile, "zip Python 3.12.0", "2023.12.31", Option.Some("2023.12.31"), true, "yt-dlp/yt-dlp")
+        // py2exe should never update beyond 2024.10.22
+        update_test_spec_case(mut updater, lockfile, "py2exe Python 3.8", "2025.01.01", Option.Some("2024.10.22"), false, "yt-dlp/yt-dlp")
+        update_test_spec_case(mut updater, lockfile, "py2exe Python 3.8", "2025.01.01", Option.None, true, "yt-dlp/yt-dlp")
+        // Python 3.6 --update should update only to the py3.6 lock
+        update_test_spec_case(mut updater, lockfile, "zip Python 3.6.0", "2023.11.16", Option.Some("2022.08.18.36"), false, "yt-dlp/yt-dlp")
+        // Python 3.6 --update-to an exact version later than the py3.6 lock should return None
+        update_test_spec_case(mut updater, lockfile, "zip Python 3.6.0", "2023.11.16", Option.None, true, "yt-dlp/yt-dlp")
+        // Python 3.7 should be able to update to the py3.7 lock
+        update_test_spec_case(mut updater, lockfile, "zip Python 3.7.0", "2023.11.16", Option.Some("2023.11.16"), false, "yt-dlp/yt-dlp")
+        update_test_spec_case(mut updater, lockfile, "zip Python 3.7.1", "2023.11.16", Option.Some("2023.11.16"), true, "yt-dlp/yt-dlp")
+        // Non-win_x86_exe builds on py3.7 must be locked at py3.7 lock
+        update_test_spec_case(mut updater, lockfile, "zip Python 3.7.1", "2023.12.31", Option.Some("2023.11.16"), false, "yt-dlp/yt-dlp")
+        update_test_spec_case(mut updater, lockfile, "zip Python 3.7.1", "2023.12.31", Option.None, true, "yt-dlp/yt-dlp")
+        // Python 3.8 should only update to the py3.8 lock
+        update_test_spec_case(mut updater, lockfile, "zip Python 3.8.10", "2025.01.01", Option.Some("2024.10.22"), false, "yt-dlp/yt-dlp")
+        update_test_spec_case(mut updater, lockfile, "zip Python 3.8.110", "2025.01.01", Option.None, true, "yt-dlp/yt-dlp")
+        // Windows Vista w/ win_x86_exe must be locked at Vista lock
+        update_test_spec_case(mut updater, lockfile, "win_x86_exe Python 3.7.9 (CPython x86 32bit) - Windows-Vista-6.0.6003-SP2", "2023.12.31", Option.Some("2023.11.16"), false, "yt-dlp/yt-dlp")
+        // Windows 2008Server w/ win_x86_exe must be locked at Vista lock
+        update_test_spec_case(mut updater, lockfile, "win_x86_exe Python 3.7.9 (CPython x86 32bit) - Windows-2008Server", "2023.12.31", Option.None, true, "yt-dlp/yt-dlp")
+        // Windows 7 w/ win_x86_exe py3.7 build should be able to update beyond py3.7 lock
+        update_test_spec_case(mut updater, lockfile, "win_x86_exe Python 3.7.9 (CPython x86 32bit) - Windows-7-6.1.7601-SP1", "2023.12.31", Option.Some("2023.12.31"), true, "yt-dlp/yt-dlp")
+        // Windows 7 win_x86_exe should only update to Win7 lock
+        update_test_spec_case(mut updater, lockfile, "win_x86_exe Python 3.7.9 (CPython x86 32bit) - Windows-7-6.1.7601-SP1", "2025.01.01", Option.Some("2024.10.22"), false, "yt-dlp/yt-dlp")
+        // Windows 2008ServerR2 win_exe should only update to Win7 lock
+        update_test_spec_case(mut updater, lockfile, "win_exe Python 3.8.10 (CPython x86 32bit) - Windows-2008ServerR2", "2025.12.31", Option.Some("2024.10.22"), false, "yt-dlp/yt-dlp")
+        // Windows 8.1 w/ '2008Server' in platform string should be able to update beyond py3.7 lock
+        update_test_spec_case(mut updater, lockfile, "win_x86_exe Python 3.7.9 (CPython x86 32bit) - Windows-post2008Server-6.2.9200", "2023.12.31", Option.Some("2023.12.31"), true, "yt-dlp/yt-dlp")
+        // win_exe built w/Python 3.8 on Windows>=8 should be able to update beyond py3.8 lock
+        update_test_spec_case(mut updater, lockfile, "win_exe Python 3.8.10 (CPython AMD64 64bit) - Windows-10-10.0.20348-SP0", "2025.01.01", Option.Some("2025.01.01"), true, "yt-dlp/yt-dlp")
+        // linux_armv7l_exe w/glibc2.7 should only update to glibc<2.31 lock
+        update_test_spec_case(mut updater, lockfile, "linux_armv7l_exe Python 3.8.0 (CPython armv7l 32bit) - Linux-6.5.0-1025-azure-armv7l-with-glibc2.7", "2025.01.01", Option.Some("2024.10.22"), false, "yt-dlp/yt-dlp")
+        // linux_armv7l_exe w/Python 3.8 and glibc>=2.31 should be able to update beyond py3.8 and glibc<2.31 locks
+        update_test_spec_case(mut updater, lockfile, "linux_armv7l_exe Python 3.8.0 (CPython armv7l 32bit) - Linux-6.5.0-1025-azure-armv7l-with-glibc2.31", "2025.01.01", Option.Some("2025.01.01"), false, "yt-dlp/yt-dlp")
+        // linux_armv7l_exe w/glibc2.30 should only update to glibc<2.31 lock
+        update_test_spec_case(mut updater, lockfile, "linux_armv7l_exe Python 3.8.0 (CPython armv7l 64bit) - Linux-6.5.0-1025-azure-aarch64-with-glibc2.30 (OpenSSL", "2025.01.01", Option.Some("2024.10.22"), false, "yt-dlp/yt-dlp")
+        // linux_aarch64_exe w/glibc2.17 should only update to glibc<2.31 lock
+        update_test_spec_case(mut updater, lockfile, "linux_aarch64_exe Python 3.8.0 (CPython aarch64 64bit) - Linux-6.5.0-1025-azure-aarch64-with-glibc2.17", "2025.01.01", Option.Some("2024.10.22"), false, "yt-dlp/yt-dlp")
+        // linux_aarch64_exe w/glibc2.40 and glibc>=2.31 should be able to update beyond py3.8 and glibc<2.31 locks
+        update_test_spec_case(mut updater, lockfile, "linux_aarch64_exe Python 3.8.0 (CPython aarch64 64bit) - Linux-6.5.0-1025-azure-aarch64-with-glibc2.40", "2025.01.01", Option.Some("2025.01.01"), false, "yt-dlp/yt-dlp")
+        // linux_aarch64_exe w/glibc2.3 should only update to glibc<2.31 lock
+        update_test_spec_case(mut updater, lockfile, "linux_aarch64_exe Python 3.8.0 (CPython aarch64 64bit) - Linux-6.5.0-1025-azure-aarch64-with-glibc2.3 (OpenSSL", "2025.01.01", Option.Some("2024.10.22"), false, "yt-dlp/yt-dlp")
+        update_test_spec_case(mut updater, lockfile, "darwin_legacy_exe Python 3.10.5", "2025.08.11", Option.Some("2025.08.11"), false, "yt-dlp/yt-dlp")
+        update_test_spec_case(mut updater, lockfile, "darwin_legacy_exe Python 3.10.5", "2025.08.11", Option.Some("2025.08.11"), true, "yt-dlp/yt-dlp")
+        update_test_spec_case(mut updater, lockfile, "darwin_legacy_exe Python 3.10.5", "2025.08.12", Option.Some("2025.08.11"), false, "yt-dlp/yt-dlp")
+        update_test_spec_case(mut updater, lockfile, "darwin_legacy_exe Python 3.10.5", "2025.08.12", Option.None, true, "yt-dlp/yt-dlp")
+    }
+
+    // Forks can block updates to non-numeric tags rather than lock
+    update_test_spec_case(mut updater, update_test_lockfile_fork(), "zip Python 3.6.3", "pr0000", Option.None, false, "fork/yt-dlp")
+    update_test_spec_case(mut updater, update_test_lockfile_fork(), "zip Python 3.7.4", "pr0000", Option.Some("pr0000"), false, "fork/yt-dlp")
+    update_test_spec_case(mut updater, update_test_lockfile_fork(), "zip Python 3.7.4", "pr1234", Option.None, false, "fork/yt-dlp")
+    update_test_spec_case(mut updater, update_test_lockfile_fork(), "zip Python 3.8.1", "pr1234", Option.Some("pr1234"), true, "fork/yt-dlp")
+    update_test_spec_case(mut updater, update_test_lockfile_fork(), "win_x86_exe Python 3.7.9 (CPython x86 32bit) - Windows-Vista-6.0.6003-SP2", "pr1234", Option.None, false, "fork/yt-dlp")
+    update_test_spec_case(mut updater, update_test_lockfile_fork(), "win_x86_exe Python 3.7.9 (CPython x86 32bit) - Windows-7-6.1.7601-SP1", "2023.12.31", Option.Some("2023.12.31"), false, "fork/yt-dlp")
+    update_test_spec_case(mut updater, update_test_lockfile_fork(), "zip Python 3.11.2", "pr9999", Option.None, true, "fork/yt-dlp")
+    update_test_spec_case(mut updater, update_test_lockfile_fork(), "zip Python 3.12.0", "pr9999", Option.Some("pr9999"), false, "fork/yt-dlp")
+}
+
+test "test_query_update" {
+    update_test_query_case(
+        "yt-dlp/yt-dlp@latest",
+        Option.Some(update_test_ui(
+            "2023.12.31", Option.Some("2023.12.31"), Option.Some("2023.12.31"),
+            Option.Some(update_test_char40("b")))),
+        Option.None, Option.None, Option.None)
+    update_test_query_case(
+        "yt-dlp/yt-dlp-nightly-builds@latest",
+        Option.Some(update_test_ui(
+            "2023.12.31.123456", Option.Some("2023.12.31.123456"), Option.Some("2023.12.31.123456"),
+            Option.Some(update_test_char40("c")))),
+        Option.None, Option.None, Option.None)
+    update_test_query_case(
+        "yt-dlp/yt-dlp-master-builds@latest",
+        Option.Some(update_test_ui(
+            "2023.12.31.987654", Option.Some("2023.12.31.987654"), Option.Some("2023.12.31.987654"),
+            Option.Some(update_test_char40("d")))),
+        Option.None, Option.None, Option.None)
+    update_test_query_case(
+        "fork/yt-dlp@latest",
+        Option.Some(update_test_ui(
+            "2050.12.31", Option.Some("2050.12.31"), Option.Some("2050.12.31"),
+            Option.Some(update_test_char40("e")))),
+        Option.None, Option.None, Option.None)
+    update_test_query_case(
+        "fork/yt-dlp@pr0000",
+        Option.Some(update_test_ui(
+            "pr0000", Option.Some("2023.11.11.000000"), Option.Some("2023.11.11.000000"),
+            Option.Some(update_test_char40("f")))),
+        Option.None, Option.None, Option.None)
+    update_test_query_case(
+        "fork/yt-dlp@pr1234",
+        Option.Some(update_test_ui(
+            "pr1234", Option.Some("2023.12.31.555555"), Option.Some("2023.12.31.555555"),
+            Option.Some(update_test_char40("0")))),
+        Option.None, Option.None, Option.None)
+    update_test_query_case(
+        "fork/yt-dlp@pr9999",
+        Option.Some(update_test_ui(
+            "pr9999", Option.None, Option.None, Option.Some(update_test_char40("1")))),
+        Option.None, Option.None, Option.None)
+    update_test_query_case(
+        "fork/yt-dlp-satellite@pr987",
+        Option.Some(update_test_ui(
+            "pr987", Option.None, Option.None, Option.Some(update_test_char40("2")))),
+        Option.None, Option.None, Option.None)
+    update_test_query_case(
+        "yt-dlp/yt-dlp", Option.None,
+        Option.Some("2024.01.01"), Option.None, Option.None)
+    update_test_query_case(
+        "stable",
+        Option.Some(update_test_ui(
+            "2023.12.31", Option.Some("2023.12.31"), Option.Some("2023.12.31"),
+            Option.Some(update_test_char40("b")))),
+        Option.None, Option.None, Option.None)
+    update_test_query_case(
+        "nightly",
+        Option.Some(update_test_ui(
+            "2023.12.31.123456", Option.Some("2023.12.31.123456"), Option.Some("2023.12.31.123456"),
+            Option.Some(update_test_char40("c")))),
+        Option.None, Option.None, Option.None)
+    update_test_query_case(
+        "master",
+        Option.Some(update_test_ui(
+            "2023.12.31.987654", Option.Some("2023.12.31.987654"), Option.Some("2023.12.31.987654"),
+            Option.Some(update_test_char40("d")))),
+        Option.None, Option.None, Option.None)
+    update_test_query_case(
+        "testing", Option.None,
+        Option.None, Option.Some(update_test_char40("9")), Option.None)
+    update_test_query_case(
+        "testing",
+        Option.Some(update_test_ui(
+            "testing", Option.None, Option.None, Option.Some(update_test_char40("9")))),
+        Option.None, Option.None, Option.None)
+}
+
+test "test_make_label" {
+    let sources: Map<str, str> = update_sources()
+    let stable_repo: str = sources.lookup("stable") ?? ""
+    let nightly_repo: str = sources.lookup("nightly") ?? ""
+    let master_repo: str = sources.lookup("master") ?? ""
+    update_test_label_case(stable_repo, "2025.09.02", Option.Some("2025.09.02"),
+        "stable@2025.09.02 from ${stable_repo}")
+    update_test_label_case(nightly_repo, "2025.09.02.123456", Option.Some("2025.09.02.123456"),
+        "nightly@2025.09.02.123456 from ${nightly_repo}")
+    update_test_label_case(master_repo, "2025.09.02.987654", Option.Some("2025.09.02.987654"),
+        "master@2025.09.02.987654 from ${master_repo}")
+    update_test_label_case("fork/yt-dlp", "experimental", Option.Some("2025.12.31.000000"),
+        "fork/yt-dlp@experimental build 2025.12.31.000000")
+    update_test_label_case("fork/yt-dlp", "2025.09.02", Option.Some("2025.09.02"),
+        "fork/yt-dlp@2025.09.02")
+    update_test_label_case(stable_repo, "experimental", Option.Some("2025.12.31.000000"),
+        "${stable_repo}@experimental build 2025.12.31.000000")
+    update_test_label_case(stable_repo, "experimental", Option.None,
+        "${stable_repo}@experimental")
+    update_test_label_case("fork/yt-dlp", "experimental", Option.None,
+        "fork/yt-dlp@experimental")
+}

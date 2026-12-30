@@ -1,23 +1,3555 @@
 namespace bdlp
 
-/// Output template parser/renderer (stub; ytdl-core seam implements `%(field)s` expansion).
-pub fn prepare_outtmpl(tmpl: str, info: Info) -> str fails { DlpError } {
-    let _ = info
-    tmpl.clone()
+// Port of yt-dlp's output-template engine (YoutubeDL.py 1208-1605) and the
+// utility helpers it relies on. All public helpers are outtmpl_-prefixed to
+// avoid symbol clashes with the shared skeleton.
+
+pub fn outtmpl_default_template() -> str {
+    "%(title)s [%(id)s].%(ext)s"
 }
 
-pub fn render_outtmpl(tmpl: str, info: Info) -> str fails { DlpError } {
-    let _ = info
-    tmpl.clone()
+priv fn outtmpl_chapter_template() -> str {
+    "%(title)s - %(section_number)03d %(section_title)s [%(id)s].%(ext)s"
 }
 
-pub fn prepare_filename(info: Info, tmpl: str) -> str fails { DlpError } {
-    let _ = info
-    tmpl.clone()
+// ---------- configuration ----------
+
+pub struct OuttmplConfig {
+    pub outtmpl: Info = Info.new(),
+    pub restrict_filenames: bool = false,
+    pub windows_filenames: bool = false,
+    pub trim_filenames: Option<u64> = .None,
+    pub na_placeholder: str = "NA",
+    pub paths: Vec<(str, str)> = [],
+    pub num_downloads: u64 = 0,
+    pub autonumber_start: u64 = 0,
+    pub autonumber_size: u64 = 5,
+    pub compat_opts: Vec<str> = [],
+    // True only when the caller explicitly passed `windowsfilenames: False`
+    // (yt-dlp distinguishes absent/None from an explicit False for the Linux
+    // fast-path sanitizer).
+    pub windows_filenames_is_false: bool = false,
+    pub num_videos: u64 = 0,
+}
+
+pub fn OuttmplConfig.default() -> OuttmplConfig {
+    let map: Info = Info.new()
+    map.set("default", Json.str(outtmpl_default_template()))
+    map.set("chapter", Json.str(outtmpl_chapter_template()))
+    OuttmplConfig {
+        outtmpl: map,
+        restrict_filenames: false,
+        windows_filenames: false,
+        trim_filenames: .None,
+        na_placeholder: "NA",
+        paths: [],
+        num_downloads: 0u64,
+        autonumber_start: 1u64,
+        autonumber_size: 5u64,
+        compat_opts: [],
+        windows_filenames_is_false: false,
+        num_videos: 0u64,
+    }
+}
+
+priv fn outtmpl_param_bool(params: Info, key: str) -> bool {
+    match params.get(key) {
+        .Some(j) => match j {
+            Json.Bool { v } => v,
+            Json.Num { text, .. } => (std.num.parse_i64(text) ?? 0i64) != 0i64,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn outtmpl_param_u64(params: Info, key: str, fallback: u64) -> u64 {
+    match params.get(key) {
+        .Some(j) => match j {
+            Json.Num { text, is_int } => {
+                if is_int {
+                    let v: i64 = std.num.parse_i64(text) ?? 0i64
+                    if v >= 0i64 { v.to_u64() } else { fallback }
+                } else {
+                    fallback
+                }
+            },
+            _ => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+pub fn OuttmplConfig.from_params(params: Info) -> OuttmplConfig {
+    let map: Info = outtmpl_parse_map(params)
+    let restrict: bool = outtmpl_param_bool(params, "restrictfilenames")
+    let windows: bool = outtmpl_param_bool(params, "windowsfilenames")
+    let windows_false: bool = match params.get("windowsfilenames") {
+        .Some(j) => match j {
+            Json.Bool { v } => !v,
+            _ => false,
+        },
+        .None => false,
+    }
+    let trim: Option<u64> = match params.get("trimfilenames") {
+        .Some(j) => outtmpl_trim_from_json(j),
+        .None => match params.get("trim_file_name") {
+            .Some(j) => outtmpl_trim_from_json(j),
+            .None => Option.None,
+        },
+    }
+    let na: str = match params.get("outtmpl_na_placeholder") {
+        .Some(j) => match j {
+            Json.Str { v } => v.clone(),
+            Json.Null => "None",
+            _ => outtmpl_json_py_str(j),
+        },
+        .None => "NA",
+    }
+    let paths: Vec<(str, str)> = []
+    match params.get("paths") {
+        .Some(j) => match j {
+            Json.Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let val: str = match values[i].clone() {
+                        Json.Str { v } => v,
+                        other => outtmpl_json_py_str(other),
+                    }
+                    paths.push((keys[i].clone(), val))
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    let an_start: u64 = match params.get("autonumber_start") {
+        .Some(j) => match j {
+            Json.Num { text, is_int } => {
+                if is_int {
+                    let v: i64 = std.num.parse_i64(text) ?? 1i64
+                    if v >= 0i64 { v.to_u64() } else { 1u64 }
+                } else { 1u64 }
+            },
+            _ => 1u64,
+        },
+        .None => 1u64,
+    }
+    let an_size_raw: u64 = outtmpl_param_u64(params, "autonumber_size", 0u64)
+    let an_size: u64 = if an_size_raw == 0u64 { 5u64 } else { an_size_raw }
+    let compat: Vec<str> = []
+    match params.get("compat_opts") {
+        .Some(j) => match j {
+            Json.List { items } => {
+                for item in items {
+                    match item {
+                        Json.Str { v } => compat.push(v.clone()),
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    OuttmplConfig {
+        outtmpl: map,
+        restrict_filenames: restrict,
+        windows_filenames: windows,
+        trim_filenames: trim,
+        na_placeholder: na,
+        paths: paths,
+        num_downloads: 0u64,
+        autonumber_start: an_start,
+        autonumber_size: an_size,
+        compat_opts: compat,
+        windows_filenames_is_false: windows_false,
+        num_videos: 0u64,
+    }
+}
+
+priv fn outtmpl_trim_from_json(j: Json) -> Option<u64> {
+    match j {
+        Json.Num { text, is_int } => {
+            if is_int {
+                let v: i64 = std.num.parse_i64(text) ?? 0i64
+                if v > 0i64 { Option.Some(v.to_u64()) } else { Option.None }
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn outtmpl_sanitize_default_template(x: str, restrict: bool) -> str {
+    if restrict {
+        x.replace(" - ", " ").replace(" ", "-")
+    } else {
+        x.clone()
+    }
+}
+
+// ---------- _parse_outtmpl ----------
+
+pub fn outtmpl_parse_map(params: Info) -> Info {
+    let out: Info = Info.new()
+    match params.get("outtmpl") {
+        .Some(j) => match j {
+            Json.Str { v } => out.set("default", Json.str(v)),
+            Json.Object { keys, values } => {
+                for i in 0..keys.len() {
+                    out.set(keys[i].clone(), values[i].clone())
+                }
+            },
+            Json.Null => (),
+            other => out.set("default", Json.str(outtmpl_json_py_str(other))),
+        },
+        .None => (),
+    }
+    let restrict: bool = outtmpl_param_bool(params, "restrictfilenames")
+    // DEFAULT_OUTTMPL order: default, chapter
+    if !out.contains("default") || (match out.get("default") { .Some(Json.Null) => true, _ => false }) {
+        out.set("default", Json.str(outtmpl_sanitize_default_template(outtmpl_default_template(), restrict)))
+    }
+    if !out.contains("chapter") || (match out.get("chapter") { .Some(Json.Null) => true, _ => false }) {
+        out.set("chapter", Json.str(outtmpl_sanitize_default_template(outtmpl_chapter_template(), restrict)))
+    }
+    out
+}
+
+// ---------- small text/value helpers ----------
+
+priv fn outtmpl_ascii_word(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn outtmpl_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn outtmpl_hexval(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+    else if b >= 97u8 && b <= 102u8 { (b - 97u8 + 10u8).to_u32() }
+    else if b >= 65u8 && b <= 70u8 { (b - 65u8 + 10u8).to_u32() }
+    else { 0u32 }
+}
+
+priv fn outtmpl_codepoints(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let cp: u32 = c
+        out.push(cp)
+    }
+    out
+}
+
+priv fn outtmpl_from_codepoints(cps: [u32]) -> str {
+    let out: str = ""
+    for cp in cps {
+        std.text.push_scalar(mut out, cp)
+    }
+    out
+}
+
+priv fn outtmpl_contains_str(xs: [str], needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+priv fn outtmpl_find_opt(s: str, needle: str) -> Option<u64> {
+    let n: u64 = s.len
+    let m: u64 = needle.len
+    if m == 0u64 { return Option.Some(0u64) }
+    if m > n { return Option.None }
+    let i: u64 = 0
+    while i + m <= n {
+        let ok: bool = for k in 0..m {
+            if s.byte(i + k) != needle.byte(k) {
+                break false
+            }
+        } else { true }
+        if ok { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn outtmpl_rfind_opt(s: str, needle: str) -> Option<u64> {
+    let n: u64 = s.len
+    let m: u64 = needle.len
+    if m == 0u64 { return Option.Some(n) }
+    if m > n { return Option.None }
+    let i: i64 = (n - m).to_i64()
+    while i >= 0i64 {
+        let pos: u64 = i.to_u64()
+        let ok: bool = for k in 0..m {
+            if s.byte(pos + k) != needle.byte(k) {
+                break false
+            }
+        } else { true }
+        if ok { return Option.Some(pos) }
+        i -= 1i64
+    }
+    Option.None
+}
+
+priv fn outtmpl_has_flag(flags: str, c: u8) -> bool {
+    for i in 0..flags.len {
+        if flags.byte(i) == c { return true }
+    }
+    false
+}
+
+priv fn outtmpl_repeat_space(n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn outtmpl_pad2(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn outtmpl_pad3(n: u64) -> str {
+    if n < 10u64 { "00${n}" } else if n < 100u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn outtmpl_parse_i64_opt(s: str) -> Option<i64> {
+    let t: str = s.trim().clone()
+    if t.len() == 0 { return Option.None }
+    let i: u64 = 0
+    let neg: bool = false
+    if t.byte(0) == 43u8 {
+        i = 1u64
+    } else if t.byte(0) == 45u8 {
+        neg = true
+        i = 1u64
+    }
+    if i >= t.len { return Option.None }
+    let acc: u64 = 0
+    while i < t.len {
+        let b: u8 = t.byte(i)
+        if !outtmpl_is_digit(b) { return Option.None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 9223372036854775807u64 { return Option.None }
+        i += 1u64
+    }
+    if neg {
+        Option.Some((0i64 - acc.to_i64()))
+    } else {
+        Option.Some(acc.to_i64())
+    }
+}
+
+priv fn outtmpl_parse_float_opt(s: str) -> Option<f64> {
+    let t: str = s.trim().clone()
+    if t.len() == 0 { return Option.None }
+    if t.starts_with("+") {
+        t = t[1u64..t.len].clone()
+    }
+    let r: Result<f64, std.Malformed> = try std.num.parse_f64(t)
+    match r {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+// ---------- Python value model ----------
+
+priv enum TmplVal {
+    NoneVal,
+    StrVal { s: str },
+    IntVal { i: i64 },
+    FloatVal { f: f64 },
+    JsonVal { j: Json },
+}
+
+priv fn outtmpl_val_from_json(j: Json) -> TmplVal {
+    match j.clone() {
+        Json.Null => TmplVal.NoneVal,
+        Json.Bool { .. } => TmplVal.JsonVal { j: j.clone() },
+        Json.Num { text, is_int } => {
+            if is_int {
+                TmplVal.IntVal { i: outtmpl_parse_i64_opt(text) ?? 0i64 }
+            } else {
+                TmplVal.FloatVal { f: std.num.parse_f64(text) ?? 0.0 }
+            }
+        },
+        Json.Str { v } => TmplVal.StrVal { s: v },
+        _ => TmplVal.JsonVal { j: j.clone() },
+    }
+}
+
+priv fn outtmpl_val_to_json(v: TmplVal) -> Json {
+    match v.clone() {
+        .NoneVal => Json.Null,
+        .StrVal { s } => Json.str(s),
+        .IntVal { i } => Json.int(i),
+        .FloatVal { f } => Json.num(outtmpl_py_float_str(f)),
+        .JsonVal { j } => j.clone(),
+    }
+}
+
+priv fn outtmpl_val_is_none(v: TmplVal) -> bool {
+    match v {
+        .NoneVal => true,
+        _ => false,
+    }
+}
+
+priv fn outtmpl_py_float_str(f: f64) -> str {
+    let out: str = ""
+    out.push_f64_shortest(f)
+    out
+}
+
+priv fn outtmpl_json_py_str(j: Json) -> str {
+    match j.clone() {
+        Json.Null => "None",
+        Json.Bool { v } => if v { "True" } else { "False" },
+        Json.Num { text, is_int } => {
+            if is_int { text } else { outtmpl_py_float_str(std.num.parse_f64(text) ?? 0.0) }
+        },
+        Json.Str { v } => v,
+        Json.List { .. } => outtmpl_json_py_repr(j, false),
+        Json.Object { .. } => outtmpl_json_py_repr(j, false),
+    }
+}
+
+priv fn outtmpl_json_py_repr(j: Json, ascii_mode: bool) -> str {
+    match j.clone() {
+        Json.Null => "None",
+        Json.Bool { v } => if v { "True" } else { "False" },
+        Json.Num { text, is_int } => {
+            if is_int { text } else { outtmpl_py_float_str(std.num.parse_f64(text) ?? 0.0) }
+        },
+        Json.Str { v } => outtmpl_py_repr_str(v, ascii_mode),
+        Json.List { items } => {
+            let parts: Vec<str> = []
+            for item in move items {
+                parts.push(outtmpl_json_py_repr(item, ascii_mode))
+            }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        Json.Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() {
+                let k: str = outtmpl_py_repr_str(keys[i].clone(), ascii_mode)
+                let val: str = outtmpl_json_py_repr(values[i].clone(), ascii_mode)
+                parts.push("${k}: ${val}")
+            }
+            "{${std.text.join(parts, ", ")}}"
+        },
+    }
+}
+
+priv fn outtmpl_py_repr_str(s: str, ascii_mode: bool) -> str {
+    let has_single: bool = s.contains("'")
+    let has_double: bool = s.contains("\"")
+    let quote: u32 = if has_single && !has_double { 34u32 } else { 39u32 }
+    let out: str = ""
+    std.text.push_scalar(mut out, quote)
+    for c in s.chars() {
+        let cp: u32 = c
+        let n: u64 = cp.to_u64()
+        if n == 92u64 {
+            out.push("\\\\")
+        } else if cp == quote {
+            out.push("\\")
+            std.text.push_scalar(mut out, cp)
+        } else if n == 10u64 {
+            out.push("\\n")
+        } else if n == 13u64 {
+            out.push("\\r")
+        } else if n == 9u64 {
+            out.push("\\t")
+        } else if n < 32u64 || n == 127u64 {
+            if n < 256u64 {
+                out.push("\\x")
+                std.text.push_hex_u64(mut out, n, 2u64)
+            } else if n < 65536u64 {
+                out.push("\\u")
+                std.text.push_hex_u64(mut out, n, 4u64)
+            } else {
+                out.push("\\U")
+                std.text.push_hex_u64(mut out, n, 8u64)
+            }
+        } else if ascii_mode && n >= 128u64 {
+            if n < 256u64 {
+                out.push("\\x")
+                std.text.push_hex_u64(mut out, n, 2u64)
+            } else if n < 65536u64 {
+                out.push("\\u")
+                std.text.push_hex_u64(mut out, n, 4u64)
+            } else {
+                out.push("\\U")
+                std.text.push_hex_u64(mut out, n, 8u64)
+            }
+        } else {
+            std.text.push_scalar(mut out, cp)
+        }
+    }
+    std.text.push_scalar(mut out, quote)
+    out
+}
+
+priv fn outtmpl_val_py_str(v: TmplVal) -> str {
+    match v.clone() {
+        .NoneVal => "None",
+        .StrVal { s } => s,
+        .IntVal { i } => "${i}",
+        .FloatVal { f } => outtmpl_py_float_str(f),
+        .JsonVal { j } => outtmpl_json_py_str(j),
+    }
+}
+
+priv fn outtmpl_val_py_repr(v: TmplVal) -> str {
+    match v.clone() {
+        .NoneVal => "None",
+        .StrVal { s } => outtmpl_py_repr_str(s, false),
+        .IntVal { i } => "${i}",
+        .FloatVal { f } => outtmpl_py_float_str(f),
+        .JsonVal { j } => outtmpl_json_py_repr(j, false),
+    }
+}
+
+priv fn outtmpl_val_py_ascii(v: TmplVal) -> str {
+    match v.clone() {
+        .NoneVal => "None",
+        .StrVal { s } => outtmpl_py_repr_str(s, true),
+        .IntVal { i } => "${i}",
+        .FloatVal { f } => outtmpl_py_float_str(f),
+        .JsonVal { j } => outtmpl_json_py_repr(j, true),
+    }
+}
+
+priv fn outtmpl_val_truthy(v: TmplVal) -> bool {
+    match v.clone() {
+        .NoneVal => false,
+        .StrVal { s } => s.len() > 0u64,
+        .IntVal { i } => i != 0i64,
+        .FloatVal { f } => f != 0.0,
+        .JsonVal { j } => match j {
+            Json.Null => false,
+            Json.Bool { v } => v,
+            Json.Num { text, .. } => (std.num.parse_f64(text) ?? 0.0) != 0.0,
+            Json.Str { v } => v.len() > 0u64,
+            Json.List { items } => items.len() > 0u64,
+            Json.Object { keys, .. } => keys.len() > 0u64,
+        },
+    }
+}
+
+priv fn outtmpl_json_to_float(j: Json) -> Option<f64> {
+    match j {
+        Json.Null => Option.None,
+        Json.Bool { v } => Option.Some(if v { 1.0 } else { 0.0 }),
+        Json.Num { text, .. } => outtmpl_parse_float_opt(text),
+        Json.Str { v } => outtmpl_parse_float_opt(v),
+        _ => Option.None,
+    }
+}
+
+priv fn outtmpl_val_to_float(v: TmplVal) -> Option<f64> {
+    match v.clone() {
+        .NoneVal => Option.None,
+        .IntVal { i } => Option.Some(i.to_f64()),
+        .FloatVal { f } => Option.Some(f),
+        .StrVal { s } => outtmpl_parse_float_opt(s),
+        .JsonVal { j } => outtmpl_json_to_float(j),
+    }
+}
+
+// ---------- Python json.dumps ----------
+
+priv fn outtmpl_json_escape(s: str, ensure_ascii: bool) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        let cp: u32 = c
+        let n: u64 = cp.to_u64()
+        if n == 34u64 {
+            out.push("\\\"")
+        } else if n == 92u64 {
+            out.push("\\\\")
+        } else if n == 8u64 {
+            out.push("\\b")
+        } else if n == 12u64 {
+            out.push("\\f")
+        } else if n == 10u64 {
+            out.push("\\n")
+        } else if n == 13u64 {
+            out.push("\\r")
+        } else if n == 9u64 {
+            out.push("\\t")
+        } else if n < 32u64 {
+            out.push("\\u")
+            std.text.push_hex_u64(mut out, n, 4u64)
+        } else if ensure_ascii && n >= 128u64 {
+            if n < 65536u64 {
+                out.push("\\u")
+                std.text.push_hex_u64(mut out, n, 4u64)
+            } else {
+                let v: u64 = n - 65536u64
+                let hi: u64 = 0xD800u64 + (v >> 10u64)
+                let lo: u64 = 0xDC00u64 + (v & 0x3FFu64)
+                out.push("\\u")
+                std.text.push_hex_u64(mut out, hi, 4u64)
+                out.push("\\u")
+                std.text.push_hex_u64(mut out, lo, 4u64)
+            }
+        } else {
+            std.text.push_scalar(mut out, cp)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn outtmpl_json_num_text(text: str, is_int: bool) -> str {
+    if is_int { text } else { outtmpl_py_float_str(std.num.parse_f64(text) ?? 0.0) }
+}
+
+pub fn outtmpl_json_dumps(v: Json, ensure_ascii: bool, indent: Option<u64>) -> str {
+    match indent {
+        .Some(n) => outtmpl_json_dumps_level(v, ensure_ascii, n, 0u64),
+        .None => outtmpl_json_dumps_compact(v, ensure_ascii),
+    }
+}
+
+priv fn outtmpl_json_dumps_compact(v: Json, ensure_ascii: bool) -> str {
+    match v.clone() {
+        Json.Null => "null",
+        Json.Bool { v } => if v { "true" } else { "false" },
+        Json.Num { text, is_int } => outtmpl_json_num_text(text, is_int),
+        Json.Str { v } => outtmpl_json_escape(v, ensure_ascii),
+        Json.List { items } => {
+            let parts: Vec<str> = []
+            for item in move items {
+                parts.push(outtmpl_json_dumps_compact(item, ensure_ascii))
+            }
+            "[${std.text.join(parts, ", ")}]"
+        },
+        Json.Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() {
+                let k: str = outtmpl_json_escape(keys[i].clone(), ensure_ascii)
+                let val: str = outtmpl_json_dumps_compact(values[i].clone(), ensure_ascii)
+                parts.push("${k}: ${val}")
+            }
+            "{${std.text.join(parts, ", ")}}"
+        },
+    }
+}
+
+priv fn outtmpl_json_dumps_level(v: Json, ensure_ascii: bool, indent: u64, level: u64) -> str {
+    match v.clone() {
+        Json.Null => "null",
+        Json.Bool { v } => if v { "true" } else { "false" },
+        Json.Num { text, is_int } => outtmpl_json_num_text(text, is_int),
+        Json.Str { v } => outtmpl_json_escape(v, ensure_ascii),
+        Json.List { items } => {
+            if items.len() == 0u64 { return "[]" }
+            let out: str = "[\n"
+            for i in 0..items.len() {
+                out.push(outtmpl_repeat_space((level + 1u64) * indent))
+                out.push(outtmpl_json_dumps_level(items[i].clone(), ensure_ascii, indent, level + 1u64))
+                if i + 1u64 < items.len() {
+                    out.push(",\n")
+                } else {
+                    out.push("\n")
+                }
+            }
+            out.push(outtmpl_repeat_space(level * indent))
+            out.push("]")
+            out
+        },
+        Json.Object { keys, values } => {
+            if keys.len() == 0u64 { return "{}" }
+            let out: str = "{\n"
+            for i in 0..keys.len() {
+                out.push(outtmpl_repeat_space((level + 1u64) * indent))
+                out.push(outtmpl_json_escape(keys[i].clone(), ensure_ascii))
+                out.push(": ")
+                out.push(outtmpl_json_dumps_level(values[i].clone(), ensure_ascii, indent, level + 1u64))
+                if i + 1u64 < keys.len() {
+                    out.push(",\n")
+                } else {
+                    out.push("\n")
+                }
+            }
+            out.push(outtmpl_repeat_space(level * indent))
+            out.push("}")
+            out
+        },
+    }
+}
+
+// ---------- Python % formatting ----------
+
+priv struct FmtSpec {
+    flags: str,
+    width: Option<u64>,
+    precision: Option<u64>,
+    len_mod: str,
+    typ: u8,
+}
+
+priv fn outtmpl_parse_fmt(fmt: str) -> FmtSpec {
+    let n: u64 = fmt.len
+    let pos: u64 = 0
+    let fstart: u64 = 0
+    while pos < n && outtmpl_has_flag("#0-+ ", fmt.byte(pos)) {
+        pos += 1u64
+    }
+    let flags: str = fmt[fstart..pos].clone()
+    let wstart: u64 = pos
+    while pos < n && outtmpl_is_digit(fmt.byte(pos)) {
+        pos += 1u64
+    }
+    let width: Option<u64> = if pos > wstart {
+        match outtmpl_parse_i64_opt(fmt[wstart..pos].clone()) {
+            .Some(v) => if v >= 0i64 { Option.Some(v.to_u64()) } else { Option.None },
+            .None => Option.None,
+        }
+    } else { Option.None }
+    let precision: Option<u64> = if pos < n && fmt.byte(pos) == '.' {
+        pos += 1u64
+        let pstart: u64 = pos
+        while pos < n && outtmpl_is_digit(fmt.byte(pos)) {
+            pos += 1u64
+        }
+        if pos > pstart {
+            match outtmpl_parse_i64_opt(fmt[pstart..pos].clone()) {
+                .Some(v) => if v >= 0i64 { Option.Some(v.to_u64()) } else { Option.None },
+                .None => Option.None,
+            }
+        } else { Option.None }
+    } else { Option.None }
+    let len_mod: str = ""
+    if pos + 1u64 < n {
+        let c: u8 = fmt.byte(pos)
+        if c == 104u8 || c == 108u8 || c == 76u8 {
+            len_mod = fmt[pos..pos + 1u64].clone()
+            pos += 1u64
+        }
+    }
+    let typ: u8 = if pos < n { fmt.byte(pos) } else { 0u8 }
+    FmtSpec { flags: flags, width: width, precision: precision, len_mod: len_mod, typ: typ }
+}
+
+priv fn outtmpl_str_fmt(fmt: str) -> str {
+    if fmt.len() == 0u64 { return "s" }
+    let head: str = fmt[0..fmt.len - 1u64].clone()
+    "${head}s"
+}
+
+priv fn outtmpl_str_prefix_chars(s: str, n: u64) -> str {
+    if n == 0u64 { return "" }
+    let out: str = ""
+    let count: u64 = 0
+    for c in s.chars() {
+        if count >= n { break }
+        let cp: u32 = c
+        std.text.push_scalar(mut out, cp)
+        count += 1u64
+    }
+    out
+}
+
+priv fn outtmpl_str_char_at(s: str, idx: i64) -> Option<str> {
+    let chars: Vec<u32> = outtmpl_codepoints(s)
+    let n: i64 = chars.len().to_i64()
+    let i: i64 = if idx < 0i64 { n + idx } else { idx }
+    if i < 0i64 || i >= n { return Option.None }
+    let out: str = ""
+    std.text.push_scalar(mut out, chars[i.to_u64()])
+    Option.Some(out)
+}
+
+priv fn outtmpl_py_slice_indices(n: u64, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let st: i64 = match step { .Some(v) => v, .None => 1i64 }
+    if st == 0i64 { return out }
+    let ni: i64 = n.to_i64()
+    if st > 0i64 {
+        let lower: i64 = match start {
+            .Some(s) => if s < 0i64 { std.num.max<i64>(s + ni, 0i64) } else { std.num.min<i64>(s, ni) },
+            .None => 0i64,
+        }
+        let upper: i64 = match stop {
+            .Some(s) => if s < 0i64 { std.num.max<i64>(s + ni, 0i64) } else { std.num.min<i64>(s, ni) },
+            .None => ni,
+        }
+        let i: i64 = lower
+        while i < upper {
+            out.push(i.to_u64())
+            i += st
+        }
+    } else {
+        let upper: i64 = match start {
+            .Some(s) => if s < 0i64 { std.num.max<i64>(s + ni, -1i64) } else { std.num.min<i64>(s, ni - 1i64) },
+            .None => ni - 1i64,
+        }
+        let lower: i64 = match stop {
+            .Some(s) => if s < 0i64 { std.num.max<i64>(s + ni, -1i64) } else { std.num.min<i64>(s, ni - 1i64) },
+            .None => -1i64,
+        }
+        let i: i64 = upper
+        while i > lower {
+            out.push(i.to_u64())
+            i += st
+        }
+    }
+    out
+}
+
+priv fn outtmpl_str_slice(s: str, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> str {
+    let chars: Vec<u32> = outtmpl_codepoints(s)
+    let idxs: Vec<u64> = outtmpl_py_slice_indices(chars.len(), start, stop, step)
+    let out: str = ""
+    for i in idxs {
+        if i < chars.len() {
+            std.text.push_scalar(mut out, chars[i])
+        }
+    }
+    out
+}
+
+priv fn outtmpl_pad_str(s: str, sp: FmtSpec) -> str {
+    let res: str = s.clone()
+    match sp.precision {
+        .Some(p) => {
+            let count: u64 = std.text.char_count(res)
+            if count > p {
+                res = outtmpl_str_prefix_chars(res, p)
+            }
+        },
+        .None => (),
+    }
+    match sp.width {
+        .Some(w) => {
+            let cc: u64 = std.text.char_count(res)
+            if cc < w {
+                let pad: str = outtmpl_repeat_space(w - cc)
+                if outtmpl_has_flag(sp.flags, 45u8) {
+                    res = "${res}${pad}"
+                } else {
+                    res = "${pad}${res}"
+                }
+            }
+        },
+        .None => (),
+    }
+    res.clone()
+}
+
+priv fn outtmpl_u64_base(x: u64, base: u64, upper: bool) -> str {
+    if x == 0u64 { return "0" }
+    let digs: Vec<u8> = []
+    let v: u64 = x
+    while v > 0u64 {
+        digs.push((v % base).to_u8())
+        v = v / base
+    }
+    let out: str = ""
+    let i: i64 = digs.len().to_i64() - 1i64
+    while i >= 0i64 {
+        let d: u8 = digs[i.to_u64()]
+        if d < 10u8 {
+            out.push("${(d + 48u8)}")
+        } else if upper {
+            out.push("${(d + 55u8)}")
+        } else {
+            out.push("${(d + 87u8)}")
+        }
+        i -= 1i64
+    }
+    out
+}
+
+priv fn outtmpl_apply_width(sign: str, mag: str, sp: FmtSpec, allow_zero: bool) -> str {
+    let body: str = "${sign}${mag}"
+    match sp.width {
+        .Some(w) => {
+            let blen: u64 = std.text.char_count(body)
+            if blen >= w { return body }
+            let pad: u64 = w - blen
+            if outtmpl_has_flag(sp.flags, 45u8) {
+                "${body}${outtmpl_repeat_space(pad)}"
+            } else if allow_zero && outtmpl_has_flag(sp.flags, 48u8) {
+                let zeros: str = ""
+                for _ in 0..pad { zeros.push("0") }
+                "${sign}${zeros}${mag}"
+            } else {
+                "${outtmpl_repeat_space(pad)}${body}"
+            }
+        },
+        .None => body,
+    }
+}
+
+priv fn outtmpl_fmt_int(iv: i64, sp: FmtSpec) -> str {
+    let neg: bool = iv < 0i64
+    let mag_u: u64 = if neg { (0i64 - iv).to_u64() } else { iv.to_u64() }
+    let typ: u8 = sp.typ
+    let digits: str = "0"
+    if typ == 111u8 {
+        digits = outtmpl_u64_base(mag_u, 8u64, false)
+    } else if typ == 120u8 {
+        digits = outtmpl_u64_base(mag_u, 16u64, false)
+    } else if typ == 88u8 {
+        digits = outtmpl_u64_base(mag_u, 16u64, true)
+    } else {
+        digits = "${mag_u}"
+    }
+    let has_precision: bool = false
+    match sp.precision {
+        .Some(p) => {
+            has_precision = true
+            if p == 0u64 && mag_u == 0u64 {
+                digits = ""
+            } else {
+                let dl: u64 = digits.len()
+                if dl < p {
+                    let z: str = ""
+                    for _ in 0..(p - dl) { z.push("0") }
+                    digits = "${z}${digits}"
+                }
+            }
+        },
+        .None => (),
+    }
+    let prefix: str = ""
+    if outtmpl_has_flag(sp.flags, 35u8) {
+        if typ == 111u8 { prefix = "0o" }
+        else if typ == 120u8 { prefix = "0x" }
+        else if typ == 88u8 { prefix = "0X" }
+    }
+    let sign: str = ""
+    if neg {
+        sign = "-"
+    } else if outtmpl_has_flag(sp.flags, 43u8) {
+        sign = "+"
+    } else if outtmpl_has_flag(sp.flags, 32u8) {
+        sign = " "
+    }
+    let full_mag: str = "${prefix}${digits}"
+    outtmpl_apply_width(sign, full_mag, sp, !has_precision)
+}
+
+priv fn outtmpl_fmt_float(fv: f64, sp: FmtSpec) -> str {
+    let typ: u8 = sp.typ
+    let p: u64 = match sp.precision { .Some(v) => v, .None => 6u64 }
+    let raw: str = ""
+    if typ == 101u8 || typ == 69u8 {
+        raw = std.text.fmt_f64_sci(fv, p)
+        if typ == 69u8 {
+            raw = raw.replace("e", "E")
+        }
+    } else if typ == 103u8 || typ == 71u8 {
+        raw = outtmpl_py_float_str(fv)
+        if typ == 71u8 {
+            raw = raw.replace("e", "E")
+        }
+    } else {
+        raw = std.text.fmt_f64_fixed_ties_even(fv, p)
+        if typ == 70u8 {
+            raw = raw.replace("inf", "INF").replace("nan", "NAN")
+        }
+    }
+    let neg: bool = false
+    let mag: str = raw
+    if mag.starts_with("-") {
+        neg = true
+        mag = mag[1u64..mag.len].clone()
+    }
+    if outtmpl_has_flag(sp.flags, 35u8) && !mag.contains(".") && (typ == 102u8 || typ == 70u8 || typ == 101u8 || typ == 69u8) {
+        mag = "${mag}."
+    }
+    let sign: str = ""
+    if neg {
+        sign = "-"
+    } else if outtmpl_has_flag(sp.flags, 43u8) {
+        sign = "+"
+    } else if outtmpl_has_flag(sp.flags, 32u8) {
+        sign = " "
+    }
+    outtmpl_apply_width(sign, mag, sp, true)
+}
+
+priv fn outtmpl_val_to_i64(v: TmplVal) -> i64 {
+    match outtmpl_val_to_float(v) {
+        .Some(f) => f.to_i64(),
+        .None => 0i64,
+    }
+}
+
+priv fn outtmpl_py_format(v: TmplVal, fmt: str) -> str {
+    let sp: FmtSpec = outtmpl_parse_fmt(fmt)
+    let typ: u8 = sp.typ
+    if typ == 115u8 {
+        return outtmpl_pad_str(outtmpl_val_py_str(v), sp)
+    }
+    if typ == 114u8 {
+        return outtmpl_pad_str(outtmpl_val_py_repr(v), sp)
+    }
+    if typ == 97u8 {
+        return outtmpl_pad_str(outtmpl_val_py_ascii(v), sp)
+    }
+    if typ == 99u8 {
+        match v.clone() {
+            .IntVal { i } => {
+                let cp: u32 = i.to_u32()
+                return outtmpl_from_codepoints([cp])
+            },
+            .StrVal { s } => {
+                if s.len() == 0u64 { return "" }
+                let out: str = ""
+                for c in s.chars() {
+                    let cp: u32 = c
+                    std.text.push_scalar(mut out, cp)
+                    return out
+                }
+                return ""
+            },
+            _ => return outtmpl_pad_str(outtmpl_val_py_str(v), sp),
+        }
+    }
+    if typ == 100u8 || typ == 105u8 || typ == 117u8 || typ == 111u8 || typ == 120u8 || typ == 88u8 {
+        return outtmpl_fmt_int(outtmpl_val_to_i64(v), sp)
+    }
+    if typ == 102u8 || typ == 70u8 || typ == 101u8 || typ == 69u8 || typ == 103u8 || typ == 71u8 {
+        let f: f64 = outtmpl_val_to_float(v) ?? 0.0
+        return outtmpl_fmt_float(f, sp)
+    }
+    outtmpl_pad_str(outtmpl_val_py_str(v), sp)
+}
+
+// ---------- normalize (NFD/NFC/NFKD/NFKC) ----------
+
+priv const OUTTMPL_DECOMP_DATA: [u32; 1149] = [
+    192u32, 65u32, 768u32, 193u32, 65u32, 769u32, 194u32, 65u32, 770u32, 195u32, 65u32, 771u32,
+    196u32, 65u32, 776u32, 197u32, 65u32, 778u32, 199u32, 67u32, 807u32, 200u32, 69u32, 768u32,
+    201u32, 69u32, 769u32, 202u32, 69u32, 770u32, 203u32, 69u32, 776u32, 204u32, 73u32, 768u32,
+    205u32, 73u32, 769u32, 206u32, 73u32, 770u32, 207u32, 73u32, 776u32, 209u32, 78u32, 771u32,
+    210u32, 79u32, 768u32, 211u32, 79u32, 769u32, 212u32, 79u32, 770u32, 213u32, 79u32, 771u32,
+    214u32, 79u32, 776u32, 217u32, 85u32, 768u32, 218u32, 85u32, 769u32, 219u32, 85u32, 770u32,
+    220u32, 85u32, 776u32, 221u32, 89u32, 769u32, 224u32, 97u32, 768u32, 225u32, 97u32, 769u32,
+    226u32, 97u32, 770u32, 227u32, 97u32, 771u32, 228u32, 97u32, 776u32, 229u32, 97u32, 778u32,
+    231u32, 99u32, 807u32, 232u32, 101u32, 768u32, 233u32, 101u32, 769u32, 234u32, 101u32, 770u32,
+    235u32, 101u32, 776u32, 236u32, 105u32, 768u32, 237u32, 105u32, 769u32, 238u32, 105u32, 770u32,
+    239u32, 105u32, 776u32, 241u32, 110u32, 771u32, 242u32, 111u32, 768u32, 243u32, 111u32, 769u32,
+    244u32, 111u32, 770u32, 245u32, 111u32, 771u32, 246u32, 111u32, 776u32, 249u32, 117u32, 768u32,
+    250u32, 117u32, 769u32, 251u32, 117u32, 770u32, 252u32, 117u32, 776u32, 253u32, 121u32, 769u32,
+    255u32, 121u32, 776u32, 256u32, 65u32, 772u32, 257u32, 97u32, 772u32, 258u32, 65u32, 774u32,
+    259u32, 97u32, 774u32, 260u32, 65u32, 808u32, 261u32, 97u32, 808u32, 262u32, 67u32, 769u32,
+    263u32, 99u32, 769u32, 264u32, 67u32, 770u32, 265u32, 99u32, 770u32, 266u32, 67u32, 775u32,
+    267u32, 99u32, 775u32, 268u32, 67u32, 780u32, 269u32, 99u32, 780u32, 270u32, 68u32, 780u32,
+    271u32, 100u32, 780u32, 274u32, 69u32, 772u32, 275u32, 101u32, 772u32, 276u32, 69u32, 774u32,
+    277u32, 101u32, 774u32, 278u32, 69u32, 775u32, 279u32, 101u32, 775u32, 280u32, 69u32, 808u32,
+    281u32, 101u32, 808u32, 282u32, 69u32, 780u32, 283u32, 101u32, 780u32, 284u32, 71u32, 770u32,
+    285u32, 103u32, 770u32, 286u32, 71u32, 774u32, 287u32, 103u32, 774u32, 288u32, 71u32, 775u32,
+    289u32, 103u32, 775u32, 290u32, 71u32, 807u32, 291u32, 103u32, 807u32, 292u32, 72u32, 770u32,
+    293u32, 104u32, 770u32, 296u32, 73u32, 771u32, 297u32, 105u32, 771u32, 298u32, 73u32, 772u32,
+    299u32, 105u32, 772u32, 300u32, 73u32, 774u32, 301u32, 105u32, 774u32, 302u32, 73u32, 808u32,
+    303u32, 105u32, 808u32, 304u32, 73u32, 775u32, 308u32, 74u32, 770u32, 309u32, 106u32, 770u32,
+    310u32, 75u32, 807u32, 311u32, 107u32, 807u32, 313u32, 76u32, 769u32, 314u32, 108u32, 769u32,
+    315u32, 76u32, 807u32, 316u32, 108u32, 807u32, 317u32, 76u32, 780u32, 318u32, 108u32, 780u32,
+    323u32, 78u32, 769u32, 324u32, 110u32, 769u32, 325u32, 78u32, 807u32, 326u32, 110u32, 807u32,
+    327u32, 78u32, 780u32, 328u32, 110u32, 780u32, 332u32, 79u32, 772u32, 333u32, 111u32, 772u32,
+    334u32, 79u32, 774u32, 335u32, 111u32, 774u32, 336u32, 79u32, 779u32, 337u32, 111u32, 779u32,
+    340u32, 82u32, 769u32, 341u32, 114u32, 769u32, 342u32, 82u32, 807u32, 343u32, 114u32, 807u32,
+    344u32, 82u32, 780u32, 345u32, 114u32, 780u32, 346u32, 83u32, 769u32, 347u32, 115u32, 769u32,
+    348u32, 83u32, 770u32, 349u32, 115u32, 770u32, 350u32, 83u32, 807u32, 351u32, 115u32, 807u32,
+    352u32, 83u32, 780u32, 353u32, 115u32, 780u32, 354u32, 84u32, 807u32, 355u32, 116u32, 807u32,
+    356u32, 84u32, 780u32, 357u32, 116u32, 780u32, 360u32, 85u32, 771u32, 361u32, 117u32, 771u32,
+    362u32, 85u32, 772u32, 363u32, 117u32, 772u32, 364u32, 85u32, 774u32, 365u32, 117u32, 774u32,
+    366u32, 85u32, 778u32, 367u32, 117u32, 778u32, 368u32, 85u32, 779u32, 369u32, 117u32, 779u32,
+    370u32, 85u32, 808u32, 371u32, 117u32, 808u32, 372u32, 87u32, 770u32, 373u32, 119u32, 770u32,
+    374u32, 89u32, 770u32, 375u32, 121u32, 770u32, 376u32, 89u32, 776u32, 377u32, 90u32, 769u32,
+    378u32, 122u32, 769u32, 379u32, 90u32, 775u32, 380u32, 122u32, 775u32, 381u32, 90u32, 780u32,
+    382u32, 122u32, 780u32, 416u32, 79u32, 795u32, 417u32, 111u32, 795u32, 431u32, 85u32, 795u32,
+    432u32, 117u32, 795u32, 461u32, 65u32, 780u32, 462u32, 97u32, 780u32, 463u32, 73u32, 780u32,
+    464u32, 105u32, 780u32, 465u32, 79u32, 780u32, 466u32, 111u32, 780u32, 467u32, 85u32, 780u32,
+    468u32, 117u32, 780u32, 482u32, 198u32, 772u32, 483u32, 230u32, 772u32, 486u32, 71u32, 780u32,
+    487u32, 103u32, 780u32, 488u32, 75u32, 780u32, 489u32, 107u32, 780u32, 490u32, 79u32, 808u32,
+    491u32, 111u32, 808u32, 494u32, 439u32, 780u32, 495u32, 658u32, 780u32, 496u32, 106u32, 780u32,
+    500u32, 71u32, 769u32, 501u32, 103u32, 769u32, 504u32, 78u32, 768u32, 505u32, 110u32, 768u32,
+    508u32, 198u32, 769u32, 509u32, 230u32, 769u32, 510u32, 216u32, 769u32, 511u32, 248u32, 769u32,
+    512u32, 65u32, 783u32, 513u32, 97u32, 783u32, 514u32, 65u32, 785u32, 515u32, 97u32, 785u32,
+    516u32, 69u32, 783u32, 517u32, 101u32, 783u32, 518u32, 69u32, 785u32, 519u32, 101u32, 785u32,
+    520u32, 73u32, 783u32, 521u32, 105u32, 783u32, 522u32, 73u32, 785u32, 523u32, 105u32, 785u32,
+    524u32, 79u32, 783u32, 525u32, 111u32, 783u32, 526u32, 79u32, 785u32, 527u32, 111u32, 785u32,
+    528u32, 82u32, 783u32, 529u32, 114u32, 783u32, 530u32, 82u32, 785u32, 531u32, 114u32, 785u32,
+    532u32, 85u32, 783u32, 533u32, 117u32, 783u32, 534u32, 85u32, 785u32, 535u32, 117u32, 785u32,
+    536u32, 83u32, 806u32, 537u32, 115u32, 806u32, 538u32, 84u32, 806u32, 539u32, 116u32, 806u32,
+    542u32, 72u32, 780u32, 543u32, 104u32, 780u32, 550u32, 65u32, 775u32, 551u32, 97u32, 775u32,
+    552u32, 69u32, 807u32, 553u32, 101u32, 807u32, 558u32, 79u32, 775u32, 559u32, 111u32, 775u32,
+    562u32, 89u32, 772u32, 563u32, 121u32, 772u32, 7680u32, 65u32, 805u32, 7681u32, 97u32, 805u32,
+    7682u32, 66u32, 775u32, 7683u32, 98u32, 775u32, 7684u32, 66u32, 803u32, 7685u32, 98u32, 803u32,
+    7686u32, 66u32, 817u32, 7687u32, 98u32, 817u32, 7690u32, 68u32, 775u32, 7691u32, 100u32, 775u32,
+    7692u32, 68u32, 803u32, 7693u32, 100u32, 803u32, 7694u32, 68u32, 817u32, 7695u32, 100u32, 817u32,
+    7696u32, 68u32, 807u32, 7697u32, 100u32, 807u32, 7698u32, 68u32, 813u32, 7699u32, 100u32, 813u32,
+    7704u32, 69u32, 813u32, 7705u32, 101u32, 813u32, 7706u32, 69u32, 816u32, 7707u32, 101u32, 816u32,
+    7710u32, 70u32, 775u32, 7711u32, 102u32, 775u32, 7712u32, 71u32, 772u32, 7713u32, 103u32, 772u32,
+    7714u32, 72u32, 775u32, 7715u32, 104u32, 775u32, 7716u32, 72u32, 803u32, 7717u32, 104u32, 803u32,
+    7718u32, 72u32, 776u32, 7719u32, 104u32, 776u32, 7720u32, 72u32, 807u32, 7721u32, 104u32, 807u32,
+    7722u32, 72u32, 814u32, 7723u32, 104u32, 814u32, 7724u32, 73u32, 816u32, 7725u32, 105u32, 816u32,
+    7728u32, 75u32, 769u32, 7729u32, 107u32, 769u32, 7730u32, 75u32, 803u32, 7731u32, 107u32, 803u32,
+    7732u32, 75u32, 817u32, 7733u32, 107u32, 817u32, 7734u32, 76u32, 803u32, 7735u32, 108u32, 803u32,
+    7738u32, 76u32, 817u32, 7739u32, 108u32, 817u32, 7740u32, 76u32, 813u32, 7741u32, 108u32, 813u32,
+    7742u32, 77u32, 769u32, 7743u32, 109u32, 769u32, 7744u32, 77u32, 775u32, 7745u32, 109u32, 775u32,
+    7746u32, 77u32, 803u32, 7747u32, 109u32, 803u32, 7748u32, 78u32, 775u32, 7749u32, 110u32, 775u32,
+    7750u32, 78u32, 803u32, 7751u32, 110u32, 803u32, 7752u32, 78u32, 817u32, 7753u32, 110u32, 817u32,
+    7754u32, 78u32, 813u32, 7755u32, 110u32, 813u32, 7764u32, 80u32, 769u32, 7765u32, 112u32, 769u32,
+    7766u32, 80u32, 775u32, 7767u32, 112u32, 775u32, 7768u32, 82u32, 775u32, 7769u32, 114u32, 775u32,
+    7770u32, 82u32, 803u32, 7771u32, 114u32, 803u32, 7774u32, 82u32, 817u32, 7775u32, 114u32, 817u32,
+    7776u32, 83u32, 775u32, 7777u32, 115u32, 775u32, 7778u32, 83u32, 803u32, 7779u32, 115u32, 803u32,
+    7786u32, 84u32, 775u32, 7787u32, 116u32, 775u32, 7788u32, 84u32, 803u32, 7789u32, 116u32, 803u32,
+    7790u32, 84u32, 817u32, 7791u32, 116u32, 817u32, 7792u32, 84u32, 813u32, 7793u32, 116u32, 813u32,
+    7794u32, 85u32, 804u32, 7795u32, 117u32, 804u32, 7796u32, 85u32, 816u32, 7797u32, 117u32, 816u32,
+    7798u32, 85u32, 813u32, 7799u32, 117u32, 813u32, 7804u32, 86u32, 771u32, 7805u32, 118u32, 771u32,
+    7806u32, 86u32, 803u32, 7807u32, 118u32, 803u32, 7808u32, 87u32, 768u32, 7809u32, 119u32, 768u32,
+    7810u32, 87u32, 769u32, 7811u32, 119u32, 769u32, 7812u32, 87u32, 776u32, 7813u32, 119u32, 776u32,
+    7814u32, 87u32, 775u32, 7815u32, 119u32, 775u32, 7816u32, 87u32, 803u32, 7817u32, 119u32, 803u32,
+    7818u32, 88u32, 775u32, 7819u32, 120u32, 775u32, 7820u32, 88u32, 776u32, 7821u32, 120u32, 776u32,
+    7822u32, 89u32, 775u32, 7823u32, 121u32, 775u32, 7824u32, 90u32, 770u32, 7825u32, 122u32, 770u32,
+    7826u32, 90u32, 803u32, 7827u32, 122u32, 803u32, 7828u32, 90u32, 817u32, 7829u32, 122u32, 817u32,
+    7830u32, 104u32, 817u32, 7831u32, 116u32, 776u32, 7832u32, 119u32, 778u32, 7833u32, 121u32, 778u32,
+    7835u32, 383u32, 775u32, 7840u32, 65u32, 803u32, 7841u32, 97u32, 803u32, 7842u32, 65u32, 777u32,
+    7843u32, 97u32, 777u32, 7864u32, 69u32, 803u32, 7865u32, 101u32, 803u32, 7866u32, 69u32, 777u32,
+    7867u32, 101u32, 777u32, 7868u32, 69u32, 771u32, 7869u32, 101u32, 771u32, 7880u32, 73u32, 777u32,
+    7881u32, 105u32, 777u32, 7882u32, 73u32, 803u32, 7883u32, 105u32, 803u32, 7884u32, 79u32, 803u32,
+    7885u32, 111u32, 803u32, 7886u32, 79u32, 777u32, 7887u32, 111u32, 777u32, 7908u32, 85u32, 803u32,
+    7909u32, 117u32, 803u32, 7910u32, 85u32, 777u32, 7911u32, 117u32, 777u32, 7922u32, 89u32, 768u32,
+    7923u32, 121u32, 768u32, 7924u32, 89u32, 803u32, 7925u32, 121u32, 803u32, 7926u32, 89u32, 777u32,
+    7927u32, 121u32, 777u32, 7928u32, 89u32, 771u32, 7929u32, 121u32, 771u32,
+]
+
+priv fn outtmpl_canonical_decomp(cp: u32) -> Option<(u32, u32)> {
+    for i in 0..383u64 {
+        if OUTTMPL_DECOMP_DATA[i * 3u64] == cp {
+            return Option.Some((OUTTMPL_DECOMP_DATA[i * 3u64 + 1u64], OUTTMPL_DECOMP_DATA[i * 3u64 + 2u64]))
+        }
+    }
+    Option.None
+}
+
+priv fn outtmpl_compose_pair(a: u32, b: u32) -> Option<u32> {
+    for i in 0..383u64 {
+        if OUTTMPL_DECOMP_DATA[i * 3u64 + 1u64] == a && OUTTMPL_DECOMP_DATA[i * 3u64 + 2u64] == b {
+            return Option.Some(OUTTMPL_DECOMP_DATA[i * 3u64])
+        }
+    }
+    Option.None
+}
+
+priv fn outtmpl_compat_decompose(cp: u32) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    if cp == 0x00A0u32 || cp == 0x3000u32 {
+        out.push(0x20u32)
+        return Option.Some(out)
+    }
+    if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+        out.push(cp - 0xFEE0u32)
+        return Option.Some(out)
+    }
+    if cp >= 0x1D400u32 && cp <= 0x1D419u32 {
+        out.push(cp - 0x1D400u32 + 0x41u32)
+        return Option.Some(out)
+    }
+    if cp >= 0x1D41Au32 && cp <= 0x1D433u32 {
+        out.push(cp - 0x1D41Au32 + 0x61u32)
+        return Option.Some(out)
+    }
+    if cp >= 0x1D7CEu32 && cp <= 0x1D7D7u32 {
+        out.push(cp - 0x1D7CEu32 + 0x30u32)
+        return Option.Some(out)
+    }
+    Option.None
+}
+
+priv fn outtmpl_decompose_into(cp: u32, compat: bool, mut out: Vec<u32>) {
+    if compat {
+        match outtmpl_compat_decompose(cp) {
+            .Some(seq) => {
+                for c in seq {
+                    outtmpl_decompose_into(c, true, mut out)
+                }
+                return
+            },
+            .None => (),
+        }
+    }
+    match outtmpl_canonical_decomp(cp) {
+        .Some((base, mark)) => {
+            outtmpl_decompose_into(base, compat, mut out)
+            out.push(mark)
+        },
+        .None => out.push(cp),
+    }
+}
+
+priv fn outtmpl_ccc(cp: u32) -> u8 {
+    if cp == 0x327u32 || cp == 0x328u32 { return 202u8 }
+    if cp == 0x334u32 || cp == 0x336u32 || cp == 0x337u32 { return 1u8 }
+    if cp >= 0x300u32 && cp <= 0x36Fu32 { return 230u8 }
+    if cp >= 0x1AB0u32 && cp <= 0x1AFFu32 { return 230u8 }
+    if cp >= 0x1DC0u32 && cp <= 0x1DFFu32 { return 230u8 }
+    if cp >= 0x20D0u32 && cp <= 0x20FFu32 { return 230u8 }
+    if cp >= 0xFE20u32 && cp <= 0xFE2Fu32 { return 230u8 }
+    0u8
+}
+
+priv fn outtmpl_is_mark(cp: u32) -> bool {
+    if outtmpl_ccc(cp) != 0u8 { return true }
+    if cp >= 0x483u32 && cp <= 0x489u32 { return true }
+    if cp >= 0x591u32 && cp <= 0x5BDu32 { return true }
+    if cp >= 0x1AB0u32 && cp <= 0x1AFFu32 { return true }
+    if cp >= 0x1DC0u32 && cp <= 0x1DFFu32 { return true }
+    if cp >= 0x20D0u32 && cp <= 0x20FFu32 { return true }
+    if cp >= 0xFE20u32 && cp <= 0xFE2Fu32 { return true }
+    false
+}
+
+priv fn outtmpl_normalize(mode: str, s: str) -> str {
+    let compat: bool = mode == "NFKC" || mode == "NFKD"
+    let compose: bool = mode == "NFC" || mode == "NFKC"
+    let decomposed: Vec<u32> = []
+    for c in s.chars() {
+        let cp: u32 = c
+        outtmpl_decompose_into(cp, compat, mut decomposed)
+    }
+    for i in 1..decomposed.len() {
+        let cc: u8 = outtmpl_ccc(decomposed[i])
+        if cc != 0u8 {
+            let j: u64 = i
+            while j > 0u64 {
+                let prev: u8 = outtmpl_ccc(decomposed[j - 1u64])
+                if prev != 0u8 && prev > cc {
+                    let tmp: u32 = decomposed[j - 1u64]
+                    decomposed[j - 1u64] = decomposed[j]
+                    decomposed[j] = tmp
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    if !compose {
+        return outtmpl_from_codepoints(decomposed)
+    }
+    let out: Vec<u32> = []
+    let starter: Option<u64> = Option.None
+    let last_ccc: u8 = 0u8
+    for i in 0..decomposed.len() {
+        let cp: u32 = decomposed[i]
+        let cc: u8 = outtmpl_ccc(cp)
+        let composed: bool = false
+        if starter is .Some(si) && (last_ccc == 0u8 || last_ccc < cc) {
+            match outtmpl_compose_pair(out[si], cp) {
+                .Some(comp) => {
+                    out[si] = comp
+                    composed = true
+                },
+                .None => (),
+            }
+        }
+        if !composed {
+            out.push(cp)
+            if cc == 0u8 {
+                starter = .Some(out.len() - 1u64)
+                last_ccc = 0u8
+            } else {
+                last_ccc = cc
+            }
+        }
+    }
+    outtmpl_from_codepoints(out)
+}
+
+// ---------- sanitize_filename / sanitize_path / expand_path ----------
+
+priv fn outtmpl_accent(cp: u32) -> Option<str> {
+    let src: Vec<u32> = outtmpl_codepoints("ÂÃÄÀÁÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖŐØŒÙÚÛÜŰÝÞßàáâãäåæçèéêëìíîïðñòóôõöőøœùúûüűýþÿ")
+    let dst: Vec<str> = ["A", "A", "A", "A", "A", "A", "AE", "C", "E", "E", "E", "E", "I", "I", "I", "I", "D", "N", "O", "O", "O", "O", "O", "O", "O", "OE", "U", "U", "U", "U", "U", "Y", "TH", "ss", "a", "a", "a", "a", "a", "a", "ae", "c", "e", "e", "e", "e", "i", "i", "i", "i", "o", "n", "o", "o", "o", "o", "o", "o", "o", "oe", "u", "u", "u", "u", "u", "y", "th", "y"]
+    for i in 0..src.len() {
+        if src[i] == cp {
+            return Option.Some(dst[i].clone())
+        }
+    }
+    Option.None
+}
+
+priv fn outtmpl_is_space(cp: u32) -> bool {
+    if cp == 32u32 || (cp >= 9u32 && cp <= 13u32) { return true }
+    if cp == 0x85u32 || cp == 0xA0u32 || cp == 0x1680u32 { return true }
+    if cp >= 0x2000u32 && cp <= 0x200Au32 { return true }
+    if cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 { return true }
+    false
+}
+
+priv fn outtmpl_push_str_cps(mut out: Vec<u32>, s: str) {
+    for c in s.chars() {
+        let cp: u32 = c
+        out.push(cp)
+    }
+}
+
+priv fn outtmpl_replace_timestamps(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let n: u64 = s.len
+    while i < n {
+        let b: u8 = s.byte(i)
+        if outtmpl_is_digit(b) {
+            let start: u64 = i
+            let j: u64 = i
+            while j < n && outtmpl_is_digit(s.byte(j)) { j += 1u64 }
+            let has_colon: bool = false
+            let k: u64 = j
+            while k < n && s.byte(k) == 58u8 {
+                let cstart: u64 = k
+                k += 1u64
+                let dstart: u64 = k
+                while k < n && outtmpl_is_digit(s.byte(k)) { k += 1u64 }
+                if k > dstart {
+                    has_colon = true
+                } else {
+                    k = cstart
+                    break
+                }
+            }
+            if has_colon {
+                let seg: str = s[start..k].clone()
+                out.push(seg.replace(":", "_"))
+                i = k
+            } else {
+                out.push(s[start..j].clone())
+                i = j
+            }
+            continue
+        }
+        let l: u64 = std.text.scalar_len(b)
+        out.push(s[i..i + l].clone())
+        i += l
+    }
+    out
+}
+
+priv fn outtmpl_sanitize_filename(s: str, restricted: bool, is_id_mode: u8) -> str {
+    if s.len() == 0u64 { return "" }
+    let work: str = s.clone()
+    if restricted && (is_id_mode == 0u8 || is_id_mode == 2u8) {
+        work = outtmpl_normalize("NFKC", work)
+    }
+    work = outtmpl_replace_timestamps(work)
+    let out: Vec<u32> = []
+    for c in work.chars() {
+        let cp: u32 = c
+        let n: u64 = cp.to_u64()
+        let handled: bool = false
+        if restricted {
+            match outtmpl_accent(cp) {
+                .Some(rep) => {
+                    outtmpl_push_str_cps(mut out, rep)
+                    handled = true
+                },
+                .None => (),
+            }
+        }
+        if handled { continue }
+        if !restricted && cp == 10u32 {
+            out.push(0u32)
+            out.push(32u32)
+            continue
+        }
+        if is_id_mode == 0u8 && !restricted && (n == 34u64 || n == 42u64 || n == 58u64 || n == 60u64 || n == 62u64 || n == 63u64 || n == 124u64 || n == 47u64 || n == 92u64) {
+            if cp == 47u32 {
+                out.push(0x29F8u32)
+            } else if cp == 92u32 {
+                out.push(0x29F9u32)
+            } else {
+                out.push(cp + 0xFEE0u32)
+            }
+            continue
+        }
+        if cp == 63u32 || n < 32u64 || n == 127u64 {
+            continue
+        }
+        if cp == 34u32 {
+            if !restricted { out.push(39u32) }
+            continue
+        }
+        if cp == 58u32 {
+            if restricted {
+                out.push(0u32)
+                out.push(95u32)
+                out.push(0u32)
+                out.push(45u32)
+            } else {
+                out.push(0u32)
+                out.push(32u32)
+                out.push(0u32)
+                out.push(45u32)
+            }
+            continue
+        }
+        if n == 92u64 || n == 47u64 || n == 124u64 || n == 42u64 || n == 60u64 || n == 62u64 {
+            out.push(0u32)
+            out.push(95u32)
+            continue
+        }
+        if restricted {
+            let special: bool = false
+            let b: u8 = if n < 128u64 { n.to_u8() } else { 0u8 }
+            if b == 33u8 || b == 38u8 || b == 39u8 || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 36u8 || b == 59u8 || b == 96u8 || b == 94u8 || b == 44u8 || b == 35u8 {
+                special = true
+            }
+            if outtmpl_is_space(cp) || n > 127u64 {
+                special = true
+            }
+            if special {
+                let is_mark: bool = outtmpl_is_mark(cp)
+                if !is_mark {
+                    out.push(0u32)
+                    out.push(95u32)
+                }
+                continue
+            }
+        }
+        out.push(cp)
+    }
+    // collapse repeated substitute chars and strip ends (NO_DEFAULT only)
+    let seq: Vec<u32> = out
+    if is_id_mode == 0u8 {
+        let collapsed: Vec<u32> = []
+        let i: u64 = 0
+        while i < seq.len() {
+            if seq[i] == 0u32 && i + 1u64 < seq.len() {
+                let a: u32 = seq[i]
+                let b: u32 = seq[i + 1u64]
+                let k: u64 = i + 2u64
+                while k + 1u64 < seq.len() && seq[k] == a && seq[k + 1u64] == b {
+                    k += 2u64
+                }
+                collapsed.push(a)
+                collapsed.push(b)
+                i = k
+            } else {
+                collapsed.push(seq[i])
+                i += 1u64
+            }
+        }
+        seq = collapsed
+        // strip leading substitute unit + STRIP_RE
+        let start: u64 = 0
+        if seq.len() >= 2u64 && seq[0] == 0u32 {
+            start = 2u64
+            while start < seq.len() {
+                if start + 1u64 < seq.len() && seq[start] == 0u32 {
+                    start += 2u64
+                } else if seq[start] == 32u32 || seq[start] == 95u32 || seq[start] == 45u32 {
+                    start += 1u64
+                } else {
+                    break
+                }
+            }
+        }
+        let end: u64 = seq.len()
+        if end >= start + 2u64 && seq[end - 2u64] == 0u32 {
+            end -= 2u64
+            while end > start {
+                if end >= start + 2u64 && seq[end - 2u64] == 0u32 {
+                    end -= 2u64
+                } else if seq[end - 1u64] == 32u32 || seq[end - 1u64] == 95u32 || seq[end - 1u64] == 45u32 {
+                    end -= 1u64
+                } else {
+                    break
+                }
+            }
+        }
+        let trimmed: Vec<u32> = []
+        for i in start..end {
+            trimmed.push(seq[i])
+        }
+        seq = trimmed
+    }
+    // drop NULs
+    let result: str = ""
+    for cp in seq {
+        if cp != 0u32 {
+            std.text.push_scalar(mut result, cp)
+        }
+    }
+    if result.len() == 0u64 {
+        result = "_"
+    }
+    if is_id_mode == 2u8 {
+        while result.contains("__") {
+            result = result.replace("__", "_")
+        }
+        result = outtmpl_trim_matches_underscore_impl(result)
+        if restricted && result.starts_with("-_") {
+            result = result[2u64..result.len].clone()
+        }
+        if result.starts_with("-") {
+            result = "_${result[1u64..result.len].clone()}"
+        }
+        while result.starts_with(".") {
+            result = result[1u64..result.len].clone()
+        }
+        if result.len() == 0u64 {
+            result = "_"
+        }
+    }
+    result
+}
+
+priv fn outtmpl_trim_matches_underscore_impl(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len
+    while start < end && s.byte(start) == 95u8 { start += 1u64 }
+    while end > start && s.byte(end - 1u64) == 95u8 { end -= 1u64 }
+    s[start..end].clone()
+}
+
+priv fn outtmpl_sanitize_path(s: str, force: bool) -> str {
+    let on_windows: bool = std.os.target() is .Windows
+    if !on_windows {
+        if !force { return s.clone() }
+        let root: str = if s.starts_with("/") { "/" } else { "" }
+        let parts: Vec<str> = s.split("/")
+        let cleaned: Vec<str> = []
+        for p0 in parts {
+            if p0.len() == 0u64 || p0 == "." { continue }
+            if p0 == ".." {
+                if cleaned.len() > 0u64 && cleaned[cleaned.len() - 1u64] != ".." {
+                    let _ = cleaned.pop() ?? ""
+                } else {
+                    cleaned.push("..")
+                }
+                continue
+            }
+            cleaned.push(outtmpl_sanitize_path_part(p0))
+        }
+        let joined: str = std.text.join(cleaned, "/")
+        if root.len() > 0u64 || joined.len() > 0u64 {
+            "${root}${joined}"
+        } else {
+            "."
+        }
+    } else {
+        let normed: str = s.replace("/", "\\")
+        let root: str = ""
+        let rest: str = normed.clone()
+        if normed.starts_with("\\\\") {
+            let parts: Vec<str> = normed.split("\\")
+            let root2: str = ""
+            for i in 0..std.num.min<u64>(parts.len(), 4u64) {
+                if i > 0u64 { root2.push("\\") }
+                root2.push(parts[i].clone())
+            }
+            root2.push("\\")
+            root = root2
+            let r2: str = ""
+            for i in 4u64..parts.len() {
+                if i > 4u64 { r2.push("\\") }
+                r2.push(parts[i].clone())
+            }
+            rest = r2
+        } else if normed.len() >= 2u64 && normed.byte(1) == 58u8 {
+            let offset: u64 = if normed.len() >= 3u64 && normed.byte(2) == 92u8 { 3u64 } else { 2u64 }
+            root = normed[0..offset].clone()
+            rest = normed[offset..normed.len].clone()
+        } else if normed.starts_with("\\") {
+            root = "\\"
+            rest = normed[1u64..normed.len].clone()
+        }
+        let parts: Vec<str> = rest.split("\\")
+        let cleaned: Vec<str> = []
+        for p0 in parts {
+            if p0.len() == 0u64 || p0 == "." { continue }
+            if p0 == ".." {
+                if cleaned.len() > 0u64 && cleaned[cleaned.len() - 1u64] != ".." {
+                    let _ = cleaned.pop() ?? ""
+                } else {
+                    cleaned.push("..")
+                }
+                continue
+            }
+            cleaned.push(outtmpl_sanitize_path_part(p0))
+        }
+        let joined: str = std.text.join(cleaned, "\\")
+        if root.len() > 0u64 || joined.len() > 0u64 {
+            "${root}${joined}"
+        } else {
+            "."
+        }
+    }
+}
+
+priv fn outtmpl_sanitize_path_part(part: str) -> str {
+    let out: str = ""
+    let chars: Vec<u32> = outtmpl_codepoints(part)
+    let n: u64 = chars.len()
+    for i in 0..n {
+        let cp: u32 = chars[i]
+        let c: u64 = cp.to_u64()
+        let bad: bool = c == 47u64 || c == 60u64 || c == 62u64 || c == 58u64 || c == 34u64 || c == 124u64 || c == 92u64 || c == 63u64 || c == 42u64
+        if i + 1u64 == n && (outtmpl_is_space(cp) || cp == 46u32) {
+            bad = true
+        }
+        if bad {
+            out.push("#")
+        } else {
+            std.text.push_scalar(mut out, cp)
+        }
+    }
+    out
+}
+
+pub fn outtmpl_expand_path(s: str) -> str needs { std.sys.Env } {
+    let out: str = ""
+    let i: u64 = 0
+    let n: u64 = s.len
+    if n > 0u64 && s.byte(0) == 126u8 {
+        if n == 1u64 || s.byte(1u64) == 47u8 {
+            match std.sys.Env.var("HOME") {
+                .Some(home) => {
+                    out.push(home)
+                    i = 1u64
+                },
+                .None => (),
+            }
+        }
+    }
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 36u8 && i + 1u64 < n {
+            let nb: u8 = s.byte(i + 1u64)
+            if nb == 123u8 {
+                let j: u64 = i + 2u64
+                while j < n && s.byte(j) != 125u8 { j += 1u64 }
+                if j < n {
+                    let name: str = s[i + 2u64..j].clone()
+                    match std.sys.Env.var(name) {
+                        .Some(val) => out.push(val),
+                        .None => out.push(s[i..j + 1u64].clone()),
+                    }
+                    i = j + 1u64
+                    continue
+                }
+            } else if outtmpl_ascii_word(nb) {
+                let j: u64 = i + 1u64
+                while j < n && outtmpl_ascii_word(s.byte(j)) { j += 1u64 }
+                let name: str = s[i + 1u64..j].clone()
+                match std.sys.Env.var(name) {
+                    .Some(val) => out.push(val),
+                    .None => out.push(s[i..j].clone()),
+                }
+                i = j
+                continue
+            }
+        }
+        let l: u64 = std.text.scalar_len(b)
+        out.push(s[i..i + l].clone())
+        i += l
+    }
+    out
+}
+
+// ---------- date/time helpers ----------
+
+pub fn outtmpl_format_seconds(secs: f64, delim: str, msec: bool) -> str {
+    let total_ms: i64 = (secs * 1000.0).to_i64()
+    if total_ms < 0i64 { return "0" }
+    let ms_part: u64 = (total_ms % 1000i64).to_u64()
+    let total_s: i64 = total_ms / 1000i64
+    let secs_part: u64 = (total_s % 60i64).to_u64()
+    let total_m: i64 = total_s / 60i64
+    let mins_part: u64 = (total_m % 60i64).to_u64()
+    let hours: u64 = (total_m / 60i64).to_u64()
+    let ret: str = ""
+    if hours > 0u64 {
+        ret = "${hours}${delim}${outtmpl_pad2(mins_part)}${delim}${outtmpl_pad2(secs_part)}"
+    } else if total_m > 0i64 {
+        ret = "${total_m}${delim}${outtmpl_pad2(secs_part)}"
+    } else {
+        ret = "${secs_part}"
+    }
+    if msec {
+        ret = "${ret}.${outtmpl_pad3(ms_part)}"
+    }
+    ret
+}
+
+priv fn outtmpl_replace_pct_s(fmt: str, secs: i64) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let n: u64 = fmt.len
+    while i < n {
+        let b: u8 = fmt.byte(i)
+        if b == 37u8 && i + 1u64 < n {
+            let nb: u8 = fmt.byte(i + 1u64)
+            if nb == 37u8 {
+                out.push("%%")
+                i += 2u64
+                continue
+            }
+            if nb == 115u8 {
+                out.push("${secs}")
+                i += 2u64
+                continue
+            }
+        }
+        out.push(fmt[i..i + 1u64].clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn outtmpl_strftime_or_none(timestamp: Option<f64>, format: str) -> Option<str> {
+    match timestamp {
+        .None => Option.None,
+        .Some(ts) => {
+            let secs_i: i64 = ts.to_i64()
+            let fmt2: str = outtmpl_replace_pct_s(format, secs_i)
+            let days0: i64 = secs_i / 86400i64
+            let rem0: i64 = secs_i % 86400i64
+            let days: i64 = days0
+            let rem: i64 = rem0
+            if rem < 0i64 {
+                days -= 1i64
+                rem += 86400i64
+            }
+            let hh: u64 = (rem / 3600i64).to_u64()
+            let mm: u64 = ((rem % 3600i64) / 60i64).to_u64()
+            let ss: u64 = (rem % 60i64).to_u64()
+            let date: std.time.Date = std.time.civil_from_days(days)
+            let date_s: str = std.time.format_date(date)
+            let iso: str = "${date_s}T${outtmpl_pad2(hh)}:${outtmpl_pad2(mm)}:${outtmpl_pad2(ss)}Z"
+            let parsed: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(iso)
+            match parsed {
+                .Ok(ts2) => {
+                    let dt: std.time.DateTime = std.time.utc(ts2)
+                    Option.Some(std.time.format_civil(dt, fmt2))
+                },
+                .Err(_) => Option.None,
+            }
+        },
+    }
+}
+
+// ---------- extension helpers ----------
+
+pub fn outtmpl_determine_ext(url: Option<str>, default_ext: str) -> str {
+    match url {
+        .None => default_ext.clone(),
+        .Some(u) => {
+            if !u.contains(".") { return default_ext.clone() }
+            let qpos: u64 = match outtmpl_find_opt(u, "?") { .Some(i) => i, .None => u.len }
+            let base: str = u[0..qpos].clone()
+            let dot: u64 = match outtmpl_rfind_opt(base, ".") { .Some(i) => i, .None => return default_ext.clone() }
+            let guess: str = base[dot + 1u64..base.len].clone()
+            let ok: bool = guess.len() > 0u64
+            for i in 0..guess.len {
+                let b: u8 = guess.byte(i)
+                if !((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { guess } else { default_ext.clone() }
+        },
+    }
+}
+
+priv fn outtmpl_splitext(filename: str) -> (str, str) {
+    let sep: i64 = -1i64
+    for i in 0..filename.len {
+        if filename.byte(i) == 47u8 { sep = i.to_i64() }
+    }
+    let dot: i64 = -1i64
+    let i: u64 = filename.len
+    while i > 0u64 {
+        i -= 1u64
+        if filename.byte(i) == 46u8 {
+            if i.to_i64() > sep {
+                dot = i.to_i64()
+            }
+            break
+        }
+    }
+    if dot < 0i64 { return (filename.clone(), "") }
+    // ignore leading dots in basename ('.bashrc')
+    let j: u64 = 0
+    if sep >= 0i64 { j = (sep + 1i64).to_u64() }
+    while j < dot.to_u64() && filename.byte(j) == 46u8 { j += 1u64 }
+    if j >= dot.to_u64() {
+        return (filename.clone(), "")
+    }
+    (filename[0..dot.to_u64()].clone(), filename[dot.to_u64()..filename.len].clone())
+}
+
+pub fn outtmpl_replace_extension(filename: str, new_ext: str, expected_real_ext: Option<str>) -> str {
+    let (name, real_ext) = outtmpl_splitext(filename)
+    let matches_real: bool = match expected_real_ext {
+        .None => true,
+        .Some(e) => e.len() == 0u64 || real_ext == ".${e}",
+    }
+    if matches_real {
+        if new_ext.len() == 0u64 {
+            name
+        } else {
+            "${name}.${new_ext}"
+        }
+    } else {
+        if new_ext.len() == 0u64 {
+            filename.clone()
+        } else {
+            "${filename}.${new_ext}"
+        }
+    }
+}
+
+pub fn outtmpl_prepend_extension(filename: str, new_ext: str, expected_real_ext: Option<str>) -> str {
+    let (name, real_ext) = outtmpl_splitext(filename)
+    let matches_real: bool = match expected_real_ext {
+        .None => true,
+        .Some(e) => e.len() == 0u64 || real_ext == ".${e}",
+    }
+    if matches_real {
+        if real_ext.len() > 0u64 {
+            "${name}.${new_ext}${real_ext}"
+        } else {
+            "${filename}.${new_ext}"
+        }
+    } else {
+        "${filename}.${new_ext}"
+    }
+}
+
+pub fn outtmpl_subtitles_filename(filename: str, sub_lang: str, sub_format: str, expected_real_ext: Option<str>) -> str {
+    outtmpl_replace_extension(filename, "${sub_lang}.${sub_format}", expected_real_ext)
+}
+
+// ---------- internal key parser ----------
+
+priv struct RemainingParts {
+    alternate: Option<str>,
+    replacement: Option<str>,
+    default: Option<str>,
+}
+
+priv struct InternalMatch {
+    negate: bool,
+    fields_str: str,
+    maths: str,
+    strf_format: Option<str>,
+    alternate: Option<str>,
+    alternate_rest: Option<str>,
+    replacement: Option<str>,
+    default: Option<str>,
+}
+
+priv fn outtmpl_parse_inner(s: str, pos: u64) -> (bool, u64) {
+    let n: u64 = s.len
+    if pos >= n { return (false, pos) }
+    let c: u8 = s.byte(pos)
+    if outtmpl_ascii_word(c) {
+        let p: u64 = pos
+        while p < n && outtmpl_ascii_word(s.byte(p)) { p += 1u64 }
+        return (true, p)
+    }
+    if c == 45u8 && pos + 1u64 < n && outtmpl_is_digit(s.byte(pos + 1u64)) {
+        let p: u64 = pos + 1u64
+        while p < n && outtmpl_is_digit(s.byte(p)) { p += 1u64 }
+        return (true, p)
+    }
+    if outtmpl_is_digit(c) {
+        let p: u64 = pos
+        while p < n && outtmpl_is_digit(s.byte(p)) { p += 1u64 }
+        return (true, p)
+    }
+    if c == 58u8 {
+        let p: u64 = pos
+        let count: u64 = 0
+        while count < 2u64 && p < n && s.byte(p) == 58u8 {
+            p += 1u64
+            if p < n && outtmpl_is_digit(s.byte(p)) {
+                while p < n && outtmpl_is_digit(s.byte(p)) { p += 1u64 }
+            } else if p + 1u64 < n && s.byte(p) == 45u8 && outtmpl_is_digit(s.byte(p + 1u64)) {
+                p += 1u64
+                while p < n && outtmpl_is_digit(s.byte(p)) { p += 1u64 }
+            }
+            count += 1u64
+        }
+        if count >= 1u64 { return (true, p) }
+        return (false, pos)
+    }
+    (false, pos)
+}
+
+priv fn outtmpl_parse_field_re(s: str, pos: u64) -> (str, u64) {
+    let n: u64 = s.len
+    let start: u64 = pos
+    let p: u64 = pos
+    while p < n && outtmpl_ascii_word(s.byte(p)) { p += 1u64 }
+    while p < n && s.byte(p) == 46u8 {
+        let after_dot: u64 = p + 1u64
+        if after_dot < n && s.byte(after_dot) == 123u8 {
+            let (ok, np) = outtmpl_parse_dict_spec(s, after_dot)
+            if ok && np > p {
+                p = np
+                continue
+            } else {
+                break
+            }
+        }
+        let (ok, np) = outtmpl_parse_inner(s, after_dot)
+        if ok && np > after_dot {
+            p = np
+            continue
+        }
+        break
+    }
+    (s[start..p].clone(), p)
+}
+
+priv fn outtmpl_parse_dict_spec(s: str, pos: u64) -> (bool, u64) {
+    let n: u64 = s.len
+    if pos >= n || s.byte(pos) != 123u8 { return (false, pos) }
+    let p: u64 = pos + 1u64
+    let guard: u64 = 0
+    while guard < 1000u64 {
+        guard += 1u64
+        let (tok, np) = outtmpl_parse_field_re(s, p)
+        let _ = tok
+        p = np
+        if p >= n { return (false, pos) }
+        if s.byte(p) == 44u8 {
+            p += 1u64
+            continue
+        }
+        if s.byte(p) == 125u8 {
+            return (true, p + 1u64)
+        }
+        return (false, pos)
+    }
+    (false, pos)
+}
+
+priv fn outtmpl_parse_remaining(key: str, pos: u64) -> Option<RemainingParts> {
+    let n: u64 = key.len
+    let p: u64 = pos
+    let alternate: Option<str> = Option.None
+    let replacement: Option<str> = Option.None
+    let default: Option<str> = Option.None
+    if p < n && key.byte(p) == 44u8 {
+        if p > 0u64 && key.byte(p - 1u64) == 92u8 { return Option.None }
+        let start: u64 = p + 1u64
+        let q: u64 = start
+        while q < n {
+            let b: u8 = key.byte(q)
+            if b == 124u8 || b == 38u8 || b == 41u8 { break }
+            q += 1u64
+        }
+        if q == start { return Option.None }
+        alternate = Option.Some(key[p..q].clone())
+        p = q
+    }
+    if p < n && key.byte(p) == 38u8 {
+        let start: u64 = p + 1u64
+        let q: u64 = start
+        while q < n && key.byte(q) != 124u8 { q += 1u64 }
+        replacement = Option.Some(key[start..q].clone())
+        p = q
+    }
+    if p < n && key.byte(p) == 124u8 {
+        default = Option.Some(key[p + 1u64..n].clone())
+        p = n
+    }
+    if p != n { return Option.None }
+    Option.Some(RemainingParts { alternate: alternate, replacement: replacement, default: default })
+}
+
+priv fn outtmpl_parse_internal(key: str) -> Option<InternalMatch> {
+    let n: u64 = key.len
+    let pos: u64 = 0
+    let negate: bool = false
+    if pos < n && key.byte(pos) == 45u8 {
+        negate = true
+        pos += 1u64
+    }
+    let (fields_str, p1) = outtmpl_parse_field_re(key, pos)
+    pos = p1
+    let maths_start: u64 = pos
+    while pos < n {
+        let c: u8 = key.byte(pos)
+        if c == 43u8 || c == 45u8 || c == 42u8 {
+            let operand_pos: u64 = pos + 1u64
+            if operand_pos >= n { break }
+            let (tok, p2) = outtmpl_parse_field_re(key, operand_pos)
+            if tok.len() == 0u64 || p2 <= operand_pos { break }
+            pos = p2
+            continue
+        }
+        break
+    }
+    let maths: str = key[maths_start..pos].clone()
+    let strf: Option<str> = Option.None
+    if pos < n && key.byte(pos) == 62u8 {
+        let start: u64 = pos + 1u64
+        let found: Option<u64> = Option.None
+        let p: u64 = start
+        while p <= n {
+            if outtmpl_parse_remaining(key, p).is_some() {
+                found = Option.Some(p)
+                break
+            }
+            if p == n { break }
+            let b: u8 = key.byte(p)
+            p += std.text.scalar_len(b)
+        }
+        match found {
+            .Some(fp) => {
+                strf = Option.Some(key[start..fp].clone())
+                pos = fp
+            },
+            .None => return Option.None,
+        }
+    }
+    let rem_pos: u64 = pos
+    match outtmpl_parse_remaining(key, pos) {
+        .Some(r) => {
+            let alt_rest: Option<str> = match r.alternate.clone() {
+                .Some(_) => Option.Some(key[rem_pos + 1u64..n].clone()),
+                .None => Option.None,
+            }
+            Option.Some(InternalMatch {
+                negate: negate,
+                fields_str: fields_str,
+                maths: maths,
+                strf_format: strf,
+                alternate: r.alternate,
+                alternate_rest: alt_rest,
+                replacement: r.replacement,
+                default: r.default,
+            })
+        },
+        .None => Option.None,
+    }
+}
+
+// ---------- traverse_obj (traverse_string=True subset) ----------
+
+priv enum OuttmplStep {
+    Key { k: str },
+    Index { i: i64 },
+    Slice { start: Option<i64>, stop: Option<i64>, step: Option<i64> },
+    Ellipsis,
+    DictMap { keys: Vec<str>, paths: Vec<Vec<OuttmplStep>> },
+}
+
+priv fn outtmpl_step_from_input(field: str) -> OuttmplStep {
+    if field == ":" {
+        return OuttmplStep.Ellipsis
+    }
+    if field.contains(":") {
+        let parts: Vec<str> = field.split(":")
+        let start: Option<i64> = if parts.len() > 0u64 { outtmpl_parse_i64_opt(parts[0].clone()) } else { Option.None }
+        let stop: Option<i64> = if parts.len() > 1u64 { outtmpl_parse_i64_opt(parts[1].clone()) } else { Option.None }
+        let step: Option<i64> = if parts.len() > 2u64 { outtmpl_parse_i64_opt(parts[2].clone()) } else { Option.None }
+        return OuttmplStep.Slice { start: start, stop: stop, step: step }
+    }
+    match outtmpl_parse_i64_opt(field) {
+        .Some(i) => OuttmplStep.Index { i: i },
+        .None => OuttmplStep.Key { k: field.clone() },
+    }
+}
+
+priv fn outtmpl_split_fields(fields: str) -> Vec<str> {
+    let pieces: Vec<str> = []
+    let n: u64 = fields.len
+    let last: u64 = 0
+    let p: u64 = 0
+    while p < n {
+        if fields.byte(p) == 46u8 && p + 1u64 < n && fields.byte(p + 1u64) == 123u8 {
+            let q: u64 = p + 2u64
+            let found: bool = false
+            while q < n {
+                if fields.byte(q) == 125u8 {
+                    found = true
+                    break
+                }
+                q += 1u64
+            }
+            if found && q > p + 2u64 {
+                pieces.push(fields[last..p].clone())
+                pieces.push(fields[p + 1u64..q + 1u64].clone())
+                let next: u64 = q + 1u64
+                if next < n && fields.byte(next) == 46u8 {
+                    next += 1u64
+                }
+                last = next
+                p = next
+                continue
+            }
+        }
+        p += 1u64
+    }
+    pieces.push(fields[last..n].clone())
+    let parts: Vec<str> = []
+    for x in pieces {
+        if x.starts_with("{") {
+            parts.push(x.clone())
+        } else {
+            let segs: Vec<str> = x.split(".")
+            for seg in segs {
+                parts.push(seg.clone())
+            }
+        }
+    }
+    if parts.len() > 0u64 && parts[0].len() == 0u64 {
+        let _ = parts.remove(0u64) ?? ""
+    }
+    if parts.len() > 0u64 && parts[parts.len() - 1u64].len() == 0u64 {
+        let _ = parts.pop() ?? ""
+    }
+    parts
+}
+
+priv fn outtmpl_dict_step(spec: str) -> OuttmplStep {
+    let inner: str = spec[1u64..spec.len - 1u64].clone()
+    let keys: Vec<str> = []
+    let paths: Vec<Vec<OuttmplStep>> = []
+    let items: Vec<str> = inner.split(",")
+    for k in items {
+        keys.push(k.clone())
+        let segs: Vec<str> = k.split(".")
+        let steps: Vec<OuttmplStep> = []
+        for seg in segs {
+            steps.push(outtmpl_step_from_input(seg))
+        }
+        paths.push(steps)
+    }
+    OuttmplStep.DictMap { keys: keys, paths: paths }
+}
+
+priv fn outtmpl_json_is_unhelpful(j: Json) -> bool {
+    match j {
+        Json.Null => true,
+        Json.Object { keys, .. } => keys.len() == 0u64,
+        _ => false,
+    }
+}
+
+priv fn outtmpl_json_lookup(obj: Json, key: str) -> Json {
+    match obj {
+        Json.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    return values[i].clone()
+                }
+            }
+            Json.Null
+        },
+        _ => Json.Null,
+    }
+}
+
+priv fn outtmpl_apply_step(cur: Json, step: OuttmplStep, steps: [OuttmplStep]) -> (bool, Vec<Json>) {
+    let out: Vec<Json> = []
+    if cur is Json.Null {
+        match step {
+            .Slice { .. } | .Ellipsis => return (true, out),
+            _ => {
+                out.push(Json.Null)
+                return (false, out)
+            },
+        }
+    }
+    match step {
+        .Key { k } => {
+            out.push(outtmpl_json_lookup(cur, k))
+            (false, out)
+        },
+        .Index { i } => {
+            match cur.clone() {
+                Json.List { items } => {
+                    let n: i64 = items.len().to_i64()
+                    let idx: i64 = if i < 0i64 { n + i } else { i }
+                    if idx >= 0i64 && idx < n {
+                        out.push(items[idx.to_u64()].clone())
+                    } else {
+                        out.push(Json.Null)
+                    }
+                },
+                Json.Object { .. } => out.push(Json.Null),
+                other => {
+                    let s: str = outtmpl_json_py_str(other)
+                    match outtmpl_str_char_at(s, i) {
+                        .Some(ch) => out.push(Json.str(ch)),
+                        .None => out.push(Json.Null),
+                    }
+                },
+            }
+            (false, out)
+        },
+        .Slice { start, stop, step: st } => {
+            match cur.clone() {
+                Json.List { items } => {
+                    let idxs: Vec<u64> = outtmpl_py_slice_indices(items.len(), start, stop, st)
+                    for idx in idxs {
+                        out.push(items[idx].clone())
+                    }
+                    (true, out)
+                },
+                Json.Object { .. } => {
+                    out.push(Json.Null)
+                    (false, out)
+                },
+                other => {
+                    let s: str = outtmpl_json_py_str(other)
+                    out.push(Json.str(outtmpl_str_slice(s, start, stop, st)))
+                    (false, out)
+                },
+            }
+        },
+        .Ellipsis => {
+            match cur.clone() {
+                Json.Object { values, .. } => {
+                    for v in values {
+                        out.push(v.clone())
+                    }
+                    (true, out)
+                },
+                Json.List { items } => {
+                    for v in items {
+                        out.push(v.clone())
+                    }
+                    (true, out)
+                },
+                other => {
+                    out.push(Json.str(outtmpl_json_py_str(other)))
+                    (false, out)
+                },
+            }
+        },
+        .DictMap { keys, paths } => {
+            let okeys: Vec<str> = []
+            let ovals: Vec<Json> = []
+            for i in 0..keys.len() {
+                match outtmpl_traverse_path(cur, paths[i].clone(), false) {
+                    .Some(v) => {
+                        if !outtmpl_json_is_unhelpful(v) {
+                            okeys.push(keys[i].clone())
+                            ovals.push(v)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            if okeys.len() == 0u64 {
+                out.push(Json.Null)
+            } else {
+                out.push(Json.Object { keys: okeys, values: ovals })
+            }
+            (false, out)
+        },
+    }
+}
+
+priv fn outtmpl_apply_steps(obj: Json, steps: [OuttmplStep], start: u64) -> (bool, Vec<Json>) {
+    let current: Vec<Json> = [obj.clone()]
+    let has_branched: bool = false
+    for idx in start..steps.len() {
+        let step: OuttmplStep = steps[idx].clone()
+        let next: Vec<Json> = []
+        for cur in current {
+            let (br, res) = outtmpl_apply_step(cur, step, steps)
+            if br { has_branched = true }
+            for r in res {
+                next.push(r.clone())
+            }
+        }
+        current = next
+    }
+    (has_branched, current)
+}
+
+priv fn outtmpl_traverse_path(obj: Json, steps: [OuttmplStep], allow_empty: bool) -> Option<Json> {
+    let last_is_dict: bool = steps.len() > 0u64 && match steps[steps.len() - 1u64] {
+        .DictMap { .. } => true,
+        _ => false,
+    }
+    let (branched, results) = outtmpl_apply_steps(obj, steps, 0u64)
+    let filtered: Vec<Json> = []
+    for r in results {
+        if !outtmpl_json_is_unhelpful(r) {
+            filtered.push(r.clone())
+        }
+    }
+    if branched {
+        if filtered.len() > 0u64 {
+            return Option.Some(Json.List { items: filtered })
+        }
+        if allow_empty {
+            return Option.Some(Json.List { items: [] })
+        }
+        return Option.None
+    }
+    if filtered.len() > 0u64 {
+        return Option.Some(filtered[0].clone())
+    }
+    if allow_empty && last_is_dict {
+        return Option.Some(Json.Object { keys: [], values: [] })
+    }
+    Option.None
+}
+
+priv fn outtmpl_traverse_fields(fields_str: str, info: Info) -> Option<Json> {
+    let parts: Vec<str> = outtmpl_split_fields(fields_str)
+    let steps: Vec<OuttmplStep> = []
+    for f in parts {
+        if f.starts_with("{") {
+            steps.push(outtmpl_dict_step(f))
+        } else {
+            steps.push(outtmpl_step_from_input(f))
+        }
+    }
+    let obj: Json = info.to_json()
+    outtmpl_traverse_path(obj, steps, true)
+}
+
+// ---------- get_value ----------
+
+priv fn outtmpl_get_value(m: InternalMatch, info: Info, sanitize: bool) -> Option<TmplVal> {
+    let value: Option<TmplVal> = match outtmpl_traverse_fields(m.fields_str, info) {
+        .Some(j) => Option.Some(outtmpl_val_from_json(j)),
+        .None => Option.None,
+    }
+    if m.negate {
+        match value.clone() {
+            .Some(v) => match outtmpl_val_to_float(v) {
+                .Some(f) => value = Option.Some(TmplVal.FloatVal { f: -f }),
+                .None => value = Option.None,
+            },
+            .None => value = Option.None,
+        }
+    }
+    if m.maths.len() > 0u64 {
+        let vf: Option<f64> = match value.clone() {
+            .Some(v) => outtmpl_val_to_float(v),
+            .None => Option.None,
+        }
+        let maths: str = m.maths.clone()
+        let mn: u64 = maths.len()
+        let pos: u64 = 0
+        let op: u8 = 0
+        let guard: u64 = 0
+        while pos < mn && guard < 256u64 {
+            guard += 1u64
+            if op == 0u8 {
+                op = maths.byte(pos)
+                pos += 1u64
+                continue
+            }
+            let (tok, np) = outtmpl_parse_field_re(maths, pos)
+            let item: str = tok.clone()
+            let npos: u64 = np
+            if item.len() == 0u64 {
+                // number literal fallback (e.g. -.5)
+                let start: u64 = pos
+                if pos < mn && maths.byte(pos) == 45u8 { pos += 1u64 }
+                while pos < mn && outtmpl_is_digit(maths.byte(pos)) { pos += 1u64 }
+                if pos < mn && maths.byte(pos) == 46u8 {
+                    pos += 1u64
+                    while pos < mn && outtmpl_is_digit(maths.byte(pos)) { pos += 1u64 }
+                }
+                if pos == start { vf = Option.None; break }
+                item = maths[start..pos].clone()
+                npos = pos
+            }
+            pos = npos
+            let mult: f64 = 1.0
+            if item.starts_with("-") {
+                mult = -1.0
+                item = item[1u64..item.len].clone()
+            }
+            let off_opt: Option<f64> = outtmpl_parse_float_opt(item)
+            if off_opt.is_none() {
+                match outtmpl_traverse_fields(item, info) {
+                    .Some(j) => off_opt = outtmpl_json_to_float(j),
+                    .None => (),
+                }
+            }
+            match (vf, off_opt) {
+                (.Some(a), .Some(b)) => {
+                    let rhs: f64 = mult * b
+                    if op == 43u8 {
+                        vf = Option.Some(a + rhs)
+                    } else if op == 45u8 {
+                        vf = Option.Some(a - rhs)
+                    } else if op == 42u8 {
+                        vf = Option.Some(a * rhs)
+                    } else {
+                        vf = Option.None
+                    }
+                },
+                _ => {
+                    vf = Option.None
+                    break
+                },
+            }
+            op = 0u8
+        }
+        value = match vf {
+            .Some(f) => Option.Some(TmplVal.FloatVal { f: f }),
+            .None => Option.None,
+        }
+    }
+    match m.strf_format.clone() {
+        .Some(fmt) => {
+            let f2: str = fmt.replace("\\,", ",")
+            let ts: Option<f64> = match value.clone() {
+                .Some(v) => match v {
+                    .IntVal { i } => Option.Some(i.to_f64()),
+                    .FloatVal { f } => Option.Some(f),
+                    .StrVal { s } => {
+                        if s.len() == 8u64 {
+                            let yr: i64 = outtmpl_parse_i64_opt(s[0..4].clone()) ?? 0i64
+                            let mo: i64 = outtmpl_parse_i64_opt(s[4..6].clone()) ?? 1i64
+                            let dy: i64 = outtmpl_parse_i64_opt(s[6..8].clone()) ?? 1i64
+                            if yr > 0i64 && mo >= 1i64 && mo <= 12i64 && dy >= 1i64 && dy <= 31i64 {
+                                let ystr: str = if yr < 1000i64 { "0${yr}" } else { "${yr}" }
+                                let mstr: str = if mo < 10i64 { "0${mo}" } else { "${mo}" }
+                                let dstr: str = if dy < 10i64 { "0${dy}" } else { "${dy}" }
+                                let ds: str = "${ystr}-${mstr}-${dstr}"
+                                let dres: Result<std.time.Date, std.Malformed> = try std.time.parse_date(ds)
+                                match dres {
+                                    .Ok(d) => Option.Some((std.time.days_from_civil(d) * 86400i64).to_f64()),
+                                    .Err(_) => Option.None,
+                                }
+                            } else { Option.None }
+                        } else { Option.None }
+                    },
+                    _ => outtmpl_val_to_float(v),
+                },
+                .None => Option.None,
+            }
+            match outtmpl_strftime_or_none(ts, f2) {
+                .Some(s) => value = Option.Some(TmplVal.StrVal { s: s }),
+                .None => value = Option.None,
+            }
+        },
+        .None => (),
+    }
+    if sanitize {
+        match value.clone() {
+            .Some(.StrVal { s }) => {
+                if s.len() == 0u64 {
+                    value = Option.None
+                }
+            },
+            _ => (),
+        }
+    }
+    value
+}
+
+// ---------- Python % formatting of template values ----------
+
+priv fn outtmpl_val_variadic_str(v: TmplVal) -> Vec<TmplVal> {
+    let out: Vec<TmplVal> = []
+    match v.clone() {
+        .JsonVal { j } => match j {
+            Json.List { items } => {
+                for item in items {
+                    out.push(outtmpl_val_from_json(item))
+                }
+            },
+            Json.Object { keys, .. } => {
+                for k in keys {
+                    out.push(TmplVal.StrVal { s: k.clone() })
+                }
+            },
+            _ => out.push(v.clone()),
+        },
+        _ => out.push(v.clone()),
+    }
+    out
+}
+
+priv fn outtmpl_val_variadic_any(v: TmplVal) -> Vec<TmplVal> {
+    let out: Vec<TmplVal> = []
+    match v.clone() {
+        .JsonVal { j } => match j {
+            Json.List { items } => {
+                for item in items {
+                    out.push(outtmpl_val_from_json(item))
+                }
+            },
+            _ => out.push(v.clone()),
+        },
+        _ => out.push(v.clone()),
+    }
+    out
+}
+
+priv fn outtmpl_shlex_quote(s: str) -> str {
+    if s.len() == 0u64 { return "''" }
+    let unsafe: bool = for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        let safe: bool = outtmpl_ascii_word(b) || b == 64u8 || b == 37u8 || b == 43u8 || b == 61u8 || b == 58u8 || b == 44u8 || b == 46u8 || b == 47u8 || b == 45u8
+        if !safe {
+            break true
+        }
+    } else { false }
+    if !unsafe { return s.clone() }
+    "'${s.replace("'", "'\"'\"'")}'"
+}
+
+priv fn outtmpl_shell_quote(items: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for s in items {
+        parts.push(outtmpl_shlex_quote(s))
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn outtmpl_escape_html(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        if b == 38u8 {
+            out.push("&amp;")
+        } else if b == 60u8 {
+            out.push("&lt;")
+        } else if b == 62u8 {
+            out.push("&gt;")
+        } else if b == 34u8 {
+            out.push("&quot;")
+        } else if b == 39u8 {
+            out.push("&#x27;")
+        } else {
+            out.push(s[i..i + 1u64].clone())
+        }
+    }
+    out
+}
+
+priv fn outtmpl_utf8_lossy(bytes: [u8]) -> str {
+    let valid: Vec<u8> = []
+    let n: u64 = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = bytes[i]
+        if b < 0x80u8 {
+            valid.push(b)
+            i += 1u64
+            continue
+        }
+        let need: u64 = std.text.scalar_len(b)
+        if need == 1u64 || i + need > n {
+            i += 1u64
+            continue
+        }
+        let ok: bool = for k in 1..need {
+            if (bytes[i + k] & 0xC0u8) != 0x80u8 {
+                break false
+            }
+        } else { true }
+        if ok {
+            // reject overlong / surrogate / out of range
+            let cp: u32 = 0u32
+            if need == 2u64 {
+                cp = ((b & 0x1Fu8).to_u32() << 6u32) | (bytes[i + 1u64] & 0x3Fu8).to_u32()
+                if cp < 0x80u32 { ok = false }
+            } else if need == 3u64 {
+                cp = ((b & 0x0Fu8).to_u32() << 12u32) | ((bytes[i + 1u64] & 0x3Fu8).to_u32() << 6u32) | (bytes[i + 2u64] & 0x3Fu8).to_u32()
+                if cp < 0x800u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { ok = false }
+            } else {
+                cp = ((b & 0x07u8).to_u32() << 18u32) | ((bytes[i + 1u64] & 0x3Fu8).to_u32() << 12u32) | ((bytes[i + 2u64] & 0x3Fu8).to_u32() << 6u32) | (bytes[i + 3u64] & 0x3Fu8).to_u32()
+                if cp < 0x10000u32 || cp > 0x10FFFFu32 { ok = false }
+            }
+            if ok {
+                for k in 0..need {
+                    valid.push(bytes[i + k])
+                }
+                i += need
+                continue
+            }
+        }
+        i += 1u64
+    }
+    std.text.from_utf8(valid) ?? ""
+}
+
+priv fn outtmpl_format_decimal_suffix(v: TmplVal, pattern: str, factor: f64) -> Option<str> {
+    let num_opt: Option<f64> = outtmpl_val_to_float(v)
+    match num_opt {
+        .None => return Option.None,
+        .Some(num) => {
+            if num < 0.0 { return Option.None }
+            let exponent: u64 = 0
+            let pow: f64 = 1.0
+            while exponent < 8u64 && num >= pow * factor {
+                pow = pow * factor
+                exponent += 1u64
+            }
+            let suffixes: str = "kMGTPEZY"
+            let suffix: str = ""
+            if exponent > 0u64 {
+                suffix = suffixes[exponent - 1u64..exponent].clone()
+            }
+            if factor == 1024.0 {
+                if suffix == "k" {
+                    suffix = "Ki"
+                } else if suffix.len() > 0u64 {
+                    suffix = "${suffix}i"
+                }
+            }
+            let converted: f64 = num / pow
+            // pattern is "%<spec>%s" or "%d%s"
+            let core: str = pattern[1u64..pattern.len - 2u64].clone()
+            let sp: FmtSpec = outtmpl_parse_fmt(core)
+            let body: str = ""
+            if sp.typ == 100u8 {
+                body = outtmpl_fmt_int(converted.to_i64(), sp)
+            } else {
+                body = outtmpl_fmt_float(converted, sp)
+            }
+            Option.Some("${body}${suffix}")
+        },
+    }
+}
+
+priv fn outtmpl_is_id_key(key: str) -> bool {
+    let n: u64 = key.len
+    let i: u64 = 0
+    while i + 1u64 < n {
+        if key.byte(i) == 105u8 && key.byte(i + 1u64) == 100u8 {
+            let prev_ok: bool = i == 0u64 || key.byte(i - 1u64) == 95u8 || key.byte(i - 1u64) == 46u8
+            let next_ok: bool = i + 2u64 == n || key.byte(i + 2u64) == 46u8
+            if prev_ok && next_ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn outtmpl_sanitize_value(key: str, s: str, cfg: OuttmplConfig, sanitize: bool) -> str {
+    if !sanitize { return s.clone() }
+    let on_windows: bool = std.os.target() is .Windows
+    if !on_windows && !cfg.restrict_filenames && cfg.windows_filenames_is_false {
+        return s.replace("/", "⧸").replace("\0", "")
+    }
+    let is_id_mode: u8 = if outtmpl_contains_str(cfg.compat_opts, "filename-sanitization") {
+        if outtmpl_is_id_key(key) { 1u8 } else { 2u8 }
+    } else {
+        0u8
+    }
+    outtmpl_sanitize_filename(s, cfg.restrict_filenames, is_id_mode)
+}
+
+// ---------- replacement formatter (string.Formatter subset) ----------
+
+priv fn outtmpl_insert_commas(digits: str) -> str {
+    let out: str = ""
+    let n: u64 = digits.len()
+    for i in 0..n {
+        if i > 0u64 && (n - i) % 3u64 == 0u64 {
+            out.push(",")
+        }
+        out.push(digits[i..i + 1u64].clone())
+    }
+    out
+}
+
+priv fn outtmpl_format_mini(v: TmplVal, spec: str) -> Option<str> {
+    if spec.len() == 0u64 {
+        return Option.Some(outtmpl_val_py_str(v))
+    }
+    let n: u64 = spec.len
+    let pos: u64 = 0
+    let fill: str = " "
+    let align: u8 = 0u8 // 0 default
+    if n >= 2u64 && (spec.byte(1) == 60u8 || spec.byte(1) == 62u8 || spec.byte(1) == 94u8 || spec.byte(1) == 61u8) {
+        fill = spec[0..1].clone()
+        align = spec.byte(1)
+        pos = 2u64
+    } else if spec.byte(0) == 60u8 || spec.byte(0) == 62u8 || spec.byte(0) == 94u8 || spec.byte(0) == 61u8 {
+        align = spec.byte(0)
+        pos = 1u64
+    }
+    let sign: u8 = 0u8
+    if pos < n && (spec.byte(pos) == 43u8 || spec.byte(pos) == 45u8 || spec.byte(pos) == 32u8) {
+        sign = spec.byte(pos)
+        pos += 1u64
+    }
+    if pos < n && spec.byte(pos) == 35u8 {
+        pos += 1u64
+    }
+    let zero: bool = false
+    if pos < n && spec.byte(pos) == 48u8 {
+        zero = true
+        pos += 1u64
+    }
+    let wstart: u64 = pos
+    while pos < n && outtmpl_is_digit(spec.byte(pos)) { pos += 1u64 }
+    let width: Option<u64> = if pos > wstart {
+        match outtmpl_parse_i64_opt(spec[wstart..pos].clone()) {
+            .Some(x) => if x >= 0i64 { Option.Some(x.to_u64()) } else { Option.None },
+            .None => Option.None,
+        }
+    } else { Option.None }
+    let grouping: u8 = 0u8
+    if pos < n && (spec.byte(pos) == 44u8 || spec.byte(pos) == 95u8) {
+        grouping = spec.byte(pos)
+        pos += 1u64
+    }
+    let precision: Option<u64> = Option.None
+    if pos < n && spec.byte(pos) == 46u8 {
+        pos += 1u64
+        let pstart: u64 = pos
+        while pos < n && outtmpl_is_digit(spec.byte(pos)) { pos += 1u64 }
+        if pos > pstart {
+            match outtmpl_parse_i64_opt(spec[pstart..pos].clone()) {
+                .Some(x) => if x >= 0i64 { precision = Option.Some(x.to_u64()) } else { () },
+                .None => (),
+            }
+        }
+    }
+    let typ: u8 = if pos < n { spec.byte(pos) } else { 0u8 }
+    if pos < n { pos += 1u64 }
+    if pos != n { return Option.None }
+    // build numeric/string body
+    let is_numeric: bool = typ == 100u8 || typ == 120u8 || typ == 88u8 || typ == 111u8 || typ == 98u8 || typ == 102u8 || typ == 70u8 || typ == 101u8 || typ == 69u8 || typ == 103u8 || typ == 71u8
+    let body: str = ""
+    if typ == 115u8 || (typ == 0u8 && !is_numeric) {
+        let s: str = outtmpl_val_py_str(v)
+        if is_numeric { s = outtmpl_val_py_str(v) }
+        match precision {
+            .Some(p) => {
+                if std.text.char_count(s) > p {
+                    s = outtmpl_str_prefix_chars(s, p)
+                }
+            },
+            .None => (),
+        }
+        body = s
+        is_numeric = false
+    } else {
+        if typ == 102u8 || typ == 70u8 || typ == 101u8 || typ == 69u8 || typ == 103u8 || typ == 71u8 {
+            let f: f64 = outtmpl_val_to_float(v) ?? 0.0
+            let p: u64 = match precision { .Some(x) => x, .None => 6u64 }
+            let raw: str = ""
+            if typ == 101u8 || typ == 69u8 {
+                raw = std.text.fmt_f64_sci(f, p)
+            } else if typ == 103u8 || typ == 71u8 {
+                raw = outtmpl_py_float_str(f)
+            } else {
+                raw = std.text.fmt_f64_fixed_ties_even(f, p)
+            }
+            if typ == 69u8 || typ == 71u8 || typ == 70u8 {
+                raw = raw.replace("e", "E")
+            }
+            if raw.starts_with("-") {
+                body = raw
+            } else if sign == 43u8 {
+                body = "+${raw}"
+            } else if sign == 32u8 {
+                body = " ${raw}"
+            } else {
+                body = raw
+            }
+        } else {
+            let iv: i64 = outtmpl_val_to_i64(v)
+            let neg: bool = iv < 0i64
+            let mag_u: u64 = if neg { (0i64 - iv).to_u64() } else { iv.to_u64() }
+            let digits: str = ""
+            if typ == 120u8 { digits = outtmpl_u64_base(mag_u, 16u64, false) }
+            else if typ == 88u8 { digits = outtmpl_u64_base(mag_u, 16u64, true) }
+            else if typ == 111u8 { digits = outtmpl_u64_base(mag_u, 8u64, false) }
+            else if typ == 98u8 { digits = outtmpl_u64_base(mag_u, 2u64, false) }
+            else { digits = "${mag_u}" }
+            if grouping == 44u8 {
+                digits = outtmpl_insert_commas(digits)
+            }
+            if neg {
+                body = "-${digits}"
+            } else if sign == 43u8 {
+                body = "+${digits}"
+            } else if sign == 32u8 {
+                body = " ${digits}"
+            } else {
+                body = digits
+            }
+        }
+    }
+    match width {
+        .Some(w) => {
+            let cc: u64 = std.text.char_count(body)
+            if cc >= w { return Option.Some(body) }
+            let pad: u64 = w - cc
+            let padstr: str = ""
+            for _ in 0..pad { padstr.push(fill) }
+            if align == 60u8 {
+                Option.Some("${body}${padstr}")
+            } else if align == 94u8 {
+                let half: u64 = pad / 2u64
+                let left: str = ""
+                for _ in 0..half { left.push(fill) }
+                let right: str = ""
+                for _ in 0..(pad - half) { right.push(fill) }
+                Option.Some("${left}${body}${right}")
+            } else if zero && align == 0u8 {
+                Option.Some("${padstr.replace(fill, "0")}${body}")
+            } else {
+                Option.Some("${padstr}${body}")
+            }
+        },
+        .None => Option.Some(body),
+    }
+}
+
+priv fn outtmpl_format_replacement(template: str, v: TmplVal) -> Option<str> {
+    let out: str = ""
+    let n: u64 = template.len
+    let i: u64 = 0
+    let auto_idx: u64 = 0
+    let used_auto: bool = false
+    let used_manual: bool = false
+    while i < n {
+        let b: u8 = template.byte(i)
+        if b == 123u8 {
+            if i + 1u64 < n && template.byte(i + 1u64) == 123u8 {
+                out.push("{")
+                i += 2u64
+                continue
+            }
+            // find closing '}'
+            let start: u64 = i + 1u64
+            let j: u64 = start
+            let depth: u64 = 0
+            let found: bool = false
+            while j < n {
+                let c: u8 = template.byte(j)
+                if c == 123u8 { depth += 1u64 }
+                else if c == 125u8 {
+                    if depth == 0u64 { found = true; break }
+                    depth -= 1u64
+                }
+                j += 1u64
+            }
+            if !found { return Option.None }
+            let field: str = template[start..j].clone()
+            let fname: str = field.clone()
+            let fspec: str = ""
+            match outtmpl_find_opt(field, ":") {
+                .Some(cpos) => {
+                    fname = field[0..cpos].clone()
+                    fspec = field[cpos + 1u64..field.len].clone()
+                },
+                .None => (),
+            }
+            // validate field name per _ReplacementFormatter
+            let resolved_ok: bool = true
+            if fname.len() == 0u64 {
+                if used_manual { return Option.None }
+                used_auto = true
+                auto_idx += 1u64
+            } else {
+                let all_digits: bool = for k in 0..fname.len {
+                    if !outtmpl_is_digit(fname.byte(k)) {
+                        break false
+                    }
+                } else { true }
+                if !all_digits { return Option.None }
+                if used_auto { return Option.None }
+                used_manual = true
+            }
+            if !resolved_ok { return Option.None }
+            match outtmpl_format_mini(v, fspec) {
+                .Some(s) => out.push(s),
+                .None => return Option.None,
+            }
+            i = j + 1u64
+            continue
+        }
+        if b == 125u8 {
+            if i + 1u64 < n && template.byte(i + 1u64) == 125u8 {
+                out.push("}")
+                i += 2u64
+                continue
+            }
+            return Option.None
+        }
+        let l: u64 = std.text.scalar_len(b)
+        out.push(template[i..i + l].clone())
+        i += l
+    }
+    Option.Some(out)
+}
+
+// ---------- prepare_outtmpl / evaluate ----------
+
+@derive(Copy)
+priv struct CompatSizes {
+    playlist_index: u64,
+    playlist_autonumber: u64,
+    autonumber: u64,
+}
+
+priv fn outtmpl_decimal_len(v: i64) -> u64 {
+    let s: str = "${v}"
+    s.len
+}
+
+priv fn outtmpl_int_value(j: Option<Json>) -> i64 {
+    match j {
+        .Some(v) => match v {
+            Json.Null => 0i64,
+            Json.Bool { v } => if v { 1i64 } else { 0i64 },
+            Json.Num { text, .. } => std.num.parse_i64(text) ?? (std.num.parse_f64(text) ?? 0.0).to_i64(),
+            Json.Str { v } => outtmpl_parse_i64_opt(v) ?? 0i64,
+            _ => 0i64,
+        },
+        .None => 0i64,
+    }
+}
+
+priv fn outtmpl_format_resolution(info: Info) -> Option<str> {
+    let vcodec: str = match info.get("vcodec") { .Some(Json.Str { v }) => v.clone(), _ => "" }
+    let acodec_opt: Option<str> = match info.get("acodec") { .Some(Json.Str { v }) => Option.Some(v.clone()), _ => Option.None }
+    if vcodec == "none" {
+        let ac_none: bool = match acodec_opt { .Some(a) => a == "none", .None => false }
+        if !ac_none { return Option.Some("audio only") }
+    }
+    match info.get("resolution") {
+        .Some(j) => match j {
+            Json.Null => (),
+            Json.Str { v } => return Option.Some(v.clone()),
+            other => return Option.Some(outtmpl_json_py_str(other)),
+        },
+        .None => (),
+    }
+    let w_opt: Option<Json> = info.get("width")
+    let h_opt: Option<Json> = info.get("height")
+    let w: i64 = outtmpl_int_value(w_opt)
+    let h: i64 = outtmpl_int_value(h_opt)
+    let w_truthy: bool = match info.get("width") { .Some(Json.Null) => false, .Some(_) => w != 0i64, .None => false }
+    let h_truthy: bool = match info.get("height") { .Some(Json.Null) => false, .Some(_) => h != 0i64, .None => false }
+    if w_truthy && h_truthy {
+        return Option.Some("${w}x${h}")
+    }
+    if h_truthy {
+        return Option.Some("${h}p")
+    }
+    if w_truthy {
+        return Option.Some("${w}x?")
+    }
+    Option.None
+}
+
+pub fn outtmpl_prepare_info(info: Info, cfg: OuttmplConfig, sanitize: bool) -> Info needs { std.sys.Clock } {
+    let work: Info = info.clone()
+    let has_epoch: bool = match work.get("epoch") {
+        .Some(j) => match j { Json.Null => false, _ => true },
+        .None => false,
+    }
+    if !has_epoch {
+        let ns: i64 = std.time.wall_ns()
+        let epoch: i64 = ns / 1000000000i64
+        work.set("epoch", Json.int(epoch))
+    }
+    let dur: Option<f64> = match info.get("duration") {
+        .Some(j) => outtmpl_json_to_float(j),
+        .None => Option.None,
+    }
+    match dur {
+        .Some(d) => work.set("duration_string", Json.str(outtmpl_format_seconds(d, if sanitize { "-" } else { ":" }, false))),
+        .None => work.set("duration_string", Json.Null),
+    }
+    let start: i64 = cfg.autonumber_start.to_i64()
+    let an: i64 = start - 1i64 + cfg.num_downloads.to_i64()
+    work.set("autonumber", Json.int(an))
+    work.set("video_autonumber", Json.int(cfg.num_videos.to_i64()))
+    let has_res: bool = match info.get("resolution") {
+        .Some(j) => match j { Json.Null => false, _ => true },
+        .None => false,
+    }
+    if !has_res {
+        match outtmpl_format_resolution(info) {
+            .Some(s) => work.set("resolution", Json.str(s)),
+            .None => work.set("resolution", Json.Null),
+        }
+    }
+    work
+}
+
+priv fn outtmpl_eval_key(key: str, fmt: str, info: Info, cfg: OuttmplConfig, sanitize: bool, cs: CompatSizes) -> str {
+    let na: str = cfg.na_placeholder.clone()
+    let value_opt: Option<TmplVal> = Option.None
+    let replacement: Option<str> = Option.None
+    let default: str = na.clone()
+    let last_field: str = ""
+    let mobj: Option<InternalMatch> = outtmpl_parse_internal(key)
+    let keep: bool = true
+    let guard: u64 = 0
+    while keep && guard < 64u64 {
+        guard += 1u64
+        match mobj.clone() {
+            .Some(m) => {
+                match m.default.clone() {
+                    .Some(d) => default = d,
+                    .None => (),
+                }
+                value_opt = outtmpl_get_value(m, info, sanitize)
+                last_field = m.fields_str.clone()
+                replacement = m.replacement.clone()
+                if value_opt.is_none() {
+                    match m.alternate_rest.clone() {
+                        .Some(rest) => {
+                            mobj = outtmpl_parse_internal(rest)
+                        },
+                        .None => keep = false,
+                    }
+                } else {
+                    keep = false
+                }
+            },
+            .None => keep = false,
+        }
+    }
+    if value_opt.is_some() && replacement.is_some() {
+        let rep: str = match replacement.clone() { .Some(r) => r, .None => "" }
+        let vv: TmplVal = match value_opt.clone() { .Some(x) => x, .None => TmplVal.NoneVal }
+        match outtmpl_format_replacement(rep, vv) {
+            .Some(s) => value_opt = Option.Some(TmplVal.StrVal { s: s }),
+            .None => {
+                value_opt = Option.None
+                default = na.clone()
+            },
+        }
+    }
+    let cur_fmt: str = fmt.clone()
+    let sp: FmtSpec = outtmpl_parse_fmt(cur_fmt)
+    // field-size compatibility: %(field)s -> %(field)0Nd for integer fields
+    if sp.typ == 115u8 && cur_fmt == "s" {
+        match value_opt.clone() {
+            .Some(TmplVal.IntVal { i }) => {
+                let _ = i
+                let w: u64 = 0u64
+                if last_field == "playlist_index" { w = cs.playlist_index }
+                else if last_field == "playlist_autonumber" { w = cs.playlist_autonumber }
+                else if last_field == "autonumber" { w = cs.autonumber }
+                if w > 0u64 {
+                    cur_fmt = "0${w}d"
+                    sp = outtmpl_parse_fmt(cur_fmt)
+                }
+            },
+            _ => (),
+        }
+    }
+    let v: Option<TmplVal> = value_opt.clone()
+    if v.is_none() {
+        v = Option.Some(TmplVal.StrVal { s: default.clone() })
+        cur_fmt = "s"
+        sp = outtmpl_parse_fmt(cur_fmt)
+    } else {
+        let flags: str = sp.flags.clone()
+        let typ: u8 = sp.typ
+        let str_fmt: str = outtmpl_str_fmt(cur_fmt)
+        let vv0: TmplVal = match v.clone() { .Some(x) => x, .None => TmplVal.NoneVal }
+        let vv: TmplVal = vv0
+        let new_fmt: str = cur_fmt.clone()
+        if typ == 108u8 {
+            // l
+            let delim: str = if outtmpl_has_flag(flags, 35u8) { "\n" } else { ", " }
+            let items: Vec<TmplVal> = outtmpl_val_variadic_str(vv.clone())
+            let parts: Vec<str> = []
+            for it in items {
+                parts.push(outtmpl_val_py_str(it))
+            }
+            vv = TmplVal.StrVal { s: std.text.join(parts, delim) }
+            new_fmt = str_fmt
+        } else if typ == 106u8 {
+            // j
+            let indent: Option<u64> = if outtmpl_has_flag(flags, 35u8) { Option.Some(4u64) } else { Option.None }
+            let ensure_ascii: bool = !outtmpl_has_flag(flags, 43u8)
+            let dumped: str = outtmpl_json_dumps(outtmpl_val_to_json(vv.clone()), ensure_ascii, indent)
+            vv = TmplVal.StrVal { s: dumped }
+            new_fmt = str_fmt
+        } else if typ == 104u8 {
+            // h
+            vv = TmplVal.StrVal { s: outtmpl_escape_html(outtmpl_val_py_str(vv.clone())) }
+            new_fmt = str_fmt
+        } else if typ == 113u8 {
+            // q
+            let items: Vec<TmplVal> = []
+            if outtmpl_has_flag(flags, 35u8) {
+                items = outtmpl_val_variadic_any(vv.clone())
+            } else {
+                items.push(vv.clone())
+            }
+            let parts: Vec<str> = []
+            for it in items {
+                parts.push(outtmpl_val_py_str(it))
+            }
+            vv = TmplVal.StrVal { s: outtmpl_shell_quote(parts) }
+            new_fmt = str_fmt
+        } else if typ == 66u8 {
+            // B
+            let raw: str = outtmpl_val_py_str(vv.clone())
+            let bytes_in: Vec<u8> = std.bytes.of_str(raw)
+            let bsp: FmtSpec = outtmpl_parse_fmt(str_fmt)
+            let cut: u64 = bytes_in.len()
+            match bsp.precision {
+                .Some(p) => if p < cut { cut = p },
+                .None => (),
+            }
+            let padded: Vec<u8> = []
+            match bsp.width {
+                .Some(w) => {
+                    if w > cut {
+                        let pad: u64 = w - cut
+                        if outtmpl_has_flag(bsp.flags, 45u8) {
+                            for k in 0..cut { padded.push(bytes_in[k]) }
+                            for _ in 0..pad { padded.push(32u8) }
+                        } else {
+                            for _ in 0..pad { padded.push(32u8) }
+                            for k in 0..cut { padded.push(bytes_in[k]) }
+                        }
+                    } else {
+                        for k in 0..cut { padded.push(bytes_in[k]) }
+                    }
+                },
+                .None => {
+                    for k in 0..cut { padded.push(bytes_in[k]) }
+                },
+            }
+            vv = TmplVal.StrVal { s: outtmpl_utf8_lossy(padded) }
+            new_fmt = "s"
+        } else if typ == 85u8 {
+            // U
+            let plus: bool = outtmpl_has_flag(flags, 43u8)
+            let hash: bool = outtmpl_has_flag(flags, 35u8)
+            let mode: str = if plus && hash { "NFKD" } else if plus { "NFKC" } else if hash { "NFD" } else { "NFC" }
+            vv = TmplVal.StrVal { s: outtmpl_normalize(mode, outtmpl_val_py_str(vv.clone())) }
+            new_fmt = str_fmt
+        } else if typ == 68u8 {
+            // D
+            let hash: bool = outtmpl_has_flag(flags, 35u8)
+            let head: str = cur_fmt[0..cur_fmt.len - 1u64].clone()
+            let num_fmt: str = head.replace("#", "")
+            let pattern: str = if num_fmt.len() > 0u64 { "%${num_fmt}f%s" } else { "%d%s" }
+            let factor: f64 = if hash { 1024.0 } else { 1000.0 }
+            match outtmpl_format_decimal_suffix(vv.clone(), pattern, factor) {
+                .Some(s) => vv = TmplVal.StrVal { s: s },
+                .None => vv = TmplVal.StrVal { s: "None" },
+            }
+            new_fmt = "s"
+        } else if typ == 83u8 {
+            // S
+            let restricted: bool = outtmpl_has_flag(flags, 35u8)
+            let is_id_mode: u8 = if outtmpl_contains_str(cfg.compat_opts.clone(), "filename-sanitization") {
+                if outtmpl_is_id_key(last_field) { 1u8 } else { 2u8 }
+            } else { 0u8 }
+            vv = TmplVal.StrVal { s: outtmpl_sanitize_filename(outtmpl_val_py_str(vv.clone()), restricted, is_id_mode) }
+            new_fmt = str_fmt
+        } else if typ == 99u8 {
+            // c
+            if outtmpl_val_truthy(vv.clone()) {
+                let s: str = outtmpl_val_py_str(vv.clone())
+                if s.len() > 0u64 {
+                    let out: str = ""
+                    for c in s.chars() {
+                        let cp: u32 = c
+                        std.text.push_scalar(mut out, cp)
+                        break
+                    }
+                    vv = TmplVal.StrVal { s: out }
+                }
+            } else {
+                new_fmt = str_fmt
+            }
+        } else if typ != 114u8 && typ != 115u8 && typ != 97u8 {
+            // numeric
+            match outtmpl_val_to_float(vv.clone()) {
+                .Some(f) => vv = TmplVal.FloatVal { f: f },
+                .None => {
+                    vv = TmplVal.StrVal { s: default.clone() }
+                    new_fmt = "s"
+                },
+            }
+        }
+        cur_fmt = new_fmt
+        sp = outtmpl_parse_fmt(cur_fmt)
+        v = Option.Some(vv)
+    }
+    // sanitize block
+    if sanitize {
+        let typ2: u8 = sp.typ
+        let vv: TmplVal = match v.clone() { .Some(x) => x, .None => TmplVal.NoneVal }
+        if typ2 == 114u8 {
+            vv = TmplVal.StrVal { s: outtmpl_val_py_repr(vv) }
+            cur_fmt = outtmpl_str_fmt(cur_fmt)
+            sp = outtmpl_parse_fmt(cur_fmt)
+        } else if typ2 == 97u8 {
+            vv = TmplVal.StrVal { s: outtmpl_val_py_ascii(vv) }
+            cur_fmt = outtmpl_str_fmt(cur_fmt)
+            sp = outtmpl_parse_fmt(cur_fmt)
+        }
+        let typ3: u8 = sp.typ
+        if typ3 == 99u8 || typ3 == 115u8 || typ3 == 114u8 || typ3 == 97u8 {
+            let s: str = outtmpl_sanitize_value(last_field, outtmpl_val_py_str(vv), cfg, true)
+            vv = TmplVal.StrVal { s: s }
+        }
+        v = Option.Some(vv)
+    }
+    let final_v: TmplVal = match v { .Some(x) => x, .None => TmplVal.NoneVal }
+    outtmpl_py_format(final_v, cur_fmt)
+}
+
+priv fn outtmpl_render(tmpl: str, info: Info, cfg: OuttmplConfig, sanitize: bool) -> str needs { std.sys.Clock } {
+    let work: Info = outtmpl_prepare_info(info, cfg, sanitize)
+    let cs: CompatSizes = CompatSizes {
+        playlist_index: outtmpl_decimal_len(outtmpl_int_value(work.get("__last_playlist_index"))),
+        playlist_autonumber: outtmpl_decimal_len(outtmpl_int_value(work.get("n_entries"))),
+        autonumber: if cfg.autonumber_size == 0u64 { 5u64 } else { cfg.autonumber_size },
+    }
+    let out: str = ""
+    let n: u64 = tmpl.len
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = tmpl.byte(i)
+        if b != 37u8 {
+            let l: u64 = std.text.scalar_len(b)
+            out.push(tmpl[i..i + l].clone())
+            i += l
+            continue
+        }
+        // '%'
+        if i + 1u64 < n && tmpl.byte(i + 1u64) == 37u8 {
+            out.push("%")
+            i += 2u64
+            continue
+        }
+        if i + 1u64 < n && tmpl.byte(i + 1u64) == 40u8 {
+            // possible %(key)fmt
+            let kstart: u64 = i + 2u64
+            let k: u64 = kstart
+            let close: Option<u64> = Option.None
+            while k < n {
+                if tmpl.byte(k) == 41u8 {
+                    close = Option.Some(k)
+                    break
+                }
+                k += 1u64
+            }
+            match close {
+                .Some(kpos) => {
+                    let key: str = tmpl[kstart..kpos].clone()
+                    let fstart: u64 = kpos + 1u64
+                    let fpos: u64 = fstart
+                    // flags
+                    while fpos < n && outtmpl_has_flag("#0-+ ", tmpl.byte(fpos)) { fpos += 1u64 }
+                    // width
+                    while fpos < n && outtmpl_is_digit(tmpl.byte(fpos)) { fpos += 1u64 }
+                    // precision
+                    if fpos < n && tmpl.byte(fpos) == 46u8 {
+                        let dot: u64 = fpos
+                        fpos += 1u64
+                        let ds: u64 = fpos
+                        while fpos < n && outtmpl_is_digit(tmpl.byte(fpos)) { fpos += 1u64 }
+                        if fpos == ds { fpos = dot }
+                    }
+                    // len_mod: only if followed by a conversion char
+                    if fpos + 1u64 < n {
+                        let c: u8 = tmpl.byte(fpos)
+                        if c == 104u8 || c == 108u8 || c == 76u8 {
+                            let nxt: u8 = tmpl.byte(fpos + 1u64)
+                            if outtmpl_has_flag("diouxXeEfFgGcrsaljhqBUDS", nxt) {
+                                fpos += 1u64
+                            }
+                        }
+                    }
+                    let valid: bool = false
+                    if fpos < n {
+                        let conv: u8 = tmpl.byte(fpos)
+                        valid = outtmpl_has_flag("diouxXeEfFgGcrsaljhqBUDS", conv)
+                    }
+                    if valid {
+                        let fmt: str = tmpl[fstart..fpos + 1u64].clone()
+                        let rendered: str = outtmpl_eval_key(key, fmt, work, cfg, sanitize, cs)
+                        out.push(rendered)
+                        i = fpos + 1u64
+                        continue
+                    }
+                },
+                .None => (),
+            }
+        }
+        // literal percent (escape_outtmpl semantics)
+        out.push("%")
+        i += 1u64
+    }
+    out
+}
+
+pub fn outtmpl_evaluate(tmpl: str, info: Info, cfg: OuttmplConfig) -> str needs { std.sys.Clock } fails { DlpError } {
+    outtmpl_render(tmpl, info, cfg, false)
+}
+
+priv fn outtmpl_trim_filename(filename: str, n: u64) -> str {
+    // Python rsplit('.', 2): split off at most two extensions from the right
+    let parts: Vec<str> = []
+    let cur: str = filename.clone()
+    let count: u64 = 0
+    while count < 2u64 {
+        match outtmpl_rfind_opt(cur, ".") {
+            .Some(pos) => {
+                parts.push(cur[pos + 1u64..cur.len].clone())
+                cur = cur[0..pos].clone()
+                count += 1u64
+            },
+            .None => break,
+        }
+    }
+    let stem: str = outtmpl_str_prefix_chars(cur, n)
+    let out: str = stem
+    let idx: i64 = parts.len().to_i64() - 1i64
+    while idx >= 0i64 {
+        out.push(".")
+        out.push(parts[idx.to_u64()].clone())
+        idx -= 1i64
+    }
+    out
+}
+
+pub fn outtmpl_prepare_filename(info: Info, cfg: OuttmplConfig) -> str needs { std.sys.Clock, std.sys.Env } fails { DlpError } {
+    let tmpl: str = match cfg.outtmpl.get("default") {
+        .Some(Json.Str { v }) => v.clone(),
+        .Some(j) => match j {
+            Json.Null => outtmpl_default_template(),
+            other => outtmpl_json_py_str(other),
+        },
+        .None => outtmpl_default_template(),
+    }
+    let expanded: str = outtmpl_expand_path(tmpl)
+    let filename: str = outtmpl_render(expanded, info, cfg, true)
+    if filename.len() == 0u64 {
+        return ""
+    }
+    match cfg.trim_filenames {
+        .Some(n) => if n > 0u64 { filename = outtmpl_trim_filename(filename, n) },
+        .None => (),
+    }
+    if filename == "-" {
+        return filename
+    }
+    let home: str = ""
+    for i in 0..cfg.paths.len() {
+        if cfg.paths[i].0 == "home" {
+            home = outtmpl_expand_path(cfg.paths[i].1.trim().clone())
+        }
+    }
+    let path: str = filename
+    if home.len() > 0u64 {
+        if !filename.starts_with("/") {
+            if home.ends_with("/") {
+                path = "${home}${filename}"
+            } else {
+                path = "${home}/${filename}"
+            }
+        }
+    }
+    outtmpl_sanitize_path(path, cfg.windows_filenames)
+}
+
+// ---------- validate ----------
+
+priv fn outtmpl_validate_convert(s: str) -> str {
+    let out: str = ""
+    let n: u64 = s.len
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b != 37u8 {
+            let l: u64 = std.text.scalar_len(b)
+            out.push(s[i..i + l].clone())
+            i += l
+            continue
+        }
+        if i + 1u64 < n && s.byte(i + 1u64) == 37u8 {
+            out.push("%%")
+            i += 2u64
+            continue
+        }
+        // try match a spec ending in [ljhqBUDS]
+        let j: u64 = i + 1u64
+        if j < n && s.byte(j) == 40u8 {
+            let k: u64 = j + 1u64
+            let close: Option<u64> = Option.None
+            while k < n {
+                if s.byte(k) == 41u8 { close = Option.Some(k); break }
+                k += 1u64
+            }
+            match close {
+                .Some(kp) => j = kp + 1u64,
+                .None => j = n + 1u64,
+            }
+        }
+        if j <= n {
+            while j < n && outtmpl_has_flag("#0-+ ", s.byte(j)) { j += 1u64 }
+            while j < n && outtmpl_is_digit(s.byte(j)) { j += 1u64 }
+            if j < n && s.byte(j) == 46u8 {
+                let dot: u64 = j
+                j += 1u64
+                let ds: u64 = j
+                while j < n && outtmpl_is_digit(s.byte(j)) { j += 1u64 }
+                if j == ds { j = dot }
+            }
+            if j + 1u64 < n {
+                let c: u8 = s.byte(j)
+                if c == 104u8 || c == 108u8 || c == 76u8 {
+                    let nxt: u8 = s.byte(j + 1u64)
+                    if outtmpl_has_flag("ljhqBUDS", nxt) {
+                        j += 1u64
+                    }
+                }
+            }
+            if j < n {
+                let conv: u8 = s.byte(j)
+                if outtmpl_has_flag("ljhqBUDS", conv) {
+                    out.push(s[i..j].clone())
+                    out.push("s")
+                    i = j + 1u64
+                    continue
+                }
+            }
+        }
+        out.push("%")
+        i += 1u64
+    }
+    out
+}
+
+pub fn outtmpl_validate(tmpl: str) -> Option<str> needs { std.sys.Env } {
+    let expanded: str = outtmpl_expand_path(tmpl)
+    let conv: str = outtmpl_validate_convert(expanded)
+    let n: u64 = conv.len
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = conv.byte(i)
+        if b != 37u8 {
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i >= n {
+            // trailing '%' is escaped by escape_outtmpl and formats as a literal
+            break
+        }
+        if conv.byte(i) == 37u8 {
+            i += 1u64
+            continue
+        }
+        if conv.byte(i) != 40u8 {
+            // escape_outtmpl doubles this '%'; it formats as a literal
+            continue
+        }
+        let k: u64 = i + 1u64
+        let close: Option<u64> = Option.None
+        while k < n {
+            if conv.byte(k) == 41u8 {
+                close = Option.Some(k)
+                break
+            }
+            k += 1u64
+        }
+        match close {
+            .Some(kp) => i = kp + 1u64,
+            .None => return Option.Some("incomplete format key"),
+        }
+        if i >= n { return Option.Some("incomplete format") }
+        while i < n && outtmpl_has_flag("#0-+ ", conv.byte(i)) { i += 1u64 }
+        if i < n && conv.byte(i) == 42u8 { return Option.Some("format requires a tuple") }
+        while i < n && outtmpl_is_digit(conv.byte(i)) { i += 1u64 }
+        if i < n && conv.byte(i) == 46u8 {
+            i += 1u64
+            if i < n && conv.byte(i) == 42u8 { return Option.Some("format requires a tuple") }
+            while i < n && outtmpl_is_digit(conv.byte(i)) { i += 1u64 }
+        }
+        if i < n {
+            let c: u8 = conv.byte(i)
+            if c == 104u8 || c == 108u8 || c == 76u8 {
+                i += 1u64
+            }
+        }
+        if i >= n { return Option.Some("incomplete format") }
+        let c: u8 = conv.byte(i)
+        let ok: bool = c == 100u8 || c == 105u8 || c == 111u8 || c == 117u8 || c == 120u8 || c == 88u8 || c == 101u8 || c == 69u8 || c == 102u8 || c == 70u8 || c == 103u8 || c == 71u8 || c == 99u8 || c == 114u8 || c == 115u8 || c == 97u8 || c == 37u8
+        if !ok {
+            return Option.Some("unsupported format character '${c}'")
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+// ---------- spine wrappers ----------
+
+pub fn prepare_outtmpl(tmpl: str, info: Info) -> str needs { std.sys.Clock } fails { DlpError } {
+    outtmpl_evaluate(tmpl, info, OuttmplConfig.default())?
+}
+
+pub fn render_outtmpl(tmpl: str, info: Info) -> str needs { std.sys.Clock } fails { DlpError } {
+    outtmpl_evaluate(tmpl, info, OuttmplConfig.default())?
+}
+
+pub fn prepare_filename(info: Info, tmpl: str) -> str needs { std.sys.Clock, std.sys.Env } fails { DlpError } {
+    let cfg: OuttmplConfig = OuttmplConfig.default()
+    let map: Info = Info.new()
+    map.set("default", Json.str(tmpl))
+    cfg.outtmpl = map
+    outtmpl_prepare_filename(info, cfg)?
 }
 
 pub fn parse_outtmpl(tmpl: str) -> Vec<str> {
     let out: Vec<str> = []
-    out.push(tmpl.clone())
+    let n: u64 = tmpl.len
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = tmpl.byte(i)
+        if b == 37u8 && i + 1u64 < n && tmpl.byte(i + 1u64) == 40u8 {
+            let kstart: u64 = i + 2u64
+            let k: u64 = kstart
+            let close: Option<u64> = Option.None
+            while k < n {
+                if tmpl.byte(k) == 41u8 { close = Option.Some(k); break }
+                k += 1u64
+            }
+            match close {
+                .Some(kp) => {
+                    let key: str = tmpl[kstart..kp].clone()
+                    if !out.contains(key.clone()) {
+                        out.push(key)
+                    }
+                    i = kp + 1u64
+                    continue
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
     out
 }

@@ -186,7 +186,7 @@ test "GenericIE.suitable matches any url" {
 }
 
 test "GenericIE extracts HTML5 media entries from fixture" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
         let html: str = load_fixture("generic-video.html")?
         let ie: GenericIE = GenericIE.new()
         let info: Info = ie.extract_from_html("http://127.0.0.1/generic-video.html", html)?
@@ -206,7 +206,7 @@ test "GenericIE extracts HTML5 media entries from fixture" {
 }
 
 test "GenericIE extracts JSON-LD VideoObject from fixture" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
         let html: str = load_fixture("generic-jsonld.html")?
         let ie: GenericIE = GenericIE.new()
         let info: Info = ie.extract_from_html("http://127.0.0.1/generic-jsonld.html", html)?
@@ -228,79 +228,91 @@ test "GenericIE extracts JSON-LD VideoObject from fixture" {
 }
 
 test "GenericIE direct media content-type branch" {
-    let ie: GenericIE = GenericIE.new()
-    let info: Info = ie.extract_from_response(
-        "https://media.example.com/videos/sample-clip.mp4",
-        "sample-clip",
-        "binary",
-        "video/mp4",
-        "",
-        "https://media.example.com/videos/sample-clip.mp4",
-    )?
-    assert info_str(info.clone(), "id") == "sample-clip"
-    assert info_str(info.clone(), "title") == "sample-clip"
-    assert info_bool(info.clone(), "direct")
-    let formats: Vec<Json> = info_list(info.clone(), "formats")
-    assert formats.len() == 1u64
-    assert json_obj_str(formats[0].clone(), "url") == "https://media.example.com/videos/sample-clip.mp4"
-    assert json_obj_str(formats[0].clone(), "ext") == "mp4"
-    assert json_obj_str(formats[0].clone(), "format_id") == "mp4"
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ie: GenericIE = GenericIE.new()
+        let info: Info = ie.extract_from_response(
+            "https://media.example.com/videos/sample-clip.mp4",
+            "sample-clip",
+            "binary",
+            "video/mp4",
+            "",
+            "https://media.example.com/videos/sample-clip.mp4",
+        )?
+        assert info_str(info.clone(), "id") == "sample-clip"
+        assert info_str(info.clone(), "title") == "sample-clip"
+        assert info_bool(info.clone(), "direct")
+        let formats: Vec<Json> = info_list(info.clone(), "formats")
+        assert formats.len() == 1u64
+        assert json_obj_str(formats[0].clone(), "url") == "https://media.example.com/videos/sample-clip.mp4"
+        assert json_obj_str(formats[0].clone(), "ext") == "mp4"
+        assert json_obj_str(formats[0].clone(), "format_id") == "mp4"
+    }
 }
 
 test "GenericIE non-html body returns direct link" {
-    let ie: GenericIE = GenericIE.new()
-    let info: Info = ie.extract_from_response(
-        "https://media.example.com/videos/sample-clip.webm",
-        "sample-clip",
-        "not html bytes",
-        "application/octet-stream",
-        "",
-        "https://media.example.com/videos/sample-clip.webm",
-    )?
-    assert info_bool(info.clone(), "direct")
-    assert info_str(info.clone(), "url") == "https://media.example.com/videos/sample-clip.webm"
-    assert info_str(info.clone(), "ext") == "webm"
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ie: GenericIE = GenericIE.new()
+        let info: Info = ie.extract_from_response(
+            "https://media.example.com/videos/sample-clip.webm",
+            "sample-clip",
+            "not html bytes",
+            "application/octet-stream",
+            "",
+            "https://media.example.com/videos/sample-clip.webm",
+        )?
+        assert info_bool(info.clone(), "direct")
+        assert info_str(info.clone(), "url") == "https://media.example.com/videos/sample-clip.webm"
+        assert info_str(info.clone(), "ext") == "webm"
+    }
 }
 
 test "GenericIE RSS feed extraction" {
-    let rss: str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Test Feed</title><description>Feed desc</description><item><title>First</title><link>https://example.com/one.mp4</link><pubDate>Wed, 21 Oct 2015 07:28:00 GMT</pubDate></item><item><title>Second</title><enclosure url="https://example.com/two.mp4" type="video/mp4"/></item></channel></rss>"#
-    let ie: GenericIE = GenericIE.new()
-    let info: Info = ie.extract_from_html("http://example.com/rss.xml", rss)?
-    assert info_str(info.clone(), "_type") == "playlist"
-    assert info_str(info.clone(), "id") == "http://example.com/rss.xml"
-    assert info_str(info.clone(), "title") == "Test Feed"
-    assert info_str(info.clone(), "description") == "Feed desc"
-    let entries: Vec<Json> = info_list(info.clone(), "entries")
-    assert entries.len() == 2u64
-    assert json_obj_str(entries[0].clone(), "title") == "First"
-    assert json_obj_str(entries[0].clone(), "url") == "https://example.com/one.mp4"
-    assert json_obj_str(entries[1].clone(), "url") == "https://example.com/two.mp4"
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let rss: str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Test Feed</title><description>Feed desc</description><item><title>First</title><link>https://example.com/one.mp4</link><pubDate>Wed, 21 Oct 2015 07:28:00 GMT</pubDate></item><item><title>Second</title><enclosure url="https://example.com/two.mp4" type="video/mp4"/></item></channel></rss>"#
+        let ie: GenericIE = GenericIE.new()
+        let info: Info = ie.extract_from_html("http://example.com/rss.xml", rss)?
+        assert info_str(info.clone(), "_type") == "playlist"
+        assert info_str(info.clone(), "id") == "http://example.com/rss.xml"
+        assert info_str(info.clone(), "title") == "Test Feed"
+        assert info_str(info.clone(), "description") == "Feed desc"
+        let entries: Vec<Json> = info_list(info.clone(), "entries")
+        assert entries.len() == 2u64
+        assert json_obj_str(entries[0].clone(), "title") == "First"
+        assert json_obj_str(entries[0].clone(), "url") == "https://example.com/one.mp4"
+        assert json_obj_str(entries[1].clone(), "url") == "https://example.com/two.mp4"
+    }
 }
 
 test "GenericIE og:video embed detection" {
-    let page: str = r#"<html><head><title>OG Page</title><meta property="og:title" content="OG Title"><meta property="og:video" content="https://cdn.example.com/v.mp4"></head><body></body></html>"#
-    let ie: GenericIE = GenericIE.new()
-    let info: Info = ie.extract_from_html("https://example.com/page", page)?
-    assert info_str(info.clone(), "id") == "v"
-    assert info_str(info.clone(), "url") == "https://cdn.example.com/v.mp4"
-    assert info_str(info.clone(), "title") == "OG Title"
-    assert info_str(info.clone(), "uploader") == "example.com"
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let page: str = r#"<html><head><title>OG Page</title><meta property="og:title" content="OG Title"><meta property="og:video" content="https://cdn.example.com/v.mp4"></head><body></body></html>"#
+        let ie: GenericIE = GenericIE.new()
+        let info: Info = ie.extract_from_html("https://example.com/page", page)?
+        assert info_str(info.clone(), "id") == "v"
+        assert info_str(info.clone(), "url") == "https://cdn.example.com/v.mp4"
+        assert info_str(info.clone(), "title") == "OG Title"
+        assert info_str(info.clone(), "uploader") == "example.com"
+    }
 }
 
 test "GenericIE twitter:player iframe embed" {
-    let page: str = r#"<html><head><title>Player</title><meta name="twitter:player" content="https://player.example.com/embed/123"></head></html>"#
-    let ie: GenericIE = GenericIE.new()
-    let info: Info = ie.extract_from_html("https://example.com/page", page)?
-    assert info_str(info.clone(), "_type") == "url_transparent"
-    assert info_str(info.clone(), "url") == "https://player.example.com/embed/123"
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let page: str = r#"<html><head><title>Player</title><meta name="twitter:player" content="https://player.example.com/embed/123"></head></html>"#
+        let ie: GenericIE = GenericIE.new()
+        let info: Info = ie.extract_from_html("https://example.com/page", page)?
+        assert info_str(info.clone(), "_type") == "url_transparent"
+        assert info_str(info.clone(), "url") == "https://player.example.com/embed/123"
+    }
 }
 
 test "GenericIE meta refresh redirect" {
-    let page: str = r#"<html><head><meta http-equiv="refresh" content="0; URL='https://example.com/target'"></head></html>"#
-    let ie: GenericIE = GenericIE.new()
-    let info: Info = ie.extract_from_html("https://example.com/page", page)?
-    assert info_str(info.clone(), "_type") == "url_transparent"
-    assert info_str(info.clone(), "url") == "https://example.com/target"
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let page: str = r#"<html><head><meta http-equiv="refresh" content="0; URL='https://example.com/target'"></head></html>"#
+        let ie: GenericIE = GenericIE.new()
+        let info: Info = ie.extract_from_html("https://example.com/page", page)?
+        assert info_str(info.clone(), "_type") == "url_transparent"
+        assert info_str(info.clone(), "url") == "https://example.com/target"
+    }
 }
 
 test "GenericIE KVS license token" {
@@ -313,40 +325,46 @@ test "GenericIE KVS license token" {
 }
 
 test "GenericIE Atom feed extraction" {
-    let atom: str = r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Atom Feed</title><subtitle>Atom desc</subtitle><entry><title>One</title><link rel="alternate" href="https://example.com/one.mp4"/><id>urn:one</id><published>2026-01-15T10:00:00Z</published></entry><entry><title>Two</title><link rel="enclosure" href="https://example.com/two.mp4"/></entry></feed>"#
-    let ie: GenericIE = GenericIE.new()
-    let info: Info = ie.extract_from_html("http://example.com/atom.xml", atom)?
-    assert info_str(info.clone(), "_type") == "playlist"
-    assert info_str(info.clone(), "title") == "Atom Feed"
-    assert info_str(info.clone(), "description") == "Atom desc"
-    let entries: Vec<Json> = info_list(info.clone(), "entries")
-    assert entries.len() == 2u64
-    assert json_obj_str(entries[0].clone(), "title") == "One"
-    assert json_obj_str(entries[0].clone(), "url").starts_with("https://example.com/one.mp4")
-    assert json_obj_str(entries[1].clone(), "url").starts_with("https://example.com/two.mp4")
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let atom: str = r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Atom Feed</title><subtitle>Atom desc</subtitle><entry><title>One</title><link rel="alternate" href="https://example.com/one.mp4"/><id>urn:one</id><published>2026-01-15T10:00:00Z</published></entry><entry><title>Two</title><link rel="enclosure" href="https://example.com/two.mp4"/></entry></feed>"#
+        let ie: GenericIE = GenericIE.new()
+        let info: Info = ie.extract_from_html("http://example.com/atom.xml", atom)?
+        assert info_str(info.clone(), "_type") == "playlist"
+        assert info_str(info.clone(), "title") == "Atom Feed"
+        assert info_str(info.clone(), "description") == "Atom desc"
+        let entries: Vec<Json> = info_list(info.clone(), "entries")
+        assert entries.len() == 2u64
+        assert json_obj_str(entries[0].clone(), "title") == "One"
+        assert json_obj_str(entries[0].clone(), "url").starts_with("https://example.com/one.mp4")
+        assert json_obj_str(entries[1].clone(), "url").starts_with("https://example.com/two.mp4")
+    }
 }
 
 test "GenericIE multiple HTML5 videos form playlist" {
-    let page: str = r#"<html><head><title>Two Clips</title></head><body><video controls><source src="/a.mp4" type="video/mp4"></video><video controls><source src="/b.webm" type="video/webm"></video></body></html>"#
-    let ie: GenericIE = GenericIE.new()
-    let info: Info = ie.extract_from_html("https://example.com/two", page)?
-    assert info_str(info.clone(), "_type") == "playlist"
-    assert info_str(info.clone(), "id") == "two"
-    let entries: Vec<Json> = info_list(info.clone(), "entries")
-    assert entries.len() == 2u64
-    assert json_obj_str(entries[0].clone(), "title") == "Two Clips (1)"
-    assert json_obj_str(entries[1].clone(), "title") == "Two Clips (2)"
-    assert json_obj_str(entries[0].clone(), "id") == "two-1"
-    assert json_obj_str(entries[1].clone(), "id") == "two-2"
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let page: str = r#"<html><head><title>Two Clips</title></head><body><video controls><source src="/a.mp4" type="video/mp4"></video><video controls><source src="/b.webm" type="video/webm"></video></body></html>"#
+        let ie: GenericIE = GenericIE.new()
+        let info: Info = ie.extract_from_html("https://example.com/two", page)?
+        assert info_str(info.clone(), "_type") == "playlist"
+        assert info_str(info.clone(), "id") == "two"
+        let entries: Vec<Json> = info_list(info.clone(), "entries")
+        assert entries.len() == 2u64
+        assert json_obj_str(entries[0].clone(), "title") == "Two Clips (1)"
+        assert json_obj_str(entries[1].clone(), "title") == "Two Clips (2)"
+        assert json_obj_str(entries[0].clone(), "id") == "two-1"
+        assert json_obj_str(entries[1].clone(), "id") == "two-2"
+    }
 }
 
 test "GenericIE embed URL unicode escapes" {
-    let page: str = r#"<html><head><title>Escaped</title></head><body><script>var x = {flashvars: "foo&file=https:\/\/cdn.example.com\/a\u0026b.mp4"};</script></body></html>"#
-    let ie: GenericIE = GenericIE.new()
-    let info: Info = ie.extract_from_html("https://example.com/page", page)?
-    assert info_str(info.clone(), "id") == "a&b"
-    assert info_str(info.clone(), "url") == "https://cdn.example.com/a&b.mp4"
-    assert info_str(info.clone(), "title") == "Escaped"
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let page: str = r#"<html><head><title>Escaped</title></head><body><script>var x = {flashvars: "foo&file=https:\/\/cdn.example.com\/a\u0026b.mp4"};</script></body></html>"#
+        let ie: GenericIE = GenericIE.new()
+        let info: Info = ie.extract_from_html("https://example.com/page", page)?
+        assert info_str(info.clone(), "id") == "a&b"
+        assert info_str(info.clone(), "url") == "https://cdn.example.com/a&b.mp4"
+        assert info_str(info.clone(), "title") == "Escaped"
+    }
 }
 
 priv fn test_url_corpus() -> str {

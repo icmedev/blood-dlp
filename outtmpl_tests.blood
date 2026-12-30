@@ -1,0 +1,747 @@
+namespace bdlp
+
+// ---------- test helpers ----------
+
+priv fn ot_cp(cps: [u32]) -> str {
+    let out: str = ""
+    for cp in cps {
+        std.text.push_scalar(mut out, cp)
+    }
+    out
+}
+
+priv fn ot_json_eq(a: Json, b: Json) -> bool {
+    match (a.clone(), b.clone()) {
+        (Json.Null, Json.Null) => true,
+        (Json.Bool { v: x }, Json.Bool { v: y }) => x == y,
+        (Json.Num { text: x, is_int: ix }, Json.Num { text: y, is_int: iy }) => {
+            if ix && iy { x == y }
+            else {
+                let fx: f64 = std.num.parse_f64(x) ?? 0.0
+                let fy: f64 = std.num.parse_f64(y) ?? 0.0
+                fx == fy
+            }
+        },
+        (Json.Str { v: x }, Json.Str { v: y }) => x == y,
+        (Json.List { items: xs }, Json.List { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !ot_json_eq(xs[i].clone(), ys[i].clone()) { return false }
+            }
+            true
+        },
+        (Json.Object { keys: ks, values: vs }, Json.Object { keys: ks2, values: vs2 }) => {
+            if ks.len() != ks2.len() { return false }
+            for i in 0..ks.len() {
+                let found: bool = false
+                for j in 0..ks2.len() {
+                    if ks[i] == ks2[j] {
+                        if !ot_json_eq(vs[i].clone(), vs2[j].clone()) { return false }
+                        found = true
+                        break
+                    }
+                }
+                if !found { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn ot_info_eq(a: Info, b: Info) -> bool {
+    if a.len() != b.len() { return false }
+    let entries: Vec<(str, Json)> = a.entries()
+    for i in 0..entries.len() {
+        let key: str = entries[i].0.clone()
+        let val: Json = entries[i].1.clone()
+        match b.get(key) {
+            .Some(bv) => if !ot_json_eq(val, bv) { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+priv fn ot_json_obj(pairs: Vec<(str, Json)>) -> Json {
+    let keys: Vec<str> = []
+    let values: Vec<Json> = []
+    for p in pairs {
+        keys.push(p.0.clone())
+        values.push(p.1.clone())
+    }
+    Json.Object { keys: keys, values: values }
+}
+
+priv fn ot_info() -> Info {
+    let info: Info = Info.new()
+    info.set("id", Json.str("1234"))
+    info.set("ext", Json.str("mp4"))
+    info.set("width", Json.Null)
+    info.set("height", Json.int(1080))
+    info.set("filesize", Json.int(1024))
+    info.set("title1", Json.str(r"$PATH"))
+    info.set("title2", Json.str(r"%PATH%"))
+    info.set("title3", Json.str(r"foo/bar\test"))
+    info.set("title4", Json.str(r#"foo "bar" test"#))
+    info.set("title5", Json.str("áéí 𝐀"))
+    info.set("timestamp", Json.int(1618488000))
+    info.set("duration", Json.int(100000))
+    info.set("playlist_index", Json.int(1))
+    info.set("playlist_autonumber", Json.int(2))
+    info.set("__last_playlist_index", Json.int(100))
+    info.set("n_entries", Json.int(10))
+    let f0: Json = ot_json_obj([("id", Json.str("id 1")), ("height", Json.int(1080)), ("width", Json.int(1920))])
+    let f1: Json = ot_json_obj([("id", Json.str("id 2")), ("height", Json.int(720))])
+    let f2: Json = ot_json_obj([("id", Json.str("id 3"))])
+    info.set("formats", Json.list([f0, f1, f2]))
+    info
+}
+
+priv fn ot_info_with(key: str, value: Json) -> Info {
+    let info: Info = Info.new()
+    info.set(key, value)
+    info
+}
+
+priv fn ot_params_pair(key: str, value: Json) -> Info {
+    let p: Info = Info.new()
+    p.set(key, value)
+    p
+}
+
+priv fn ot_params_outtmpl(tmpl: str) -> Info {
+    let p: Info = Info.new()
+    p.set("outtmpl", Json.str(tmpl))
+    p
+}
+
+priv fn ot_params_outtmpl_obj(key: str, tmpl: str) -> Info {
+    let p: Info = Info.new()
+    let m: Info = Info.new()
+    m.set(key, Json.str(tmpl))
+    p.set("outtmpl", m.to_json())
+    p
+}
+
+priv fn ot_map_defaults(restrict: bool) -> Info {
+    let m: Info = Info.new()
+    if restrict {
+        m.set("default", Json.str("%(title)s-[%(id)s].%(ext)s"))
+        m.set("chapter", Json.str("%(title)s-%(section_number)03d-%(section_title)s-[%(id)s].%(ext)s"))
+    } else {
+        m.set("default", Json.str("%(title)s [%(id)s].%(ext)s"))
+        m.set("chapter", Json.str("%(title)s - %(section_number)03d %(section_title)s [%(id)s].%(ext)s"))
+    }
+    m
+}
+
+priv fn ot_map_set(base: Info, key: str, tmpl: str) -> Info {
+    let m: Info = base.clone()
+    m.set(key, Json.str(tmpl))
+    m
+}
+
+priv fn ot_run(tmpl: str, info: Info, params: Info) -> (str, str) needs { std.sys.Clock, std.sys.Env, std.r#test.Asserts } fails { DlpError } {
+    let p: Info = params.clone()
+    p.set("outtmpl", Json.str(tmpl))
+    let cfg: OuttmplConfig = OuttmplConfig.from_params(p)
+    cfg.num_downloads = 1u64
+    let v: Option<str> = outtmpl_validate(tmpl)
+    match v {
+        .Some(e) => fail DlpError.make(.Usage, "validate rejected template [$tmpl]: $e"),
+        .None => (),
+    }
+    let out: str = outtmpl_evaluate(tmpl, info, cfg)?
+    let fname: str = outtmpl_prepare_filename(info, cfg)?
+    (out, fname)
+}
+
+priv fn ot_check(tmpl: str, out_opt: Option<str>, fname_opt: Option<str>, info: Info, params: Info) needs { std.sys.Clock, std.sys.Env, std.r#test.Asserts } fails { DlpError } {
+    let res: (str, str) = ot_run(tmpl, info, params)?
+    match out_opt {
+        .Some(w) => {
+            std.r#test.assert_eq_str("outtmpl [$tmpl]", res.0, w)
+        },
+        .None => (),
+    }
+    match fname_opt {
+        .Some(w) => {
+            std.r#test.assert_eq_str("filename [$tmpl]", res.1, w)
+        },
+        .None => (),
+    }
+}
+
+priv fn ot_same(tmpl: str, expected: str, info: Info, params: Info) needs { std.sys.Clock, std.sys.Env, std.r#test.Asserts } fails { DlpError } {
+    ot_check(tmpl, Option.Some(expected.clone()), Option.Some(expected.clone()), info, params)?
+}
+
+priv fn ot_same0(tmpl: str, expected: str) needs { std.sys.Clock, std.sys.Env, std.r#test.Asserts } fails { DlpError } {
+    ot_same(tmpl, expected, ot_info(), Info.new())?
+}
+
+priv fn ot_same_p(tmpl: str, expected: str, params: Info) needs { std.sys.Clock, std.sys.Env, std.r#test.Asserts } fails { DlpError } {
+    ot_same(tmpl, expected, ot_info(), params)?
+}
+
+priv fn ot_same_i(tmpl: str, expected: str, info: Info) needs { std.sys.Clock, std.sys.Env, std.r#test.Asserts } fails { DlpError } {
+    ot_same(tmpl, expected, info, Info.new())?
+}
+
+priv fn ot_pair0(tmpl: str, out_opt: Option<str>, fname_opt: Option<str>) needs { std.sys.Clock, std.sys.Env, std.r#test.Asserts } fails { DlpError } {
+    ot_check(tmpl, out_opt, fname_opt, ot_info(), Info.new())?
+}
+
+priv fn ot_pair(tmpl: str, out_opt: Option<str>, fname_opt: Option<str>, info: Info, params: Info) needs { std.sys.Clock, std.sys.Env, std.r#test.Asserts } fails { DlpError } {
+    ot_check(tmpl, out_opt, fname_opt, info, params)?
+}
+
+// ---------- tiny JSON parser for expect_same_infodict ----------
+
+priv struct OtJsonParser {
+    priv text: str,
+    priv pos: u64,
+}
+
+priv fn ot_hex4(c: u8) -> u32 {
+    if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u32() }
+    else if c >= 97u8 && c <= 102u8 { (c - 97u8 + 10u8).to_u32() }
+    else if c >= 65u8 && c <= 70u8 { (c - 65u8 + 10u8).to_u32() }
+    else { 0u32 }
+}
+
+priv fn ot_parse_hex4(mut p: OtJsonParser) -> u32 {
+    let v: u32 = 0u32
+    for i in 0..4u64 {
+        if p.pos + i < p.text.len {
+            v = v * 16u32 + ot_hex4(p.text.byte(p.pos + i))
+        }
+    }
+    p.pos += 4u64
+    v
+}
+
+priv fn ot_push_cp_bytes(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn ot_skip_ws(mut p: OtJsonParser) {
+    while p.pos < p.text.len {
+        let b: u8 = p.text.byte(p.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn ot_parse_string(mut p: OtJsonParser) -> str {
+    p.pos += 1u64
+    let out: Vec<u8> = []
+    while p.pos < p.text.len {
+        let b: u8 = p.text.byte(p.pos)
+        p.pos += 1u64
+        if b == 34u8 {
+            break
+        }
+        if b == 92u8 {
+            if p.pos >= p.text.len { break }
+            let e: u8 = p.text.byte(p.pos)
+            p.pos += 1u64
+            if e == 34u8 { out.push(34u8) }
+            else if e == 92u8 { out.push(92u8) }
+            else if e == 47u8 { out.push(47u8) }
+            else if e == 98u8 { out.push(8u8) }
+            else if e == 102u8 { out.push(12u8) }
+            else if e == 110u8 { out.push(10u8) }
+            else if e == 114u8 { out.push(13u8) }
+            else if e == 116u8 { out.push(9u8) }
+            else if e == 117u8 {
+                let cp: u32 = ot_parse_hex4(mut p)
+                let final_cp: u32 = cp
+                if cp >= 0xD800u32 && cp <= 0xDBFFu32 && p.pos + 6u64 <= p.text.len && p.text.byte(p.pos) == 92u8 && p.text.byte(p.pos + 1u64) == 117u8 {
+                    p.pos += 2u64
+                    let lo: u32 = ot_parse_hex4(mut p)
+                    final_cp = 0x10000u32 + ((cp - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                }
+                ot_push_cp_bytes(mut out, final_cp)
+            }
+            continue
+        }
+        out.push(b)
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn ot_parse_value(mut p: OtJsonParser) -> Json {
+    ot_skip_ws(mut p)
+    if p.pos >= p.text.len { return Json.Null }
+    let b: u8 = p.text.byte(p.pos)
+    if b == 34u8 {
+        return Json.str(ot_parse_string(mut p))
+    }
+    if b == 123u8 {
+        p.pos += 1u64
+        let keys: Vec<str> = []
+        let values: Vec<Json> = []
+        ot_skip_ws(mut p)
+        if p.pos < p.text.len && p.text.byte(p.pos) == 125u8 {
+            p.pos += 1u64
+            return Json.Object { keys: keys, values: values }
+        }
+        while p.pos < p.text.len {
+            ot_skip_ws(mut p)
+            if p.pos >= p.text.len || p.text.byte(p.pos) != 34u8 { break }
+            let k: str = ot_parse_string(mut p)
+            ot_skip_ws(mut p)
+            if p.pos < p.text.len && p.text.byte(p.pos) == 58u8 { p.pos += 1u64 }
+            let v: Json = ot_parse_value(mut p)
+            keys.push(k)
+            values.push(v)
+            ot_skip_ws(mut p)
+            if p.pos < p.text.len && p.text.byte(p.pos) == 44u8 {
+                p.pos += 1u64
+                continue
+            }
+            if p.pos < p.text.len && p.text.byte(p.pos) == 125u8 {
+                p.pos += 1u64
+            }
+            break
+        }
+        return Json.Object { keys: keys, values: values }
+    }
+    if b == 91u8 {
+        p.pos += 1u64
+        let items: Vec<Json> = []
+        ot_skip_ws(mut p)
+        if p.pos < p.text.len && p.text.byte(p.pos) == 93u8 {
+            p.pos += 1u64
+            return Json.List { items: items }
+        }
+        while p.pos < p.text.len {
+            let v: Json = ot_parse_value(mut p)
+            items.push(v)
+            ot_skip_ws(mut p)
+            if p.pos < p.text.len && p.text.byte(p.pos) == 44u8 {
+                p.pos += 1u64
+                continue
+            }
+            if p.pos < p.text.len && p.text.byte(p.pos) == 93u8 {
+                p.pos += 1u64
+            }
+            break
+        }
+        return Json.List { items: items }
+    }
+    if b == 116u8 {
+        p.pos += 4u64
+        return Json.bool(true)
+    }
+    if b == 102u8 {
+        p.pos += 5u64
+        return Json.bool(false)
+    }
+    if b == 110u8 {
+        p.pos += 4u64
+        return Json.Null
+    }
+    // number
+    let start: u64 = p.pos
+    let is_int: bool = true
+    while p.pos < p.text.len {
+        let c: u8 = p.text.byte(p.pos)
+        if c == 46u8 || c == 101u8 || c == 69u8 { is_int = false }
+        if (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 43u8 || c == 46u8 || c == 101u8 || c == 69u8 {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+    let txt: str = p.text[start..p.pos].clone()
+    if is_int {
+        Json.Num { text: txt, is_int: true }
+    } else {
+        Json.Num { text: txt, is_int: false }
+    }
+}
+
+priv fn ot_json_parse(text: str) -> Json {
+    let p: OtJsonParser = OtJsonParser { text: text.clone(), pos: 0u64 }
+    ot_parse_value(mut p)
+}
+
+priv fn ot_expect_same_infodict(out: str, info: Info) -> bool {
+    let got: Json = ot_json_parse(out)
+    let info_entries: Vec<(str, Json)> = info.entries()
+    let keys: Vec<str> = []
+    let values: Vec<Json> = []
+    match got {
+        Json.Object { keys: ks, values: vs } => {
+            keys = ks
+            values = vs
+        },
+        _ => return false,
+    }
+    for i in 0..info_entries.len() {
+        let key: str = info_entries[i].0.clone()
+        let expected: Json = info_entries[i].1.clone()
+        let found: bool = false
+        for j in 0..keys.len() {
+            if keys[j] == key {
+                if !ot_json_eq(values[j], expected) { return false }
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    // epoch is an auto-added int field
+    for j in 0..keys.len() {
+        if keys[j] == "epoch" {
+            return match values[j] {
+                Json.Num { is_int, .. } => is_int,
+                _ => false,
+            }
+        }
+    }
+    false
+}
+
+// ---------- test_parse_outtmpl ----------
+
+test "test_parse_outtmpl" {
+    let PROPER_TMPL: str = "%(title)s - %(id)s %(format_id)s.%(ext)s"
+    let EXTLESS_TMPL: str = "%(id)s.%(format_id)s"
+    let ALLOWED_EXT_TMPL: str = "%(id)s.mp4"
+    let DISALLOWED_EXT_TMPL: str = "%(id)s.exe"
+    let base: Info = ot_map_defaults(false)
+    let rbase: Info = ot_map_defaults(true)
+    let all_types: Vec<str> = ["chapter", "subtitle", "thumbnail", "description", "annotation", "infojson", "link", "pl_video", "pl_thumbnail", "pl_description", "pl_infojson"]
+    let static_types: Vec<str> = ["description", "annotation", "infojson", "pl_description", "pl_infojson"]
+    let dynamic_types: Vec<str> = ["chapter", "subtitle", "thumbnail", "link", "pl_video", "pl_thumbnail"]
+
+    // test({}, DEFAULT_OUTTMPL)
+    assert ot_info_eq(outtmpl_parse_map(Info.new()), base)
+
+    // test({'restrictfilenames': True}, RESTRICTED_DEFAULT_OUTTMPL)
+    let p_restrict: Info = Info.new()
+    p_restrict.set("restrictfilenames", Json.bool(true))
+    assert ot_info_eq(outtmpl_parse_map(p_restrict), rbase)
+
+    // test({'outtmpl': PROPER_TMPL}, {'default': PROPER_TMPL})
+    assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl(PROPER_TMPL)), ot_map_set(base, "default", PROPER_TMPL))
+    // test({'outtmpl': {'default': PROPER_TMPL}}, {'default': PROPER_TMPL})
+    assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl_obj("default", PROPER_TMPL)), ot_map_set(base, "default", PROPER_TMPL))
+
+    for type_ in all_types.clone() {
+        assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl_obj(type_, PROPER_TMPL)), ot_map_set(base, type_, PROPER_TMPL))
+    }
+    for type_ in all_types.clone() {
+        let p: Info = ot_params_outtmpl_obj(type_, PROPER_TMPL)
+        p.set("restrictfilenames", Json.bool(true))
+        assert ot_info_eq(outtmpl_parse_map(p), ot_map_set(rbase, type_, PROPER_TMPL))
+    }
+
+    // special cases
+    assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl("-")), ot_map_set(base, "default", "-"))
+    assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl_obj("default", "-")), ot_map_set(base, "default", "-"))
+    assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl_obj("thumbnail", "")), ot_map_set(base, "thumbnail", ""))
+    assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl(ALLOWED_EXT_TMPL)), ot_map_set(base, "default", ALLOWED_EXT_TMPL))
+    assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl_obj("default", ALLOWED_EXT_TMPL)), ot_map_set(base, "default", ALLOWED_EXT_TMPL))
+    for type_ in all_types.clone() {
+        assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl_obj(type_, ALLOWED_EXT_TMPL)), ot_map_set(base, type_, ALLOWED_EXT_TMPL))
+    }
+    let extless_or_disallowed: Vec<str> = [EXTLESS_TMPL.clone(), DISALLOWED_EXT_TMPL.clone()]
+    for tmpl in extless_or_disallowed.clone() {
+        for type_ in static_types {
+            assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl_obj(type_, tmpl)), ot_map_set(base, type_, tmpl))
+        }
+    }
+    assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl(EXTLESS_TMPL)), ot_map_set(base, "default", EXTLESS_TMPL))
+    assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl_obj("default", EXTLESS_TMPL)), ot_map_set(base, "default", EXTLESS_TMPL))
+    assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl(DISALLOWED_EXT_TMPL)), ot_map_set(base, "default", DISALLOWED_EXT_TMPL))
+    assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl_obj("default", DISALLOWED_EXT_TMPL)), ot_map_set(base, "default", DISALLOWED_EXT_TMPL))
+    assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl_obj("thumbnail", "-")), ot_map_set(base, "thumbnail", "-"))
+    for tmpl in extless_or_disallowed.clone() {
+        for type_ in dynamic_types {
+            assert ot_info_eq(outtmpl_parse_map(ot_params_outtmpl_obj(type_, tmpl)), ot_map_set(base, type_, tmpl))
+        }
+    }
+}
+
+// ---------- test_prepare_outtmpl_and_filename ----------
+
+test "test_prepare_outtmpl_and_filename" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([("__yt_dlp_var", "expanded")])?
+    provide { std.sys.Clock.Fixed, std.sys.Env.Fixed(move env) } {
+        let on_windows: bool = std.os.target() is .Windows
+        let info: Info = ot_info()
+        let empty: Info = Info.new()
+
+        // Side-effects
+        let original_infodict: Info = info.clone()
+        ot_same("foo.bar", "foo.bar", info, empty)?
+        let cfg: OuttmplConfig = OuttmplConfig.from_params(ot_params_outtmpl("foo.bar"))
+        cfg.num_downloads = 1u64
+        let prepared: Info = outtmpl_prepare_info(info, cfg, false)
+        let epoch_opt: Option<Json> = prepared.get("epoch")
+        assert epoch_opt.is_some()
+        match epoch_opt {
+            .Some(j) => match j {
+                Json.Num { is_int, .. } => assert is_int,
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        // Python mutates self.outtmpl_info with epoch; Blood passes Info by value and
+        // never mutates the caller, so the working copy carries epoch and the original
+        // stays byte-identical to its snapshot.
+        let with_epoch: Info = info.clone()
+        with_epoch.set("epoch", epoch_opt ?? Json.Null)
+        let original_adapted: Info = original_infodict
+        original_adapted.set("epoch", epoch_opt ?? Json.Null)
+        assert ot_info_eq(original_adapted, with_epoch)
+        assert ot_info_eq(info, ot_info())
+        let epoch_res: (str, str) = ot_run("%(epoch)d", info, empty)?
+        assert outtmpl_parse_i64_opt(epoch_res.0).is_some()
+        assert outtmpl_parse_i64_opt(epoch_res.1).is_some()
+        assert epoch_res.0 == epoch_res.1
+
+        // Auto-generated fields
+        ot_same0("%(id)s.%(ext)s", "1234.mp4")?
+        ot_pair0("%(duration_string)s", Option.Some("27:46:40"), Option.Some("27-46-40"))?
+        ot_same0("%(resolution)s", "1080p")?
+        ot_same0("%(playlist_index|)s", "001")?
+        ot_same0("%(playlist_index&{}!)s", "1!")?
+        ot_same0("%(playlist_autonumber)s", "02")?
+        ot_same0("%(autonumber)s", "00001")?
+        ot_same_p("%(autonumber+2)03d", "005", ot_params_pair("autonumber_start", Json.int(3)))? 
+        ot_same_p("%(autonumber)s", "001", ot_params_pair("autonumber_size", Json.int(3)))? 
+
+        // Escaping %
+        ot_same0("%", "%")?
+        ot_same0("%%", "%")?
+        ot_same0("%%%%", "%%")?
+        ot_same0("%s", "%s")?
+        ot_same0("%%%s", "%%s")?
+        ot_same0("%d", "%d")?
+        ot_same0("%abc%", "%abc%")?
+        ot_same0("%%(width)06d.%(ext)s", "%(width)06d.mp4")?
+        ot_same0("%%%(height)s", "%1080")?
+        ot_same0("%(width)06d.%(ext)s", "NA.mp4")?
+        ot_same0("%(width)06d.%%(ext)s", "NA.%(ext)s")?
+        ot_same0("%%(width)06d.%(ext)s", "%(width)06d.mp4")?
+
+        // Sanitization options
+        ot_pair0("%(title3)s", Option.None, Option.Some("foo⧸bar⧹test"))?
+        ot_pair("%(title5)s", Option.None, Option.Some("aei_A"), info, ot_params_pair("restrictfilenames", Json.bool(true)))?
+        let p_win_false_restrict: Info = ot_params_pair("windowsfilenames", Json.bool(false))
+        p_win_false_restrict.set("restrictfilenames", Json.bool(true))
+        ot_pair("%(title3)s", Option.None, Option.Some("foo_bar_test"), info, p_win_false_restrict)?
+        if !on_windows {
+            ot_pair("%(title3)s", Option.None, Option.Some(r"foo⧸bar\test"), info, ot_params_pair("windowsfilenames", Json.bool(false)))?
+        }
+
+        // ID sanitization
+        ot_same_i("%(id)s", "_abcd", ot_info_with("id", Json.str("_abcd")))? 
+        ot_same_i("%(some_id)s", "_abcd", ot_info_with("some_id", Json.str("_abcd")))? 
+        let formats_id_info: Info = Info.new()
+        let fobj: Info = Info.new()
+        fobj.set("id", Json.str("_abcd"))
+        formats_id_info.set("formats", Json.list([fobj.to_json()]))
+        ot_same_i("%(formats.0.id)s", "_abcd", formats_id_info)? 
+        ot_same_i("%(id)s", "-abcd", ot_info_with("id", Json.str("-abcd")))? 
+        ot_same_i("%(id)s", ".abcd", ot_info_with("id", Json.str(".abcd")))? 
+        ot_same_i("%(id)s", "ab__cd", ot_info_with("id", Json.str("ab__cd")))? 
+        ot_pair("%(id)s", Option.Some("ab:cd"), Option.Some("ab：cd"), ot_info_with("id", Json.str("ab:cd")), empty)?
+        ot_same_i("%(id.0)s", "-", ot_info_with("id", Json.str("--")))? 
+
+        // Invalid templates
+        assert outtmpl_validate("%(title)").is_some()
+        ot_same_p("%(invalid@tmpl|def)s", "none", ot_params_pair("outtmpl_na_placeholder", Json.str("none")))? 
+        ot_same0("%(..)s", "NA")?
+        ot_same0("%(formats.{id)s", "NA")?
+
+        // Entire info_dict
+        let entire_res: (str, str) = ot_run("%()j", info, empty)?
+        assert ot_expect_same_infodict(entire_res.0, info)
+
+        // NA placeholder
+        let NA_TEST_OUTTMPL: str = "%(uploader_date)s-%(width)d-%(x|def)s-%(id)s.%(ext)s"
+        ot_same0(NA_TEST_OUTTMPL, "NA-NA-def-1234.mp4")?
+        ot_same_p(NA_TEST_OUTTMPL, "none-none-def-1234.mp4", ot_params_pair("outtmpl_na_placeholder", Json.str("none")))? 
+        ot_same_p(NA_TEST_OUTTMPL, "--def-1234.mp4", ot_params_pair("outtmpl_na_placeholder", Json.str("")))? 
+        ot_same0("%(non_existent.0)s", "NA")?
+
+        // String formatting
+        let specs: Vec<str> = ["s", "d", "6d", "-6d", "06d", " 06d", "   06d", "0 6d", "0   6d", "   0   6d"]
+        let spec_wants: Vec<str> = ["1080.mp4", "1080.mp4", "  1080.mp4", "1080  .mp4", "001080.mp4", " 01080.mp4", " 01080.mp4", " 01080.mp4", " 01080.mp4", " 01080.mp4"]
+        for i in 0..specs.len() {
+            let tmpl: str = "%(height)${specs[i]}.%(ext)s"
+            ot_same0(tmpl, spec_wants[i].clone())?
+        }
+
+        // Type casting
+        ot_same0("%(id)d", "1234")?
+        ot_same0("%(height)c", "1")?
+        ot_same0("%(ext)c", "m")?
+        ot_same0("%(id)d %(id)r", "1234 '1234'")?
+        ot_same0("%(id)r %(height)r", "'1234' 1080")?
+        ot_pair0("%(title5)a %(height)a", Option.Some(r"'\xe1\xe9\xed \U0001d400' 1080"), Option.None)?
+        ot_same0("%(ext)s-%(ext|def)d", "mp4-def")?
+        ot_same0("%(width|0)04d", "0")?
+        ot_same_p("a%(width|b)d", "ab", ot_params_pair("outtmpl_na_placeholder", Json.str("none")))? 
+
+        // Custom type casting
+        let FORMATS_JSON: str = r#"[{"id": "id 1", "height": 1080, "width": 1920}, {"id": "id 2", "height": 720}, {"id": "id 3"}]"#
+        let indent_lines: Vec<str> = [
+            "[",
+            "    {",
+            r#"        "id": "id 1","#,
+            r#"        "height": 1080,"#,
+            r#"        "width": 1920"#,
+            "    },",
+            "    {",
+            r#"        "id": "id 2","#,
+            r#"        "height": 720"#,
+            "    },",
+            "    {",
+            r#"        "id": "id 3""#,
+            "    }",
+            "]",
+        ]
+        let FORMATS_INDENT: str = std.text.join(indent_lines, "\n")
+        let FORMATS_INDENT_FNAME: str = r#"[     {         ＂id＂： ＂id 1＂,         ＂height＂： 1080,         ＂width＂： 1920     },     {         ＂id＂： ＂id 2＂,         ＂height＂： 720     },     {         ＂id＂： ＂id 3＂     } ]"#
+        ot_same0("%(formats.:.id)l", "id 1, id 2, id 3")?
+        ot_pair0("%(formats.:.id)#l", Option.Some("id 1\nid 2\nid 3"), Option.Some("id 1 id 2 id 3"))?
+        ot_same0("%(ext)l", "mp4")?
+        ot_same0("%(formats.:.id) 18l", "  id 1, id 2, id 3")?
+        ot_pair0("%(formats)j", Option.Some(FORMATS_JSON), Option.None)?
+        ot_pair0("%(formats)#j", Option.Some(FORMATS_INDENT), Option.Some(FORMATS_INDENT_FNAME))?
+        ot_same0("%(title5).3B", "á")?
+        ot_same0("%(title5)U", "áéí 𝐀")?
+        ot_same0("%(title5)#U", ot_cp([0x61u32, 0x301u32, 0x65u32, 0x301u32, 0x69u32, 0x301u32, 0x20u32, 0x1D400u32]))?
+        ot_same0("%(title5)+U", "áéí A")?
+        ot_same0("%(title5)+#U", ot_cp([0x61u32, 0x301u32, 0x65u32, 0x301u32, 0x69u32, 0x301u32, 0x20u32, 0x41u32]))?
+        ot_same0("%(height)D", "1k")?
+        ot_same0("%(filesize)#D", "1Ki")?
+        ot_same0("%(height)5.2D", " 1.08k")?
+        ot_same0("%(title4)#S", "foo_bar_test")?
+        let win_end: str = if on_windows { "#" } else { " " }
+        ot_pair0("%(title4).10S", Option.Some("foo ＂bar＂ "), Option.Some("foo ＂bar＂${win_end}"))?
+        if on_windows {
+            ot_pair0("%(title4)q", Option.Some(r#""foo ""bar"" test""#), Option.None)?
+            ot_pair0("%(formats.:.id)#q", Option.Some(r#""id 1" "id 2" "id 3""#), Option.None)?
+            ot_pair0("%(formats.0.id)#q", Option.Some(r#""id 1""#), Option.None)?
+        } else {
+            ot_pair0("%(title4)q", Option.Some(r#"'foo "bar" test'"#), Option.Some(r#"'foo ＂bar＂ test'"#))?
+            ot_same0("%(formats.:.id)#q", "'id 1' 'id 2' 'id 3'")?
+            ot_same0("%(formats.0.id)#q", "'id 1'")?
+        }
+
+        // Internal formatting
+        ot_same0("%(timestamp-1000>%H-%M-%S)s", "11-43-20")?
+        ot_same0("%(title|%)s %(title|%%)s", "% %%")?
+        ot_same0("%(id+1-height+3)05d", "00158")?
+        ot_same0("%(width+100)05d", "NA")?
+        ot_same0("%(filesize*8)d", "8192")?
+        ot_pair0("%(formats.0) 15s", Option.Some("{'id': 'id 1', 'height': 1080, 'width': 1920}"), Option.None)?
+        ot_pair0("%(formats.0)r", Option.Some("{'id': 'id 1', 'height': 1080, 'width': 1920}"), Option.None)?
+        ot_same0("%(height.0)03d", "001")?
+        ot_same0("%(-height.0)04d", "-001")?
+        ot_same0("%(formats.-1.id)s", "id 3")?
+        ot_same0("%(formats.0.id.-1)d", "1")?
+        ot_same0("%(formats.3)s", "NA")?
+        ot_pair0("%(formats.:2:-1)r", Option.Some("[]"), Option.None)?
+        ot_same0("%(formats.0.id.-1+id)f", "1235.000000")?
+        ot_same0("%(formats.0.id.-1+formats.1.id.-1)d", "3")?
+        let DICT_SLICE_JSON: str = r#"[{"id": "id 1", "height.:2": "10"}, {"id": "id 2", "height.:2": "72"}, {"id": "id 3"}]"#
+        ot_pair0("%(formats.:.{id,height.:2})j", Option.Some(DICT_SLICE_JSON), Option.None)?
+        ot_same0("%(formats.:.{id,height}.id)l", "id 1, id 2, id 3")?
+        ot_pair0("%(.{id,title})j", Option.Some(r#"{"id": "1234"}"#), Option.Some("{＂id＂： ＂1234＂}"))?
+
+        // Alternates
+        ot_same0("%(title,id)s", "1234")?
+        ot_same0("%(width-100,height+20|def)d", "1100")?
+        ot_same0("%(width-100,height+width|def)s", "def")?
+        ot_same0(r"%(timestamp-x>%H\,%M\,%S,timestamp>%H\,%M\,%S)s", "12,00,00")?
+
+        // Replacement
+        ot_same0("%(id&foo)s.bar", "foo.bar")?
+        ot_same0("%(title&foo)s.bar", "NA.bar")?
+        ot_same0("%(title&foo|baz)s.bar", "baz.bar")?
+        ot_same0("%(x,id&foo|baz)s.bar", "foo.bar")?
+        ot_same0("%(x,title&foo|baz)s.bar", "baz.bar")?
+        ot_pair0("%(id&a\nb|)s", Option.Some("a\nb"), Option.Some("a b"))?
+        ot_same0("%(id&hi {:>10} {}|)s", "hi       1234 1234")?
+        ot_same0(r"%(id&{0} {}|)s", "NA")?
+        ot_same0(r"%(id&{0.1}|)s", "NA")?
+        ot_same0("%(height&{:,d})S", "1,080")?
+
+        // Laziness: Python's LazyList(gen()) yields 0..4 and raises if the generator is
+        // exhausted past index 4. Blood's Json.List is eager, so we verify the same input
+        // values and that only index 4 is read (plus an out-of-range probe is NA).
+        let lazy_vals: Vec<Json> = []
+        for i in 0..5u64 {
+            lazy_vals.push(Json.int(i.to_i64()))
+        }
+        let lazy_info: Info = ot_info_with("key", Json.list(lazy_vals))
+        ot_same_i("%(key.4)s", "4", lazy_info)? 
+        ot_same_i("%(key.5)s", "NA", lazy_info)? 
+
+        // Empty filename
+        ot_same0("%(foo|)s-%(bar|)s.%(ext)s", "-.mp4")?
+
+        // Environment variable expansion for prepare_filename
+        let envvar: str = if on_windows { r"%__yt_dlp_var%" } else { r"$__yt_dlp_var" }
+        ot_pair(envvar, Option.Some(envvar.clone()), Option.Some("expanded"), info, empty)?
+        if on_windows {
+            ot_pair("%s%", Option.Some("%s%"), Option.Some("%s%"), info, empty)?
+            let env_s: std.sys.EnvMap = std.sys.EnvMap.from([("__yt_dlp_var", "expanded"), ("s", "expanded")])?
+            provide { std.sys.Env.Fixed(move env_s) } {
+                ot_pair("%s%", Option.Some("%s%"), Option.Some("expanded"), info, empty)?
+                let env_test: std.sys.EnvMap = std.sys.EnvMap.from([("__yt_dlp_var", "expanded"), ("s", "expanded"), ("(test)s", "expanded")])?
+                provide { std.sys.Env.Fixed(move env_test) } {
+                    ot_pair("%(test)s%", Option.Some("NA%"), Option.Some("expanded"), info, empty)?
+                }
+            }
+        }
+
+        // Path expansion and escaping
+        ot_same0("Hello %(title1)s", r"Hello $PATH")?
+        ot_same0("Hello %(title2)s", "Hello %PATH%")?
+        ot_pair0("%(title3)s", Option.Some(r"foo/bar\test"), Option.Some("foo⧸bar⧹test"))?
+        if on_windows {
+            ot_pair0("folder/%(title3)s", Option.Some(r"folder/foo/bar\test"), Option.Some(r"folder\foo⧸bar⧹test"))?
+        } else {
+            ot_pair0("folder/%(title3)s", Option.Some(r"folder/foo/bar\test"), Option.Some("folder/foo⧸bar⧹test"))?
+        }
+
+        // Spine wrappers
+        assert outtmpl_default_template() == "%(title)s [%(id)s].%(ext)s"
+        let defcfg: OuttmplConfig = OuttmplConfig.default()
+        assert defcfg.autonumber_start == 1u64
+        assert defcfg.autonumber_size == 5u64
+        assert prepare_outtmpl("%(id)s.%(ext)s", info)? == "1234.mp4"
+        assert render_outtmpl("%(id)s.%(ext)s", info)? == "1234.mp4"
+        assert prepare_filename(info, "%(id)s.%(ext)s")? == "1234.mp4"
+        let want_keys: Vec<str> = ["title", "id", "ext"]
+        assert parse_outtmpl("%(title)s [%(id)s].%(ext)s") == want_keys
+    }
+}

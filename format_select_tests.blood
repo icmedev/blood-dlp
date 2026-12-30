@@ -1,0 +1,548 @@
+namespace bdlp
+
+// Ports of yt-dlp test/test_YoutubeDL.py::TestFormatSelection (16 methods)
+// plus TestYoutubeDL.test_format_note.
+
+priv const T_URL: str = "http://localhost/sample.mp4"
+
+priv fn t_params(pairs: Vec<(str, Json)>) -> Info {
+    let p: Info = Info.new()
+    for i in 0..pairs.len() {
+        p.set(pairs[i].0.clone(), pairs[i].1.clone())
+    }
+    p
+}
+
+priv fn t_fmt(pairs: Vec<(str, Json)>) -> Info {
+    let f: Info = Info.new()
+    for i in 0..pairs.len() {
+        f.set(pairs[i].0.clone(), pairs[i].1.clone())
+    }
+    f
+}
+
+priv fn t_formats_json(formats: Vec<Info>) -> Json {
+    let items: Vec<Json> = []
+    for i in 0..formats.len() {
+        items.push(formats[i].to_json())
+    }
+    Json.list(items)
+}
+
+priv fn t_make_result(formats: Vec<Info>, extra: Info) -> Info {
+    let res: Info = Info.new()
+    res.set("formats", t_formats_json(formats))
+    res.set("id", Json.str("testid"))
+    res.set("title", Json.str("testttitle"))
+    res.set("extractor", Json.str("testex"))
+    res.set("extractor_key", Json.str("TestEx"))
+    res.set("webpage_url", Json.str("http://example.com/watch?v=shenanigans"))
+    let entries: Vec<(str, Json)> = extra.entries()
+    for e in entries {
+        res.set(e.0.clone(), e.1.clone())
+    }
+    res
+}
+
+priv fn fs_t_str(info: Info, key: str) -> str {
+    match info.get(key) {
+        .Some(Json.Str { v }) => v.clone(),
+        _ => "",
+    }
+}
+
+priv fn t_sort(params: Info, info: Info) -> Info {
+    let opts: FormatSelectOptions = FormatSelectOptions.from_params(params)
+    format_sort_info(info, opts)
+}
+
+priv fn t_run(params: Info, info: Info) -> Vec<Info> fails { DlpError } {
+    let opts: FormatSelectOptions = FormatSelectOptions.from_params(params)
+    let sorted: Info = format_sort_info(info.clone(), opts.clone())
+    let selected: Vec<Info> = select_formats(sorted.clone(), opts)?
+    let downloaded: Vec<Info> = []
+    for i in 0..selected.len() {
+        let d: Info = sorted.clone()
+        let entries: Vec<(str, Json)> = selected[i].entries()
+        for e in entries {
+            d.set(e.0.clone(), e.1.clone())
+        }
+        downloaded.push(d)
+    }
+    downloaded
+}
+
+priv fn t_run_fails(params: Info, info: Info) -> bool {
+    match (try t_run(params, info)) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn t_spec_run(spec: str, info: Info) -> Vec<Info> fails { DlpError } {
+    let params: Info = Info.new()
+    params.set("format", Json.str(spec))
+    t_run(params, info)?
+}
+
+priv fn t_spec_fails(spec: str, info: Info) -> bool {
+    let params: Info = Info.new()
+    params.set("format", Json.str(spec))
+    t_run_fails(params, info)
+}
+
+priv fn t_select_case(info: Info, inp: Option<str>, multi: bool) -> Vec<Info> fails { DlpError } {
+    let params: Info = Info.new()
+    match inp {
+        .Some(s) => params.set("format", Json.str(s)),
+        .None => (),
+    }
+    params.set("allow_multiple_video_streams", Json.bool(multi))
+    params.set("allow_multiple_audio_streams", Json.bool(multi))
+    t_run(params, info)?
+}
+
+priv fn t_assert_ids(downloaded: Vec<Info>, expected: Vec<str>) {
+    assert downloaded.len() == expected.len()
+    for i in 0..expected.len() {
+        assert fs_t_str(downloaded[i].clone(), "format_id") == expected[i].clone()
+    }
+}
+
+priv fn t_parse_fails(spec: str) -> bool {
+    match (try FormatSelector.parse(spec)) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn t_regex_full(pattern: str, text: str) -> bool {
+    let compiled: Result<regex.Matcher, regex.Refused> = try regex.Matcher.compile(pattern, regex.CompileOptions {})
+    match compiled {
+        .Ok(re) => match regex.find(re, text.clone()) {
+            .Some(sp) => sp.lo == 0u64 && sp.hi == text.len(),
+            .None => false,
+        },
+        .Err(_) => false,
+    }
+}
+
+test "test_prefer_free_formats" {
+    // Same resolution => download webm
+    let formats1: Vec<Info> = [
+        t_fmt([("ext", Json.str("webm")), ("height", Json.int(460)), ("url", Json.str(T_URL))]),
+        t_fmt([("ext", Json.str("mp4")), ("height", Json.int(460)), ("url", Json.str(T_URL))]),
+    ]
+    let info1: Info = t_make_result(formats1, Info.new())
+    let params1: Info = t_params([("prefer_free_formats", Json.bool(true))])
+    let sorted1: Info = t_sort(params1.clone(), info1)
+    let downloaded1 = t_run(params1, sorted1)?
+    assert fs_t_str(downloaded1[0].clone(), "ext") == "webm"
+
+    // Different resolution => download best quality (mp4)
+    let formats2: Vec<Info> = [
+        t_fmt([("ext", Json.str("webm")), ("height", Json.int(720)), ("url", Json.str(T_URL))]),
+        t_fmt([("ext", Json.str("mp4")), ("height", Json.int(1080)), ("url", Json.str(T_URL))]),
+    ]
+    let info2: Info = t_make_result(formats2, Info.new())
+    let params2: Info = t_params([("prefer_free_formats", Json.bool(true))])
+    let sorted2: Info = t_sort(params2.clone(), info2)
+    let downloaded2 = t_run(params2, sorted2)?
+    assert fs_t_str(downloaded2[0].clone(), "ext") == "mp4"
+
+    // No prefer_free_formats => prefer mp4 and webm
+    let formats3: Vec<Info> = [
+        t_fmt([("ext", Json.str("webm")), ("height", Json.int(720)), ("url", Json.str(T_URL))]),
+        t_fmt([("ext", Json.str("mp4")), ("height", Json.int(720)), ("url", Json.str(T_URL))]),
+        t_fmt([("ext", Json.str("flv")), ("height", Json.int(720)), ("url", Json.str(T_URL))]),
+    ]
+    let info3: Info = t_make_result(formats3, Info.new())
+    let params3: Info = t_params([("prefer_free_formats", Json.bool(false))])
+    let sorted3: Info = t_sort(params3.clone(), info3)
+    let downloaded3 = t_run(params3, sorted3)?
+    assert fs_t_str(downloaded3[0].clone(), "ext") == "mp4"
+
+    let formats4: Vec<Info> = [
+        t_fmt([("ext", Json.str("flv")), ("height", Json.int(720)), ("url", Json.str(T_URL))]),
+        t_fmt([("ext", Json.str("webm")), ("height", Json.int(720)), ("url", Json.str(T_URL))]),
+    ]
+    let info4: Info = t_make_result(formats4, Info.new())
+    let params4: Info = t_params([("prefer_free_formats", Json.bool(false))])
+    let sorted4: Info = t_sort(params4.clone(), info4)
+    let downloaded4 = t_run(params4, sorted4)?
+    assert fs_t_str(downloaded4[0].clone(), "ext") == "webm"
+}
+
+test "test_format_selection" {
+    let formats: Vec<Info> = [
+        t_fmt([("format_id", Json.str("35")), ("ext", Json.str("mp4")), ("preference", Json.int(0)), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("example-with-dashes")), ("ext", Json.str("webm")), ("preference", Json.int(1)), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("45")), ("ext", Json.str("webm")), ("preference", Json.int(2)), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("47")), ("ext", Json.str("webm")), ("preference", Json.int(3)), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("2")), ("ext", Json.str("flv")), ("preference", Json.int(4)), ("url", Json.str(T_URL))]),
+    ]
+    let info: Info = t_make_result(formats, Info.new())
+
+    t_assert_ids(t_select_case(info.clone(), .Some("20/47"), false)?, ["47"])
+    t_assert_ids(t_select_case(info.clone(), .Some("20/71/worst"), false)?, ["35"])
+    t_assert_ids(t_select_case(info.clone(), .None, false)?, ["2"])
+    t_assert_ids(t_select_case(info.clone(), .Some("webm/mp4"), false)?, ["47"])
+    t_assert_ids(t_select_case(info.clone(), .Some("3gp/40/mp4"), false)?, ["35"])
+    t_assert_ids(t_select_case(info.clone(), .Some("example-with-dashes"), false)?, ["example-with-dashes"])
+    t_assert_ids(t_select_case(info.clone(), .Some("all"), false)?, ["2", "47", "45", "example-with-dashes", "35"])
+    t_assert_ids(t_select_case(info.clone(), .Some("mergeall"), true)?, ["2+47+45+example-with-dashes+35"])
+    // See: https://github.com/yt-dlp/yt-dlp/pulls/8797
+    t_assert_ids(t_select_case(info.clone(), .Some("7_a/worst"), false)?, ["35"])
+}
+
+test "test_format_selection_audio" {
+    let formats1: Vec<Info> = [
+        t_fmt([("format_id", Json.str("audio-low")), ("ext", Json.str("webm")), ("preference", Json.int(1)), ("vcodec", Json.str("none")), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("audio-mid")), ("ext", Json.str("webm")), ("preference", Json.int(2)), ("vcodec", Json.str("none")), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("audio-high")), ("ext", Json.str("flv")), ("preference", Json.int(3)), ("vcodec", Json.str("none")), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("vid")), ("ext", Json.str("mp4")), ("preference", Json.int(4)), ("url", Json.str(T_URL))]),
+    ]
+    let info1: Info = t_make_result(formats1, Info.new())
+
+    let d1 = t_spec_run("bestaudio", info1.clone())?
+    assert fs_t_str(d1[0].clone(), "format_id") == "audio-high"
+
+    let d2 = t_spec_run("worstaudio", info1.clone())?
+    assert fs_t_str(d2[0].clone(), "format_id") == "audio-low"
+
+    let formats2: Vec<Info> = [
+        t_fmt([("format_id", Json.str("vid-low")), ("ext", Json.str("mp4")), ("preference", Json.int(1)), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("vid-high")), ("ext", Json.str("mp4")), ("preference", Json.int(2)), ("url", Json.str(T_URL))]),
+    ]
+    let info2: Info = t_make_result(formats2, Info.new())
+    let d3 = t_spec_run("bestaudio/worstaudio/best", info2)?
+    assert fs_t_str(d3[0].clone(), "format_id") == "vid-high"
+}
+
+test "test_format_selection_audio_exts" {
+    let formats: Vec<Info> = [
+        t_fmt([("format_id", Json.str("mp3-64")), ("ext", Json.str("mp3")), ("abr", Json.int(64)), ("url", Json.str("http://_")), ("vcodec", Json.str("none"))]),
+        t_fmt([("format_id", Json.str("ogg-64")), ("ext", Json.str("ogg")), ("abr", Json.int(64)), ("url", Json.str("http://_")), ("vcodec", Json.str("none"))]),
+        t_fmt([("format_id", Json.str("aac-64")), ("ext", Json.str("aac")), ("abr", Json.int(64)), ("url", Json.str("http://_")), ("vcodec", Json.str("none"))]),
+        t_fmt([("format_id", Json.str("mp3-32")), ("ext", Json.str("mp3")), ("abr", Json.int(32)), ("url", Json.str("http://_")), ("vcodec", Json.str("none"))]),
+        t_fmt([("format_id", Json.str("aac-32")), ("ext", Json.str("aac")), ("abr", Json.int(32)), ("url", Json.str("http://_")), ("vcodec", Json.str("none"))]),
+    ]
+    let info: Info = t_make_result(formats, Info.new())
+
+    let params1: Info = t_params([
+        ("format", Json.str("best")),
+        ("format_sort", Json.list([Json.str("abr"), Json.str("ext")])),
+    ])
+    let sorted1: Info = t_sort(params1.clone(), info.clone())
+    let d1 = t_run(params1, sorted1)?
+    assert fs_t_str(d1[0].clone(), "format_id") == "aac-64"
+
+    let params2: Info = t_params([("format", Json.str("mp3"))])
+    let sorted2: Info = t_sort(params2.clone(), info.clone())
+    let d2 = t_run(params2, sorted2)?
+    assert fs_t_str(d2[0].clone(), "format_id") == "mp3-64"
+
+    let params3: Info = t_params([
+        ("prefer_free_formats", Json.bool(true)),
+        ("format_sort", Json.list([Json.str("abr"), Json.str("ext")])),
+    ])
+    let sorted3: Info = t_sort(params3.clone(), info)
+    let d3 = t_run(params3, sorted3)?
+    assert fs_t_str(d3[0].clone(), "format_id") == "ogg-64"
+}
+
+test "test_format_selection_video" {
+    let formats1: Vec<Info> = [
+        t_fmt([("format_id", Json.str("dash-video-low")), ("ext", Json.str("mp4")), ("preference", Json.int(1)), ("acodec", Json.str("none")), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("dash-video-high")), ("ext", Json.str("mp4")), ("preference", Json.int(2)), ("acodec", Json.str("none")), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("vid")), ("ext", Json.str("mp4")), ("preference", Json.int(3)), ("url", Json.str(T_URL))]),
+    ]
+    let info1: Info = t_make_result(formats1, Info.new())
+
+    let d1 = t_spec_run("bestvideo", info1.clone())?
+    assert fs_t_str(d1[0].clone(), "format_id") == "dash-video-high"
+
+    let d2 = t_spec_run("worstvideo", info1.clone())?
+    assert fs_t_str(d2[0].clone(), "format_id") == "dash-video-low"
+
+    let d3 = t_spec_run("bestvideo[format_id^=dash][format_id$=low]", info1)?
+    assert fs_t_str(d3[0].clone(), "format_id") == "dash-video-low"
+
+    let formats2: Vec<Info> = [
+        t_fmt([("format_id", Json.str("vid-vcodec-dot")), ("ext", Json.str("mp4")), ("preference", Json.int(1)), ("vcodec", Json.str("avc1.123456")), ("acodec", Json.str("none")), ("url", Json.str(T_URL))]),
+    ]
+    let info2: Info = t_make_result(formats2, Info.new())
+    let d4 = t_spec_run("bestvideo[vcodec=avc1.123456]", info2)?
+    assert fs_t_str(d4[0].clone(), "format_id") == "vid-vcodec-dot"
+}
+
+test "test_format_selection_by_vcodec_sort" {
+    let formats: Vec<Info> = [
+        t_fmt([("format_id", Json.str("av1-format")), ("ext", Json.str("mp4")), ("vcodec", Json.str("av1")), ("acodec", Json.str("none")), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("vp9-hdr-format")), ("ext", Json.str("mp4")), ("vcodec", Json.str("vp09.02.50.10.01.09.18.09.00")), ("acodec", Json.str("none")), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("vp9-sdr-format")), ("ext", Json.str("mp4")), ("vcodec", Json.str("vp09.00.50.08")), ("acodec", Json.str("none")), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("h265-format")), ("ext", Json.str("mp4")), ("vcodec", Json.str("h265")), ("acodec", Json.str("none")), ("url", Json.str(T_URL))]),
+    ]
+    let info: Info = t_make_result(formats, Info.new())
+
+    let p1: Info = t_params([("format", Json.str("bestvideo")), ("format_sort", Json.list([Json.str("vcodec:vp9.2")]))])
+    let d1 = t_run(p1, info.clone())?
+    assert fs_t_str(d1[0].clone(), "format_id") == "vp9-hdr-format"
+
+    let p2: Info = t_params([("format", Json.str("bestvideo")), ("format_sort", Json.list([Json.str("vcodec:vp9")]))])
+    let d2 = t_run(p2, info.clone())?
+    assert fs_t_str(d2[0].clone(), "format_id") == "vp9-sdr-format"
+
+    let p3: Info = t_params([("format", Json.str("bestvideo")), ("format_sort", Json.list([Json.str("+vcodec:vp9.2")]))])
+    let d3 = t_run(p3, info.clone())?
+    assert fs_t_str(d3[0].clone(), "format_id") == "vp9-hdr-format"
+
+    let p4: Info = t_params([("format", Json.str("bestvideo")), ("format_sort", Json.list([Json.str("+vcodec:vp9")]))])
+    let d4 = t_run(p4, info)?
+    assert fs_t_str(d4[0].clone(), "format_id") == "vp9-sdr-format"
+}
+
+test "test_format_selection_string_ops" {
+    let formats: Vec<Info> = [
+        t_fmt([("format_id", Json.str("abc-cba")), ("ext", Json.str("mp4")), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("zxc-cxz")), ("ext", Json.str("webm")), ("url", Json.str(T_URL))]),
+    ]
+    let info: Info = t_make_result(formats, Info.new())
+
+    // equals (=)
+    let d = t_spec_run("[format_id=abc-cba]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "abc-cba"
+
+    // does not equal (!=)
+    let d = t_spec_run("[format_id!=abc-cba]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "zxc-cxz"
+    assert t_spec_fails("[format_id!=abc-cba][format_id!=zxc-cxz]", info.clone())
+
+    // starts with (^=)
+    let d = t_spec_run("[format_id^=abc]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "abc-cba"
+
+    // does not start with (!^=)
+    let d = t_spec_run("[format_id!^=abc]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "zxc-cxz"
+    assert t_spec_fails("[format_id!^=abc][format_id!^=zxc]", info.clone())
+
+    // ends with ($=)
+    let d = t_spec_run("[format_id$=cba]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "abc-cba"
+
+    // does not end with (!$=)
+    let d = t_spec_run("[format_id!$=cba]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "zxc-cxz"
+    assert t_spec_fails("[format_id!$=cba][format_id!$=cxz]", info.clone())
+
+    // contains (*=)
+    let d = t_spec_run("[format_id*=bc-cb]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "abc-cba"
+
+    // does not contain (!*=)
+    let d = t_spec_run("[format_id!*=bc-cb]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "zxc-cxz"
+    assert t_spec_fails("[format_id!*=abc][format_id!*=zxc]", info.clone())
+    assert t_spec_fails("[format_id!*=-]", info)
+}
+
+test "test_numeric_string_format_id" {
+    let formats: Vec<Info> = [
+        t_fmt([("format_id", Json.str("123")), ("ext", Json.str("mp4")), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("abc")), ("ext", Json.str("webm")), ("url", Json.str(T_URL))]),
+    ]
+    let info: Info = t_make_result(formats, Info.new())
+
+    let d1 = t_spec_run("[format_id=123]", info.clone())?
+    assert fs_t_str(d1[0].clone(), "format_id") == "123"
+
+    let d2 = t_spec_run("[format_id^=1]", info.clone())?
+    assert fs_t_str(d2[0].clone(), "format_id") == "123"
+
+    let d3 = t_spec_run("[format_id!^=1]", info)?
+    assert fs_t_str(d3[0].clone(), "format_id") == "abc"
+}
+
+test "test_audio_only_extractor_format_selection" {
+    let formats: Vec<Info> = [
+        t_fmt([("format_id", Json.str("low")), ("ext", Json.str("mp3")), ("preference", Json.int(1)), ("vcodec", Json.str("none")), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("high")), ("ext", Json.str("mp3")), ("preference", Json.int(2)), ("vcodec", Json.str("none")), ("url", Json.str(T_URL))]),
+    ]
+    let info: Info = t_make_result(formats, Info.new())
+
+    let d1 = t_spec_run("best", info.clone())?
+    assert fs_t_str(d1[0].clone(), "format_id") == "high"
+
+    let d2 = t_spec_run("worst", info)?
+    assert fs_t_str(d2[0].clone(), "format_id") == "low"
+}
+
+test "test_format_not_available" {
+    let formats: Vec<Info> = [
+        t_fmt([("format_id", Json.str("regular")), ("ext", Json.str("mp4")), ("height", Json.int(360)), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("video")), ("ext", Json.str("mp4")), ("height", Json.int(720)), ("acodec", Json.str("none")), ("url", Json.str(T_URL))]),
+    ]
+    let info: Info = t_make_result(formats, Info.new())
+    assert t_spec_fails("best[height>360]", info)
+}
+
+test "test_format_selection_issue_10083" {
+    let formats: Vec<Info> = [
+        t_fmt([("format_id", Json.str("regular")), ("height", Json.int(360)), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("video")), ("height", Json.int(720)), ("acodec", Json.str("none")), ("url", Json.str(T_URL))]),
+        t_fmt([("format_id", Json.str("audio")), ("vcodec", Json.str("none")), ("url", Json.str(T_URL))]),
+    ]
+    let info: Info = t_make_result(formats, Info.new())
+    let d = t_spec_run("best[height>360]/bestvideo[height>360]+bestaudio", info)?
+    assert fs_t_str(d[0].clone(), "format_id") == "video+audio"
+}
+
+test "test_invalid_format_specs" {
+    let specs: Vec<str> = ["bestvideo,,best", "+bestaudio", "bestvideo+", "/", "[720<height]"]
+    for spec in specs {
+        assert t_parse_fails(spec.clone())
+        assert validate_format_spec(spec).is_some()
+    }
+}
+
+test "test_format_filtering" {
+    let formats: Vec<Info> = [
+        t_fmt([("format_id", Json.str("A")), ("filesize", Json.int(500)), ("width", Json.int(1000)), ("aspect_ratio", Json.num("1.0"))]),
+        t_fmt([("format_id", Json.str("B")), ("filesize", Json.int(1000)), ("width", Json.int(500)), ("aspect_ratio", Json.num("1.33"))]),
+        t_fmt([("format_id", Json.str("C")), ("filesize", Json.int(1000)), ("width", Json.int(400)), ("aspect_ratio", Json.num("1.5"))]),
+        t_fmt([("format_id", Json.str("D")), ("filesize", Json.int(2000)), ("width", Json.int(600)), ("aspect_ratio", Json.num("1.78"))]),
+        t_fmt([("format_id", Json.str("E")), ("filesize", Json.int(3000)), ("aspect_ratio", Json.num("0.56"))]),
+        t_fmt([("format_id", Json.str("F"))]),
+        t_fmt([("format_id", Json.str("G")), ("filesize", Json.int(1000000))]),
+    ]
+    for i in 0..formats.len() {
+        let f: Info = formats[i].clone()
+        f.set("url", Json.str("http://_/"))
+        f.set("ext", Json.str("unknown"))
+        formats[i] = f
+    }
+    let extra: Info = t_params([("_format_sort_fields", Json.list([Json.str("id")]))])
+    let info: Info = t_make_result(formats, extra)
+
+    let d = t_spec_run("best[filesize<3000]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "D"
+
+    let d = t_spec_run("best[filesize<=3000]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "E"
+
+    let d = t_spec_run("best[filesize <= ? 3000]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "F"
+
+    let d = t_spec_run("best [filesize = 1000] [width>450]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "B"
+
+    let d = t_spec_run("best [filesize = 1000] [width!=450]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "C"
+
+    let d = t_spec_run("[filesize>?1]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "G"
+
+    let d = t_spec_run("[filesize<1M]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "E"
+
+    let d = t_spec_run("[filesize<1MiB]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "G"
+
+    let d = t_spec_run("all[width>=400][width<=600]", info.clone())?
+    t_assert_ids(d, ["D", "C", "B"])
+
+    assert t_spec_fails("best[height<40]", info.clone())
+
+    let d = t_spec_run("best[aspect_ratio=1]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "A"
+
+    let d = t_spec_run("all[aspect_ratio > 1.00]", info.clone())?
+    t_assert_ids(d, ["D", "C", "B"])
+
+    let d = t_spec_run("all[aspect_ratio < 1.00]", info.clone())?
+    t_assert_ids(d, ["E"])
+
+    let d = t_spec_run("best[aspect_ratio=1.5]", info.clone())?
+    assert fs_t_str(d[0].clone(), "format_id") == "C"
+
+    let d = t_spec_run("all[aspect_ratio!=1]", info)?
+    t_assert_ids(d, ["E", "D", "C", "B"])
+}
+
+test "test_backwards_compat_non_format_fields" {
+    let info: Info = Info.new()
+    info.set("id", Json.str("testid"))
+    info.set("title", Json.str("testttitle"))
+    info.set("extractor", Json.str("testex"))
+    info.set("extractor_key", Json.str("TestEx"))
+    info.set("webpage_url", Json.str("http://example.com/watch?v=shenanigans"))
+    info.set("url", Json.str(T_URL))
+    info.set("ext", Json.str("mp4"))
+    info.set("duration", Json.int(60))
+    info.set("description", Json.str("test good"))
+
+    let d1 = t_spec_run("[ext=mp4][description*=good]", info.clone())?
+    assert fs_t_str(d1[0].clone(), "url") == T_URL
+
+    let d2 = t_spec_run("[ext=mp4][duration>=60]", info)?
+    assert fs_t_str(d2[0].clone(), "url") == T_URL
+}
+
+test "test_default_format_spec_without_ffmpeg" {
+    let params0: Info = t_params([])
+    let opts0: FormatSelectOptions = FormatSelectOptions.from_params(params0.clone())
+    assert default_format_spec_for(Info.new(), opts0) == "best/bestvideo+bestaudio"
+
+    let params_sim: Info = t_params([("simulate", Json.bool(true))])
+    let opts_sim: FormatSelectOptions = FormatSelectOptions.from_params(params_sim.clone())
+    assert default_format_spec_for(Info.new(), opts_sim.clone()) == "best/bestvideo+bestaudio"
+
+    let live: Info = t_params([("is_live", Json.bool(true))])
+    let opts0b: FormatSelectOptions = FormatSelectOptions.from_params(params0.clone())
+    assert default_format_spec_for(live.clone(), opts0b) == "best/bestvideo+bestaudio"
+
+    let opts_sim2: FormatSelectOptions = FormatSelectOptions.from_params(params_sim)
+    assert default_format_spec_for(live.clone(), opts_sim2) == "best/bestvideo+bestaudio"
+
+    let params_out: Info = t_params([("outtmpl", Json.str("-"))])
+    let opts_out: FormatSelectOptions = FormatSelectOptions.from_params(params_out)
+    assert default_format_spec_for(Info.new(), opts_out) == "best/bestvideo+bestaudio"
+
+    let opts0c: FormatSelectOptions = FormatSelectOptions.from_params(params0.clone())
+    assert default_format_spec_for(Info.new(), opts0c) == "best/bestvideo+bestaudio"
+    let opts0d: FormatSelectOptions = FormatSelectOptions.from_params(params0)
+    assert default_format_spec_for(live, opts0d) == "best/bestvideo+bestaudio"
+}
+
+test "test_default_format_spec_with_ffmpeg" {
+    let params0: Info = t_params([
+        ("ffmpeg_available", Json.bool(true)),
+        ("ffmpeg_can_merge", Json.bool(true)),
+    ])
+    let opts0: FormatSelectOptions = FormatSelectOptions.from_params(params0.clone())
+    assert default_format_spec_for(Info.new(), opts0) == "bestvideo*+bestaudio/best"
+
+    let params_sim: Info = t_params([
+        ("ffmpeg_available", Json.bool(true)),
+        ("ffmpeg_can_merge", Json.bool(true)),
+        ("simulate", Json.bool(true)),
+    ])
+    let opts_sim: FormatSelectOptions = FormatSelectOptions.from_params(params_sim.clone())
+    assert default_format_spec_for(Info.new(), opts_sim) == "bestvideo*+bestaudio/best"
+
+    let live: Info = t_params([("is_live", Json.bool(true))])
+    let opts0b: FormatSelectOptions = FormatSelectOptions.from_params(params0)
+    assert default_format_spec_for(live.clone(), opts0b) == "best/bestvideo+bestaudio"
+
+    let opts_sim2: FormatSelectOptions = FormatSelectOptions.from_params(params_sim)
+    assert default_format_spec_for(live, opts_sim2) == "best/bestvideo+bestaudio"
+}
+
+test "test_format_note" {
+    assert format_note(Info.new()) == ""
+    let f1: Info = t_fmt([("vbr", Json.int(10))])
+    assert t_regex_full(r"^\s*10k$", format_note(f1))
+    let f2: Info = t_fmt([("fps", Json.int(30))])
+    assert t_regex_full(r"^30fps$", format_note(f2))
+}

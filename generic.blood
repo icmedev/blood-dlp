@@ -2536,7 +2536,7 @@ pub fn GenericIE.url_result(ie: GenericIE, url: str, ie_key: Option<str>) -> Inf
     info
 }
 
-pub fn GenericIE.extract(ie: GenericIE, url: str) -> Info needs { HttpClient } fails { DlpError } {
+pub fn GenericIE.extract(ie: GenericIE, url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
     if url.starts_with("//") {
         return ie.url_result("https:${url}", Option.None)
     }
@@ -2592,12 +2592,12 @@ pub fn GenericIE.extract(ie: GenericIE, url: str) -> Info needs { HttpClient } f
     ie.extract_from_response(original_url, video_id, body, content_type, last_modified, final_url)?
 }
 
-pub fn GenericIE.extract_from_html(ie: GenericIE, url: str, webpage: str) -> Info fails { DlpError } {
+pub fn GenericIE.extract_from_html(ie: GenericIE, url: str, webpage: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
     let video_id: str = g_generic_id(url.clone())
     ie.extract_from_page(url.clone(), video_id, webpage, "", url)?
 }
 
-pub fn GenericIE.extract_from_response(ie: GenericIE, url: str, video_id: str, body: str, content_type: str, last_modified: str, final_url: str) -> Info fails { DlpError } {
+pub fn GenericIE.extract_from_response(ie: GenericIE, url: str, video_id: str, body: str, content_type: str, last_modified: str, final_url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
     let info: Info = Info.new()
     info.set("id", Json.str(video_id.clone()))
     info.set("title", Json.str(g_generic_title(url.clone(), "", "video")))
@@ -2660,7 +2660,7 @@ pub fn GenericIE.extract_from_response(ie: GenericIE, url: str, video_id: str, b
     ie.extract_from_page(url.clone(), video_id, body, last_modified, final_url)?
 }
 
-priv fn GenericIE.extract_from_page(ie: GenericIE, url: str, video_id: str, webpage: str, last_modified: str, final_url: str) -> Info fails { DlpError } {
+priv fn GenericIE.extract_from_page(ie: GenericIE, url: str, video_id: str, webpage: str, last_modified: str, final_url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
     // RSS / Atom feed
     if g_extract_feed(url.clone(), webpage.clone()) is .Some(feed_info) {
         return feed_info
@@ -2749,7 +2749,7 @@ priv fn GenericIE.extract_from_page(ie: GenericIE, url: str, video_id: str, webp
     fail DlpError.make(.UnsupportedUrl, url)
 }
 
-priv fn GenericIE.extract_embeds(ie: GenericIE, url: str, webpage: str, info_dict: Info, actual_url: str) -> Vec<Info> fails { DlpError } {
+priv fn GenericIE.extract_embeds(ie: GenericIE, url: str, webpage: str, info_dict: Info, actual_url: str) -> Vec<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
     let video_id: str = match info_dict.get("id") {
         .Some(Json.Str { v }) => v,
         _ => g_generic_id(url.clone()),

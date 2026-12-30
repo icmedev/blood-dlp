@@ -1,99 +1,2456 @@
 namespace bdlp
 
-// Manifest and embedded-media format parsers (stub; extractor-common seam fills these in).
+// Manifest and embedded-media format parsers (extractor helpers).
 
-pub fn InfoExtractor.extract_m3u8_formats_and_subtitles(ie: InfoExtractor, m3u8_url: str, video_id: str) -> (Vec<Info>, Info) fails { DlpError } {
-    let _ = m3u8_url
+// ---------------------------------------------------------------------------
+// HLS / m3u8
+// ---------------------------------------------------------------------------
+
+pub fn parse_m3u8_attributes(line: str) -> Info {
+    let out: Info = Info.new()
+    let body: str = if line.starts_with("#") {
+        match find_opt(line, ":") {
+            .Some(c) => sslice(line, c + 1u64, line.len()),
+            .None => line.clone(),
+        }
+    } else {
+        line.clone()
+    }
+    let b: Vec<u8> = std.bytes.of_str(body)
+    let i: u64 = 0
+    while i < b.len() {
+        // read up to comma outside quotes
+        let start: u64 = i
+        let quote: u8 = 0u8
+        while i < b.len() {
+            let c: u8 = b[i]
+            if quote != 0u8 {
+                if c == quote {
+                    quote = 0u8
+                }
+            } else if c == 34u8 || c == 39u8 {
+                quote = c
+            } else if c == 44u8 {
+                break
+            }
+            i += 1
+        }
+        let part: str = std.text.from_utf8_lossy(sslice_bytes(b, start, i).view_of())
+        if i < b.len() {
+            i += 1
+        }
+        match find_opt(part, "=") {
+            .Some(eq) => {
+                let key: str = sslice(part, 0u64, eq).trim().clone()
+                let val: str = sslice(part, eq + 1u64, part.len()).trim().clone()
+                if val.len() >= 2u64 && val.starts_with("\"") && val.ends_with("\"") {
+                    val = sslice(val, 1u64, val.len() - 1u64)
+                }
+                if key.len() > 0 {
+                    out.set(key.clone(), Json.str(val.clone()))
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn m3u8_format_url(url: str, m3u8_url: str) -> str {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        url.clone()
+    } else {
+        urljoin_local(m3u8_url, url)
+    }
+}
+
+pub fn m3u8_has_drm(m3u8_doc: str) -> bool {
+    if !m3u8_doc.contains("#EXT-X-KEY:") {
+        return false
+    }
+    for line in m3u8_doc.lines() {
+        if line.starts_with("#EXT-X-KEY:") {
+            let attrs: Info = parse_m3u8_attributes(line)
+            match info_get_str(attrs, "METHOD") {
+                .Some(m) => {
+                    if m != "NONE" {
+                        return true
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    false
+}
+
+pub fn InfoExtractor.parse_m3u8_formats_and_subtitles_opts(ie: InfoExtractor, m3u8_doc: str, m3u8_url: str, video_id: str, ext: Option<str>, entry_protocol: str, live: bool, m3u8_id: Option<str>) -> (Vec<Info>, Info) fails { DlpError } {
+    let _ = ie
     let _ = video_id
     let formats: Vec<Info> = []
-    (formats, Info.new())
+    let subtitles: Info = Info.new()
+    let has_drm: bool = m3u8_has_drm(m3u8_doc)
+    if m3u8_doc.contains("#EXT-X-TARGETDURATION") {
+        let f: Info = Info.new()
+        f.set("format_id", Json.str(match m3u8_id.clone() { .Some(id) => id.clone(), .None => "" }))
+        f.set("format_index", Json.Null)
+        if m3u8_url.len() > 0 {
+            f.set("url", Json.str(m3u8_url.clone()))
+        } else {
+            f.set("url", Json.str(""))
+        }
+        match ext.clone() {
+            .Some(e) => f.set("ext", Json.str(e)),
+            .None => f.set("ext", Json.Null),
+        }
+        f.set("protocol", Json.str(entry_protocol.clone()))
+        f.set("preference", Json.Null)
+        f.set("quality", Json.Null)
+        f.set("has_drm", Json.bool(has_drm))
+        formats.push(f)
+        return (formats, subtitles)
+    }
+    let groups: Map<str, Vec<Info>> = Map.new<str, Vec<Info>>()
+    let last_stream_inf: Option<Info> = .None
+    // pass 1: EXT-X-MEDIA
+    for line in m3u8_doc.lines() {
+        if line.starts_with("#EXT-X-MEDIA:") {
+            let media: Info = parse_m3u8_attributes(line)
+            let media_type: Option<str> = info_get_str(media, "TYPE")
+            let group_id: Option<str> = info_get_str(media, "GROUP-ID")
+            let name: Option<str> = info_get_str(media, "NAME")
+            if media_type is .None || group_id is .None || name is .None {
+                continue
+            }
+            let mt: str = media_type.clone().unwrap_or("")
+            let gid: str = group_id.clone().unwrap_or("")
+            let nm: str = name.clone().unwrap_or("")
+            match groups.lookup(gid.clone()) {
+                .Some(v) => {
+                    let vv: Vec<Info> = v.clone()
+                    vv.push(media.clone())
+                    groups.insert(gid.clone(), vv)
+                },
+                .None => {
+                    let vv: Vec<Info> = [media.clone()]
+                    groups.insert(gid.clone(), vv)
+                },
+            }
+            if mt == "SUBTITLES" {
+                let uri_opt: Option<str> = info_get_str(media, "URI")
+                if uri_opt is .None {
+                    continue
+                }
+                let uri: str = uri_opt.unwrap_or("")
+                if uri.len() == 0 {
+                    continue
+                }
+                let url: str = m3u8_format_url(uri, m3u8_url)
+                let sub_ext: str = determine_ext_local(url.clone())
+                let sub_proto: Option<str> = .None
+                if sub_ext == "m3u8" {
+                    sub_ext = "vtt"
+                    sub_proto = .Some("m3u8_native")
+                }
+                let sub: Info = Info.new()
+                sub.set("url", Json.str(url.clone()))
+                sub.set("ext", Json.str(sub_ext.clone()))
+                match sub_proto {
+                    .Some(p) => sub.set("protocol", Json.str(p)),
+                    .None => {},
+                }
+                let lang: str = match info_get_str(media, "LANGUAGE") {
+                    .Some(l) => if l.len() > 0 { l } else { "und" },
+                    .None => "und",
+                }
+                match subtitles.get(lang.clone()) {
+                    .Some(Json.List { items }) => {
+                        let list: Vec<Json> = items.clone()
+                        list.push(sub.to_json())
+                        subtitles.set(lang.clone(), Json.List { items: list.clone() })
+                    },
+                    _ => {
+                        let list: Vec<Json> = [sub.to_json()]
+                        subtitles.set(lang.clone(), Json.List { items: list.clone() })
+                    },
+                }
+            }
+            if mt != "VIDEO" && mt != "AUDIO" {
+                continue
+            }
+            match info_get_str(media, "URI") {
+                .Some(media_url) => {
+                    if media_url.len() > 0 {
+                        let manifest_url: str = m3u8_format_url(media_url.clone(), m3u8_url)
+                        let is_audio: bool = mt == "AUDIO"
+                        let default_no: bool = match info_get_str(media, "DEFAULT") { .Some(v) => v == "NO", .None => false }
+                        let autoselect_no: bool = match info_get_str(media, "AUTOSELECT") { .Some(v) => v == "NO", .None => false }
+                        let is_alternate: bool = default_no || autoselect_no
+                        let f: Info = Info.new()
+                        let fid: str = ec_join_nonempty([m3u8_id.clone(), .Some(gid.clone()), .Some(nm.clone()), .None], "-")
+                        f.set("format_id", Json.str(fid.clone()))
+                        f.set("format_note", Json.str(nm.clone()))
+                        f.set("format_index", Json.Null)
+                        f.set("url", Json.str(manifest_url.clone()))
+                        if m3u8_url.len() > 0 {
+                            f.set("manifest_url", Json.str(m3u8_url))
+                        } else {
+                            f.set("manifest_url", Json.Null)
+                        }
+                        match info_get_str(media, "LANGUAGE") {
+                            .Some(l) => f.set("language", Json.str(l)),
+                            .None => f.set("language", Json.Null),
+                        }
+                        match ext {
+                            .Some(e) => f.set("ext", Json.str(e)),
+                            .None => f.set("ext", Json.Null),
+                        }
+                        f.set("protocol", Json.str(entry_protocol))
+                        f.set("preference", Json.Null)
+                        f.set("quality", Json.Null)
+                        f.set("has_drm", Json.bool(has_drm))
+                        if is_audio {
+                            f.set("vcodec", Json.str("none"))
+                        } else {
+                            f.set("vcodec", Json.Null)
+                        }
+                        if is_audio && is_alternate {
+                            f.set("source_preference", Json.int(-2))
+                        } else {
+                            f.set("source_preference", Json.Null)
+                        }
+                        if is_audio && !is_alternate {
+                            f.set("_audio_group_id", Json.str(gid.clone()))
+                        } else {
+                            f.set("_audio_group_id", Json.Null)
+                        }
+                        formats.push(f)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    // pass 2: EXT-X-STREAM-INF
+    for line in m3u8_doc.lines() {
+        if line.starts_with("#EXT-X-STREAM-INF:") {
+            last_stream_inf = .Some(parse_m3u8_attributes(line))
+            continue
+        }
+        if line.starts_with("#") || line.trim().len() == 0 {
+            continue
+        }
+        let sinf: Info = match last_stream_inf.clone() {
+            .Some(v) => v,
+            .None => Info.new(),
+        }
+        let bw_text: Option<str> = match info_get_str(sinf, "AVERAGE-BANDWIDTH") {
+            .Some(v) => if v.len() > 0 { .Some(v) } else { info_get_str(sinf, "BANDWIDTH") },
+            .None => info_get_str(sinf, "BANDWIDTH"),
+        }
+        let tbr: Option<f64> = match bw_text {
+            .Some(s) => match ec_parse_f64_opt(s) {
+                .Some(v) => .Some(v / 1000.0),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+        let manifest_url: str = m3u8_format_url(line.trim().clone(), m3u8_url)
+        let stream_part: Option<str> = .None
+        if !live {
+            // build_stream_name
+            let stream_name: Option<str> = info_get_str(sinf, "NAME")
+            if stream_name is .None {
+                match info_get_str(sinf, "VIDEO") {
+                    .Some(vgid) => {
+                        if vgid.len() > 0 {
+                            match groups.lookup(vgid.clone()) {
+                                .Some(grp) => {
+                                    if grp.len() > 0 {
+                                        let rendition: Info = grp[0].clone()
+                                        match info_get_str(rendition, "NAME") {
+                                            .Some(rn) => if rn.len() > 0 { stream_name = .Some(rn.clone()) } else { stream_name = .Some(vgid.clone()) },
+                                            .None => stream_name = .Some(vgid.clone()),
+                                        }
+                                    } else {
+                                        stream_name = .Some(vgid.clone())
+                                    }
+                                },
+                                .None => stream_name = .Some(vgid.clone()),
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            match stream_name {
+                .Some(sn) => stream_part = .Some(sn.clone()),
+                .None => {
+                    match tbr {
+                        .Some(t) => stream_part = .Some(std.text.show(trunc_i64(t))),
+                        .None => stream_part = .Some(std.text.show(formats.len().to_i64())),
+                    }
+                },
+            }
+        }
+        let f: Info = Info.new()
+        f.set("format_id", Json.str(ec_join_nonempty([m3u8_id.clone(), stream_part.clone(), .None], "-")))
+        f.set("format_index", Json.Null)
+        f.set("url", Json.str(manifest_url.clone()))
+        if m3u8_url.len() > 0 {
+            f.set("manifest_url", Json.str(m3u8_url))
+        } else {
+            f.set("manifest_url", Json.Null)
+        }
+        info_set_opt_f64(mut f, "tbr", tbr)
+        match ext {
+            .Some(e) => f.set("ext", Json.str(e)),
+            .None => f.set("ext", Json.Null),
+        }
+        let fps: Option<f64> = match info_get_str(sinf, "FRAME-RATE") {
+            .Some(s) => ec_parse_f64_opt(s),
+            .None => Option.None,
+        }
+        info_set_opt_f64(mut f, "fps", fps)
+        f.set("protocol", Json.str(entry_protocol))
+        f.set("preference", Json.Null)
+        f.set("quality", Json.Null)
+        f.set("has_drm", Json.bool(has_drm))
+        match info_get_str(sinf, "YT-EXT-AUDIO-CONTENT-ID") {
+            .Some(v) => {
+                let lang: str = match find_opt(v.clone(), ".") { .Some(d) => sslice(v.clone(), 0u64, d), .None => v.clone() }
+                f.set("language", Json.str(lang.clone()))
+            },
+            .None => {},
+        }
+        match info_get_str(sinf, "RESOLUTION") {
+            .Some(res) => {
+                match re_text_idx(r"(\d+)[xX](\d+)", res, 1u64) {
+                    .Some(w) => f.set("width", Json.int(ec_parse_i64_opt(w) ?? 0i64)),
+                    .None => {},
+                }
+                match re_text_idx(r"(\d+)[xX](\d+)", info_get_str(sinf, "RESOLUTION").unwrap_or(""), 2u64) {
+                    .Some(h) => f.set("height", Json.int(ec_parse_i64_opt(h) ?? 0i64)),
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        // Unified Streaming Platform
+        match re_text_idx(r"audio.*?(?:%3D|=)(\d+)(?:-video.*?(?:%3D|=)(\d+))?", manifest_url.clone(), 1u64) {
+            .Some(abr_s) => {
+                let abr_v: Option<f64> = match ec_parse_f64_opt(abr_s) { .Some(v) => .Some(v / 1000.0), .None => Option.None }
+                info_set_opt_f64(mut f, "abr", abr_v)
+                let vbr_v: Option<f64> = match re_text_idx(r"audio.*?(?:%3D|=)(\d+)(?:-video.*?(?:%3D|=)(\d+))?", manifest_url.clone(), 2u64) {
+                    .Some(vs) => match ec_parse_f64_opt(vs) { .Some(v) => .Some(v / 1000.0), .None => Option.None },
+                    .None => Option.None,
+                }
+                info_set_opt_f64(mut f, "vbr", vbr_v)
+            },
+            .None => {},
+        }
+        let codecs: Info = match info_get_str(sinf, "CODECS") {
+            .Some(c) => parse_codecs_info(c),
+            .None => Info.new(),
+        }
+        let has_codecs: bool = codecs.len() > 0u64
+        for e in codecs.entries() {
+            f.set(e.0.clone(), e.1.clone())
+        }
+        match info_get_str(sinf, "AUDIO") {
+            .Some(audio_group_id) => {
+                if audio_group_id.len() > 0 && has_codecs {
+                    let vcodec_now: Option<str> = info_get_str(f, "vcodec")
+                    let v_is_none: bool = match vcodec_now.clone() { .Some(v) => v == "none", .None => false }
+                    if !v_is_none {
+                        f.set("_audio_group_id", Json.str(audio_group_id.clone()))
+                        match groups.lookup(audio_group_id.clone()) {
+                            .Some(grp) => {
+                                if grp.len() > 0 {
+                                    match info_get_str(grp[0].clone(), "URI") {
+                                        .Some(uri) => if uri.len() > 0 { f.set("acodec", Json.str("none")) },
+                                        .None => {},
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+        if info_get_str(f, "ext") is .None {
+            let vc: Option<str> = info_get_str(f, "vcodec")
+            let is_audio_only: bool = match vc { .Some(v) => v == "none", .None => false }
+            if is_audio_only {
+                f.set("ext", Json.str("m4a"))
+            } else {
+                f.set("ext", Json.str("mp4"))
+            }
+        }
+        formats.push(f.clone())
+        // PROGRESSIVE-URI
+        match info_get_str(sinf, "PROGRESSIVE-URI") {
+            .Some(prog) => {
+                let hf: Info = f.clone()
+                let hf: Info = info_remove(hf, "manifest_url")
+                let fid: str = (info_get_str(hf, "format_id") ?? "").replace("hls-", "http-")
+                hf.set("format_id", Json.str(fid.clone()))
+                hf.set("protocol", Json.str("http"))
+                hf.set("url", Json.str(prog.clone()))
+                formats.push(hf)
+            },
+            .None => {},
+        }
+        last_stream_inf = .None
+    }
+    // audio group quality mapping
+    let group_qualities: Vec<(f64, f64, str)> = []
+    for f in formats.clone() {
+        let vc: Option<str> = info_get_str(f.clone(), "vcodec")
+        let v_is_none: bool = match vc { .Some(v) => v == "none", .None => false }
+        if v_is_none {
+            continue
+        }
+        match info_get_str(f.clone(), "_audio_group_id") {
+            .Some(gid) => {
+                let tb: f64 = info_get_f64(f.clone(), "tbr") ?? 0.0
+                let wd: f64 = info_get_f64(f.clone(), "width") ?? 0.0
+                group_qualities.push((tb, wd, gid.clone()))
+            },
+            .None => {},
+        }
+    }
+    // stable sort by (tbr, width)
+    for i in 1..group_qualities.len() {
+        let j: u64 = i
+        while j > 0u64 {
+            let a = group_qualities[j - 1u64].clone()
+            let b = group_qualities[j].clone()
+            let greater: bool = a.0 > b.0 || (a.0 == b.0 && a.1 > b.1)
+            if !greater {
+                break
+            }
+            group_qualities[j - 1u64] = b
+            group_qualities[j] = a
+            j -= 1u64
+        }
+    }
+    let ordered_gids: Vec<str> = []
+    for gq in group_qualities.clone() {
+        if !ordered_gids.contains(gq.2.clone()) {
+            ordered_gids.push(gq.2.clone())
+        }
+    }
+    let has_quality_map: bool = ordered_gids.len() > 1u64
+    let quality_map: Map<str, str> = Map.new<str, str>()
+    if has_quality_map {
+        quality_map.insert(ordered_gids[0].clone(), "low")
+        quality_map.insert(ordered_gids[ordered_gids.len() - 1u64].clone(), "high")
+    }
+    for i in 0..formats.len() {
+        let f: Info = formats[i].clone()
+        let gid_opt: Option<str> = info_get_str(f.clone(), "_audio_group_id")
+        formats[i] = info_remove(formats[i].clone(), "_audio_group_id")
+        let vc: Option<str> = info_get_str(f.clone(), "vcodec")
+        let v_is_none: bool = match vc { .Some(v) => v == "none", .None => false }
+        if !has_quality_map || gid_opt is .None || !v_is_none {
+            continue
+        }
+        let gid: str = gid_opt.unwrap_or("")
+        if gid.len() == 0 {
+            continue
+        }
+        let q_index: i64 = -1i64
+        for k in 0..ordered_gids.len() {
+            if ordered_gids[k] == gid {
+                q_index = k.to_i64()
+            }
+        }
+        formats[i].set("source_preference", Json.int(q_index))
+        let fn_old: Option<str> = info_get_str(formats[i].clone(), "format_note")
+        let q_label: Option<str> = quality_map.lookup(gid.clone())
+        formats[i].set("format_note", Json.str(ec_join_nonempty([fn_old, q_label], ", ")))
+    }
+    (formats, subtitles)
 }
 
 pub fn InfoExtractor.parse_m3u8_formats_and_subtitles(ie: InfoExtractor, m3u8_doc: str, m3u8_url: str, video_id: str) -> (Vec<Info>, Info) fails { DlpError } {
-    let _ = m3u8_doc
-    let _ = m3u8_url
-    let _ = video_id
-    let formats: Vec<Info> = []
-    (formats, Info.new())
+    ie.parse_m3u8_formats_and_subtitles_opts(m3u8_doc, m3u8_url, video_id, .None, "m3u8_native", false, .None)?
 }
 
-pub fn InfoExtractor.extract_m3u8_formats(ie: InfoExtractor, m3u8_url: str, video_id: str) -> Vec<Info> fails { DlpError } {
-    let (formats, _subtitles) = ie.extract_m3u8_formats_and_subtitles(m3u8_url, video_id)?
+pub fn InfoExtractor.extract_m3u8_formats_and_subtitles_opts(ie: InfoExtractor, m3u8_url: str, video_id: str, ext: Option<str>, fatal: bool) -> (Vec<Info>, Info) needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let empty_formats: Vec<Info> = []
+    let empty_subs: Info = Info.new()
+    if m3u8_url.len() == 0 {
+        if fatal {
+            fail DlpError.make(.Extractor, "Failed to obtain m3u8 URL")
+        }
+        ie.report_warning("Failed to obtain m3u8 URL")
+        return (empty_formats, empty_subs)
+    }
+    let fetched: Option<(str, HttpResponse)> = ie.download_webpage_handle_opts(m3u8_url, video_id, "Downloading m3u8 information", .None, fatal)?
+    let (content, resp) = match fetched {
+        .Some(pair) => pair,
+        .None => return (empty_formats, empty_subs),
+    }
+    if !content.starts_with("#EXTM3U") {
+        let msg: str = "Response data has no m3u header"
+        if fatal {
+            fail DlpError.make(.Extractor, msg)
+        }
+        ie.report_warning(msg)
+        return (empty_formats, empty_subs)
+    }
+    let final_url: str = if resp.final_url.len() > 0 { resp.final_url.clone() } else { m3u8_url.clone() }
+    ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, video_id, ext, "m3u8_native", false, .None)?
+}
+
+pub fn InfoExtractor.extract_m3u8_formats_and_subtitles(ie: InfoExtractor, m3u8_url: str, video_id: str) -> (Vec<Info>, Info) needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    ie.extract_m3u8_formats_and_subtitles_opts(m3u8_url, video_id, .None, true)?
+}
+
+pub fn InfoExtractor.extract_m3u8_formats(ie: InfoExtractor, m3u8_url: str, video_id: str) -> Vec<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let (formats, _subs) = ie.extract_m3u8_formats_and_subtitles_opts(m3u8_url, video_id, .None, true)?
     formats
 }
 
-pub fn InfoExtractor.extract_mpd_formats_and_subtitles(ie: InfoExtractor, mpd_url: str, video_id: str) -> (Vec<Info>, Info) fails { DlpError } {
-    let _ = mpd_url
-    let _ = video_id
-    let formats: Vec<Info> = []
-    (formats, Info.new())
+// ---------------------------------------------------------------------------
+// DASH / MPD
+// ---------------------------------------------------------------------------
+
+priv struct MsInfo {
+    start_number: i64 = 1,
+    timescale: f64 = 1.0,
+    total_number: i64 = 0,
+    has_total_number: bool = false,
+    s_list: Vec<(i64, i64, i64)> = [],
+    has_s: bool = false,
+    initialization_url: Option<str> = .None,
+    initialization: Option<str> = .None,
+    media: Option<str> = .None,
+    segment_urls: Vec<str> = [],
+    has_segment_urls: bool = false,
+    segment_duration: Option<f64> = .None,
+    has_segment_duration: bool = false,
+    has_fragments: bool = false,
+    fragments: Vec<Info> = [],
 }
 
-pub fn InfoExtractor.parse_mpd_formats_and_subtitles(ie: InfoExtractor, mpd_doc: str, mpd_url: str, video_id: str) -> (Vec<Info>, Info) fails { DlpError } {
-    let _ = mpd_doc
-    let _ = mpd_url
-    let _ = video_id
-    let formats: Vec<Info> = []
-    (formats, Info.new())
+pub fn attrib_get(attrs: Vec<(str, str)>, key: str) -> Option<str> {
+    for a in attrs {
+        if a.0 == key {
+            return .Some(a.1.clone())
+        }
+    }
+    Option.None
 }
 
-pub fn InfoExtractor.extract_ism_formats_and_subtitles(ie: InfoExtractor, ism_url: str, video_id: str) -> (Vec<Info>, Info) fails { DlpError } {
-    let _ = ism_url
-    let _ = video_id
-    let formats: Vec<Info> = []
-    (formats, Info.new())
+pub fn attrib_merge(base: Vec<(str, str)>, extra: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = base.clone()
+    for a in extra {
+        let found: bool = false
+        for k in 0..out.len() {
+            if out[k].0 == a.0 {
+                out[k] = a.clone()
+                found = true
+            }
+        }
+        if !found {
+            out.push(a.clone())
+        }
+    }
+    out
 }
 
-pub fn InfoExtractor.parse_ism_formats_and_subtitles(ie: InfoExtractor, ism_doc: str, ism_url: str, video_id: str) -> (Vec<Info>, Info) fails { DlpError } {
-    let _ = ism_doc
-    let _ = ism_url
-    let _ = video_id
-    let formats: Vec<Info> = []
-    (formats, Info.new())
+priv fn ms_extract_common(ms: MsInfo, source: XmlNode) -> MsInfo {
+    let out: MsInfo = ms.clone()
+    match xml_child(source.clone(), "SegmentTimeline") {
+        .Some(timeline) => {
+            let s_e: Vec<XmlNode> = xml_children(timeline, "S")
+            if s_e.len() > 0u64 {
+                out.has_total_number = true
+                out.total_number = 0
+                out.s_list = []
+                out.has_s = true
+                for s in s_e {
+                    let r: i64 = match xml_attr(s.clone(), "r") { .Some(v) => ec_parse_i64_opt(v) ?? 0i64, .None => 0i64 }
+                    out.total_number += 1i64 + r
+                    let t: i64 = match xml_attr(s.clone(), "t") { .Some(v) => ec_parse_i64_opt(v) ?? 0i64, .None => 0i64 }
+                    let d: i64 = match xml_attr(s.clone(), "d") { .Some(v) => ec_parse_i64_opt(v) ?? 0i64, .None => 0i64 }
+                    out.s_list.push((t, d, r))
+                }
+            }
+        },
+        .None => {},
+    }
+    match xml_attr(source.clone(), "startNumber") {
+        .Some(v) => {
+            if v.len() > 0 {
+                match ec_parse_i64_opt(v) {
+                    .Some(n) => out.start_number = n,
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    match xml_attr(source.clone(), "timescale") {
+        .Some(v) => {
+            if v.len() > 0 {
+                match ec_parse_f64_opt(v) {
+                    .Some(n) => out.timescale = n,
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    match xml_attr(source.clone(), "duration") {
+        .Some(v) => {
+            if v.len() > 0 {
+                match ec_parse_f64_opt(v) {
+                    .Some(n) => {
+                        out.segment_duration = .Some(n)
+                        out.has_segment_duration = true
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    out
 }
 
-pub fn InfoExtractor.extract_f4m_formats(ie: InfoExtractor, f4m_url: str, video_id: str) -> Vec<Info> fails { DlpError } {
-    let _ = f4m_url
+priv fn ms_extract_init(ms: MsInfo, source: XmlNode) -> MsInfo {
+    let out: MsInfo = ms.clone()
+    match xml_child(source, "Initialization") {
+        .Some(init) => {
+            match xml_attr(init, "sourceURL") {
+                .Some(u) => out.initialization_url = .Some(u.clone()),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn ms_extract_info(element: XmlNode, parent: MsInfo) -> MsInfo {
+    let ms: MsInfo = parent.clone()
+    match xml_child(element.clone(), "SegmentList") {
+        .Some(sl) => {
+            let ms2: MsInfo = ms_extract_common(ms.clone(), sl.clone())
+            let ms3: MsInfo = ms_extract_init(ms2.clone(), sl.clone())
+            let urls: Vec<str> = []
+            for seg in xml_children(sl, "SegmentURL") {
+                match xml_attr(seg, "media") {
+                    .Some(m) => urls.push(m.clone()),
+                    .None => {},
+                }
+            }
+            if urls.len() > 0u64 {
+                ms3.segment_urls = urls.clone()
+                ms3.has_segment_urls = true
+            }
+            return ms3
+        },
+        .None => {},
+    }
+    match xml_child(element, "SegmentTemplate") {
+        .Some(tmpl) => {
+            let ms2: MsInfo = ms_extract_common(ms.clone(), tmpl.clone())
+            let ms3: MsInfo = ms2.clone()
+            match xml_attr(tmpl.clone(), "media") {
+                .Some(m) => {
+                    if m.len() > 0 {
+                        ms3.media = .Some(m.clone())
+                    }
+                },
+                .None => {},
+            }
+            match xml_attr(tmpl.clone(), "initialization") {
+                .Some(i) => {
+                    if i.len() > 0 {
+                        ms3.initialization = .Some(i.clone())
+                    } else {
+                        ms3 = ms_extract_init(ms3.clone(), tmpl.clone())
+                    }
+                },
+                .None => {
+                    ms3 = ms_extract_init(ms3.clone(), tmpl.clone())
+                },
+            }
+            return ms3
+        },
+        .None => {},
+    }
+    ms
+}
+
+pub fn prepare_template(tmpl: str, identifiers: Vec<str>, representation_id: Option<str>) -> str {
+    let t: str = tmpl.clone()
+    match representation_id {
+        .Some(id) => {
+            if id.len() > 0 {
+                t = t.replace("$$RepresentationID$$", id.clone())
+            }
+        },
+        .None => {},
+    }
+    // escape % outside $...$ templates
+    let b: Vec<u8> = std.bytes.of_str(t.clone())
+    let esc: str = ""
+    let in_tmpl: bool = false
+    for c in b {
+        if c == 36u8 {
+            esc.push("$")
+            in_tmpl = !in_tmpl
+        } else if c == 37u8 && !in_tmpl {
+            esc.push("%%")
+        } else {
+            esc.push(std.text.from_utf8_slice([c]) ?? "")
+        }
+    }
+    t = esc.clone()
+    let dollar: str = "$$"
+    for id in identifiers.clone() {
+        t = t.replace("${dollar}${id}${dollar}", "%(${id})d")
+    }
+    t = t.replace("$$$$", "$$")
+    t
+}
+
+pub fn template_apply(tmpl: str, number: i64, bandwidth: Option<i64>, time: i64) -> str {
+    let out: str = ""
+    let b: Vec<u8> = std.bytes.of_str(tmpl)
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == 37u8 {
+            if i + 1 < b.len() && b[i + 1] == 37u8 {
+                out.push("%")
+                i += 2
+                continue
+            }
+            if i + 1 < b.len() && b[i + 1] == 40u8 {
+                // %(Name)spec
+                let name_start: u64 = i + 2
+                let j: u64 = name_start
+                while j < b.len() && b[j] != 41u8 {
+                    j += 1
+                }
+                if j < b.len() {
+                    let name: str = std.text.from_utf8_lossy(sslice_bytes(b, name_start, j).view_of())
+                    j += 1
+                    let spec_start: u64 = j
+                    while j < b.len() && (is_ascii_digit(b[j]) || b[j] == 46u8 || b[j] == 45u8 || b[j] == 43u8) {
+                        j += 1
+                    }
+                    let spec: str = std.text.from_utf8_lossy(sslice_bytes(b, spec_start, j).view_of())
+                    let val: i64 = if name == "Number" {
+                        number
+                    } else if name == "Bandwidth" {
+                        bandwidth ?? 0i64
+                    } else if name == "Time" {
+                        time
+                    } else {
+                        0i64
+                    }
+                    // handle format spec like 05d
+                    let width: u64 = 0
+                    let zero_pad: bool = false
+                    let k: u64 = 0
+                    if spec.starts_with("0") && spec.len() > 1u64 {
+                        zero_pad = true
+                        k = 1
+                    }
+                    while k < spec.len() {
+                        let ch: u8 = spec.byte(k)
+                        if is_ascii_digit(ch) {
+                            width = width * 10u64 + (ch - 48u8).to_u64()
+                        }
+                        k += 1
+                    }
+                    let num_s: str = std.text.show(val)
+                    if zero_pad && num_s.len() < width {
+                        let pad: str = ""
+                        let need: u64 = width - num_s.len()
+                        for _ in 0..need {
+                            pad.push("0")
+                        }
+                        out.push("${pad}${num_s}")
+                    } else {
+                        out.push(num_s.clone())
+                    }
+                    i = j
+                    continue
+                }
+            }
+        }
+        out.push(std.text.from_utf8_slice([c]) ?? "")
+        i += 1
+    }
+    out
+}
+
+pub fn is_drm_protected(el: XmlNode) -> bool {
+    xml_child(el, "ContentProtection").is_some()
+}
+
+pub fn InfoExtractor.parse_mpd_formats_and_subtitles_node(ie: InfoExtractor, mpd_doc: XmlNode, mpd_url: str, video_id: str, mpd_base_url: Option<str>, mpd_id: Option<str>) -> (Vec<Info>, Info) needs { std.sys.Stdio } fails { DlpError } {
+    let _ = video_id
+    let mpd_duration: Option<f64> = match xml_attr(mpd_doc.clone(), "mediaPresentationDuration") {
+        .Some(v) => parse_duration_local(v),
+        .None => Option.None,
+    }
+    let all_formats: Vec<Info> = []
+    let all_subs: Info = Info.new()
+    let stream_numbers: Map<str, i64> = Map.new<str, i64>()
+    let periods: Vec<XmlNode> = xml_children(mpd_doc.clone(), "Period")
+    for period_idx in 0..periods.len() {
+        let period: XmlNode = periods[period_idx].clone()
+        let period_duration: Option<f64> = match xml_attr(period.clone(), "duration") {
+            .Some(v) => parse_duration_local(v),
+            .None => Option.None,
+        }
+        if period_duration is .None {
+            period_duration = mpd_duration
+        }
+        let period_ms: MsInfo = ms_extract_info(period.clone(), MsInfo { start_number: 1, timescale: 1.0 })
+        let period_formats: Vec<Info> = []
+        let period_subs: Map<str, Vec<Info>> = Map.new<str, Vec<Info>>()
+        let adaptation_sets: Vec<XmlNode> = xml_children(period.clone(), "AdaptationSet")
+        for adaptation_set in adaptation_sets {
+            let adaption_ms: MsInfo = ms_extract_info(adaptation_set.clone(), period_ms)
+            let adaptation_attrs: Vec<(str, str)> = adaptation_set.attrs.clone()
+            let representations: Vec<XmlNode> = xml_children(adaptation_set.clone(), "Representation")
+            for representation in representations {
+                let rattrib: Vec<(str, str)> = attrib_merge(adaptation_attrs, representation.attrs.clone())
+                let mime_type: str = match attrib_get(rattrib.clone(), "mimeType") {
+                    .Some(v) => v.clone(),
+                    .None => fail DlpError.make(.Extractor, "Missing mimeType in MPD Representation"),
+                }
+                let content_type: str = match attrib_get(rattrib.clone(), "contentType") {
+                    .Some(v) => v.clone(),
+                    .None => match find_opt(mime_type.clone(), "/") {
+                        .Some(sl) => sslice(mime_type.clone(), 0u64, sl),
+                        .None => mime_type.clone(),
+                    },
+                }
+                let codec_str: str = attrib_get(rattrib.clone(), "codecs") ?? ""
+                let supplemental: Option<str> = match attrib_get(rattrib.clone(), "supplementalCodecs") {
+                    .Some(v) => if v.len() > 0 { .Some(v.clone()) } else { Option.None },
+                    .None => Option.None,
+                }
+                let codecs: Info = Info.new()
+                if mime_type == "application/x-rawcc" {
+                    codecs.set("scodec", Json.str(codec_str.clone()))
+                } else {
+                    codecs = parse_codecs_info(codec_str.clone())
+                }
+                let ct_ok: bool = content_type == "video" || content_type == "audio" || content_type == "text"
+                if !ct_ok {
+                    let vc_ok: bool = match info_get_str(codecs.clone(), "vcodec") { .Some(v) => v != "none", .None => false }
+                    let ac_ok: bool = match info_get_str(codecs.clone(), "acodec") { .Some(v) => v != "none", .None => false }
+                    let sc_ok: bool = match info_get_str(codecs.clone(), "scodec") { .Some(v) => v != "none", .None => false }
+                    let mime_ext: Option<str> = mimetype2ext_local(mime_type.clone())
+                    if mime_type == "image/avif" || mime_type == "image/jpeg" {
+                        content_type = mime_type.clone()
+                    } else if vc_ok {
+                        content_type = "video"
+                    } else if ac_ok {
+                        content_type = "audio"
+                    } else if sc_ok {
+                        content_type = "text"
+                    } else if mime_ext is .Some(me) && (me == "tt" || me == "dfxp" || me == "ttml" || me == "xml" || me == "json") {
+                        content_type = "text"
+                    } else {
+                        ie.report_warning("Unknown MIME type $mime_type in DASH manifest")
+                        continue
+                    }
+                }
+                // base_url
+                let base_url: str = ""
+                for el in [representation.clone(), adaptation_set.clone(), period.clone(), mpd_doc.clone()] {
+                    match xml_child(el, "BaseURL") {
+                        .Some(bu) => {
+                            let bt: str = bu.text.trim().clone()
+                            if bt.len() > 0 {
+                                base_url = "${bt}${base_url}"
+                                if re_match_start("https?://", base_url.clone()) {
+                                    break
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                match mpd_base_url {
+                    .Some(mb_raw) => {
+                        if mb_raw.len() > 0 {
+                            if base_url.starts_with("/") {
+                                base_url = urljoin_local(mb_raw.clone(), base_url.clone())
+                            } else if !re_match_start("https?://", base_url.clone()) {
+                                let mb: str = mb_raw.clone()
+                                if !mb.ends_with("/") {
+                                    mb = "${mb}/"
+                                }
+                                base_url = "${mb}${base_url}"
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                let representation_id: Option<str> = attrib_get(rattrib.clone(), "id")
+                let lang: Option<str> = attrib_get(rattrib.clone(), "lang")
+                let url_el: Option<XmlNode> = xml_child(representation.clone(), "BaseURL")
+                let filesize: Option<i64> = match url_el {
+                    .Some(ue) => match xml_attr(ue, "contentLength") {
+                        .Some(v) => ec_parse_i64_opt(v),
+                        .None => Option.None,
+                    },
+                    .None => Option.None,
+                }
+                let bandwidth: Option<i64> = match attrib_get(rattrib.clone(), "bandwidth") {
+                    .Some(v) => ec_parse_i64_opt(v),
+                    .None => Option.None,
+                }
+                let format_id: str = match representation_id.clone() {
+                    .Some(id) => id.clone(),
+                    .None => content_type.clone(),
+                }
+                match mpd_id {
+                    .Some(mid) => format_id = "${mid}-${format_id}",
+                    .None => {},
+                }
+                let ext_opt: Option<str> = mimetype2ext_local(mime_type.clone())
+                let f: Info = Info.new()
+                if content_type == "video" || content_type == "audio" {
+                    f.set("format_id", Json.str(format_id.clone()))
+                    if mpd_url.len() > 0 {
+                        f.set("manifest_url", Json.str(mpd_url))
+                    } else {
+                        f.set("manifest_url", Json.Null)
+                    }
+                    match ext_opt.clone() {
+                        .Some(e) => f.set("ext", Json.str(e)),
+                        .None => f.set("ext", Json.Null),
+                    }
+                    info_set_opt_int(mut f, "width", match attrib_get(rattrib.clone(), "width") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None })
+                    info_set_opt_int(mut f, "height", match attrib_get(rattrib.clone(), "height") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None })
+                    let tbr_opt: Option<f64> = match bandwidth {
+                        .Some(bw) => .Some(bw.to_f64() / 1000.0),
+                        .None => Option.None,
+                    }
+                    info_set_opt_f64(mut f, "tbr", tbr_opt)
+                    info_set_opt_int(mut f, "asr", match attrib_get(rattrib.clone(), "audioSamplingRate") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None })
+                    info_set_opt_int(mut f, "fps", match attrib_get(rattrib.clone(), "frameRate") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None })
+                    let lang_val: Option<str> = match lang.clone() {
+                        .Some(l) => if l == "mul" || l == "und" || l == "zxx" || l == "mis" { Option.None } else { .Some(l.clone()) },
+                        .None => Option.None,
+                    }
+                    info_set_opt_str(mut f, "language", lang_val.clone())
+                    let note: str = ec_join_nonempty([.Some("DASH ${content_type}"), supplemental.clone()], ", ")
+                    f.set("format_note", Json.str(note.clone()))
+                    info_set_opt_int(mut f, "filesize", filesize)
+                    let ext_s: str = ext_opt.clone() ?? ""
+                    f.set("container", Json.str("${ext_s}_dash"))
+                    for e in codecs.entries() {
+                        f.set(e.0.clone(), e.1.clone())
+                    }
+                } else if content_type == "text" {
+                    match ext_opt.clone() {
+                        .Some(e) => f.set("ext", Json.str(e)),
+                        .None => f.set("ext", Json.Null),
+                    }
+                    if mpd_url.len() > 0 {
+                        f.set("manifest_url", Json.str(mpd_url))
+                    } else {
+                        f.set("manifest_url", Json.Null)
+                    }
+                    info_set_opt_int(mut f, "filesize", filesize)
+                } else {
+                    f.set("format_id", Json.str(format_id.clone()))
+                    f.set("ext", Json.str("mhtml"))
+                    if mpd_url.len() > 0 {
+                        f.set("manifest_url", Json.str(mpd_url))
+                    } else {
+                        f.set("manifest_url", Json.Null)
+                    }
+                    let me: str = ext_opt.clone() ?? ""
+                    f.set("format_note", Json.str("DASH storyboards (${me})"))
+                    f.set("acodec", Json.str("none"))
+                    f.set("vcodec", Json.str("none"))
+                }
+                if is_drm_protected(adaptation_set) || is_drm_protected(representation.clone()) {
+                    f.set("has_drm", Json.bool(true))
+                }
+                let ms: MsInfo = ms_extract_info(representation.clone(), adaption_ms)
+                if ms.initialization is .Some(_) {
+                    let init_tmpl: str = ms.initialization.clone().unwrap_or("")
+                    let pt: str = prepare_template(init_tmpl.clone(), ["Bandwidth"], representation_id.clone())
+                    ms.initialization_url = .Some(template_apply(pt, 0i64, bandwidth, 0i64))
+                }
+                let fragments: Vec<Info> = []
+                let has_fragments: bool = false
+                if !ms.has_segment_urls && ms.media is .Some(_) {
+                    let media_tmpl: str = prepare_template(ms.media.clone().unwrap_or(""), ["Number", "Bandwidth", "Time"], representation_id.clone())
+                    let location_key: str = if re_match_start("https?://", media_tmpl.clone()) { "url" } else { "path" }
+                    if media_tmpl.contains("%(Number") && !ms.has_s {
+                        let seg_dur: Option<f64> = .None
+                        if !ms.has_total_number && ms.has_segment_duration {
+                            match ms.segment_duration {
+                                .Some(sd) => {
+                                    let sdv: f64 = sd / ms.timescale
+                                    seg_dur = .Some(sdv)
+                                    let pd: f64 = period_duration.clone() ?? 0.0
+                                    if sdv != 0.0 {
+                                        let total_f: f64 = pd / sdv
+                                        let total_i: i64 = trunc_i64(total_f)
+                                        if total_f > total_i.to_f64() {
+                                            total_i += 1i64
+                                        }
+                                        ms.total_number = total_i
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                        let start_n: i64 = ms.start_number
+                        let total: i64 = ms.total_number
+                        let k: i64 = 0i64
+                        while k < total {
+                            let n: i64 = start_n + k
+                            let loc: str = template_apply(media_tmpl, n, bandwidth, 0i64)
+                            let frag: Info = Info.new()
+                            frag.set(location_key, Json.str(loc.clone()))
+                            match seg_dur.clone() {
+                                .Some(d) => frag.set("duration", jf64(d)),
+                                .None => {},
+                            }
+                            fragments.push(frag)
+                            k += 1i64
+                        }
+                    } else {
+                        let segment_time: i64 = 0i64
+                        let segment_number: i64 = ms.start_number
+                        for s in ms.s_list.clone() {
+                            let (st, sd, sr) = s
+                            if st != 0i64 {
+                                segment_time = st
+                            }
+                            let loc: str = template_apply(media_tmpl, segment_number, bandwidth, segment_time)
+                            let frag: Info = Info.new()
+                            frag.set(location_key, Json.str(loc.clone()))
+                            frag.set("duration", jf64(sd.to_f64() / ms.timescale))
+                            fragments.push(frag)
+                            segment_number += 1i64
+                            let rep: i64 = 0i64
+                            while rep < sr {
+                                segment_time += sd
+                                let loc2: str = template_apply(media_tmpl, segment_number, bandwidth, segment_time)
+                                let frag2: Info = Info.new()
+                                frag2.set(location_key, Json.str(loc2.clone()))
+                                frag2.set("duration", jf64(sd.to_f64() / ms.timescale))
+                                fragments.push(frag2)
+                                segment_number += 1i64
+                                rep += 1i64
+                            }
+                            segment_time += sd
+                        }
+                    }
+                    has_fragments = true
+                } else if ms.has_segment_urls && ms.has_s {
+                    let timescale: f64 = ms.timescale
+                    let seg_index: u64 = 0
+                    for s in ms.s_list.clone() {
+                        let (_, sd, sr) = s
+                        let duration: f64 = sd.to_f64() / timescale
+                        let k: i64 = 0i64
+                        while k <= sr {
+                            if seg_index < ms.segment_urls.len() {
+                                let uri: str = ms.segment_urls[seg_index].clone()
+                                let frag: Info = Info.new()
+                                let lk: str = if re_match_start("https?://", uri.clone()) { "url" } else { "path" }
+                                frag.set(lk, Json.str(uri.clone()))
+                                frag.set("duration", jf64(duration))
+                                fragments.push(frag)
+                                seg_index += 1
+                            }
+                            k += 1i64
+                        }
+                    }
+                    has_fragments = true
+                } else if ms.has_segment_urls {
+                    let seg_dur: Option<f64> = if ms.has_segment_duration {
+                        match ms.segment_duration {
+                            .Some(sd) => .Some(sd / ms.timescale),
+                            .None => Option.None,
+                        }
+                    } else {
+                        Option.None
+                    }
+                    for uri in ms.segment_urls.clone() {
+                        let frag: Info = Info.new()
+                        let lk: str = if re_match_start("https?://", uri.clone()) { "url" } else { "path" }
+                        frag.set(lk, Json.str(uri.clone()))
+                        match seg_dur {
+                            .Some(d) => frag.set("duration", jf64(d)),
+                            .None => {},
+                        }
+                        fragments.push(frag)
+                    }
+                    has_fragments = true
+                }
+                if has_fragments {
+                    let url_val: str = if mpd_url.len() > 0 { mpd_url.clone() } else { base_url.clone() }
+                    f.set("url", Json.str(url_val.clone()))
+                    f.set("fragment_base_url", Json.str(base_url.clone()))
+                    let frags_json: Vec<Json> = []
+                    match ms.initialization_url.clone() {
+                        .Some(init) => {
+                            if url_val.len() == 0 {
+                                url_val = init.clone()
+                                f.set("url", Json.str(url_val.clone()))
+                            }
+                            let fi: Info = Info.new()
+                            let lk: str = if re_match_start("https?://", init.clone()) { "url" } else { "path" }
+                            fi.set(lk, Json.str(init.clone()))
+                            frags_json.push(fi.to_json())
+                        },
+                        .None => {},
+                    }
+                    for frag in fragments.clone() {
+                        frags_json.push(frag.to_json())
+                    }
+                    f.set("fragments", Json.list(frags_json))
+                    let proto: str = if mime_type == "image/avif" || mime_type == "image/jpeg" { "mhtml" } else { "http_dash_segments" }
+                    f.set("protocol", Json.str(proto))
+                    if period_duration is .None {
+                        let total_dur: f64 = 0.0
+                        let any_dur: bool = false
+                        for frag in fragments.clone() {
+                            match info_get_f64(frag.clone(), "duration") {
+                                .Some(d) => {
+                                    total_dur += d
+                                    any_dur = true
+                                },
+                                .None => {},
+                            }
+                        }
+                        if any_dur {
+                            period_duration = .Some(total_dur)
+                        }
+                    }
+                } else {
+                    f.set("url", Json.str(base_url.clone()))
+                }
+                if content_type == "video" || content_type == "audio" || content_type == "image/avif" || content_type == "image/jpeg" {
+                    let ukey: str = info_get_str(f.clone(), "url") ?? ""
+                    let snum: i64 = stream_numbers.lookup(ukey.clone()) ?? 0i64
+                    f.set("manifest_stream_number", Json.int(snum))
+                    stream_numbers.insert(ukey.clone(), snum + 1i64)
+                    period_formats.push(f)
+                } else if content_type == "text" {
+                    let sub_lang: str = match lang.clone() { .Some(l) => if l.len() > 0 { l } else { "und" }, .None => "und" }
+                    match period_subs.lookup(sub_lang.clone()) {
+                        .Some(v) => {
+                            let vv: Vec<Info> = v.clone()
+                            vv.push(f.clone())
+                            period_subs.insert(sub_lang.clone(), vv)
+                        },
+                        .None => {
+                            let vv: Vec<Info> = [f.clone()]
+                            period_subs.insert(sub_lang.clone(), vv)
+                        },
+                    }
+                }
+            }
+        }
+        for pf in period_formats {
+            all_formats.push(pf.clone())
+        }
+        for lang_key in period_subs.keys_view() {
+            let key: str = lang_key.clone()
+            match period_subs.lookup(key.clone()) {
+                .Some(list) => {
+                    let items: Vec<Json> = match all_subs.get(key.clone()) {
+                        .Some(Json.List { items }) => items.clone(),
+                        _ => [],
+                    }
+                    for f in list.clone() {
+                        items.push(f.to_json())
+                    }
+                    all_subs.set(key.clone(), Json.List { items: items.clone() })
+                },
+                .None => {},
+            }
+        }
+    }
+    (all_formats, all_subs)
+}
+
+pub fn InfoExtractor.parse_mpd_formats_and_subtitles(ie: InfoExtractor, mpd_doc: str, mpd_url: str, video_id: str) -> (Vec<Info>, Info) needs { std.sys.Stdio } fails { DlpError } {
+    match parse_xml_doc(mpd_doc) {
+        .Some(node) => ie.parse_mpd_formats_and_subtitles_node(node, mpd_url, video_id, .None, .None)?,
+        .None => fail DlpError.make(.Extractor, "Unable to parse MPD manifest"),
+    }
+}
+
+pub fn InfoExtractor.parse_mpd_formats_and_subtitles_base(ie: InfoExtractor, mpd_doc: str, mpd_url: str, video_id: str, mpd_base_url: Option<str>) -> (Vec<Info>, Info) needs { std.sys.Stdio } fails { DlpError } {
+    match parse_xml_doc(mpd_doc) {
+        .Some(node) => ie.parse_mpd_formats_and_subtitles_node(node, mpd_url, video_id, mpd_base_url, .None)?,
+        .None => fail DlpError.make(.Extractor, "Unable to parse MPD manifest"),
+    }
+}
+
+pub fn InfoExtractor.extract_mpd_formats_and_subtitles(ie: InfoExtractor, mpd_url: str, video_id: str) -> (Vec<Info>, Info) needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let content: Option<str> = ie.download_webpage_opts(mpd_url, video_id, "Downloading MPD manifest", .None, true)?
+    let text: str = match content {
+        .Some(t) => t,
+        .None => fail DlpError.make(.Download, "Unable to download MPD manifest"),
+    }
+    match parse_xml_doc(text) {
+        .Some(node) => ie.parse_mpd_formats_and_subtitles_node(node, mpd_url, video_id, .None, .None)?,
+        .None => fail DlpError.make(.Extractor, "Unable to parse MPD manifest"),
+    }
+}
+
+pub fn InfoExtractor.extract_mpd_formats(ie: InfoExtractor, mpd_url: str, video_id: str) -> Vec<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let (formats, _subs) = ie.extract_mpd_formats_and_subtitles(mpd_url, video_id)?
+    formats
+}
+
+// ---------------------------------------------------------------------------
+// Smooth Streaming / ISM
+// ---------------------------------------------------------------------------
+
+pub fn iso639_short2long(code: str) -> Option<str> {
+    if code.len() == 3u64 {
+        return .Some(code.clone())
+    }
+    let l: str = std.text.ascii_lower_str(code)
+    let table: Vec<(str, str)> = [
+        ("en", "eng"), ("de", "deu"), ("fr", "fra"), ("es", "spa"), ("ja", "jpn"),
+        ("it", "ita"), ("pt", "por"), ("ru", "rus"), ("zh", "zho"), ("nl", "nld"),
+        ("ko", "kor"), ("ar", "ara"), ("sv", "swe"), ("no", "nor"), ("da", "dan"),
+        ("fi", "fin"), ("pl", "pol"), ("tr", "tur"), ("cs", "ces"), ("el", "ell"),
+    ]
+    for p in table {
+        if p.0 == l {
+            return .Some(p.1.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn ism_replace_time(pattern: str, time: i64) -> str {
+    let t: str = std.text.show(time)
+    let out: str = pattern.replace("{start time}", t.clone()).replace("{start_time}", t.clone())
+    out
+}
+
+pub fn InfoExtractor.parse_ism_formats_and_subtitles_node(ie: InfoExtractor, ism_doc: XmlNode, ism_url: str, ism_id: Option<str>) -> (Vec<Info>, Info) needs { std.sys.Stdio } fails { DlpError } {
+    let formats: Vec<Info> = []
+    let subtitles: Info = Info.new()
+    match xml_attr(ism_doc.clone(), "IsLive") {
+        .Some(v) => {
+            if v == "TRUE" {
+                return (formats, subtitles)
+            }
+        },
+        .None => {},
+    }
+    let duration: i64 = match xml_attr(ism_doc.clone(), "Duration") {
+        .Some(v) => ec_parse_i64_opt(v) ?? 0i64,
+        .None => 0i64,
+    }
+    let timescale: i64 = match xml_attr(ism_doc.clone(), "TimeScale") {
+        .Some(v) => ec_parse_i64_opt(v) ?? 10000000i64,
+        .None => 10000000i64,
+    }
+    let has_protection: bool = xml_child(ism_doc.clone(), "Protection").is_some()
+    let streams: Vec<XmlNode> = xml_children(ism_doc.clone(), "StreamIndex")
+    for stream in streams {
+        let stream_type: str = match xml_attr(stream.clone(), "Type") { .Some(v) => v.clone(), .None => continue }
+        if stream_type != "video" && stream_type != "audio" && stream_type != "text" {
+            continue
+        }
+        let url_pattern: str = match xml_attr(stream.clone(), "Url") { .Some(v) => v.clone(), .None => continue }
+        let stream_timescale: i64 = match xml_attr(stream.clone(), "TimeScale") {
+            .Some(v) => ec_parse_i64_opt(v) ?? timescale,
+            .None => timescale,
+        }
+        let stream_duration: i64 = if timescale != 0i64 { duration * stream_timescale / timescale } else { 0i64 }
+        let stream_name: Option<str> = xml_attr(stream.clone(), "Name")
+        let stream_language: str = match xml_attr(stream.clone(), "Language") { .Some(v) => v.clone(), .None => "und" }
+        if stream_language.len() != 3u64 {
+            stream_language = iso639_short2long(stream_language.clone()) ?? "und"
+        }
+        let tracks: Vec<XmlNode> = xml_children(stream.clone(), "QualityLevel")
+        for track in tracks {
+            let fourcc: Option<str> = xml_attr(track.clone(), "FourCC")
+            if fourcc is .None {
+                match xml_attr(track.clone(), "AudioTag") {
+                    .Some(tag) => {
+                        if tag == "255" {
+                            fourcc = .Some("AACL")
+                        } else if tag == "65534" {
+                            fourcc = .Some("EC-3")
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            let fourcc_s: str = match fourcc.clone() {
+                .Some(v) => v.clone(),
+                .None => "",
+            }
+            if fourcc_s != "H264" && fourcc_s != "AVC1" && fourcc_s != "AACL" && fourcc_s != "TTML" && fourcc_s != "EC-3" {
+                ie.report_warning("${fourcc_s} is not a supported codec")
+                continue
+            }
+            let bitrate_raw: i64 = match xml_attr(track.clone(), "Bitrate") { .Some(v) => ec_parse_i64_opt(v) ?? 0i64, .None => 0i64 }
+            let bitrate_str: str = std.text.show(bitrate_raw)
+            let tbr: i64 = bitrate_raw / 1000i64
+            let width: Option<i64> = match xml_attr(track.clone(), "MaxWidth") {
+                .Some(v) => ec_parse_i64_opt(v),
+                .None => Option.None,
+            }
+            if width is .None {
+                width = match xml_attr(track.clone(), "Width") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None }
+            }
+            let height: Option<i64> = match xml_attr(track.clone(), "MaxHeight") {
+                .Some(v) => ec_parse_i64_opt(v),
+                .None => Option.None,
+            }
+            if height is .None {
+                height = match xml_attr(track.clone(), "Height") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None }
+            }
+            let sampling_rate: Option<i64> = match xml_attr(track.clone(), "SamplingRate") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None }
+            let track_url_pattern: str = url_pattern.replace("{bitrate}", bitrate_str.clone()).replace("{Bitrate}", bitrate_str.clone())
+            let track_url_pattern: str = urljoin_local(ism_url, track_url_pattern)
+            let fragments: Vec<Info> = []
+            let ctx_time: i64 = 0i64
+            let stream_fragments: Vec<XmlNode> = xml_children(stream, "c")
+            for idx in 0..stream_fragments.len() {
+                let frag: XmlNode = stream_fragments[idx].clone()
+                match xml_attr(frag.clone(), "t") {
+                    .Some(v) => {
+                        let tv: i64 = ec_parse_i64_opt(v) ?? 0i64
+                        if tv != 0i64 {
+                            ctx_time = tv
+                        }
+                    },
+                    .None => {},
+                }
+                let repeat: i64 = match xml_attr(frag.clone(), "r") { .Some(v) => ec_parse_i64_opt(v) ?? 1i64, .None => 1i64 }
+                let repeat: i64 = if repeat == 0i64 { 1i64 } else { repeat }
+                let fdur: Option<i64> = match xml_attr(frag.clone(), "d") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None }
+                let dur_v: i64 = match fdur {
+                    .Some(d) => {
+                        if d != 0i64 { d } else { -1i64 }
+                    },
+                    .None => -1i64,
+                }
+                let dur: i64 = dur_v
+                if dur <= 0i64 {
+                    let next_time: i64 = stream_duration
+                    if idx + 1u64 < stream_fragments.len() {
+                        match xml_attr(stream_fragments[idx + 1u64].clone(), "t") {
+                            .Some(v) => next_time = ec_parse_i64_opt(v) ?? stream_duration,
+                            .None => {},
+                        }
+                    }
+                    dur = (next_time - ctx_time) / repeat
+                    if dur <= 0i64 {
+                        dur = 0i64
+                    }
+                }
+                let rep_i: i64 = 0i64
+                while rep_i < repeat {
+                    let furl: str = ism_replace_time(track_url_pattern, ctx_time)
+                    let fi: Info = Info.new()
+                    fi.set("url", Json.str(furl.clone()))
+                    if stream_timescale != 0i64 {
+                        fi.set("duration", jf64(dur.to_f64() / stream_timescale.to_f64()))
+                    }
+                    fragments.push(fi)
+                    ctx_time += dur
+                    rep_i += 1i64
+                }
+            }
+            let frags_json: Vec<Json> = []
+            for fi in fragments.clone() {
+                frags_json.push(fi.to_json())
+            }
+            if stream_type == "text" {
+                let sub: Info = Info.new()
+                sub.set("ext", Json.str("ismt"))
+                sub.set("protocol", Json.str("ism"))
+                sub.set("url", Json.str(ism_url))
+                sub.set("manifest_url", Json.str(ism_url))
+                sub.set("fragments", Json.list(frags_json.clone()))
+                let dp: Info = Info.new()
+                dp.set("stream_type", Json.str(stream_type))
+                dp.set("duration", Json.int(stream_duration))
+                dp.set("timescale", Json.int(stream_timescale))
+                dp.set("fourcc", Json.str(fourcc_s.clone()))
+                dp.set("language", Json.str(stream_language.clone()))
+                match xml_attr(track.clone(), "CodecPrivateData") {
+                    .Some(v) => dp.set("codec_private_data", Json.str(v.clone())),
+                    .None => dp.set("codec_private_data", Json.Null),
+                }
+                sub.set("_download_params", dp.to_json())
+                let lang_key: str = stream_language.clone()
+                match subtitles.get(lang_key.clone()) {
+                    .Some(Json.List { items }) => {
+                        let list: Vec<Json> = items.clone()
+                        list.push(sub.to_json())
+                        subtitles.set(lang_key.clone(), Json.List { items: list.clone() })
+                    },
+                    _ => {
+                        let list: Vec<Json> = [sub.to_json()]
+                        subtitles.set(lang_key.clone(), Json.List { items: list.clone() })
+                    },
+                }
+            } else {
+                let f: Info = Info.new()
+                let tbr_str: str = std.text.show(tbr)
+                f.set("format_id", Json.str(ec_join_nonempty([ism_id.clone(), stream_name.clone(), .Some(tbr_str.clone())], "-")))
+                f.set("url", Json.str(ism_url))
+                f.set("manifest_url", Json.str(ism_url))
+                if stream_type == "video" {
+                    f.set("ext", Json.str("ismv"))
+                } else {
+                    f.set("ext", Json.str("isma"))
+                }
+                info_set_opt_int(mut f, "width", width)
+                info_set_opt_int(mut f, "height", height)
+                f.set("tbr", Json.int(tbr))
+                info_set_opt_int(mut f, "asr", sampling_rate)
+                if stream_type == "audio" {
+                    f.set("vcodec", Json.str("none"))
+                    f.set("acodec", Json.str(fourcc_s.clone()))
+                } else {
+                    f.set("vcodec", Json.str(fourcc_s.clone()))
+                    f.set("acodec", Json.str("none"))
+                }
+                f.set("protocol", Json.str("ism"))
+                f.set("fragments", Json.list(frags_json.clone()))
+                f.set("has_drm", Json.bool(has_protection))
+                f.set("language", Json.str(stream_language.clone()))
+                let channels_attr: Option<str> = xml_attr(track.clone(), "Channels")
+                info_set_opt_int(mut f, "audio_channels", match channels_attr.clone() { .Some(v) => ec_parse_i64_opt(v), .None => Option.None })
+                let dp: Info = Info.new()
+                dp.set("stream_type", Json.str(stream_type))
+                dp.set("duration", Json.int(stream_duration))
+                dp.set("timescale", Json.int(stream_timescale))
+                dp.set("width", Json.int(width.clone() ?? 0i64))
+                dp.set("height", Json.int(height.clone() ?? 0i64))
+                dp.set("fourcc", Json.str(fourcc_s.clone()))
+                dp.set("language", Json.str(stream_language.clone()))
+                match xml_attr(track.clone(), "CodecPrivateData") {
+                    .Some(v) => dp.set("codec_private_data", Json.str(v.clone())),
+                    .None => dp.set("codec_private_data", Json.Null),
+                }
+                info_set_opt_int(mut dp, "sampling_rate", sampling_rate)
+                let channels_val: i64 = match channels_attr.clone() { .Some(v) => ec_parse_i64_opt(v) ?? 2i64, .None => 2i64 }
+                dp.set("channels", Json.int(channels_val))
+                let bps: i64 = match xml_attr(track.clone(), "BitsPerSample") { .Some(v) => ec_parse_i64_opt(v) ?? 16i64, .None => 16i64 }
+                dp.set("bits_per_sample", Json.int(bps))
+                let nal: i64 = match xml_attr(track.clone(), "NALUnitLengthField") { .Some(v) => ec_parse_i64_opt(v) ?? 4i64, .None => 4i64 }
+                dp.set("nal_unit_length_field", Json.int(nal))
+                f.set("_download_params", dp.to_json())
+                formats.push(f)
+            }
+        }
+    }
+    (formats, subtitles)
+}
+
+pub fn InfoExtractor.parse_ism_formats_and_subtitles(ie: InfoExtractor, ism_doc: str, ism_url: str, video_id: str) -> (Vec<Info>, Info) needs { std.sys.Stdio } fails { DlpError } {
+    let _ = video_id
+    match parse_xml_doc(ism_doc) {
+        .Some(node) => ie.parse_ism_formats_and_subtitles_node(node, ism_url, .None)?,
+        .None => fail DlpError.make(.Extractor, "Unable to parse ISM manifest"),
+    }
+}
+
+pub fn InfoExtractor.extract_ism_formats_and_subtitles(ie: InfoExtractor, ism_url: str, video_id: str) -> (Vec<Info>, Info) needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let content: Option<str> = ie.download_webpage_opts(ism_url, video_id, "Downloading ISM manifest", .None, true)?
+    let text: str = match content {
+        .Some(t) => t,
+        .None => fail DlpError.make(.Download, "Failed to download ISM manifest"),
+    }
+    match parse_xml_doc(text) {
+        .Some(node) => ie.parse_ism_formats_and_subtitles_node(node, ism_url, .None)?,
+        .None => fail DlpError.make(.Extractor, "Unable to parse ISM manifest"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F4M
+// ---------------------------------------------------------------------------
+
+pub fn InfoExtractor.parse_f4m_formats_node(ie: InfoExtractor, manifest: XmlNode, manifest_url: str, video_id: str, f4m_id: Option<str>) -> Vec<Info> {
+    let _ = ie
     let _ = video_id
     let formats: Vec<Info> = []
+    // akamai playerVerificationChallenge
+    match xml_child(manifest.clone(), "pv-2.0") {
+        .Some(pv) => {
+            if pv.text.contains(";") {
+                let challenge: str = match find_opt(pv.text.clone(), ";") {
+                    .Some(c) => sslice(pv.text.clone(), 0u64, c),
+                    .None => pv.text.clone(),
+                }
+                if challenge.trim().len() > 0 {
+                    return formats
+                }
+            }
+        },
+        .None => {},
+    }
+    let media_nodes: Vec<XmlNode> = xml_children(manifest.clone(), "media")
+    if media_nodes.len() == 0u64 {
+        media_nodes = xml_children(manifest.clone(), "media")
+    }
+    if media_nodes.len() == 0u64 {
+        return formats
+    }
+    let manifest_base_url: Option<str> = match xml_child(manifest.clone(), "baseURL") {
+        .Some(bu) => .Some(bu.text.clone()),
+        .None => Option.None,
+    }
+    let bootstrap_info: Option<XmlNode> = xml_child(manifest.clone(), "bootstrapInfo")
+    let vcodec: Option<str> = .None
+    match xml_child(manifest.clone(), "mimeType") {
+        .Some(mt) => {
+            if mt.text.starts_with("audio/") {
+                vcodec = .Some("none")
+            }
+        },
+        .None => {},
+    }
+    for i in 0..media_nodes.len() {
+        let media_el: XmlNode = media_nodes[i].clone()
+        let tbr: Option<i64> = match xml_attr(media_el.clone(), "bitrate") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None }
+        let width: Option<i64> = match xml_attr(media_el.clone(), "width") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None }
+        let height: Option<i64> = match xml_attr(media_el.clone(), "height") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None }
+        let id_part: Option<str> = match tbr {
+            .Some(t) => .Some(std.text.show(t)),
+            .None => .Some(std.text.show(i.to_i64())),
+        }
+        let format_id: str = ec_join_nonempty([f4m_id.clone(), id_part.clone()], "-")
+        let out_manifest_url: str = manifest_url.clone()
+        let url_val: str = manifest_url.clone()
+        if bootstrap_info is .None {
+            let media_url: Option<str> = match xml_attr(media_el.clone(), "href") { .Some(v) => .Some(v.clone()), .None => Option.None }
+            if media_url is .None {
+                media_url = match xml_attr(media_el.clone(), "url") { .Some(v) => .Some(v.clone()), .None => Option.None }
+            }
+            match media_url {
+                .Some(mu) => {
+                    if mu.len() == 0 {
+                        continue
+                    }
+                    if mu.starts_with("http://") || mu.starts_with("https://") {
+                        out_manifest_url = mu.clone()
+                    } else {
+                        let base: str = match manifest_base_url {
+                            .Some(b) => b.clone(),
+                            .None => match rfind_opt(mu.clone(), "/") { .Some(sl) => sslice(mu.clone(), 0u64, sl), .None => "" },
+                        }
+                        out_manifest_url = "${base}/${mu}"
+                    }
+                    url_val = out_manifest_url.clone()
+                },
+                .None => continue,
+            }
+        }
+        let f: Info = Info.new()
+        f.set("format_id", Json.str(format_id.clone()))
+        f.set("url", Json.str(url_val.clone()))
+        f.set("manifest_url", Json.str(out_manifest_url.clone()))
+        if bootstrap_info is .Some(_) {
+            f.set("ext", Json.str("flv"))
+        } else {
+            f.set("ext", Json.null())
+        }
+        f.set("protocol", Json.str("f4m"))
+        info_set_opt_int(mut f, "tbr", tbr)
+        info_set_opt_int(mut f, "width", width)
+        info_set_opt_int(mut f, "height", height)
+        info_set_opt_str(mut f, "vcodec", vcodec.clone())
+        f.set("preference", Json.Null)
+        f.set("quality", Json.Null)
+        formats.push(f)
+    }
     formats
 }
 
 pub fn InfoExtractor.parse_f4m_formats(ie: InfoExtractor, f4m_doc: str, f4m_url: str, video_id: str) -> Vec<Info> fails { DlpError } {
-    let _ = f4m_doc
-    let _ = f4m_url
-    let _ = video_id
-    let formats: Vec<Info> = []
-    formats
+    match parse_xml_doc(f4m_doc) {
+        .Some(node) => ie.parse_f4m_formats_node(node, f4m_url, video_id, .None),
+        .None => fail DlpError.make(.Extractor, "Unable to parse f4m manifest"),
+    }
+}
+
+pub fn InfoExtractor.extract_f4m_formats(ie: InfoExtractor, f4m_url: str, video_id: str) -> Vec<Info> needs { HttpClient } fails { DlpError } {
+    let content: Option<str> = ie.download_webpage_opts(f4m_url, video_id, "Downloading f4m manifest", .None, true)?
+    let text: str = match content {
+        .Some(t) => t,
+        .None => fail DlpError.make(.Download, "Unable to download f4m manifest"),
+    }
+    match parse_xml_doc(text) {
+        .Some(node) => ie.parse_f4m_formats_node(node, f4m_url, video_id, .None),
+        .None => fail DlpError.make(.Extractor, "Unable to parse f4m manifest"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XSPF
+// ---------------------------------------------------------------------------
+
+pub fn InfoExtractor.parse_xspf_full(ie: InfoExtractor, xspf_doc: XmlNode, xspf_id: str, xspf_url: Option<str>, xspf_base_url: Option<str>) -> Vec<Info> {
+    let _ = ie
+    let entries: Vec<Info> = []
+    let tracks: Vec<XmlNode> = []
+    match xml_child(xspf_doc.clone(), "trackList") {
+        .Some(tl) => tracks = xml_children(tl, "track"),
+        .None => {},
+    }
+    for track in tracks {
+        let title: str = match xml_child(track.clone(), "title") {
+            .Some(n) => n.text.clone(),
+            .None => xspf_id,
+        }
+        let description: Option<str> = match xml_child(track.clone(), "annotation") {
+            .Some(n) => if n.text.len() > 0 { .Some(n.text.clone()) } else { Option.None },
+            .None => Option.None,
+        }
+        let thumbnail: Option<str> = match xml_child(track.clone(), "image") {
+            .Some(n) => if n.text.len() > 0 { .Some(n.text.clone()) } else { Option.None },
+            .None => Option.None,
+        }
+        let duration: Option<f64> = match xml_child(track.clone(), "duration") {
+            .Some(n) => match ec_parse_f64_opt(n.text.clone()) {
+                .Some(v) => .Some(v / 1000.0),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+        let formats: Vec<Info> = []
+        for loc in xml_children(track.clone(), "location") {
+            let base: str = xspf_base_url ?? ""
+            let format_url: str = urljoin_local(base, loc.text.clone())
+            if format_url.len() == 0 {
+                continue
+            }
+            let f: Info = Info.new()
+            f.set("url", Json.str(format_url.clone()))
+            match xspf_url {
+                .Some(u) => f.set("manifest_url", Json.str(u.clone())),
+                .None => f.set("manifest_url", Json.Null),
+            }
+            match xml_attr(loc.clone(), "label") {
+                .Some(v) => f.set("format_id", Json.str(v.clone())),
+                .None => f.set("format_id", Json.Null),
+            }
+            info_set_opt_int(mut f, "width", match xml_attr(loc.clone(), "width") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None })
+            info_set_opt_int(mut f, "height", match xml_attr(loc.clone(), "height") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None })
+            formats.push(f)
+        }
+        let entry: Info = Info.new()
+        entry.set("id", Json.str(xspf_id))
+        entry.set("title", Json.str(title.clone()))
+        match description.clone() {
+            .Some(d) => entry.set("description", Json.str(d.clone())),
+            .None => entry.set("description", Json.Null),
+        }
+        match thumbnail.clone() {
+            .Some(t) => entry.set("thumbnail", Json.str(t.clone())),
+            .None => entry.set("thumbnail", Json.Null),
+        }
+        info_set_opt_f64(mut entry, "duration", duration)
+        let fmt_json: Vec<Json> = []
+        for f in formats {
+            fmt_json.push(f.to_json())
+        }
+        entry.set("formats", Json.list(fmt_json))
+        entries.push(entry)
+    }
+    entries
 }
 
 pub fn InfoExtractor.parse_xspf(ie: InfoExtractor, xspf_doc: str, xspf_url: str, xspf_id: str) -> Vec<Info> fails { DlpError } {
-    let _ = xspf_doc
-    let _ = xspf_url
-    let _ = xspf_id
+    match parse_xml_doc(xspf_doc) {
+        .Some(node) => ie.parse_xspf_full(node, xspf_id, .Some(xspf_url.clone()), .Some(xspf_url.clone())),
+        .None => fail DlpError.make(.Extractor, "Unable to parse xspf manifest"),
+    }
+}
+
+pub fn InfoExtractor.extract_xspf_playlist(ie: InfoExtractor, xspf_url: str, playlist_id: str) -> Vec<Info> needs { HttpClient } fails { DlpError } {
+    let content: Option<str> = ie.download_webpage_opts(xspf_url, playlist_id, "Downloading xspf playlist", .None, true)?
+    let text: str = match content {
+        .Some(t) => t,
+        .None => fail DlpError.make(.Download, "Unable to download xspf manifest"),
+    }
+    match parse_xml_doc(text) {
+        .Some(node) => ie.parse_xspf_full(node, playlist_id, .Some(xspf_url.clone()), .Some(base_url_local(xspf_url.clone()))),
+        .None => fail DlpError.make(.Extractor, "Unable to parse xspf manifest"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SMIL
+// ---------------------------------------------------------------------------
+
+pub fn InfoExtractor.parse_smil_formats_node(ie: InfoExtractor, smil_doc: XmlNode, smil_url: str, video_id: str) -> Vec<Info> {
+    let _ = ie
+    let _ = video_id
     let formats: Vec<Info> = []
+    let body_opt: Option<XmlNode> = xml_child(smil_doc.clone(), "body")
+    if body_opt is .None {
+        body_opt = .Some(smil_doc.clone())
+    }
+    let body: XmlNode = match body_opt {
+        .Some(b) => b,
+        .None => return formats,
+    }
+    let nodes: Vec<XmlNode> = []
+    for c in body.children.clone() {
+        if c.tag == "video" || c.tag == "audio" {
+            nodes.push(c.clone())
+        } else if c.tag == "seq" || c.tag == "switch" || c.tag == "par" {
+            for g in c.children.clone() {
+                if g.tag == "video" || g.tag == "audio" {
+                    nodes.push(g.clone())
+                }
+            }
+        }
+    }
+    for n in nodes {
+        let src: str = match xml_attr(n.clone(), "src") { .Some(v) => v.clone(), .None => continue }
+        let full: str = if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("rtmp") || src.starts_with("//") {
+            src.clone()
+        } else {
+            urljoin_local(smil_url, src.clone())
+        }
+        let ext: str = determine_ext_local(full.clone())
+        let f: Info = Info.new()
+        f.set("url", Json.str(full.clone()))
+        f.set("ext", Json.str(ext.clone()))
+        info_set_opt_int(mut f, "width", match xml_attr(n.clone(), "width") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None })
+        info_set_opt_int(mut f, "height", match xml_attr(n.clone(), "height") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None })
+        match xml_attr(n.clone(), "system-bitrate") {
+            .Some(v) => match ec_parse_i64_opt(v) {
+                .Some(b) => f.set("tbr", jf64(b.to_f64() / 1000.0)),
+                .None => {},
+            },
+            .None => {},
+        }
+        formats.push(f)
+    }
     formats
 }
 
 pub fn InfoExtractor.parse_smil_formats(ie: InfoExtractor, smil_doc: str, smil_url: str, video_id: str) -> Vec<Info> fails { DlpError } {
-    let _ = smil_doc
-    let _ = smil_url
+    match parse_xml_doc(smil_doc) {
+        .Some(node) => ie.parse_smil_formats_node(node, smil_url, video_id),
+        .None => fail DlpError.make(.Extractor, "Unable to parse smil manifest"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTML5 media entries
+// ---------------------------------------------------------------------------
+
+pub fn attrs_get_first_nonempty(attrs: Vec<(str, str)>, names: Vec<str>) -> Option<str> {
+    for n in names {
+        match attrs_get(attrs, n) {
+            .Some(v) => {
+                let t: str = v.trim().clone()
+                if t.len() > 0 {
+                    return .Some(t.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+pub fn html5_absolute_url(base_url: str, item: Option<str>) -> Option<str> {
+    match item {
+        .Some(s) => {
+            if s.len() == 0 {
+                return Option.None
+            }
+            let j: str = urljoin_local(base_url.clone(), s.clone())
+            if j.len() == 0 {
+                Option.None
+            } else {
+                .Some(j.clone())
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn html5_parse_content_type(ct: Option<str>) -> Info {
+    let out: Info = Info.new()
+    let hay: str = match ct {
+        .Some(v) => v.clone(),
+        .None => return out,
+    }
+    if hay.len() == 0 {
+        return out
+    }
+    let pat: str = r#"^([^/]+/[^;]+)(?:;\s*codecs="?([^"]+))?"#
+    match re_compile_opt(pat) {
+        .Some(m) => {
+            match m.captures(hay.clone()) {
+                .Some(caps) => {
+                    let g1: Option<str> = caps.text(hay.clone(), 1u64)
+                    let g2: Option<str> = caps.text(hay.clone(), 2u64)
+                    match g1 {
+                        .Some(mimetype) => {
+                            let codecs_info: Info = parse_codecs_info(g2 ?? "")
+                            for e in codecs_info.entries() {
+                                out.set(e.0.clone(), e.1.clone())
+                            }
+                            match mimetype2ext_local(mimetype) {
+                                .Some(ext) => out.set("ext", Json.str(ext.clone())),
+                                .None => out.set("ext", Json.Null),
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn InfoExtractor.html5_media_formats(ie: InfoExtractor, base_url: str, src: str, cur_media_type: str, type_info: Info, video_id: str) -> (bool, Vec<Info>) {
+    let _ = ie
     let _ = video_id
     let formats: Vec<Info> = []
-    formats
+    let full_url_opt: Option<str> = html5_absolute_url(base_url.clone(), .Some(src.clone()))
+    let full_url: str = match full_url_opt {
+        .Some(u) => u,
+        .None => return (true, formats),
+    }
+    let ext_opt: Option<str> = match info_get_str(type_info.clone(), "ext") {
+        .Some(e) => if e.len() > 0 { .Some(e.clone()) } else { Option.None },
+        .None => Option.None,
+    }
+    if ext_opt is .None {
+        ext_opt = .Some(determine_ext_local(full_url.clone()))
+    }
+    let ext_s: str = ext_opt.clone() ?? ""
+    if ext_s == "m3u8" || ext_s == "mpd" {
+        return (false, formats)
+    }
+    let f: Info = Info.new()
+    f.set("url", Json.str(full_url.clone()))
+    if cur_media_type == "audio" {
+        f.set("vcodec", Json.str("none"))
+    } else {
+        f.set("vcodec", Json.Null)
+    }
+    match ext_opt.clone() {
+        .Some(e) => f.set("ext", Json.str(e)),
+        .None => f.set("ext", Json.Null),
+    }
+    formats.push(f)
+    (true, formats)
+}
+
+pub fn scan_media_tags(html_text: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let lower: str = std.text.ascii_lower_str(html_text)
+    let prefixes: Vec<(str, str)> = [
+        ("dl8-live-video", "video"), ("dl8-live-audio", "audio"),
+        ("amp-video", "video"), ("amp-audio", "audio"),
+        ("dl8-video", "video"), ("dl8-audio", "audio"),
+        ("video", "video"), ("audio", "audio"),
+    ]
+    let lb: Vec<u8> = std.bytes.of_str(lower.clone())
+    let ob: Vec<u8> = std.bytes.of_str(html_text)
+    let i: u64 = 0
+    while i < lb.len() {
+        if lb[i] != 60u8 {
+            i += 1
+            continue
+        }
+        let matched: bool = false
+        for p in prefixes {
+            let needle: str = p.0.clone()
+            let nlen: u64 = needle.len()
+            if i + 1u64 + nlen > lb.len() {
+                continue
+            }
+            let after: u64 = i + 1u64 + nlen
+            let cand: str = std.text.from_utf8_lossy(sslice_bytes(lb, i + 1u64, after).view_of())
+            if cand == needle {
+                let c: u8 = if after < lb.len() { lb[after] } else { 62u8 }
+                if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 62u8 || c == 47u8 {
+                    // find tag end respecting quotes
+                    let j: u64 = after
+                    let quote: u8 = 0u8
+                    let done: bool = false
+                    while j < lb.len() && !done {
+                        let d: u8 = ob[j]
+                        if quote != 0u8 {
+                            if d == quote {
+                                quote = 0u8
+                            }
+                        } else if d == 34u8 || d == 39u8 {
+                            quote = d
+                        } else if d == 62u8 {
+                            j += 1
+                            done = true
+                            continue
+                        }
+                        j += 1
+                    }
+                    if !done {
+                        i = lb.len()
+                        matched = true
+                        break
+                    }
+                    let tag_text: str = std.text.from_utf8_lossy(sslice_bytes(ob, i, j).view_of())
+                    let media_type: str = p.1.clone()
+                    // self-closing?
+                    let k: u64 = j
+                    while k > i && (lb[k - 1u64] == 32u8 || lb[k - 1u64] == 10u8 || lb[k - 1u64] == 13u8 || lb[k - 1u64] == 9u8) {
+                        k -= 1u64
+                    }
+                    let self_closing: bool = k > i + 1u64 && lb[k - 2u64] == 47u8;
+                    if self_closing {
+                        out.push((tag_text.clone(), media_type.clone(), ""))
+                        i = j
+                    } else {
+                        let close_needle: str = "</${media_type}>"
+                        match find_opt(sslice(lower, j, lower.len()), close_needle.clone()) {
+                            .Some(rel) => {
+                                let close_start: u64 = j + rel
+                                let content: str = std.text.from_utf8_lossy(sslice_bytes(ob, j, close_start).view_of())
+                                out.push((tag_text.clone(), media_type.clone(), content.clone()))
+                                i = close_start + close_needle.len()
+                            },
+                            .None => {
+                                i = j
+                            },
+                        }
+                    }
+                    matched = true
+                    break
+                }
+            }
+        }
+        if !matched {
+            i += 1
+        }
+    }
+    out
 }
 
 pub fn InfoExtractor.parse_html5_media_entries(ie: InfoExtractor, url: str, webpage: str, video_id: str) -> Vec<Info> fails { DlpError } {
-    let _ = url
-    let _ = webpage
-    let _ = video_id
     let entries: Vec<Info> = []
+    let media_tags: Vec<(str, str, str)> = scan_media_tags(webpage)
+    for mt in media_tags {
+        let media_tag: str = mt.0.clone()
+        let media_type: str = mt.1.clone()
+        let media_content: str = mt.2.clone()
+        let media_formats: Vec<Info> = []
+        let sub_map: Map<str, Vec<Info>> = Map.new<str, Vec<Info>>()
+        let media_attributes: Vec<(str, str)> = html_attr_parse(media_tag)
+        let src_names: Vec<str> = ["src", "data-video-src", "data-src", "data-source"]
+        match attrs_get_first_nonempty(media_attributes.clone(), src_names.clone()) {
+            .Some(src) => {
+                let type_info: Info = html5_parse_content_type(attrs_get(media_attributes.clone(), "type"))
+                let (_, fmts) = ie.html5_media_formats(url, src.clone(), media_type.clone(), type_info, video_id)
+                for f in fmts {
+                    media_formats.push(f.clone())
+                }
+            },
+            .None => {},
+        }
+        let thumbnail: Option<str> = html5_absolute_url(url, attrs_get(media_attributes.clone(), "poster"))
+        if media_content.len() > 0 {
+            let source_tags: Vec<str> = scan_tags(media_content.clone(), "source")
+            for source_tag in source_tags {
+                let s_attr: Vec<(str, str)> = html_attr_parse(source_tag)
+                match attrs_get_first_nonempty(s_attr.clone(), src_names) {
+                    .Some(src) => {
+                        let type_info: Info = html5_parse_content_type(attrs_get(s_attr.clone(), "type"))
+                        let (is_plain, fmts) = ie.html5_media_formats(url, src.clone(), media_type, type_info.clone(), video_id)
+                        if is_plain && fmts.len() > 0u64 {
+                            let labels: Vec<str> = []
+                            for lbl_key in ["label", "title"] {
+                                match attrs_get(s_attr, lbl_key) {
+                                    .Some(v) => {
+                                        let t: str = v.trim().clone()
+                                        if t.len() > 0 {
+                                            labels.push(t.clone())
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            }
+                            let width: Option<i64> = match attrs_get(s_attr.clone(), "width") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None }
+                            let height: Option<i64> = match attrs_get(s_attr.clone(), "height") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None }
+                            if height is .None {
+                                height = match attrs_get(s_attr.clone(), "res") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None }
+                            }
+                            let w_truthy: bool = match width { .Some(v) => v != 0i64, .None => false }
+                            let h_truthy: bool = match height { .Some(v) => v != 0i64, .None => false }
+                            if !w_truthy || !h_truthy {
+                                for lbl in labels.clone() {
+                                    let res: Info = parse_resolution_local(lbl.clone())
+                                    let rw: Option<i64> = info_get_i64(res.clone(), "width")
+                                    let rh: Option<i64> = info_get_i64(res.clone(), "height")
+                                    if !w_truthy && rw is .Some(_) {
+                                        width = rw
+                                    }
+                                    if !h_truthy && rh is .Some(_) {
+                                        height = rh
+                                    }
+                                }
+                            }
+                            let tbr: Option<i64> = .None
+                            for lbl in labels.clone() {
+                                match parse_bitrate_local(lbl.clone()) {
+                                    .Some(b) => {
+                                        tbr = .Some(b)
+                                        break
+                                    },
+                                    .None => {},
+                                }
+                            }
+                            let f: Info = type_info.clone()
+                            info_set_opt_int(mut f, "width", width)
+                            info_set_opt_int(mut f, "height", height)
+                            info_set_opt_int(mut f, "tbr", tbr)
+                            let fid: Option<str> = attrs_get(s_attr.clone(), "label")
+                            if fid is .None {
+                                fid = attrs_get(s_attr.clone(), "title")
+                            }
+                            info_set_opt_str(mut f, "format_id", fid.clone())
+                            for e in fmts[0].entries() {
+                                f.set(e.0.clone(), e.1.clone())
+                            }
+                            media_formats.push(f)
+                        } else {
+                            for f in fmts {
+                                media_formats.push(f.clone())
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            let track_tags: Vec<str> = scan_tags(media_content.clone(), "track")
+            for track_tag in track_tags {
+                let t_attr: Vec<(str, str)> = html_attr_parse(track_tag)
+                let kind: Option<str> = attrs_get(t_attr.clone(), "kind")
+                let ok_kind: bool = false
+                match kind {
+                    .None => ok_kind = true,
+                    .Some(k) => {
+                        if k == "subtitles" || k == "captions" {
+                            ok_kind = true
+                        }
+                    },
+                }
+                if !ok_kind {
+                    continue
+                }
+                match attrs_get(t_attr.clone(), "src") {
+                    .Some(src) => {
+                        let st: str = src.trim().clone()
+                        if st.len() == 0 {
+                            continue
+                        }
+                        let lang: Option<str> = attrs_get(t_attr.clone(), "srclang")
+                        if lang is .None {
+                            lang = attrs_get(t_attr.clone(), "lang")
+                        }
+                        if lang is .None {
+                            lang = attrs_get(t_attr.clone(), "label")
+                        }
+                        let lang_key: str = lang ?? ""
+                        let sub: Info = Info.new()
+                        let su: str = html5_absolute_url(url, .Some(st.clone())) ?? ""
+                        sub.set("url", Json.str(su.clone()))
+                        match sub_map.lookup(lang_key.clone()) {
+                            .Some(v) => {
+                                let vv: Vec<Info> = v.clone()
+                                vv.push(sub.clone())
+                                sub_map.insert(lang_key.clone(), vv)
+                            },
+                            .None => {
+                                let vv: Vec<Info> = [sub.clone()]
+                                sub_map.insert(lang_key.clone(), vv)
+                            },
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        for fi in 0..media_formats.len() {
+            let hdrs: Info = Info.new()
+            hdrs.set("Referer", Json.str(url))
+            media_formats[fi].set("http_headers", hdrs.to_json())
+        }
+        let has_subs: bool = sub_map.len() > 0u64
+        if media_formats.len() > 0u64 || has_subs {
+            let entry: Info = Info.new()
+            let fmt_json: Vec<Json> = []
+            for f in media_formats.clone() {
+                fmt_json.push(f.to_json())
+            }
+            entry.set("formats", Json.list(fmt_json))
+            let subs_info: Info = Info.new()
+            for k in sub_map.keys_view() {
+                let key: str = k.clone()
+                match sub_map.lookup(key.clone()) {
+                    .Some(list) => {
+                        let lj: Vec<Json> = []
+                        for s in list.clone() {
+                            lj.push(s.to_json())
+                        }
+                        subs_info.set(key.clone(), Json.list(lj))
+                    },
+                    .None => {},
+                }
+            }
+            entry.set("subtitles", subs_info.to_json())
+            match thumbnail.clone() {
+                .Some(t) => entry.set("thumbnail", Json.str(t.clone())),
+                .None => entry.set("thumbnail", Json.Null),
+            }
+            entries.push(entry)
+        }
+    }
     entries
 }
 
-pub fn InfoExtractor.extract_jwplayer_data(ie: InfoExtractor, jwplayer_data: Json, video_id: str) -> Vec<Info> fails { DlpError } {
-    let _ = jwplayer_data
+// ---------------------------------------------------------------------------
+// JWPlayer
+// ---------------------------------------------------------------------------
+
+pub fn InfoExtractor.find_jwplayer_data(ie: InfoExtractor, webpage: str, video_id: str) -> Option<Json> {
+    let _ = ie
     let _ = video_id
+    let jw_pos: u64 = find_opt(webpage.clone(), "jwplayer")?
+    let rest: str = sslice(webpage.clone(), jw_pos, webpage.len())
+    let setup_off: Option<u64> = find_opt(rest.clone(), ".setup(")
+    let load_off: Option<u64> = find_opt(rest.clone(), ".load(")
+    let open_at: Option<u64> = .None
+    match (setup_off, load_off) {
+        (.Some(s), .Some(l)) => {
+            if s <= l { open_at = .Some(jw_pos + s + 7u64) } else { open_at = .Some(jw_pos + l + 6u64) }
+        },
+        (.Some(s), .None) => open_at = .Some(jw_pos + s + 7u64),
+        (.None, .Some(l)) => open_at = .Some(jw_pos + l + 6u64),
+        (.None, .None) => return Option.None,
+    }
+    let pos: u64 = match open_at { .Some(p) => p, .None => return Option.None }
+    let wb: Vec<u8> = std.bytes.of_str(webpage.clone())
+    while pos < wb.len() && (wb[pos] == 32u8 || wb[pos] == 9u8 || wb[pos] == 10u8 || wb[pos] == 13u8) {
+        pos += 1
+    }
+    if pos >= wb.len() || wb[pos] != 123u8 {
+        return Option.None
+    }
+    let obj_text: str = extract_balanced_local(webpage.clone(), pos, 123u8, 125u8)?
+    let js: str = js_to_json_local(obj_text)
+    let r: Result<Json, DlpError> = try { parse_json_local(js, true, true)? }
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn parse_jwplayer_formats(ie: InfoExtractor, sources: Vec<Json>, video_id: str, base_url: Option<str>) -> Vec<Info> {
+    let _ = ie
+    let _ = video_id
+    let urls: Vec<str> = []
+    let formats: Vec<Info> = []
+    let base: str = base_url.clone() ?? ""
+    for source in sources {
+        match source.clone() {
+            Json.Object { .. } => {},
+            _ => continue,
+        }
+        let file: str = ec_jget_str(source.clone(), "file") ?? ""
+        let file_p: str = proto_relative_url_local(file)
+        let source_url: str = if base.len() > 0 {
+            urljoin_local(base, file_p.clone())
+        } else if has_url_scheme_slash(file_p.clone()) {
+            file_p.clone()
+        } else {
+            ""
+        }
+        if source_url.len() == 0 || urls.contains(source_url.clone()) {
+            continue
+        }
+        urls.push(source_url.clone())
+        let source_type: str = ec_jget_str(source.clone(), "type") ?? ""
+        let ext_opt: Option<str> = determine_ext_opt(source_url.clone(), mimetype2ext_local(source_type.clone()))
+        let ext_s: str = ext_opt.clone() ?? ""
+        if source_type == "hls" || ext_s == "m3u8" || source_url.contains("format=m3u8-aapl") {
+            continue
+        }
+        if source_type == "dash" || ext_s == "mpd" || source_url.contains("format=mpd-time-csf") {
+            continue
+        }
+        if ext_s == "smil" {
+            continue
+        }
+        if source_type.starts_with("audio") || ext_s == "oga" || ext_s == "aac" || ext_s == "mp3" || ext_s == "mpeg" || ext_s == "vorbis" {
+            let f: Info = Info.new()
+            f.set("url", Json.str(source_url.clone()))
+            f.set("vcodec", Json.str("none"))
+            match ext_opt.clone() {
+                .Some(e) => f.set("ext", Json.str(e)),
+                .None => f.set("ext", Json.Null),
+            }
+            formats.push(f)
+            continue
+        }
+        let format_id: Option<str> = ec_jget_str(source.clone(), "label")
+        let height: Option<i64> = jget_i64(source.clone(), "height")
+        if height is .None {
+            match format_id.clone() {
+                .Some(fid) => {
+                    if fid.len() > 0 {
+                        let res: Info = parse_resolution_local(fid.clone())
+                        height = info_get_i64(res.clone(), "height")
+                    }
+                },
+                .None => {},
+            }
+        }
+        let width: Option<i64> = jget_i64(source.clone(), "width")
+        let tbr: Option<i64> = match j_obj_get(source.clone(), "bitrate") {
+            .Some(v) => match j_as_i64(v) {
+                .Some(b) => .Some(b / 1000i64),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+        let filesize: Option<i64> = jget_i64(source.clone(), "filesize")
+        let a_format: Info = Info.new()
+        a_format.set("url", Json.str(source_url.clone()))
+        info_set_opt_int(mut a_format, "width", width)
+        info_set_opt_int(mut a_format, "height", height)
+        info_set_opt_int(mut a_format, "tbr", tbr)
+        info_set_opt_int(mut a_format, "filesize", filesize)
+        match ext_opt.clone() {
+            .Some(e) => a_format.set("ext", Json.str(e)),
+            .None => a_format.set("ext", Json.Null),
+        }
+        info_set_opt_str(mut a_format, "format_id", format_id.clone())
+        if source_url.starts_with("rtmp") {
+            a_format.set("ext", Json.str("flv"))
+            // split on ((?:mp4|mp3|flv):) maxsplit=1
+            let split_at: Option<u64> = .None
+            for prefix in ["mp4:", "mp3:", "flv:"] {
+                match find_opt(source_url, prefix) {
+                    .Some(idx) => {
+                        if idx > 0u64 && (split_at is .None || idx < (split_at ?? 0u64)) {
+                            split_at = .Some(idx)
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            match split_at {
+                .Some(idx) => {
+                    a_format.set("url", Json.str(sslice(source_url.clone(), 0u64, idx)))
+                    a_format.set("play_path", Json.str(sslice(source_url.clone(), idx, source_url.len())))
+                },
+                .None => {},
+            }
+        }
+        formats.push(a_format)
+    }
+    formats
+}
+
+pub fn InfoExtractor.parse_jwplayer_data_entries(ie: InfoExtractor, jwplayer_data: Json, video_id: str, require_title: bool, base_url: Option<str>) -> Vec<Info> fails { DlpError } {
     let entries: Vec<Info> = []
+    match jwplayer_data.clone() {
+        Json.Object { .. } => {},
+        _ => return entries,
+    }
+    let playlist_items: Vec<Json> = []
+    match ec_jget_list(jwplayer_data.clone(), "playlist") {
+        .Some(list) => playlist_items = list.clone(),
+        .None => {
+            playlist_items = [jwplayer_data.clone()]
+        },
+    }
+    for video_data in playlist_items {
+        match video_data.clone() {
+            Json.Object { .. } => {},
+            _ => continue,
+        }
+        let sources: Vec<Json> = match ec_jget_list(video_data.clone(), "sources") {
+            .Some(list) => list.clone(),
+            .None => {
+                let one: Vec<Json> = [video_data.clone()]
+                one
+            },
+        }
+        let this_video_id: str = if video_id.len() > 0 {
+            video_id
+        } else {
+            ec_jget_str(video_data.clone(), "mediaid") ?? ""
+        }
+        let formats: Vec<Info> = parse_jwplayer_formats(ie, sources, this_video_id.clone(), base_url)
+        let subs_info: Info = Info.new()
+        let tracks: Vec<Json> = ec_jget_list(video_data.clone(), "tracks") ?? []
+        for track in tracks.clone() {
+            let kind: str = ec_jget_str(track.clone(), "kind") ?? ""
+            let kind_l: str = std.text.ascii_lower_str(kind.clone())
+            if kind_l != "captions" && kind_l != "subtitles" {
+                continue
+            }
+            let file: str = ec_jget_str(track.clone(), "file") ?? ""
+            let base: str = base_url ?? ""
+            let track_url: str = if base.len() > 0 { urljoin_local(base.clone(), proto_relative_url_local(file)) } else { proto_relative_url_local(file) }
+            if track_url.len() == 0 {
+                continue
+            }
+            let label: str = ec_jget_str(track.clone(), "label") ?? "en"
+            let sub: Info = Info.new()
+            sub.set("url", Json.str(proto_relative_url_local(track_url)))
+            match subs_info.get(label.clone()) {
+                .Some(Json.List { items }) => {
+                    let list: Vec<Json> = items.clone()
+                    list.push(sub.to_json())
+                    subs_info.set(label.clone(), Json.List { items: list.clone() })
+                },
+                _ => {
+                    let list: Vec<Json> = [sub.to_json()]
+                    subs_info.set(label.clone(), Json.List { items: list.clone() })
+                },
+            }
+        }
+        let entry: Info = Info.new()
+        entry.set("id", Json.str(this_video_id.clone()))
+        let title_v: Option<Json> = j_obj_get(video_data.clone(), "title")
+        let _ = require_title
+        match unescape_or_none(title_v) {
+            .Some(t) => entry.set("title", Json.str(t.clone())),
+            .None => entry.set("title", Json.Null),
+        }
+        match ec_jget_str(video_data.clone(), "description") {
+            .Some(d) => entry.set("description", Json.str(clean_html_local(d.clone()))),
+            .None => entry.set("description", Json.Null),
+        }
+        let image_opt: Option<str> = ec_jget_str(video_data.clone(), "image")
+        let thumb_val: Option<str> = .None
+        match image_opt {
+            .Some(img) => {
+                let base: str = base_url ?? ""
+                let t: str = if base.len() > 0 { urljoin_local(base.clone(), proto_relative_url_local(img.clone())) } else { proto_relative_url_local(img.clone()) }
+                if t.len() > 0 {
+                    thumb_val = .Some(t.clone())
+                }
+            },
+            .None => {},
+        }
+        match thumb_val.clone() {
+            .Some(t) => entry.set("thumbnail", Json.str(t.clone())),
+            .None => entry.set("thumbnail", Json.Null),
+        }
+        let ts: Option<i64> = json_int_or_none_opt(j_obj_get(video_data.clone(), "pubdate"))
+        info_set_opt_int(mut entry, "timestamp", ts)
+        let dur_v: Option<Json> = j_obj_get(jwplayer_data, "duration")
+        if dur_v is .None || !ec_json_truthy(dur_v.clone().unwrap_or(Json.Null)) {
+            dur_v = j_obj_get(video_data.clone(), "duration")
+        }
+        let dur_opt: Option<f64> = match dur_v {
+            .Some(x) => parse_float_or_none(x),
+            .None => Option.None,
+        }
+        info_set_opt_f64(mut entry, "duration", dur_opt)
+        entry.set("subtitles", subs_info.to_json())
+        match ec_jget_str(video_data.clone(), "subtitle") {
+            .Some(s) => entry.set("alt_title", Json.str(clean_html_local(s.clone()))),
+            .None => entry.set("alt_title", Json.Null),
+        }
+        match ec_jget_str(video_data.clone(), "genre") {
+            .Some(s) => entry.set("genre", Json.str(clean_html_local(s.clone()))),
+            .None => entry.set("genre", Json.Null),
+        }
+        let channel_opt: Option<str> = ec_jget_str(video_data.clone(), "category")
+        if channel_opt is .None {
+            channel_opt = ec_jget_str(video_data.clone(), "channel")
+        }
+        match channel_opt {
+            .Some(s) => entry.set("channel", Json.str(clean_html_local(s.clone()))),
+            .None => entry.set("channel", Json.Null),
+        }
+        info_set_opt_int(mut entry, "season_number", json_int_or_none_opt(j_obj_get(video_data.clone(), "season")))
+        info_set_opt_int(mut entry, "episode_number", json_int_or_none_opt(j_obj_get(video_data.clone(), "episode")))
+        info_set_opt_int(mut entry, "release_year", json_int_or_none_opt(j_obj_get(video_data.clone(), "releasedate")))
+        info_set_opt_int(mut entry, "age_limit", json_int_or_none_opt(j_obj_get(video_data.clone(), "age_restriction")))
+        let transparent: bool = false
+        if formats.len() == 1u64 {
+            let u: str = info_get_str(formats[0].clone(), "url") ?? ""
+            if re_match_start("(?:http|//).*(?:youtube\\.com|youtu\\.be)/.+", u.clone()) {
+                transparent = true
+                entry.set("_type", Json.str("url_transparent"))
+                entry.set("url", Json.str(u.clone()))
+            }
+        }
+        if !transparent {
+            let fmt_json: Vec<Json> = []
+            for f in formats.clone() {
+                fmt_json.push(f.to_json())
+            }
+            entry.set("formats", Json.list(fmt_json))
+        }
+        entries.push(entry)
+    }
     entries
+}
+
+pub fn InfoExtractor.extract_jwplayer_data_html(ie: InfoExtractor, webpage: str, video_id: str, require_title: bool) -> Info fails { DlpError } {
+    let data: Json = match ie.find_jwplayer_data(webpage, video_id.clone()) {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let entries: Vec<Info> = ie.parse_jwplayer_data_entries(data, video_id.clone(), require_title, .None)?
+    if entries.len() == 1u64 {
+        return entries[0].clone()
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    let list: Vec<Json> = []
+    for e in entries {
+        list.push(e.to_json())
+    }
+    info.set("entries", Json.list(list))
+    info
+}
+
+pub fn InfoExtractor.extract_jwplayer_data(ie: InfoExtractor, jwplayer_data: Json, video_id: str) -> Vec<Info> fails { DlpError } {
+    ie.parse_jwplayer_data_entries(jwplayer_data, video_id, true, .None)?
 }

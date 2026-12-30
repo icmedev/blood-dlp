@@ -13,47 +13,2563 @@ pub struct InfoExtractor {
     pub ie_key: str = "",
     pub name: str = "",
     pub ydl: Option<YoutubeDL> = .None,
+    pub valid_url: Option<str> = .None,
+    pub netrc_machine: str = "",
+    pub supports_login: bool = false,
+    pub usenetrc: bool = false,
+    pub netrc_location: Option<str> = .None,
+    pub netrc_cmd: Option<str> = .None,
 }
 
 pub fn InfoExtractor.new(ie_key: str, name: str) -> InfoExtractor {
     InfoExtractor { ie_key: ie_key.clone(), name: name.clone() }
 }
 
+// ---------------------------------------------------------------------------
+// Generic value helpers (local; used because jsonx/utils helpers are stubs)
+// ---------------------------------------------------------------------------
+
+pub fn fmt_f64(v: f64) -> str {
+    let t: str = std.text.show(v)
+    if t.contains(".") || t.contains("e") || t.contains("E") || t.contains("n") || t.contains("N") {
+        t
+    } else {
+        "$t.0"
+    }
+}
+
+pub fn jf64(v: f64) -> Json {
+    Json.Num { text: fmt_f64(v), is_int: false }
+}
+
+pub fn jint(v: i64) -> Json {
+    Json.int(v)
+}
+
+pub fn jnull() -> Json {
+    Json.Null
+}
+
+pub fn jlist(items: Vec<Json>) -> Json {
+    Json.List { items: items.clone() }
+}
+
+pub fn jstr(v: str) -> Json {
+    Json.str(v)
+}
+
+pub fn jbool(v: bool) -> Json {
+    Json.bool(v)
+}
+
+pub fn j_is_null(v: Json) -> bool {
+    match v {
+        Json.Null => true,
+        _ => false,
+    }
+}
+
+pub fn j_obj_get(v: Json, key: str) -> Option<Json> {
+    match v {
+        Json.Object { keys, values } => {
+            let found: Option<Json> = .None
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    found = .Some(values[i].clone())
+                }
+            }
+            found
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn j_obj_get_last_view_len(v: Json, key: str) -> u64 {
+    let _ = key
+    let _ = v
+    0
+}
+
+pub fn j_obj_keys(v: Json) -> Vec<str> {
+    match v {
+        Json.Object { keys, .. } => keys.clone(),
+        _ => {
+            let out: Vec<str> = []
+            out
+        },
+    }
+}
+
+pub fn j_as_str(v: Json) -> Option<str> {
+    match v {
+        Json.Str { v } => .Some(v.clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn j_as_bool(v: Json) -> Option<bool> {
+    match v {
+        Json.Bool { v } => .Some(v),
+        _ => Option.None,
+    }
+}
+
+pub fn j_as_i64(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { text, is_int } => {
+            if is_int {
+                ec_parse_i64_opt(text)
+            } else {
+                match ec_parse_f64_opt(text) {
+                    .Some(f) => .Some(f.to_i64()),
+                    .None => Option.None,
+                }
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn j_as_f64(v: Json) -> Option<f64> {
+    match v {
+        Json.Num { text, .. } => ec_parse_f64_opt(text),
+        _ => Option.None,
+    }
+}
+
+pub fn j_at(v: Json, i: u64) -> Json {
+    match v {
+        Json.List { items } => match items.get_cloned(i) {
+            .Some(x) => x.clone(),
+            .None => Json.Null,
+        },
+        _ => Json.Null,
+    }
+}
+
+pub fn j_as_list(v: Json) -> Option<Vec<Json>> {
+    match v {
+        Json.List { items } => .Some(items.clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn j_as_object(v: Json) -> Option<Info> {
+    match v {
+        Json.Object { keys, values } => {
+            let info: Info = Info.new()
+            for i in 0..keys.len() {
+                info.set(keys[i].clone(), values[i].clone())
+            }
+            .Some(info)
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn ec_jget_str(v: Json, key: str) -> Option<str> {
+    match j_obj_get(v, key) {
+        .Some(x) => j_as_str(x),
+        .None => Option.None,
+    }
+}
+
+pub fn jget_i64(v: Json, key: str) -> Option<i64> {
+    match j_obj_get(v, key) {
+        .Some(x) => j_as_i64(x),
+        .None => Option.None,
+    }
+}
+
+pub fn jget_f64(v: Json, key: str) -> Option<f64> {
+    match j_obj_get(v, key) {
+        .Some(x) => j_as_f64(x),
+        .None => Option.None,
+    }
+}
+
+pub fn ec_jget_bool(v: Json, key: str) -> Option<bool> {
+    match j_obj_get(v, key) {
+        .Some(x) => j_as_bool(x),
+        .None => Option.None,
+    }
+}
+
+pub fn ec_jget_list(v: Json, key: str) -> Option<Vec<Json>> {
+    match j_obj_get(v, key) {
+        .Some(x) => j_as_list(x),
+        .None => Option.None,
+    }
+}
+
+pub fn jget_obj(v: Json, key: str) -> Option<Info> {
+    match j_obj_get(v, key) {
+        .Some(x) => j_as_object(x),
+        .None => Option.None,
+    }
+}
+
+pub fn info_set_str(mut info: Info, key: str, value: str) {
+    info.set(key, Json.str(value))
+}
+
+pub fn info_set_opt_str(mut info: Info, key: str, value: Option<str>) {
+    match value {
+        .Some(v) => info.set(key, Json.str(v)),
+        .None => info.set(key, Json.Null),
+    }
+}
+
+pub fn info_set_int(mut info: Info, key: str, value: i64) {
+    info.set(key, Json.int(value))
+}
+
+pub fn info_set_opt_int(mut info: Info, key: str, value: Option<i64>) {
+    match value {
+        .Some(v) => info.set(key, Json.int(v)),
+        .None => info.set(key, Json.Null),
+    }
+}
+
+pub fn info_set_f64(mut info: Info, key: str, value: f64) {
+    info.set(key, jf64(value))
+}
+
+pub fn info_set_opt_f64(mut info: Info, key: str, value: Option<f64>) {
+    match value {
+        .Some(v) => info.set(key, jf64(v)),
+        .None => info.set(key, Json.Null),
+    }
+}
+
+pub fn info_set_bool(mut info: Info, key: str, value: bool) {
+    info.set(key, Json.bool(value))
+}
+
+pub fn info_set_null(mut info: Info, key: str) {
+    info.set(key, Json.Null)
+}
+
+pub fn info_set_json(mut info: Info, key: str, value: Json) {
+    info.set(key, value)
+}
+
+/// Local workaround for jsonx.Info.remove, which shifts keys but leaves a Null value slot.
+pub fn info_remove(info: Info, key: str) -> Info {
+    let out: Info = Info.new()
+    for e in info.entries() {
+        if e.0 != key {
+            out.set(e.0.clone(), e.1.clone())
+        }
+    }
+    out
+}
+
+pub fn info_get_str(info: Info, key: str) -> Option<str> {
+    match info.get(key) {
+        .Some(v) => j_as_str(v),
+        .None => Option.None,
+    }
+}
+
+pub fn info_get_i64(info: Info, key: str) -> Option<i64> {
+    match info.get(key) {
+        .Some(v) => j_as_i64(v),
+        .None => Option.None,
+    }
+}
+
+pub fn info_get_f64(info: Info, key: str) -> Option<f64> {
+    match info.get(key) {
+        .Some(v) => j_as_f64(v),
+        .None => Option.None,
+    }
+}
+
+pub fn info_get_bool(info: Info, key: str) -> Option<bool> {
+    match info.get(key) {
+        .Some(v) => j_as_bool(v),
+        .None => Option.None,
+    }
+}
+
+pub fn info_get_list(info: Info, key: str) -> Option<Vec<Json>> {
+    match info.get(key) {
+        .Some(v) => j_as_list(v),
+        .None => Option.None,
+    }
+}
+
+pub fn info_get_obj(info: Info, key: str) -> Option<Info> {
+    match info.get(key) {
+        .Some(v) => j_as_object(v),
+        .None => Option.None,
+    }
+}
+
+pub fn info_get_json(info: Info, key: str) -> Option<Json> {
+    info.get(key)
+}
+
+/// True when `key` exists and its value is neither absent nor JSON null.
+pub fn info_has_value(info: Info, key: str) -> bool {
+    match info.get(key) {
+        .Some(v) => !j_is_null(v),
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// String / number parsing helpers
+// ---------------------------------------------------------------------------
+
+pub fn sslice(s: str, a: u64, b: u64) -> str {
+    if a <= b && b <= s.len() {
+        let out: str = s[a..b].clone()
+        out
+    } else {
+        ""
+    }
+}
+
+pub fn find_opt(s: str, needle: str) -> Option<u64> {
+    let r: Option<u64> = try { .Some(s.find(needle)?) } catch { NotFound { .. } => .None }
+    r
+}
+
+pub fn rfind_opt(s: str, needle: str) -> Option<u64> {
+    if needle.len() == 0 {
+        return .Some(s.len())
+    }
+    if needle.len() > s.len() {
+        return Option.None
+    }
+    let b: Vec<u8> = std.bytes.of_str(s)
+    let n: Vec<u8> = std.bytes.of_str(needle)
+    let last: u64 = b.len() - n.len()
+    let found: Option<u64> = .None
+    for off in 0..=last {
+        let at: u64 = last - off
+        let ok: bool = true
+        for j in 0..n.len() {
+            if b[at + j] != n[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            found = .Some(at)
+            break
+        }
+    }
+    found
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+pub fn ec_hex_val(b: u8) -> u8 {
+    if is_ascii_digit(b) {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 55u8
+    } else {
+        0u8
+    }
+}
+
+pub fn ec_parse_i64_opt(s: str) -> Option<i64> {
+    let t: str = s.trim().clone()
+    if t.len() == 0 {
+        return Option.None
+    }
+    let b: Vec<u8> = std.bytes.of_str(t)
+    let i: u64 = 0
+    if b[0] == 45u8 || b[0] == 43u8 {
+        i = 1
+    }
+    if i >= b.len() {
+        return Option.None
+    }
+    let ok: bool = true
+    while i < b.len() {
+        if !is_ascii_digit(b[i]) {
+            ok = false
+            break
+        }
+        i += 1
+    }
+    if !ok {
+        return Option.None
+    }
+    let v: i64 = std.num.parse_i64(t) ?? 0i64
+    .Some(v)
+}
+
+pub fn ec_parse_f64_opt(s: str) -> Option<f64> {
+    let t: str = s.trim().clone()
+    if t.len() == 0 {
+        return Option.None
+    }
+    let b: Vec<u8> = std.bytes.of_str(t)
+    let i: u64 = 0
+    if b[0] == 45u8 || b[0] == 43u8 {
+        i = 1
+    }
+    let digits: u64 = 0
+    while i < b.len() && is_ascii_digit(b[i]) {
+        digits += 1
+        i += 1
+    }
+    if i < b.len() && b[i] == 46u8 {
+        i += 1
+        while i < b.len() && is_ascii_digit(b[i]) {
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 {
+        return Option.None
+    }
+    if i < b.len() && (b[i] == 101u8 || b[i] == 69u8) {
+        i += 1
+        if i < b.len() && (b[i] == 43u8 || b[i] == 45u8) {
+            i += 1
+        }
+        let ed: u64 = 0
+        while i < b.len() && is_ascii_digit(b[i]) {
+            ed += 1
+            i += 1
+        }
+        if ed == 0 {
+            return Option.None
+        }
+    }
+    if i != b.len() {
+        return Option.None
+    }
+    let v: f64 = std.num.parse_f64(t) ?? 0.0
+    .Some(v)
+}
+
+pub fn int_or_none_s(v: Option<str>) -> Option<i64> {
+    match v {
+        .Some(s) => ec_parse_i64_opt(s),
+        .None => Option.None,
+    }
+}
+
+pub fn float_or_none_s(v: Option<str>) -> Option<f64> {
+    match v {
+        .Some(s) => ec_parse_f64_opt(s),
+        .None => Option.None,
+    }
+}
+
+pub fn str_to_int_local(s: str) -> Option<i64> {
+    let cleaned: str = s.replace(",", "").replace(".", "").replace("+", "")
+    ec_parse_i64_opt(cleaned)
+}
+
+pub fn trunc_i64(v: f64) -> i64 {
+    v.to_i64()
+}
+
+pub fn json_int_or_none(v: Json) -> Option<i64> {
+    j_as_i64(v)
+}
+
+pub fn json_float_or_none(v: Json) -> Option<f64> {
+    j_as_f64(v)
+}
+
+// ---------------------------------------------------------------------------
+// Local JSON parser (order-preserving, duplicate keys, exact number text)
+// ---------------------------------------------------------------------------
+
+priv struct EcJsonParser {
+    b: Vec<u8>,
+    i: u64,
+    lenient: bool,
+}
+
+priv fn jp_skip_ws(mut p: EcJsonParser) {
+    while p.i < p.b.len() {
+        let c: u8 = p.b[p.i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            p.i += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn utf8_encode_cp(cp: u32, mut out: Vec<u8>) {
+    if cp <= 0x7Fu32 {
+        out.push(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push((0xC0u32 | (cp >> 6)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push((0xE0u32 | (cp >> 12)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (cp >> 18)).to_u8())
+        out.push((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn jp_parse_string(mut p: EcJsonParser) -> str fails { DlpError } {
+    // p.i points at opening quote
+    p.i += 1
+    let out: str = ""
+    let done: bool = false
+    while p.i < p.b.len() && !done {
+        let c: u8 = p.b[p.i]
+        if c == 34u8 {
+            p.i += 1
+            done = true
+        } else if c == 92u8 {
+            p.i += 1
+            if p.i >= p.b.len() {
+                fail DlpError.make(.Json, "unterminated string escape")
+            }
+            let e: u8 = p.b[p.i]
+            p.i += 1
+            if e == 34u8 {
+                out.push("\"")
+            } else if e == 92u8 {
+                out.push("\\")
+            } else if e == 47u8 {
+                out.push("/")
+            } else if e == 98u8 {
+                out.push("\u{08}")
+            } else if e == 102u8 {
+                out.push("\u{0C}")
+            } else if e == 110u8 {
+                out.push("\n")
+            } else if e == 114u8 {
+                out.push("\r")
+            } else if e == 116u8 {
+                out.push("\t")
+            } else if e == 117u8 {
+                if p.i + 4 > p.b.len() {
+                    fail DlpError.make(.Json, "bad unicode escape")
+                }
+                let cp: u32 = 0u32
+                for k in 0..4 {
+                    let hb: u8 = p.b[p.i + k]
+                    if !is_ascii_hex(hb) {
+                        fail DlpError.make(.Json, "bad unicode escape")
+                    }
+                    cp = (cp << 4) | ec_hex_val(hb).to_u32()
+                }
+                p.i += 4
+                if cp >= 0xD800u32 && cp <= 0xDBFFu32 && p.i + 6 <= p.b.len() && p.b[p.i] == 92u8 && p.b[p.i + 1] == 117u8 {
+                    let low: u32 = 0u32
+                    for k in 0..4 {
+                        low = (low << 4) | ec_hex_val(p.b[p.i + 2 + k]).to_u32()
+                    }
+                    if low >= 0xDC00u32 && low <= 0xDFFFu32 {
+                        cp = 0x10000u32 + ((cp - 0xD800u32) << 10) + (low - 0xDC00u32)
+                        p.i += 6
+                    }
+                }
+                let enc: Vec<u8> = []
+                utf8_encode_cp(cp, mut enc)
+                out.push(std.text.from_utf8(enc) ?? "")
+            } else {
+                out.push(std.text.from_utf8_slice([e]) ?? "")
+            }
+        } else {
+            // copy raw byte; may be multi-byte UTF-8 sequence
+            let start: u64 = p.i
+            p.i += 1
+            while p.i < p.b.len() {
+                let d: u8 = p.b[p.i]
+                if d == 34u8 || d == 92u8 {
+                    break
+                }
+                p.i += 1
+            }
+            out.push(std.text.from_utf8_lossy(sslice_bytes(p.b.clone(), start, p.i).view_of()))
+        }
+    }
+    if !done {
+        fail DlpError.make(.Json, "unterminated string")
+    }
+    out
+}
+
+priv fn sslice_bytes(b: Vec<u8>, a: u64, e: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if a <= e && e <= b.len() {
+        for i in a..e {
+            out.push(b[i])
+        }
+    }
+    out
+}
+
+priv fn jp_parse_value(mut p: EcJsonParser) -> Json fails { DlpError } {
+    jp_skip_ws(mut p)
+    if p.i >= p.b.len() {
+        fail DlpError.make(.Json, "unexpected end of JSON")
+    }
+    let c: u8 = p.b[p.i]
+    if c == 123u8 {
+        p.i += 1
+        let keys: Vec<str> = []
+        let values: Vec<Json> = []
+        let first: bool = true
+        let done: bool = false
+        while p.i < p.b.len() && !done {
+            jp_skip_ws(mut p)
+            if p.i >= p.b.len() {
+                fail DlpError.make(.Json, "unterminated object")
+            }
+            if p.b[p.i] == 125u8 {
+                p.i += 1
+                done = true
+                continue
+            }
+            if !first {
+                if p.b[p.i] != 44u8 {
+                    fail DlpError.make(.Json, "expected comma in object")
+                }
+                p.i += 1
+                jp_skip_ws(mut p)
+                if p.i < p.b.len() && p.b[p.i] == 125u8 && p.lenient {
+                    p.i += 1
+                    done = true
+                    continue
+                }
+            }
+            first = false
+            jp_skip_ws(mut p)
+            if p.i >= p.b.len() || p.b[p.i] != 34u8 {
+                fail DlpError.make(.Json, "expected object key")
+            }
+            let k: str = jp_parse_string(mut p)?
+            jp_skip_ws(mut p)
+            if p.i >= p.b.len() || p.b[p.i] != 58u8 {
+                fail DlpError.make(.Json, "expected colon")
+            }
+            p.i += 1
+            let v: Json = jp_parse_value(mut p)?
+            keys.push(k.clone())
+            values.push(v.clone())
+        }
+        if !done {
+            fail DlpError.make(.Json, "unterminated object")
+        }
+        return Json.Object { keys: keys.clone(), values: values.clone() }
+    }
+    if c == 91u8 {
+        p.i += 1
+        let items: Vec<Json> = []
+        let first: bool = true
+        let done: bool = false
+        while p.i < p.b.len() && !done {
+            jp_skip_ws(mut p)
+            if p.i >= p.b.len() {
+                fail DlpError.make(.Json, "unterminated array")
+            }
+            if p.b[p.i] == 93u8 {
+                p.i += 1
+                done = true
+                continue
+            }
+            if !first {
+                if p.b[p.i] != 44u8 {
+                    fail DlpError.make(.Json, "expected comma in array")
+                }
+                p.i += 1
+                jp_skip_ws(mut p)
+                if p.i < p.b.len() && p.b[p.i] == 93u8 && p.lenient {
+                    p.i += 1
+                    done = true
+                    continue
+                }
+            }
+            first = false
+            let v: Json = jp_parse_value(mut p)?
+            items.push(v.clone())
+        }
+        if !done {
+            fail DlpError.make(.Json, "unterminated array")
+        }
+        return Json.List { items: items.clone() }
+    }
+    if c == 34u8 {
+        let s: str = jp_parse_string(mut p)?
+        return Json.Str { v: s.clone() }
+    }
+    if c == 116u8 {
+        if p.i + 4 <= p.b.len() && sslice_bytes(p.b.clone(), p.i, p.i + 4) == [116u8, 114u8, 117u8, 101u8] {
+            p.i += 4
+            return Json.Bool { v: true }
+        }
+        fail DlpError.make(.Json, "bad literal")
+    }
+    if c == 102u8 {
+        if p.i + 5 <= p.b.len() && sslice_bytes(p.b.clone(), p.i, p.i + 5) == [102u8, 97u8, 108u8, 115u8, 101u8] {
+            p.i += 5
+            return Json.Bool { v: false }
+        }
+        fail DlpError.make(.Json, "bad literal")
+    }
+    if c == 110u8 {
+        if p.i + 4 <= p.b.len() && sslice_bytes(p.b.clone(), p.i, p.i + 4) == [110u8, 117u8, 108u8, 108u8] {
+            p.i += 4
+            return Json.Null
+        }
+        fail DlpError.make(.Json, "bad literal")
+    }
+    if c == 45u8 || is_ascii_digit(c) {
+        let start: u64 = p.i
+        if p.b[p.i] == 45u8 {
+            p.i += 1
+        }
+        let is_int: bool = true
+        while p.i < p.b.len() && is_ascii_digit(p.b[p.i]) {
+            p.i += 1
+        }
+        if p.i < p.b.len() && p.b[p.i] == 46u8 {
+            is_int = false
+            p.i += 1
+            while p.i < p.b.len() && is_ascii_digit(p.b[p.i]) {
+                p.i += 1
+            }
+        }
+        if p.i < p.b.len() && (p.b[p.i] == 101u8 || p.b[p.i] == 69u8) {
+            is_int = false
+            p.i += 1
+            if p.i < p.b.len() && (p.b[p.i] == 43u8 || p.b[p.i] == 45u8) {
+                p.i += 1
+            }
+            while p.i < p.b.len() && is_ascii_digit(p.b[p.i]) {
+                p.i += 1
+            }
+        }
+        let text: str = std.text.from_utf8_lossy(sslice_bytes(p.b.clone(), start, p.i).view_of())
+        return Json.Num { text: text.clone(), is_int: is_int }
+    }
+    fail DlpError.make(.Json, "unexpected JSON character")
+}
+
+/// Parses JSON text. `lenient` allows trailing commas; `ignore_extra` ignores trailing bytes.
+pub fn parse_json_local(text: str, lenient: bool, ignore_extra: bool) -> Json fails { DlpError } {
+    let p: EcJsonParser = EcJsonParser { b: std.bytes.of_str(text), i: 0, lenient: lenient }
+    let v: Json = jp_parse_value(mut p)?
+    if !ignore_extra {
+        jp_skip_ws(mut p)
+        if p.i != p.b.len() {
+            fail DlpError.make(.Json, "extra data after JSON value")
+        }
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// URL helpers
+// ---------------------------------------------------------------------------
+
+pub fn has_url_scheme_slash(path: str) -> bool {
+    if path.starts_with("//") {
+        return true
+    }
+    let b: Vec<u8> = std.bytes.of_str(path)
+    if b.len() == 0 || !is_ascii_alpha(b[0]) {
+        return false
+    }
+    let i: u64 = 1
+    while i < b.len() {
+        let c: u8 = b[i]
+        if is_ascii_alpha(c) || is_ascii_digit(c) || c == 43u8 || c == 45u8 || c == 46u8 {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i + 1 < b.len() && b[i] == 58u8 && b[i + 1] == 47u8 && i + 2 < b.len() && b[i + 2] == 47u8 {
+        return true
+    }
+    false
+}
+
+pub fn remove_dot_segments_local(path: str) -> str {
+    let is_abs: bool = path.starts_with("/")
+    let parts: Vec<str> = path.split("/")
+    let out: Vec<str> = []
+    for part in parts {
+        if part == "." {
+            continue
+        }
+        if part == ".." {
+            if out.len() > 0 {
+                let dropped: Option<str> = out.try_pop()
+                let _ = dropped
+            }
+            continue
+        }
+        if part.len() == 0 {
+            continue
+        }
+        out.push(part.clone())
+    }
+    let joined: str = std.text.join(out, "/")
+    if is_abs {
+        if joined.len() == 0 {
+            "/"
+        } else {
+            "/$joined"
+        }
+    } else {
+        joined
+    }
+}
+
+pub fn urljoin_local(base: str, path: str) -> str {
+    if path.len() == 0 {
+        return ""
+    }
+    if has_url_scheme_slash(path) {
+        return path.clone()
+    }
+    if base.len() == 0 || (!base.starts_with("http://") && !base.starts_with("https://") && !base.starts_with("//")) {
+        return path.clone()
+    }
+    // split base into origin and path
+    let scheme_end: Option<u64> = find_opt(base, "://")
+    let origin_start: u64 = 0
+    let origin_end: u64 = 0
+    if scheme_end is .Some(se) {
+        let rest: str = sslice(base, se + 3, base.len())
+        let slash: Option<u64> = find_opt(rest, "/")
+        match slash {
+            .Some(sl) => origin_end = se + 3 + sl,
+            .None => origin_end = base.len(),
+        }
+    } else if base.starts_with("//") {
+        let rest: str = sslice(base, 2, base.len())
+        let slash: Option<u64> = find_opt(rest, "/")
+        match slash {
+            .Some(sl) => origin_end = 2 + sl,
+            .None => origin_end = base.len(),
+        }
+    } else {
+        return path.clone()
+    }
+    let origin: str = sslice(base, origin_start, origin_end)
+    // strip query/fragment from base path
+    let base_rest: str = sslice(base, origin_end, base.len())
+    match find_opt(base_rest, "?") {
+        .Some(q) => base_rest = sslice(base_rest, 0, q),
+        .None => {},
+    }
+    match find_opt(base_rest, "#") {
+        .Some(h) => base_rest = sslice(base_rest, 0, h),
+        .None => {},
+    }
+    if path.starts_with("/") {
+        return "${origin}${remove_dot_segments_local(path)}"
+    }
+    if path.starts_with("?") {
+        return "${origin}${base_rest}${path}"
+    }
+    if path.starts_with("#") {
+        return "${origin}${base_rest}${path}"
+    }
+    // relative path
+    let dir: str = ""
+    match rfind_opt(base_rest, "/") {
+        .Some(sl) => dir = sslice(base_rest, 0, sl + 1),
+        .None => dir = "/",
+    }
+    let combined: str = "${dir}${path}"
+    "${origin}${remove_dot_segments_local(combined)}"
+}
+
+pub fn base_url_local(url: str) -> str {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return ""
+    }
+    let cut: u64 = url.len()
+    match find_opt(url, "?") {
+        .Some(q) => {
+            if q < cut {
+                cut = q
+            }
+        },
+        .None => {},
+    }
+    match find_opt(url, "#") {
+        .Some(h) => {
+            if h < cut {
+                cut = h
+            }
+        },
+        .None => {},
+    }
+    let head: str = sslice(url, 0, cut)
+    match rfind_opt(head, "/") {
+        .Some(sl) => sslice(url, 0, sl + 1),
+        .None => "",
+    }
+}
+
+pub fn proto_relative_url_local(url: str) -> str {
+    if url.starts_with("//") {
+        "https:$url"
+    } else {
+        url.clone()
+    }
+}
+
+pub fn url_or_none_local(url: Option<str>) -> Option<str> {
+    match url {
+        .Some(u) => {
+            let t: str = u.trim()
+            if t.len() == 0 {
+                Option.None
+            } else if t.starts_with("http://") || t.starts_with("https://") || t.starts_with("//")
+                || t.starts_with("rtmp") || t.starts_with("ftp://") || t.starts_with("ftps://")
+                || t.starts_with("ws://") || t.starts_with("wss://") {
+                .Some(t.clone())
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XML parser (minimal DOM, local names)
+// ---------------------------------------------------------------------------
+
+pub struct XmlNode {
+    pub tag: str,
+    pub attrs: Vec<(str, str)>,
+    pub text: str,
+    pub children: Vec<XmlNode>,
+}
+
+priv struct EcXmlParser {
+    b: Vec<u8>,
+    i: u64,
+}
+
+pub fn local_name(name: str) -> str {
+    match rfind_opt(name, ":") {
+        .Some(c) => sslice(name, c + 1, name.len()),
+        .None => name.clone(),
+    }
+}
+
+pub fn xml_attr(node: XmlNode, name: str) -> Option<str> {
+    for a in node.attrs {
+        if a.0 == name {
+            return .Some(a.1.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn xml_child(node: XmlNode, name: str) -> Option<XmlNode> {
+    for c in node.children {
+        if c.tag == name {
+            return .Some(c.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn xml_children(node: XmlNode, name: str) -> Vec<XmlNode> {
+    let out: Vec<XmlNode> = []
+    for c in node.children {
+        if c.tag == name {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+pub fn xml_text(node: XmlNode) -> str {
+    node.text.trim()
+}
+
+priv fn xml_starts(p: EcXmlParser, s: str) -> bool {
+    let n: Vec<u8> = std.bytes.of_str(s)
+    if p.i + n.len() > p.b.len() {
+        return false
+    }
+    for k in 0..n.len() {
+        if p.b[p.i + k] != n[k] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn xml_skip_ws(mut p: EcXmlParser) {
+    while p.i < p.b.len() {
+        let c: u8 = p.b[p.i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            p.i += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn xml_skip_to(mut p: EcXmlParser, end: str) {
+    let n: Vec<u8> = std.bytes.of_str(end)
+    let found: bool = false
+    while p.i < p.b.len() && !found {
+        if p.i + n.len() <= p.b.len() {
+            let ok: bool = true
+            for k in 0..n.len() {
+                if p.b[p.i + k] != n[k] {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                p.i += n.len()
+                found = true
+                continue
+            }
+        }
+        p.i += 1
+    }
+}
+
+priv fn xml_parse_element(mut p: EcXmlParser, depth: u64) -> XmlNode fails { DlpError } {
+    if depth > 100u64 {
+        fail DlpError.make(.Extractor, "XML nesting too deep")
+    }
+    xml_skip_ws(mut p)
+    if p.i >= p.b.len() || p.b[p.i] != 60u8 {
+        fail DlpError.make(.Extractor, "expected '<'")
+    }
+    p.i += 1
+    let name_start: u64 = p.i
+    while p.i < p.b.len() {
+        let c: u8 = p.b[p.i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 62u8 || c == 47u8 {
+            break
+        }
+        p.i += 1
+    }
+    let raw_name: str = std.text.from_utf8_lossy(sslice_bytes(p.b.clone(), name_start, p.i).view_of())
+    let tag: str = local_name(raw_name)
+    let attrs: Vec<(str, str)> = []
+    let self_closing: bool = false
+    let open_done: bool = false
+    while p.i < p.b.len() && !open_done {
+        xml_skip_ws(mut p)
+        if p.i >= p.b.len() {
+            fail DlpError.make(.Extractor, "unterminated XML tag")
+        }
+        let c: u8 = p.b[p.i]
+        if c == 62u8 {
+            p.i += 1
+            open_done = true
+            continue
+        }
+        if c == 47u8 {
+            p.i += 1
+            if p.i < p.b.len() && p.b[p.i] == 62u8 {
+                p.i += 1
+            }
+            self_closing = true
+            open_done = true
+            continue
+        }
+        let an_start: u64 = p.i
+        while p.i < p.b.len() {
+            let d: u8 = p.b[p.i]
+            if d == 61u8 || d == 32u8 || d == 9u8 || d == 10u8 || d == 13u8 || d == 62u8 || d == 47u8 {
+                break
+            }
+            p.i += 1
+        }
+        let an_raw: str = std.text.from_utf8_lossy(sslice_bytes(p.b.clone(), an_start, p.i).view_of())
+        let aname: str = local_name(an_raw)
+        xml_skip_ws(mut p)
+        let aval: str = ""
+        if p.i < p.b.len() && p.b[p.i] == 61u8 {
+            p.i += 1
+            xml_skip_ws(mut p)
+            if p.i < p.b.len() && (p.b[p.i] == 34u8 || p.b[p.i] == 39u8) {
+                let q: u8 = p.b[p.i]
+                p.i += 1
+                let vs: u64 = p.i
+                while p.i < p.b.len() && p.b[p.i] != q {
+                    p.i += 1
+                }
+                aval = std.text.from_utf8_lossy(sslice_bytes(p.b.clone(), vs, p.i).view_of())
+                if p.i < p.b.len() {
+                    p.i += 1
+                }
+            } else {
+                let vs: u64 = p.i
+                while p.i < p.b.len() {
+                    let d: u8 = p.b[p.i]
+                    if d == 32u8 || d == 9u8 || d == 10u8 || d == 13u8 || d == 62u8 {
+                        break
+                    }
+                    p.i += 1
+                }
+                aval = std.text.from_utf8_lossy(sslice_bytes(p.b.clone(), vs, p.i).view_of())
+            }
+            aval = html.decode_entities(aval)
+        }
+        attrs.push((aname.clone(), aval.clone()))
+    }
+    if self_closing {
+        return XmlNode { tag: tag.clone(), attrs: attrs.clone(), text: "", children: [] }
+    }
+    let text_out: str = ""
+    let children: Vec<XmlNode> = []
+    let closed: bool = false
+    while p.i < p.b.len() && !closed {
+        if p.b[p.i] == 60u8 {
+            if p.i + 1 < p.b.len() && p.b[p.i + 1] == 47u8 {
+                // closing tag
+                xml_skip_to(mut p, ">")
+                closed = true
+                continue
+            }
+            if p.i + 3 < p.b.len() && p.b[p.i + 1] == 33u8 && p.b[p.i + 2] == 45u8 && p.b[p.i + 3] == 45u8 {
+                p.i += 4
+                xml_skip_to(mut p, "-->")
+                continue
+            }
+            if p.i + 1 < p.b.len() && p.b[p.i + 1] == 33u8 {
+                xml_skip_to(mut p, ">")
+                continue
+            }
+            let child: XmlNode = xml_parse_element(mut p, depth + 1)?
+            children.push(child.clone())
+        } else {
+            let ts: u64 = p.i
+            while p.i < p.b.len() && p.b[p.i] != 60u8 {
+                p.i += 1
+            }
+            let chunk: str = std.text.from_utf8_lossy(sslice_bytes(p.b.clone(), ts, p.i).view_of())
+            if children.len() == 0 {
+                text_out.push(html.decode_entities(chunk))
+            }
+        }
+    }
+    XmlNode { tag: tag.clone(), attrs: attrs.clone(), text: text_out.clone(), children: children.clone() }
+}
+
+pub fn parse_xml_doc(text: str) -> Option<XmlNode> {
+    let p: EcXmlParser = EcXmlParser { b: std.bytes.of_str(text), i: 0 }
+    // skip prolog
+    let guard: u64 = 0
+    while p.i < p.b.len() && guard < 10000 {
+        guard += 1
+        xml_skip_ws(mut p)
+        if p.i >= p.b.len() {
+            return Option.None
+        }
+        if p.b[p.i] == 60u8 {
+            if xml_starts(p, "<?") {
+                p.i += 2
+                xml_skip_to(mut p, "?>")
+                continue
+            }
+            if xml_starts(p, "<!--") {
+                p.i += 4
+                xml_skip_to(mut p, "-->")
+                continue
+            }
+            if xml_starts(p, "<!") {
+                xml_skip_to(mut p, ">")
+                continue
+            }
+            let r: Result<XmlNode, DlpError> = try { xml_parse_element(mut p, 0)? }
+            match r {
+                .Ok(n) => return .Some(n),
+                .Err(_) => return Option.None,
+            }
+        }
+        return Option.None
+    }
+    Option.None
+}
+
+pub fn xml_to_json(node: XmlNode) -> Json {
+    let attrs_info: Info = Info.new()
+    for a in node.attrs {
+        attrs_info.set(a.0.clone(), Json.str(a.1.clone()))
+    }
+    let kids: Vec<Json> = []
+    for c in node.children {
+        kids.push(xml_to_json(c.clone()))
+    }
+    let obj: Info = Info.new()
+    obj.set("tag", Json.str(node.tag.clone()))
+    obj.set("attrs", attrs_info.to_json())
+    obj.set("text", Json.str(node.text.clone()))
+    obj.set("children", Json.list(kids))
+    obj.to_json()
+}
+
+// ---------------------------------------------------------------------------
+// Regex helpers
+// ---------------------------------------------------------------------------
+
+pub fn re_compile_opt(pattern: str) -> Option<regex.Matcher> {
+    let r: Result<regex.Matcher, regex.Refused> = try { regex.Matcher.compile(pattern, regex.CompileOptions {})? }
+    match r {
+        .Ok(m) => .Some(m),
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn re_text_idx(pattern: str, hay: str, idx: u64) -> Option<str> {
+    let m = re_compile_opt(pattern)?
+    let caps = m.captures(hay)?
+    caps.text(hay, idx)
+}
+
+pub fn re_text_named(pattern: str, hay: str, name: str) -> Option<str> {
+    let m = re_compile_opt(pattern)?
+    let idx = m.capture_index(name)?
+    let caps = m.captures(hay)?
+    caps.text(hay, idx)
+}
+
+pub fn re_first_group(pattern: str, hay: str) -> Option<str> {
+    let m = re_compile_opt(pattern)?
+    let caps = m.captures(hay)?
+    let n: u64 = caps.len()
+    if n <= 1u64 {
+        return caps.text(hay, 0u64)
+    }
+    let found: Option<str> = .None
+    for i in 1..n {
+        if found is .None {
+            match caps.text(hay, i) {
+                .Some(t) => found = .Some(t),
+                .None => {},
+            }
+        }
+    }
+    found
+}
+
+pub fn re_is_match(pattern: str, hay: str) -> bool {
+    match re_compile_opt(pattern) {
+        .Some(m) => m.captures(hay).is_some(),
+        .None => false,
+    }
+}
+
+pub fn re_find_all_group1(pattern: str, hay: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match re_compile_opt(pattern) {
+        .Some(m) => {
+            let all: Vec<regex.Captures> = m.captures_all(hay)
+            for caps in all {
+                match caps.text(hay, 1u64) {
+                    .Some(t) => out.push(t.clone()),
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn re_find_all_group0(pattern: str, hay: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match re_compile_opt(pattern) {
+        .Some(m) => {
+            let all: Vec<regex.Captures> = m.captures_all(hay)
+            for caps in all {
+                match caps.text(hay, 0u64) {
+                    .Some(t) => out.push(t.clone()),
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn re_replace_all(pattern: str, hay: str, repl: str) -> str {
+    let m: regex.Matcher = match re_compile_opt(pattern) {
+        .Some(x) => x,
+        .None => return hay.clone(),
+    }
+    let all: Vec<regex.Captures> = m.captures_all(hay)
+    let out: str = ""
+    let pos: u64 = 0
+    for caps in all {
+        match caps.group(0u64) {
+            .Some((lo, hi)) => {
+                if lo >= pos && hi <= hay.len() {
+                    out.push(sslice(hay, pos, lo))
+                    out.push(repl)
+                    pos = hi
+                }
+            },
+            .None => {},
+        }
+    }
+    if pos <= hay.len() {
+        out.push(sslice(hay, pos, hay.len()))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// HTML helpers
+// ---------------------------------------------------------------------------
+
+pub fn clean_html_local(html_text: str) -> str {
+    if html_text.len() == 0 {
+        return ""
+    }
+    let s: str = re_replace_all(r"\s+", html_text, " ")
+    s = re_replace_all(r"(?u)\s?<\s?br\s?/?\s?>\s?", s, "\n")
+    s = re_replace_all(r"<\s?/\s?p\s?>\s?<\s?p[^>]*>", s, "\n")
+    s = re_replace_all(r"<.*?>", s, "")
+    s = html.decode_entities(s)
+    s.trim().clone()
+}
+
+pub fn html_attr_parse(tag: str) -> Vec<(str, str)> {
+    let attrs: Vec<(str, str)> = []
+    let b: Vec<u8> = std.bytes.of_str(tag)
+    let i: u64 = 0
+    if i < b.len() && b[i] == 60u8 {
+        i += 1
+    }
+    // skip tag name
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 62u8 || c == 47u8 {
+            break
+        }
+        i += 1
+    }
+    while i < b.len() {
+        // skip ws
+        while i < b.len() {
+            let c: u8 = b[i]
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 47u8 {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i >= b.len() || b[i] == 62u8 {
+            break
+        }
+        let ns: u64 = i
+        while i < b.len() {
+            let c: u8 = b[i]
+            if c == 61u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 62u8 || c == 47u8 {
+                break
+            }
+            i += 1
+        }
+        if i == ns {
+            i += 1
+            continue
+        }
+        let name: str = std.text.ascii_lower_str(std.text.from_utf8_lossy(sslice_bytes(b, ns, i).view_of()))
+        // skip ws
+        while i < b.len() {
+            let c: u8 = b[i]
+            if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+                i += 1
+            } else {
+                break
+            }
+        }
+        let value: str = ""
+        if i < b.len() && b[i] == 61u8 {
+            i += 1
+            while i < b.len() {
+                let c: u8 = b[i]
+                if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            if i < b.len() && (b[i] == 34u8 || b[i] == 39u8) {
+                let q: u8 = b[i]
+                i += 1
+                let vs: u64 = i
+                while i < b.len() && b[i] != q {
+                    i += 1
+                }
+                value = std.text.from_utf8_lossy(sslice_bytes(b, vs, i).view_of())
+                if i < b.len() {
+                    i += 1
+                }
+            } else {
+                let vs: u64 = i
+                while i < b.len() {
+                    let c: u8 = b[i]
+                    if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 62u8 {
+                        break
+                    }
+                    if c == 47u8 && i + 1 < b.len() && b[i + 1] == 62u8 {
+                        break
+                    }
+                    i += 1
+                }
+                value = std.text.from_utf8_lossy(sslice_bytes(b, vs, i).view_of())
+            }
+            value = html.decode_entities(value)
+        }
+        attrs.push((name.clone(), value.clone()))
+    }
+    attrs
+}
+
+pub fn attrs_get(attrs: Vec<(str, str)>, name: str) -> Option<str> {
+    for a in attrs {
+        if a.0 == name {
+            return .Some(a.1.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn attrs_get_first(attrs: Vec<(str, str)>, names: Vec<str>) -> Option<str> {
+    for n in names {
+        match attrs_get(attrs, n) {
+            .Some(v) => return .Some(v),
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+/// Scans for `<name ...>` tags (quoted attribute values may contain `>`), returning raw tag text.
+pub fn scan_tags(html_text: str, tag_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lower: str = std.text.ascii_lower_str(html_text)
+    let needle: str = "<$tag_name"
+    let b: Vec<u8> = std.bytes.of_str(lower)
+    let orig: Vec<u8> = std.bytes.of_str(html_text)
+    let nlen: u64 = needle.len()
+    let pos: u64 = 0
+    while pos < b.len() {
+        let found: Option<u64> = find_opt(sslice(lower, pos, lower.len()), needle)
+        match found {
+            .Some(rel) => {
+                let start: u64 = pos + rel
+                let after: u64 = start + nlen
+                if after < b.len() {
+                    let c: u8 = b[after]
+                    if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 47u8 || c == 62u8 {
+                        // scan to closing '>' outside quotes
+                        let j: u64 = after
+                        let quote: u8 = 0u8
+                        let done: bool = false
+                        while j < b.len() && !done {
+                            let d: u8 = orig[j]
+                            if quote != 0u8 {
+                                if d == quote {
+                                    quote = 0u8
+                                }
+                            } else if d == 34u8 || d == 39u8 {
+                                quote = d
+                            } else if d == 62u8 {
+                                j += 1
+                                done = true
+                                continue
+                            }
+                            j += 1
+                        }
+                        if done {
+                            out.push(std.text.from_utf8_lossy(sslice_bytes(orig, start, j).view_of()))
+                            pos = j
+                            continue
+                        }
+                        pos = b.len()
+                        continue
+                    }
+                }
+                pos = start + 1
+            },
+            .None => {
+                pos = b.len()
+            },
+        }
+    }
+    out
+}
+
+pub fn strip_html_comments(html_text: str) -> str {
+    let out: str = ""
+    let pos: u64 = 0
+    let search_from: u64 = 0
+    while search_from < html_text.len() {
+        match find_opt(sslice(html_text, search_from, html_text.len()), "<!--") {
+            .Some(rel) => {
+                let start: u64 = search_from + rel
+                out.push(sslice(html_text, pos, start))
+                match find_opt(sslice(html_text, start + 4, html_text.len()), "-->") {
+                    .Some(rel2) => {
+                        let end: u64 = start + 4 + rel2 + 3
+                        pos = end
+                        search_from = end
+                    },
+                    .None => {
+                        pos = html_text.len()
+                        search_from = html_text.len()
+                    },
+                }
+            },
+            .None => {
+                search_from = html_text.len()
+            },
+        }
+    }
+    if pos < html_text.len() {
+        out.push(sslice(html_text, pos, html_text.len()))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Base64 / data URI helpers
+// ---------------------------------------------------------------------------
+
+pub fn b64_val(b: u8) -> Option<u8> {
+    if b >= 65u8 && b <= 90u8 {
+        return .Some(b - 65u8)
+    }
+    if b >= 97u8 && b <= 122u8 {
+        return .Some(b - 71u8)
+    }
+    if b >= 48u8 && b <= 57u8 {
+        return .Some(b + 4u8)
+    }
+    if b == 43u8 {
+        return .Some(62u8)
+    }
+    if b == 47u8 {
+        return .Some(63u8)
+    }
+    Option.None
+}
+
+pub fn base64_decode_local(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b: Vec<u8> = std.bytes.of_str(s)
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    let i: u64 = 0
+    let stop: bool = false
+    while i < b.len() && !stop {
+        let c: u8 = b[i]
+        i += 1
+        if c == 61u8 {
+            stop = true
+            continue
+        }
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            continue
+        }
+        match b64_val(c) {
+            .Some(v) => {
+                acc = (acc << 6) | v.to_u32()
+                bits += 6u32
+                if bits >= 8u32 {
+                    bits -= 8u32
+                    out.push(((acc >> bits) & 255u32).to_u8())
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn data_uri_decode(url: str) -> Option<Vec<u8>> {
+    if !url.starts_with("data:") {
+        return Option.None
+    }
+    let rest: str = sslice(url, 5, url.len())
+    let comma: u64 = match find_opt(rest, ",") {
+        .Some(c) => c,
+        .None => return Option.None,
+    }
+    let meta: str = sslice(rest, 0, comma)
+    let payload: str = sslice(rest, comma + 1, rest.len())
+    if meta.contains("base64") {
+        return .Some(base64_decode_local(payload))
+    }
+    // percent-decoding
+    let out: Vec<u8> = []
+    let b: Vec<u8> = std.bytes.of_str(payload)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 37u8 && i + 2 < b.len() && is_ascii_hex(b[i + 1]) && is_ascii_hex(b[i + 2]) {
+            out.push((ec_hex_val(b[i + 1]) << 4) | ec_hex_val(b[i + 2]))
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// yt-dlp utils ports (local copies; utils.blood has the canonical versions)
+// ---------------------------------------------------------------------------
+
+pub fn remove_zeros_before_digit(s: str) -> str {
+    let out: str = ""
+    let b: Vec<u8> = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 48u8 {
+            let j: u64 = i
+            while j < b.len() && b[j] == 48u8 {
+                j += 1
+            }
+            if j < b.len() && is_ascii_digit(b[j]) {
+                i = j
+                continue
+            }
+            out.push("0")
+            i += 1
+        } else {
+            out.push(std.text.from_utf8_slice([b[i]]) ?? "")
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn parse_codecs_info(codecs_str: str) -> Info {
+    let info: Info = Info.new()
+    if codecs_str.len() == 0 {
+        return info
+    }
+    let trimmed: str = trim_char(codecs_str.trim(), 44u8)
+    let split_codecs: Vec<str> = []
+    for part in trimmed.split(",") {
+        let p: str = part.trim()
+        if p.len() > 0 {
+            split_codecs.push(p.clone())
+        }
+    }
+    let vcodec: Option<str> = .None
+    let acodec: Option<str> = .None
+    let scodec: Option<str> = .None
+    let hdr: Option<str> = .None
+    for raw_codec in split_codecs.clone() {
+        // lowercase first segment only
+        let full_codec: str = lowercase_first_segment(raw_codec)
+        let normalized: str = remove_zeros_before_digit(full_codec)
+        let parts: Vec<str> = normalized.split(".")
+        let p0: str = if parts.len() > 0 { parts[0].clone() } else { "" }
+        if p0 == "avc1" || p0 == "avc2" || p0 == "avc3" || p0 == "avc4" || p0 == "vp9" || p0 == "vp8"
+            || p0 == "hev1" || p0 == "hev2" || p0 == "h263" || p0 == "h264" || p0 == "mp4v"
+            || p0 == "hvc1" || p0 == "av1" || p0 == "theora" || p0 == "dvh1" || p0 == "dvhe" {
+            if vcodec is .Some(_) {
+                continue
+            }
+            vcodec = .Some(full_codec.clone())
+            if p0 == "dvh1" || p0 == "dvhe" {
+                hdr = .Some("DV")
+            } else if p0 == "av1" && parts.len() > 3 && parts[3] == "10" {
+                hdr = .Some("HDR10")
+            } else if parts.len() > 1 && p0 == "vp9" && parts[1] == "2" {
+                hdr = .Some("HDR10")
+            }
+        } else if p0 == "flac" || p0 == "mp4a" || p0 == "opus" || p0 == "vorbis" || p0 == "mp3"
+            || p0 == "aac" || p0 == "ac-4" || p0 == "ac-3" || p0 == "ec-3" || p0 == "eac3"
+            || p0 == "dtsc" || p0 == "dtse" || p0 == "dtsh" || p0 == "dtsl" {
+            if acodec is .None {
+                acodec = .Some(full_codec.clone())
+            }
+        } else if p0 == "stpp" || p0 == "wvtt" {
+            if scodec is .None {
+                scodec = .Some(full_codec.clone())
+            }
+        }
+    }
+    match (vcodec, acodec, scodec) {
+        (.Some(v), .Some(a), .Some(s)) => {
+            info.set("vcodec", Json.str(v.clone()))
+            info.set("acodec", Json.str(a.clone()))
+            info.set("dynamic_range", match hdr { .Some(h) => Json.str(h), .None => Json.Null })
+            info.set("scodec", Json.str(s.clone()))
+        },
+        (.Some(v), .Some(a), .None) => {
+            info.set("vcodec", Json.str(v.clone()))
+            info.set("acodec", Json.str(a.clone()))
+            info.set("dynamic_range", match hdr { .Some(h) => Json.str(h), .None => Json.Null })
+        },
+        (.Some(v), .None, .Some(s)) => {
+            info.set("vcodec", Json.str(v.clone()))
+            info.set("acodec", Json.str("none"))
+            info.set("dynamic_range", match hdr { .Some(h) => Json.str(h), .None => Json.Null })
+            info.set("scodec", Json.str(s.clone()))
+        },
+        (.Some(v), .None, .None) => {
+            info.set("vcodec", Json.str(v.clone()))
+            info.set("acodec", Json.str("none"))
+            info.set("dynamic_range", match hdr { .Some(h) => Json.str(h), .None => Json.Null })
+        },
+        (.None, .Some(a), .Some(s)) => {
+            info.set("vcodec", Json.str("none"))
+            info.set("acodec", Json.str(a.clone()))
+            info.set("dynamic_range", match hdr { .Some(h) => Json.str(h), .None => Json.Null })
+            info.set("scodec", Json.str(s.clone()))
+        },
+        (.None, .Some(a), .None) => {
+            info.set("vcodec", Json.str("none"))
+            info.set("acodec", Json.str(a.clone()))
+            info.set("dynamic_range", match hdr { .Some(h) => Json.str(h), .None => Json.Null })
+        },
+        (.None, .None, .Some(s)) => {
+            info.set("vcodec", Json.str("none"))
+            info.set("acodec", Json.str("none"))
+            info.set("dynamic_range", match hdr { .Some(h) => Json.str(h), .None => Json.Null })
+            info.set("scodec", Json.str(s.clone()))
+        },
+        (.None, .None, .None) => {
+            if split_codecs.len() == 2 {
+                info.set("vcodec", Json.str(split_codecs[0].clone()))
+                info.set("acodec", Json.str(split_codecs[1].clone()))
+            }
+        },
+    }
+    info
+}
+
+pub fn lowercase_first_segment(s: str) -> str {
+    let dot: Option<u64> = find_opt(s, ".")
+    match dot {
+        .Some(d) => {
+            let head: str = std.text.ascii_lower_str(sslice(s, 0, d))
+            "${head}${sslice(s, d, s.len())}"
+        },
+        .None => std.text.ascii_lower_str(s),
+    }
+}
+
+pub fn parse_codecs_get(info: Info, key: str) -> Option<str> {
+    info_get_str(info, key)
+}
+
+pub fn mimetype2ext_local(mt: str) -> Option<str> {
+    if mt.len() == 0 {
+        return Option.None
+    }
+    let semi: Option<u64> = find_opt(mt, ";")
+    let head: str = match semi {
+        .Some(c) => sslice(mt, 0, c),
+        .None => mt.clone(),
+    }
+    let mime: str = std.text.ascii_lower_str(head.trim())
+    let known: Vec<(str, str)> = [
+        ("3gpp", "3gp"), ("mp2t", "ts"), ("mp4", "mp4"), ("mpeg", "mpeg"), ("mpegurl", "m3u8"),
+        ("quicktime", "mov"), ("webm", "webm"), ("vp9", "vp9"), ("video/ogg", "ogv"),
+        ("x-flv", "flv"), ("x-m4v", "m4v"), ("x-matroska", "mkv"), ("x-mng", "mng"),
+        ("x-mp4-fragmented", "mp4"), ("x-ms-asf", "asf"), ("x-ms-wmv", "wmv"),
+        ("x-msvideo", "avi"), ("vnd.dlna.mpeg-tts", "mpeg"),
+        ("dash+xml", "mpd"), ("f4m+xml", "f4m"), ("hds+xml", "f4m"),
+        ("vnd.apple.mpegurl", "m3u8"), ("vnd.ms-sstr+xml", "ism"), ("x-mpegurl", "m3u8"),
+        ("audio/mp4", "m4a"), ("audio/mpeg", "mp3"), ("audio/webm", "webm"),
+        ("audio/x-matroska", "mka"), ("audio/x-mpegurl", "m3u"), ("aacp", "aac"),
+        ("flac", "flac"), ("midi", "mid"), ("ogg", "ogg"), ("wav", "wav"), ("wave", "wav"),
+        ("x-aac", "aac"), ("x-flac", "flac"), ("x-m4a", "m4a"), ("x-realaudio", "ra"),
+        ("x-wav", "wav"), ("avif", "avif"), ("bmp", "bmp"), ("gif", "gif"), ("jpeg", "jpg"),
+        ("png", "png"), ("svg+xml", "svg"), ("tiff", "tif"), ("vnd.wap.wbmp", "wbmp"),
+        ("webp", "webp"), ("x-icon", "ico"), ("x-jng", "jng"), ("x-ms-bmp", "bmp"),
+        ("filmstrip+json", "fs"), ("smptett+xml", "tt"), ("ttaf+xml", "dfxp"),
+        ("ttml+xml", "ttml"), ("x-ms-sami", "sami"), ("x-subrip", "srt"), ("x-srt", "srt"),
+        ("gzip", "gz"), ("json", "json"), ("xml", "xml"), ("zip", "zip"),
+    ]
+    for pair in known.clone() {
+        if mime == pair.0 {
+            return .Some(pair.1.clone())
+        }
+    }
+    let subtype: str = match rfind_opt(mime, "/") {
+        .Some(sl) => sslice(mime, sl + 1, mime.len()),
+        .None => mime.clone(),
+    }
+    for pair in known.clone() {
+        if subtype == pair.0 {
+            return .Some(pair.1.clone())
+        }
+    }
+    let base: str = subtype.clone()
+    match rfind_opt(subtype, "+") {
+        .Some(p) => base = sslice(subtype, p + 1, subtype.len()),
+        .None => {},
+    }
+    for pair in known.clone() {
+        if base == pair.0 {
+            return .Some(pair.1.clone())
+        }
+    }
+    if subtype.len() == 0 {
+        return Option.None
+    }
+    .Some(subtype.replace("+", "."))
+}
+
+pub fn determine_ext_opt(url: str, default_ext: Option<str>) -> Option<str> {
+    if url.len() == 0 || !url.contains(".") {
+        return default_ext.clone()
+    }
+    let before_q: str = match find_opt(url, "?") {
+        .Some(q) => sslice(url, 0, q),
+        .None => url.clone(),
+    }
+    let guess: str = match rfind_opt(before_q, ".") {
+        .Some(d) => sslice(before_q, d + 1, before_q.len()),
+        .None => return default_ext.clone(),
+    }
+    let b: Vec<u8> = std.bytes.of_str(guess)
+    let alnum: bool = b.len() > 0
+    for c in b {
+        if !(is_ascii_alpha(c) || is_ascii_digit(c)) {
+            alnum = false
+            break
+        }
+    }
+    if alnum {
+        return .Some(guess.clone())
+    }
+    let stripped: str = trim_end_char(guess, 47u8)
+    if stripped.len() > 0 && stripped != guess {
+        return .Some(stripped)
+    }
+    default_ext.clone()
+}
+
+pub fn determine_ext_local(url: str) -> str {
+    match determine_ext_opt(url, .Some("unknown_video")) {
+        .Some(v) => v,
+        .None => "unknown_video",
+    }
+}
+
+pub fn parse_resolution_local(s: str) -> Info {
+    let out: Info = Info.new()
+    let b: Vec<u8> = std.bytes.of_str(s)
+    // width x height
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 120u8 || b[i] == 88u8 {
+            // find digits before
+            let a: u64 = i
+            while a > 0 && is_ascii_digit(b[a - 1]) {
+                a -= 1
+            }
+            let e: u64 = i + 1
+            while e < b.len() && is_ascii_digit(b[e]) {
+                e += 1
+            }
+            if a < i && e > i + 1 {
+                let w: str = std.text.from_utf8_lossy(sslice_bytes(b.clone(), a, i).view_of())
+                let h: str = std.text.from_utf8_lossy(sslice_bytes(b.clone(), i + 1, e).view_of())
+                out.set("width", Json.int(ec_parse_i64_opt(w) ?? 0i64))
+                out.set("height", Json.int(ec_parse_i64_opt(h) ?? 0i64))
+                return out
+            }
+        }
+        i += 1
+    }
+    // heightp
+    let j: u64 = 0
+    while j < b.len() {
+        if is_ascii_digit(b[j]) {
+            let ds: u64 = j
+            while j < b.len() && is_ascii_digit(b[j]) {
+                j += 1
+            }
+            if j < b.len() {
+                let c: u8 = b[j]
+                if c == 112u8 || c == 80u8 || c == 105u8 || c == 73u8 {
+                    let h: str = std.text.from_utf8_lossy(sslice_bytes(b.clone(), ds, j).view_of())
+                    out.set("height", Json.int(ec_parse_i64_opt(h) ?? 0i64))
+                    return out
+                }
+                if c == 107u8 || c == 75u8 {
+                    let h: str = std.text.from_utf8_lossy(sslice_bytes(b, ds, j).view_of())
+                    let hv: i64 = ec_parse_i64_opt(h) ?? 0i64
+                    if hv == 4i64 || hv == 8i64 {
+                        out.set("height", Json.int(hv * 540i64))
+                        return out
+                    }
+                }
+            }
+        } else {
+            j += 1
+        }
+    }
+    out
+}
+
+pub fn parse_bitrate_local(s: str) -> Option<i64> {
+    match find_opt(s, "kbps") {
+        .Some(at) => {
+            let b: Vec<u8> = std.bytes.of_str(s)
+            let start: u64 = at
+            while start > 0 && is_ascii_digit(b[start - 1]) {
+                start -= 1
+            }
+            if start == at {
+                return Option.None
+            }
+            let num: str = std.text.from_utf8_lossy(sslice_bytes(b.clone(), start, at).view_of())
+            ec_parse_i64_opt(num)
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn parse_bytes_local(s: str) -> Option<f64> {
+    let t: str = ascii_upper_str(s.trim())
+    if t.len() == 0 {
+        return Option.None
+    }
+    let b: Vec<u8> = std.bytes.of_str(t)
+    let i: u64 = 0
+    while i < b.len() && (is_ascii_digit(b[i]) || b[i] == 46u8) {
+        i += 1
+    }
+    if i == 0 {
+        return Option.None
+    }
+    let num: str = sslice(t, 0, i)
+    let base: Option<f64> = ec_parse_f64_opt(num)
+    let unit: str = sslice(t, i, t.len()).trim()
+    let mult: f64 = if unit == "" || unit == "B" {
+        1.0
+    } else if unit == "K" || unit == "KB" {
+        1024.0
+    } else if unit == "M" || unit == "MB" {
+        1048576.0
+    } else if unit == "G" || unit == "GB" {
+        1073741824.0
+    } else if unit == "T" {
+        1099511627776.0
+    } else {
+        1.0
+    }
+    match base {
+        .Some(v) => .Some(v * mult),
+        .None => Option.None,
+    }
+}
+
+pub fn ec_join_nonempty(parts: Vec<Option<str>>, delim: str) -> str {
+    let out: Vec<str> = []
+    for p in parts {
+        match p {
+            .Some(v) => {
+                if v.len() > 0 {
+                    out.push(v.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    std.text.join(out, delim)
+}
+
+pub fn join_nonempty_strs(parts: Vec<str>, delim: str) -> str {
+    let out: Vec<str> = []
+    for p in parts {
+        if p.len() > 0 {
+            out.push(p.clone())
+        }
+    }
+    std.text.join(out, delim)
+}
+
+pub fn ordered_set_local(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if !out.contains(item.clone()) {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+pub fn strip_jsonp_local(code: str) -> str {
+    let pat: str = r"(?s)^\s*(?:window\.)?[a-zA-Z0-9_.$]*\s*\(\s*(.*?)\s*\)\s*;?\s*$"
+    match re_text_idx(pat, code, 1u64) {
+        .Some(v) => v,
+        .None => code.clone(),
+    }
+}
+
+pub fn parse_duration_local(s: str) -> Option<f64> {
+    let t: str = s.trim().clone()
+    if t.len() == 0 {
+        return Option.None
+    }
+    if t.starts_with("P") || t.starts_with("p") {
+        let body: str = sslice(t, 1, t.len())
+        let date_part: str = body.clone()
+        let time_part: str = ""
+        match find_opt(body, "T") {
+            .Some(at) => {
+                date_part = sslice(body, 0, at)
+                time_part = sslice(body, at + 1, body.len())
+            },
+            .None => match find_opt(body, "t") {
+                .Some(at) => {
+                    date_part = sslice(body, 0, at)
+                    time_part = sslice(body, at + 1, body.len())
+                },
+                .None => {},
+            },
+        }
+        let total: f64 = 0.0
+        total += parse_duration_units(date_part, false)
+        total += parse_duration_units(time_part, true)
+        return .Some(total)
+    }
+    if t.contains(":") {
+        let parts: Vec<str> = t.split(":")
+        let total: f64 = 0.0
+        let n: u64 = parts.len()
+        for i in 0..n {
+            let v: f64 = ec_parse_f64_opt(parts[i]) ?? 0.0
+            let mult: f64 = if n == 4u64 {
+                if i == 0 { 86400.0 } else if i == 1 { 3600.0 } else if i == 2 { 60.0 } else { 1.0 }
+            } else if n == 3u64 {
+                if i == 0 { 3600.0 } else if i == 1 { 60.0 } else { 1.0 }
+            } else if n == 2u64 {
+                if i == 0 { 60.0 } else { 1.0 }
+            } else {
+                1.0
+            }
+            total += v * mult
+        }
+        return .Some(total)
+    }
+    ec_parse_f64_opt(t)
+}
+
+priv fn parse_duration_units(s: str, is_time: bool) -> f64 {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    let i: u64 = 0
+    let total: f64 = 0.0
+    while i < b.len() {
+        while i < b.len() && (b[i] == 32u8 || b[i] == 44u8) {
+            i += 1
+        }
+        let ns: u64 = i
+        while i < b.len() && (is_ascii_digit(b[i]) || b[i] == 46u8) {
+            i += 1
+        }
+        if i == ns {
+            i += 1
+            continue
+        }
+        let num_str: str = std.text.from_utf8_lossy(sslice_bytes(b, ns, i).view_of())
+        let v: f64 = ec_parse_f64_opt(num_str) ?? 0.0
+        while i < b.len() && (b[i] == 32u8 || b[i] == 44u8) {
+            i += 1
+        }
+        if i >= b.len() {
+            total += v
+            break
+        }
+        let u: u8 = b[i]
+        i += 1
+        // skip rest of unit word
+        while i < b.len() && is_ascii_alpha(b[i]) {
+            i += 1
+        }
+        let mult: f64 = if u == 89u8 || u == 121u8 {
+            365.0 * 86400.0
+        } else if u == 87u8 || u == 119u8 {
+            7.0 * 86400.0
+        } else if u == 68u8 || u == 100u8 {
+            86400.0
+        } else if u == 72u8 || u == 104u8 {
+            3600.0
+        } else if u == 77u8 || u == 109u8 {
+            if is_time { 60.0 } else { 30.0 * 86400.0 }
+        } else if u == 83u8 || u == 115u8 {
+            1.0
+        } else {
+            1.0
+        }
+        total += v * mult
+    }
+    total
+}
+
+priv fn ec_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy: i64 = if m <= 2i64 { y - 1i64 } else { y }
+    let era: i64 = if yy >= 0i64 { yy / 400i64 } else { (yy - 399i64) / 400i64 }
+    let yoe: i64 = yy - era * 400i64
+    let mp: i64 = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+pub fn parse_iso8601_local(date_str: str) -> Option<i64> {
+    let s: str = date_str.trim().clone()
+    if s.len() < 10u64 {
+        return Option.None
+    }
+    // strip fractional seconds
+    match find_opt(s, ".") {
+        .Some(dot) => {
+            let b: Vec<u8> = std.bytes.of_str(s)
+            let e: u64 = dot + 1
+            while e < b.len() && is_ascii_digit(b[e]) {
+                e += 1
+            }
+            let tail: str = sslice(s, e, s.len())
+            s = "${sslice(s, 0, dot)}${tail}"
+        },
+        .None => {},
+    }
+    // timezone
+    let tz: i64 = 0
+    let b: Vec<u8> = std.bytes.of_str(s)
+    if b.len() > 0 && (b[b.len() - 1] == 90u8 || b[b.len() - 1] == 122u8) {
+        s = sslice(s, 0, s.len() - 1)
+    } else {
+        // find last + or - after position 10
+        let tz_pos: Option<u64> = .None
+        let i: u64 = 10
+        while i < b.len() {
+            if b[i] == 43u8 || b[i] == 45u8 {
+                tz_pos = .Some(i)
+                break
+            }
+            i += 1
+        }
+        match tz_pos {
+            .Some(p) => {
+                let sign: i64 = if b[p] == 43u8 { 1i64 } else { -1i64 }
+                let off: str = sslice(s, p + 1, s.len())
+                let hh: i64 = 0
+                let mm: i64 = 0
+                match find_opt(off, ":") {
+                    .Some(c) => {
+                        hh = ec_parse_i64_opt(sslice(off, 0, c)) ?? 0i64
+                        mm = ec_parse_i64_opt(sslice(off, c + 1, off.len())) ?? 0i64
+                    },
+                    .None => {
+                        if off.len() == 4u64 {
+                            hh = ec_parse_i64_opt(sslice(off, 0, 2)) ?? 0i64
+                            mm = ec_parse_i64_opt(sslice(off, 2, 4)) ?? 0i64
+                        } else {
+                            hh = ec_parse_i64_opt(off) ?? 0i64
+                        }
+                    },
+                }
+                tz = sign * (hh * 3600i64 + mm * 60i64)
+                s = sslice(s, 0, p)
+            },
+            .None => {},
+        }
+    }
+    let s2: str = s.trim().clone()
+    if s2.len() < 19u64 {
+        // date only?
+        if s2.len() == 10u64 {
+            let dparts: Vec<str> = s2.split("-")
+            if dparts.len() != 3 {
+                return Option.None
+            }
+            let y: i64 = ec_parse_i64_opt(dparts[0]) ?? 0i64
+            let mo: i64 = ec_parse_i64_opt(dparts[1]) ?? 0i64
+            let da: i64 = ec_parse_i64_opt(dparts[2]) ?? 0i64
+            return .Some(ec_days_from_civil(y, mo, da) * 86400i64 - tz)
+        }
+        return Option.None
+    }
+    let dpart: str = sslice(s2, 0, 10)
+    let tpart: str = sslice(s2, 11, s2.len())
+    let dparts: Vec<str> = dpart.split("-")
+    if dparts.len() != 3 {
+        return Option.None
+    }
+    let y: i64 = ec_parse_i64_opt(dparts[0]) ?? 0i64
+    let mo: i64 = ec_parse_i64_opt(dparts[1]) ?? 0i64
+    let da: i64 = ec_parse_i64_opt(dparts[2]) ?? 0i64
+    let tparts: Vec<str> = tpart.split(":")
+    if tparts.len() < 2 {
+        return Option.None
+    }
+    let hh: i64 = ec_parse_i64_opt(tparts[0]) ?? 0i64
+    let mi: i64 = ec_parse_i64_opt(tparts[1]) ?? 0i64
+    let ss: i64 = if tparts.len() > 2 { ec_parse_i64_opt(tparts[2]) ?? 0i64 } else { 0i64 }
+    .Some(ec_days_from_civil(y, mo, da) * 86400i64 + hh * 3600i64 + mi * 60i64 + ss - tz)
+}
+
+pub fn unified_timestamp_local(v: Option<str>) -> Option<i64> {
+    match v {
+        .Some(s) => parse_iso8601_local(s),
+        .None => Option.None,
+    }
+}
+
+pub fn parse_float_or_none(v: Json) -> Option<f64> {
+    match v {
+        Json.Num { text, .. } => ec_parse_f64_opt(text),
+        Json.Str { v } => ec_parse_f64_opt(v),
+        _ => Option.None,
+    }
+}
+
+pub fn js_to_json_local(code: str) -> str {
+    let b: Vec<u8> = std.bytes.of_str(code)
+    let out: str = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == 34u8 || c == 39u8 {
+            // string literal
+            let quote: u8 = c
+            i += 1
+            let decoded: str = ""
+            let closed: bool = false
+            while i < b.len() && !closed {
+                let d: u8 = b[i]
+                if d == quote {
+                    i += 1
+                    closed = true
+                    continue
+                }
+                if d == 92u8 && i + 1 < b.len() {
+                    let e: u8 = b[i + 1]
+                    i += 2
+                    if e == 110u8 {
+                        decoded.push("\n")
+                    } else if e == 114u8 {
+                        decoded.push("\r")
+                    } else if e == 116u8 {
+                        decoded.push("\t")
+                    } else if e == 98u8 {
+                        decoded.push("\u{08}")
+                    } else if e == 102u8 {
+                        decoded.push("\u{0C}")
+                    } else if e == 117u8 && i + 4 <= b.len() {
+                        let cp: u32 = 0u32
+                        for k in 0..4 {
+                            cp = (cp << 4) | ec_hex_val(b[i + k]).to_u32()
+                        }
+                        i += 4
+                        let enc: Vec<u8> = []
+                        utf8_encode_cp(cp, mut enc)
+                        decoded.push(std.text.from_utf8(enc) ?? "")
+                    } else if e == 120u8 && i + 2 <= b.len() {
+                        let cp: u32 = 0u32
+                        cp = (ec_hex_val(b[i]).to_u32() << 4) | ec_hex_val(b[i + 1]).to_u32()
+                        i += 2
+                        decoded.push(std.text.from_utf8_slice([cp.to_u8()]) ?? "")
+                    } else {
+                        decoded.push(std.text.from_utf8_slice([e]) ?? "")
+                    }
+                    continue
+                }
+                // raw char (possibly multibyte)
+                let start: u64 = i
+                i += 1
+                while i < b.len() {
+                    let d2: u8 = b[i]
+                    if d2 == quote || d2 == 92u8 {
+                        break
+                    }
+                    i += 1
+                }
+                decoded.push(std.text.from_utf8_lossy(sslice_bytes(b, start, i).view_of()))
+            }
+            out.push(ec_json_escape(decoded))
+            continue
+        }
+        if c == 47u8 && i + 1 < b.len() && b[i + 1] == 47u8 {
+            // line comment
+            i += 2
+            while i < b.len() && b[i] != 10u8 {
+                i += 1
+            }
+            continue
+        }
+        if c == 47u8 && i + 1 < b.len() && b[i + 1] == 42u8 {
+            i += 2
+            while i + 1 < b.len() && !(b[i] == 42u8 && b[i + 1] == 47u8) {
+                i += 1
+            }
+            if i + 1 < b.len() {
+                i += 2
+            }
+            continue
+        }
+        if is_ascii_alpha(c) || c == 95u8 || c == 36u8 {
+            let start: u64 = i
+            while i < b.len() {
+                let d: u8 = b[i]
+                if is_ascii_alpha(d) || is_ascii_digit(d) || d == 95u8 || d == 36u8 || d == 46u8 {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let word: str = std.text.from_utf8_lossy(sslice_bytes(b, start, i).view_of())
+            // look ahead for ':'
+            let j: u64 = i
+            while j < b.len() && (b[j] == 32u8 || b[j] == 9u8 || b[j] == 10u8 || b[j] == 13u8) {
+                j += 1
+            }
+            if j < b.len() && b[j] == 58u8 {
+                out.push(ec_json_escape(word))
+            } else if word == "true" || word == "false" || word == "null" {
+                out.push(word)
+            } else {
+                out.push(ec_json_escape(word))
+            }
+            continue
+        }
+        if is_ascii_digit(c) || (c == 45u8 && i + 1 < b.len() && is_ascii_digit(b[i + 1])) {
+            let start: u64 = i
+            i += 1
+            while i < b.len() {
+                let d: u8 = b[i]
+                if is_ascii_digit(d) || d == 46u8 || d == 101u8 || d == 69u8 || d == 43u8 || d == 45u8 {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            out.push(std.text.from_utf8_lossy(sslice_bytes(b, start, i).view_of()))
+            continue
+        }
+        // whitespace or punctuation
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1
+            continue
+        }
+        out.push(std.text.from_utf8_slice([c]) ?? "")
+        i += 1
+    }
+    out
+}
+
+pub fn ec_json_escape(s: str) -> str {
+    let out: str = "\""
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp == 34u32 {
+            out.push("\\\"")
+        } else if cp == 92u32 {
+            out.push("\\\\")
+        } else if cp == 10u32 {
+            out.push("\\n")
+        } else if cp == 13u32 {
+            out.push("\\r")
+        } else if cp == 9u32 {
+            out.push("\\t")
+        } else if cp < 32u32 {
+            out.push("\\u")
+            let hex: str = "0123456789abcdef"
+            out.push(sslice(hex, ((cp >> 12) & 15u32).to_u64(), ((cp >> 12) & 15u32).to_u64() + 1))
+            out.push(sslice(hex, ((cp >> 8) & 15u32).to_u64(), ((cp >> 8) & 15u32).to_u64() + 1))
+            out.push(sslice(hex, ((cp >> 4) & 15u32).to_u64(), ((cp >> 4) & 15u32).to_u64() + 1))
+            out.push(sslice(hex, (cp & 15u32).to_u64(), (cp & 15u32).to_u64() + 1))
+        } else {
+            let enc: Vec<u8> = []
+            utf8_encode_cp(cp, mut enc)
+            out.push(std.text.from_utf8(enc) ?? "")
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn trim_char(s: str, ch: u8) -> str {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    let a: u64 = 0
+    let e: u64 = b.len()
+    while a < e && b[a] == ch {
+        a += 1
+    }
+    while e > a && b[e - 1] == ch {
+        e -= 1
+    }
+    sslice(s, a, e)
+}
+
+pub fn trim_end_char(s: str, ch: u8) -> str {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    let e: u64 = b.len()
+    while e > 0 && b[e - 1] == ch {
+        e -= 1
+    }
+    sslice(s, 0, e)
+}
+
+pub fn ascii_upper_str(s: str) -> str {
+    let out: str = ""
+    let b: Vec<u8> = std.bytes.of_str(s)
+    for c in b {
+        if c >= 97u8 && c <= 122u8 {
+            out.push(std.text.from_utf8_slice([c - 32u8]) ?? "")
+        } else {
+            out.push(std.text.from_utf8_slice([c]) ?? "")
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// InfoExtractor: URL matching / regex / HTML / JSON helpers
+// ---------------------------------------------------------------------------
+
 pub fn InfoExtractor.extract(ie: InfoExtractor, url: str) -> Info fails { DlpError } {
     fail DlpError.make(.UnsupportedUrl, "extractor ${ie.ie_key} is not implemented yet")
 }
 
 pub fn InfoExtractor.suitable(ie: InfoExtractor, url: str) -> bool {
-    let _ = url
-    false
+    match ie.match_valid_url(url) {
+        .Some(_) => true,
+        .None => false,
+    }
 }
 
 pub fn InfoExtractor.match_valid_url(ie: InfoExtractor, url: str) -> Option<str> {
-    let _ = url
-    Option.None
+    match ie.valid_url {
+        .Some(pat) => re_text_idx(pat, url, 0u64),
+        .None => Option.None,
+    }
 }
 
 pub fn InfoExtractor.match_id(ie: InfoExtractor, url: str) -> str {
-    let _ = url
-    ""
+    match ie.valid_url {
+        .Some(pat) => re_text_named(pat, url, "id") ?? "",
+        .None => "",
+    }
 }
 
 pub fn InfoExtractor.search_regex(ie: InfoExtractor, pattern: str, string: str, name: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
-    let _ = pattern
-    let _ = string
-    if fatal {
-        fail DlpError.make(.Extractor, "Unable to extract $name")
+    let found: Option<str> = re_first_group(pattern, string)
+    match found {
+        .Some(v) => .Some(v),
+        .None => {
+            match default {
+                .Some(d) => .Some(d.clone()),
+                .None => {
+                    if fatal {
+                        fail DlpError.make(.Extractor, "Unable to extract $name")
+                    }
+                    Option.None
+                },
+            }
+        },
     }
-    default.clone()
+}
+
+pub fn InfoExtractor.search_regex_group(ie: InfoExtractor, pattern: str, string: str, name: str, default: Option<str>, fatal: bool, group: str) -> Option<str> fails { DlpError } {
+    let found: Option<str> = if group.len() == 0 {
+        re_first_group(pattern, string)
+    } else {
+        re_text_named(pattern, string, group)
+    }
+    match found {
+        .Some(v) => .Some(v),
+        .None => {
+            match default {
+                .Some(d) => .Some(d.clone()),
+                .None => {
+                    if fatal {
+                        fail DlpError.make(.Extractor, "Unable to extract $name")
+                    }
+                    Option.None
+                },
+            }
+        },
+    }
 }
 
 pub fn InfoExtractor.html_search_regex(ie: InfoExtractor, pattern: str, html_text: str, name: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
-    ie.search_regex(pattern, html_text, name, default, fatal)?
+    let res: Option<str> = ie.search_regex(pattern, html_text, name, default, fatal)?
+    match res {
+        .Some(v) => .Some(clean_html_local(v)),
+        .None => Option.None,
+    }
+}
+
+pub fn extract_balanced_local(text: str, start: u64, open_ch: u8, close_ch: u8) -> Option<str> {
+    let b: Vec<u8> = std.bytes.of_str(text)
+    if start >= b.len() || b[start] != open_ch {
+        return Option.None
+    }
+    let depth: i64 = 0
+    let i: u64 = start
+    let quote: u8 = 0u8
+    while i < b.len() {
+        let c: u8 = b[i]
+        if quote != 0u8 {
+            if c == 92u8 {
+                i += 2
+                continue
+            }
+            if c == quote {
+                quote = 0u8
+            }
+        } else if c == 34u8 || c == 39u8 {
+            quote = c
+        } else if c == open_ch {
+            depth += 1
+        } else if c == close_ch {
+            depth -= 1
+            if depth == 0 {
+                return .Some(sslice(text, start, i + 1))
+            }
+        }
+        i += 1
+    }
+    Option.None
 }
 
 pub fn InfoExtractor.search_json(ie: InfoExtractor, text: str, var: str, default: Option<Json>, fatal: bool) -> Json fails { DlpError } {
-    let _ = text
-    match default {
+    let _ = ie
+    let fallback: Json = match default {
         .Some(v) => v.clone(),
         .None => {
             if fatal {
@@ -62,15 +2578,133 @@ pub fn InfoExtractor.search_json(ie: InfoExtractor, text: str, var: str, default
             Json.Null
         },
     }
+    // var is the start pattern; locate it, then extract the following balanced {...}
+    let m = re_compile_opt(var)
+    match m {
+        .Some(matcher) => {
+            match matcher.captures(text) {
+                .Some(caps) => {
+                    match caps.group(0u64) {
+                        .Some((_lo, hi)) => {
+                            let rest: str = sslice(text, hi, text.len())
+                            match find_opt(rest, "{") {
+                                .Some(rel) => {
+                                    let start: u64 = hi + rel
+                                    match extract_balanced_local(text, start, 123u8, 125u8) {
+                                        .Some(js) => {
+                                            let parsed: Result<Json, DlpError> = try { parse_json_local(js, true, true)? }
+                                            match parsed {
+                                                .Ok(v) => return v,
+                                                .Err(_) => return fallback.clone(),
+                                            }
+                                        },
+                                        .None => return fallback.clone(),
+                                    }
+                                },
+                                .None => return fallback.clone(),
+                            }
+                        },
+                        .None => return fallback.clone(),
+                    }
+                },
+                .None => return fallback.clone(),
+            }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+pub fn meta_tags(html_text: str) -> Vec<Vec<(str, str)>> {
+    let out: Vec<Vec<(str, str)>> = []
+    let tags: Vec<str> = scan_tags(html_text, "meta")
+    for t in tags {
+        out.push(html_attr_parse(t))
+    }
+    out
+}
+
+pub fn find_meta_content_attrs(html_text: str, attr_names: Vec<str>, wanted: str) -> Option<str> {
+    let tags: Vec<Vec<(str, str)>> = meta_tags(html_text)
+    for attrs in tags {
+        let matched: bool = false
+        for an in attr_names {
+            match attrs_get(attrs, an.clone()) {
+                .Some(v) => {
+                    if v == wanted {
+                        matched = true
+                    }
+                },
+                .None => {},
+            }
+        }
+        if matched {
+            match attrs_get(attrs.clone(), "content") {
+                .Some(c) => return .Some(c),
+                .None => {},
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn find_meta_content_og(html_text: str, prop: str) -> Option<str> {
+    let tags: Vec<Vec<(str, str)>> = meta_tags(html_text)
+    let p_low: str = std.text.ascii_lower_str(prop)
+    for attrs in tags {
+        let matched: bool = false
+        for an in ["property", "name"] {
+            match attrs_get(attrs, an.clone()) {
+                .Some(v) => {
+                    let vl: str = std.text.ascii_lower_str(v)
+                    if vl == "og:${p_low}" || vl == "og-${p_low}" || vl == "og&#x3a;${p_low}" {
+                        matched = true
+                    }
+                },
+                .None => {},
+            }
+        }
+        if matched {
+            match attrs_get(attrs.clone(), "content") {
+                .Some(c) => return .Some(c),
+                .None => {},
+            }
+        }
+    }
+    Option.None
 }
 
 pub fn InfoExtractor.og_search_property(ie: InfoExtractor, prop: str, html_text: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
-    let _ = prop
-    let _ = html_text
-    if fatal {
-        fail DlpError.make(.Extractor, "Unable to extract OpenGraph $prop")
+    match find_meta_content_og(html_text, prop) {
+        .Some(c) => .Some(c.clone()),
+        .None => match default {
+            .Some(d) => .Some(d.clone()),
+            .None => {
+                if fatal {
+                    fail DlpError.make(.Extractor, "Unable to extract OpenGraph $prop")
+                }
+                Option.None
+            },
+        },
     }
-    default.clone()
+}
+
+pub fn InfoExtractor.og_search_property_any(ie: InfoExtractor, props: Vec<str>, html_text: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
+    for p in props.clone() {
+        match find_meta_content_og(html_text, p.clone()) {
+            .Some(c) => return .Some(c),
+            .None => {},
+        }
+    }
+    match default {
+        .Some(d) => .Some(d.clone()),
+        .None => {
+            if fatal {
+                let first: str = if props.len() > 0 { props[0].clone() } else { "" }
+                fail DlpError.make(.Extractor, "Unable to extract OpenGraph $first")
+            }
+            Option.None
+        },
+    }
 }
 
 pub fn InfoExtractor.og_search_title(ie: InfoExtractor, html_text: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
@@ -86,146 +2720,1913 @@ pub fn InfoExtractor.og_search_thumbnail(ie: InfoExtractor, html_text: str, defa
 }
 
 pub fn InfoExtractor.og_search_video_url(ie: InfoExtractor, html_text: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
-    ie.og_search_property("video:url", html_text, default, fatal)?
+    let props: Vec<str> = ["video:secure_url", "video", "video:url"]
+    ie.og_search_property_any(props, html_text, default, fatal)?
 }
 
 pub fn InfoExtractor.html_search_meta(ie: InfoExtractor, query: str, html_text: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
-    let _ = query
-    let _ = html_text
-    if fatal {
-        fail DlpError.make(.Extractor, "Unable to extract $query")
+    let attrs: Vec<str> = ["itemprop", "name", "property", "id", "http-equiv"]
+    match find_meta_content_attrs(html_text, attrs, query) {
+        .Some(c) => .Some(clean_html_local(c)),
+        .None => match default {
+            .Some(d) => .Some(d.clone()),
+            .None => {
+                if fatal {
+                    fail DlpError.make(.Extractor, "Unable to extract $query")
+                }
+                Option.None
+            },
+        },
     }
-    default.clone()
+}
+
+pub fn InfoExtractor.html_search_meta_any(ie: InfoExtractor, queries: Vec<str>, html_text: str, default: Option<str>, fatal: bool) -> Option<str> fails { DlpError } {
+    let attrs: Vec<str> = ["itemprop", "name", "property", "id", "http-equiv"]
+    for q in queries.clone() {
+        match find_meta_content_attrs(html_text, attrs, q.clone()) {
+            .Some(c) => return .Some(clean_html_local(c)),
+            .None => {},
+        }
+    }
+    match default {
+        .Some(d) => .Some(d.clone()),
+        .None => {
+            if fatal {
+                let first: str = if queries.len() > 0 { queries[0].clone() } else { "" }
+                fail DlpError.make(.Extractor, "Unable to extract $first")
+            }
+            Option.None
+        },
+    }
 }
 
 pub fn InfoExtractor.html_extract_title(ie: InfoExtractor, html_text: str) -> Option<str> {
-    let _ = html_text
-    Option.None
-}
-
-pub fn InfoExtractor.yield_json_ld(ie: InfoExtractor, html_text: str, video_id: str) -> Vec<Json> {
-    let _ = html_text
-    let _ = video_id
-    let out: Vec<Json> = []
-    out
-}
-
-pub fn InfoExtractor.search_json_ld(ie: InfoExtractor, html_text: str, video_id: str) -> Json {
-    let _ = html_text
-    let _ = video_id
-    let info: Info = Info.new()
-    info.to_json()
-}
-
-pub fn InfoExtractor.search_nextjs_data(ie: InfoExtractor, html_text: str, video_id: str) -> Json fails { DlpError } {
-    fail DlpError.make(.Extractor, "InfoExtractor.search_nextjs_data is not implemented yet")
-}
-
-pub fn InfoExtractor.search_nextjs_v13_data(ie: InfoExtractor, html_text: str, video_id: str) -> Json fails { DlpError } {
-    fail DlpError.make(.Extractor, "InfoExtractor.search_nextjs_v13_data is not implemented yet")
-}
-
-pub fn InfoExtractor.search_nuxt_json(ie: InfoExtractor, html_text: str, video_id: str) -> Json fails { DlpError } {
-    fail DlpError.make(.Extractor, "InfoExtractor.search_nuxt_json is not implemented yet")
+    match re_text_idx(r"(?s)<title\b[^>]*>([^<]+)</title>", html_text, 1u64) {
+        .Some(t) => .Some(clean_html_local(t)),
+        .None => Option.None,
+    }
 }
 
 pub fn InfoExtractor.hidden_inputs(ie: InfoExtractor, html_text: str) -> Vec<(str, str)> {
-    let _ = html_text
     let out: Vec<(str, str)> = []
+    let cleaned: str = strip_html_comments(html_text)
+    let tags: Vec<str> = scan_tags(cleaned, "input")
+    for tag in tags {
+        let attrs: Vec<(str, str)> = html_attr_parse(tag)
+        let typ: str = match attrs_get(attrs.clone(), "type") {
+            .Some(t) => std.text.ascii_lower_str(t),
+            .None => "",
+        }
+        if typ != "hidden" && typ != "submit" {
+            continue
+        }
+        let name: Option<str> = attrs_get(attrs.clone(), "name")
+        if name is .None {
+            name = attrs_get(attrs.clone(), "id")
+        }
+        match name {
+            .Some(n) => {
+                if n.len() > 0 {
+                    match attrs_get(attrs.clone(), "value") {
+                        .Some(v) => out.push((n.clone(), v.clone())),
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
     out
 }
 
-pub fn InfoExtractor.download_webpage(ie: InfoExtractor, url: str, video_id: str, note: str) -> str needs { HttpClient } fails { DlpError } {
+// ---------------------------------------------------------------------------
+// InfoExtractor: JSON-LD, Next.js, Nuxt
+// ---------------------------------------------------------------------------
+
+pub fn variadic_json(v: Option<Json>) -> Vec<Json> {
+    match v {
+        .Some(x) => match x {
+            Json.List { items } => items.clone(),
+            _ => {
+                let out: Vec<Json> = []
+                out.push(x.clone())
+                out
+            },
+        },
+        .None => {
+            let out: Vec<Json> = []
+            out
+        },
+    }
+}
+
+pub fn is_json_ld_type(e: Json, expected: str) -> bool {
+    match j_obj_get(e, "@type") {
+        .Some(tp) => match tp {
+            Json.Str { v } => v == expected,
+            Json.List { items } => {
+                for it in items {
+                    if j_as_str(it.clone()) is .Some(s) {
+                        if s == expected {
+                            return true
+                        }
+                    }
+                }
+                false
+            },
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn ec_json_truthy(v: Json) -> bool {
+    match v {
+        Json.Null => false,
+        Json.Bool { v } => v,
+        Json.Num { text, .. } => (ec_parse_f64_opt(text) ?? 0.0) != 0.0,
+        Json.Str { v } => v.len() > 0,
+        Json.List { items } => items.len() > 0,
+        Json.Object { keys, .. } => keys.len() > 0,
+    }
+}
+
+pub fn unescape_or_none(v: Option<Json>) -> Option<str> {
+    match v {
+        .Some(x) => match x {
+            Json.Str { v } => .Some(html.decode_entities(v.clone())),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn json_float_or_none_opt(v: Option<Json>) -> Option<f64> {
+    match v {
+        .Some(x) => parse_float_or_none(x),
+        .None => Option.None,
+    }
+}
+
+pub fn json_int_or_none_opt(v: Option<Json>) -> Option<i64> {
+    match v {
+        .Some(x) => match x {
+            Json.Num { .. } => j_as_i64(x.clone()),
+            Json.Str { v } => ec_parse_i64_opt(v),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn json_ld_extract_chapters(e: Json, mut info: Info) {
+    let parts: Vec<Json> = variadic_json(j_obj_get(e.clone(), "hasPart"))
+    let chapters: Vec<Info> = []
+    for part in parts {
+        if !is_json_ld_type(part.clone(), "Clip") {
+            continue
+        }
+        let ch: Info = Info.new()
+        match j_obj_get(part.clone(), "name") {
+            .Some(v) => ch.set("title", v),
+            .None => ch.set("title", Json.Null),
+        }
+        match j_obj_get(part.clone(), "startOffset") {
+            .Some(v) => ch.set("start_time", v),
+            .None => ch.set("start_time", Json.Null),
+        }
+        match j_obj_get(part.clone(), "endOffset") {
+            .Some(v) => ch.set("end_time", v),
+            .None => ch.set("end_time", Json.Null),
+        }
+        chapters.push(ch)
+    }
+    let n: u64 = chapters.len()
+    if n == 0 {
+        return
+    }
+    let last_end: Json = Json.int(0)
+    let broken: bool = false
+    if n >= 2 {
+        for i in 0..(n - 1) {
+            let cur: Info = chapters[i].clone()
+            let end_v: Json = cur.get("end_time") ?? Json.Null
+            let start_v: Json = cur.get("start_time") ?? Json.Null
+            if !ec_json_truthy(end_v.clone()) {
+                let nxt: Info = chapters[i + 1].clone()
+                end_v = nxt.get("start_time") ?? Json.Null
+            }
+            if !ec_json_truthy(start_v.clone()) {
+                start_v = last_end.clone()
+            }
+            if j_is_null(start_v.clone()) || j_is_null(end_v.clone()) || j_is_null(cur.get("title") ?? Json.Null) {
+                broken = true
+                break
+            }
+            chapters[i].set("start_time", start_v.clone())
+            chapters[i].set("end_time", end_v.clone())
+            last_end = end_v.clone()
+        }
+    }
+    if broken {
+        return
+    }
+    let last: Info = chapters[n - 1].clone()
+    let last_end_v: Json = last.get("end_time") ?? Json.Null
+    if !ec_json_truthy(last_end_v.clone()) {
+        match info.get("duration") {
+            .Some(d) => last_end_v = d,
+            .None => {},
+        }
+    }
+    chapters[n - 1].set("end_time", last_end_v)
+    let items: Vec<Json> = []
+    for ch in chapters {
+        items.push(ch.to_json())
+    }
+    info.set("chapters", Json.list(items))
+}
+
+priv fn json_ld_extract_interaction(e: Json, mut info: Info) {
+    let stat_v: Option<Json> = j_obj_get(e, "interactionStatistic")
+    if stat_v is .None {
+        return
+    }
+    let stat: Vec<Json> = variadic_json(stat_v)
+    for is_e in stat {
+        if !is_json_ld_type(is_e.clone(), "InteractionCounter") {
+            continue
+        }
+        let it_v: Option<Json> = j_obj_get(is_e.clone(), "interactionType")
+        let it_str: Option<str> = .None
+        match it_v {
+            .Some(Json.Str { v }) => it_str = .Some(v.clone()),
+            .Some(obj) => {
+                match ec_jget_str(obj, "@type") {
+                    .Some(s) => it_str = .Some(s),
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        let it_s: str = match it_str {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let count_opt: Option<i64> = match j_obj_get(is_e.clone(), "userInteractionCount") {
+            .Some(Json.Num { .. }) => j_as_i64(j_obj_get(is_e.clone(), "userInteractionCount") ?? Json.Null),
+            .Some(Json.Str { v }) => str_to_int_local(v),
+            _ => Option.None,
+        }
+        let count: i64 = match count_opt {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let tail: str = match rfind_opt(it_s, "/") {
+            .Some(p) => sslice(it_s, p + 1, it_s.len()),
+            .None => it_s.clone(),
+        }
+        let count_kind: str = match tail {
+            "CommentAction" => "comment",
+            "AgreeAction" => "like",
+            "DisagreeAction" => "dislike",
+            "LikeAction" => "like",
+            "DislikeAction" => "dislike",
+            "ListenAction" => "view",
+            "WatchAction" => "view",
+            "ViewAction" => "view",
+            _ => continue,
+        }
+        let count_key: str = "${count_kind}_count"
+        if info_has_value(info, count_key) {
+            continue
+        }
+        info.set(count_key, Json.int(count))
+    }
+}
+
+priv fn json_ld_extract_video_object(e: Json, mut info: Info) {
+    // url
+    let url_val: Json = match j_obj_get(e.clone(), "contentUrl") {
+        .Some(x) => match j_as_str(x) {
+            .Some(s) => match url_or_none_local(.Some(s)) {
+                .Some(u) => Json.str(u),
+                .None => Json.Null,
+            },
+            .None => Json.Null,
+        },
+        .None => Json.Null,
+    }
+    info.set("url", url_val)
+    // ext
+    let ext_val: Json = match j_obj_get(e.clone(), "encodingFormat") {
+        .Some(x) => match j_as_str(x) {
+            .Some(s) => match mimetype2ext_local(s) {
+                .Some(ext) => Json.str(ext),
+                .None => Json.Null,
+            },
+            .None => Json.Null,
+        },
+        .None => Json.Null,
+    }
+    info.set("ext", ext_val)
+    info.set("title", match unescape_or_none(j_obj_get(e.clone(), "name")) { .Some(s) => Json.str(s), .None => Json.Null })
+    info.set("description", match unescape_or_none(j_obj_get(e.clone(), "description")) { .Some(s) => Json.str(s), .None => Json.Null })
+    // thumbnails
+    let thumbs: Vec<Json> = []
+    for key in ["thumbnailUrl", "thumbnailURL", "thumbnail_url"] {
+        match j_obj_get(e, key) {
+            .Some(x) => {
+                for item in variadic_json(.Some(x)) {
+                    match j_as_str(item.clone()) {
+                        .Some(s) => {
+                            let pr: str = proto_relative_url_local(s)
+                            match url_or_none_local(.Some(pr)) {
+                                .Some(u) => {
+                                    let t: Info = Info.new()
+                                    t.set("url", Json.str(u))
+                                    thumbs.push(t.to_json())
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if thumbs.len() > 0 {
+        info.set("thumbnails", Json.list(thumbs))
+    } else {
+        info.set("thumbnails", Json.Null)
+    }
+    // duration
+    let dur: Option<f64> = match j_obj_get(e.clone(), "duration") {
+        .Some(Json.Str { v }) => parse_duration_local(v),
+        .Some(Json.Num { .. }) => json_float_or_none_opt(j_obj_get(e.clone(), "duration")),
+        _ => Option.None,
+    }
+    info.set("duration", match dur { .Some(v) => jf64(v), .None => Json.Null })
+    // timestamp
+    let ts: Option<i64> = match j_obj_get(e.clone(), "uploadDate") {
+        .Some(Json.Str { v }) => unified_timestamp_local(.Some(v)),
+        _ => Option.None,
+    }
+    info.set("timestamp", match ts { .Some(v) => Json.int(v), .None => Json.Null })
+    // uploader
+    let uploader: Option<str> = .None
+    match j_obj_get(e.clone(), "author") {
+        .Some(a) => match a {
+            Json.Object { .. } => uploader = ec_jget_str(a.clone(), "name"),
+            Json.Str { v } => uploader = .Some(v.clone()),
+            _ => {},
+        },
+        .None => {},
+    }
+    info.set("uploader", match uploader { .Some(s) => Json.str(s), .None => Json.Null })
+    // artist
+    let artist: Option<str> = match j_obj_get(e.clone(), "byArtist") {
+        .Some(a) => ec_jget_str(a.clone(), "name"),
+        .None => Option.None,
+    }
+    info.set("artist", match artist { .Some(s) => Json.str(s), .None => Json.Null })
+    // filesize
+    let filesize: Option<i64> = match j_obj_get(e.clone(), "contentSize") {
+        .Some(x) => match json_float_or_none_opt(.Some(x)) {
+            .Some(f) => .Some(f.to_i64()),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    info.set("filesize", match filesize { .Some(v) => Json.int(v), .None => Json.Null })
+    let tbr: Option<i64> = json_int_or_none_opt(j_obj_get(e.clone(), "bitrate"))
+    info.set("tbr", match tbr { .Some(v) => Json.int(v), .None => Json.Null })
+    let width: Option<i64> = json_int_or_none_opt(j_obj_get(e.clone(), "width"))
+    info.set("width", match width { .Some(v) => Json.int(v), .None => Json.Null })
+    let height: Option<i64> = json_int_or_none_opt(j_obj_get(e.clone(), "height"))
+    info.set("height", match height { .Some(v) => Json.int(v), .None => Json.Null })
+    let view_count: Option<i64> = json_int_or_none_opt(j_obj_get(e.clone(), "interactionCount"))
+    info.set("view_count", match view_count { .Some(v) => Json.int(v), .None => Json.Null })
+    match j_obj_get(e.clone(), "keywords") {
+        .Some(Json.Str { v }) => {
+            let tags: Vec<Json> = []
+            for t in v.split(",") {
+                tags.push(Json.str(t.clone()))
+            }
+            info.set("tags", Json.list(tags))
+        },
+        _ => info.set("tags", Json.Null),
+    }
+    if is_json_ld_type(e.clone(), "AudioObject") {
+        info.set("vcodec", Json.str("none"))
+        let abr: Option<i64> = json_int_or_none_opt(j_obj_get(e.clone(), "bitrate"))
+        info.set("abr", match abr { .Some(v) => Json.int(v), .None => Json.Null })
+    }
+    json_ld_extract_interaction(e.clone(), mut info)
+    json_ld_extract_chapters(e.clone(), mut info)
+}
+
+priv fn json_ld_traverse(items: Vec<Json>, at_top_level: bool, expected_type: Option<str>, mut info: Info) {
+    let stop: bool = false
+    for e in items {
+        if stop {
+            break
+        }
+        match e {
+            Json.Object { .. } => {},
+            _ => continue,
+        }
+        if at_top_level {
+            if j_obj_get(e.clone(), "@context") is .None {
+                continue
+            }
+            let keys: Vec<str> = j_obj_keys(e.clone())
+            if keys.len() == 2u64 && keys.contains("@context") && keys.contains("@graph") {
+                match j_obj_get(e.clone(), "@graph") {
+                    .Some(g) => json_ld_traverse(variadic_json(.Some(g)), false, expected_type, mut info),
+                    .None => {},
+                }
+                continue
+            }
+        }
+        match expected_type {
+            .Some(et) => {
+                if !is_json_ld_type(e.clone(), et) {
+                    continue
+                }
+            },
+            .None => {},
+        }
+        match j_obj_get(e.clone(), "aggregateRating") {
+            .Some(ar) => {
+                match j_obj_get(ar.clone(), "ratingValue") {
+                    .Some(rv) => {
+                        match parse_float_or_none(rv) {
+                            .Some(f) => info.set("average_rating", jf64(f)),
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        let is_episode: bool = is_json_ld_type(e.clone(), "TVEpisode") || is_json_ld_type(e.clone(), "Episode") || is_json_ld_type(e.clone(), "PodcastEpisode")
+        if is_episode {
+            let episode_name: Option<str> = unescape_or_none(j_obj_get(e.clone(), "name"))
+            info.set("episode", match episode_name.clone() { .Some(s) => Json.str(s), .None => Json.Null })
+            let ep_num: Option<i64> = json_int_or_none_opt(j_obj_get(e.clone(), "episodeNumber"))
+            info.set("episode_number", match ep_num { .Some(v) => Json.int(v), .None => Json.Null })
+            info.set("description", match unescape_or_none(j_obj_get(e.clone(), "description")) { .Some(s) => Json.str(s), .None => Json.Null })
+            match episode_name.clone() {
+                .Some(en) => {
+                    if en.len() > 0 && !info_has_value(info, "title") {
+                        info.set("title", Json.str(en))
+                    }
+                },
+                .None => {},
+            }
+            match j_obj_get(e.clone(), "partOfSeason") {
+                .Some(ps) => {
+                    if is_json_ld_type(ps.clone(), "TVSeason") || is_json_ld_type(ps.clone(), "Season") || is_json_ld_type(ps.clone(), "CreativeWorkSeason") {
+                        info.set("season", match unescape_or_none(j_obj_get(ps.clone(), "name")) { .Some(s) => Json.str(s), .None => Json.Null })
+                        let sn: Option<i64> = json_int_or_none_opt(j_obj_get(ps.clone(), "seasonNumber"))
+                        info.set("season_number", match sn { .Some(v) => Json.int(v), .None => Json.Null })
+                    }
+                },
+                .None => {},
+            }
+            let pos: Option<Json> = j_obj_get(e.clone(), "partOfSeries")
+            if pos is .None {
+                pos = j_obj_get(e.clone(), "partOfTVSeries")
+            }
+            match pos {
+                .Some(ps) => {
+                    if is_json_ld_type(ps.clone(), "TVSeries") || is_json_ld_type(ps.clone(), "Series") || is_json_ld_type(ps.clone(), "CreativeWorkSeries") {
+                        info.set("series", match unescape_or_none(j_obj_get(ps.clone(), "name")) { .Some(s) => Json.str(s), .None => Json.Null })
+                    }
+                },
+                .None => {},
+            }
+        } else if is_json_ld_type(e.clone(), "Movie") {
+            info.set("title", match unescape_or_none(j_obj_get(e.clone(), "name")) { .Some(s) => Json.str(s), .None => Json.Null })
+            info.set("description", match unescape_or_none(j_obj_get(e.clone(), "description")) { .Some(s) => Json.str(s), .None => Json.Null })
+            let dur: Option<f64> = match j_obj_get(e.clone(), "duration") {
+                .Some(Json.Str { v }) => parse_duration_local(v),
+                _ => Option.None,
+            }
+            info.set("duration", match dur { .Some(v) => jf64(v), .None => Json.Null })
+            let ts: Option<i64> = match j_obj_get(e.clone(), "dateCreated") {
+                .Some(Json.Str { v }) => unified_timestamp_local(.Some(v)),
+                _ => Option.None,
+            }
+            info.set("timestamp", match ts { .Some(v) => Json.int(v), .None => Json.Null })
+        } else if is_json_ld_type(e.clone(), "Article") || is_json_ld_type(e.clone(), "NewsArticle") {
+            let ts: Option<i64> = match j_obj_get(e.clone(), "datePublished") {
+                .Some(Json.Str { v }) => parse_iso8601_local(v),
+                _ => Option.None,
+            }
+            info.set("timestamp", match ts { .Some(v) => Json.int(v), .None => Json.Null })
+            info.set("title", match unescape_or_none(j_obj_get(e.clone(), "headline")) { .Some(s) => Json.str(s), .None => Json.Null })
+            let desc_v: Option<Json> = j_obj_get(e.clone(), "articleBody")
+            if desc_v is .None || !ec_json_truthy(desc_v.clone().unwrap_or(Json.Null)) {
+                desc_v = j_obj_get(e.clone(), "description")
+            }
+            info.set("description", match unescape_or_none(desc_v) { .Some(s) => Json.str(s), .None => Json.Null })
+            let handled: bool = false
+            match j_obj_get(e.clone(), "video") {
+                .Some(v) => match j_as_list(v.clone()) {
+                    .Some(list) => {
+                        if list.len() > 0 && is_json_ld_type(list[0].clone(), "VideoObject") {
+                            json_ld_extract_video_object(list[0].clone(), mut info)
+                            handled = true
+                        }
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+            if !handled {
+                match j_obj_get(e.clone(), "subjectOf") {
+                    .Some(v) => match j_as_list(v.clone()) {
+                        .Some(list) => {
+                            if list.len() > 0 && is_json_ld_type(list[0].clone(), "VideoObject") {
+                                json_ld_extract_video_object(list[0].clone(), mut info)
+                            }
+                        },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+        } else if is_json_ld_type(e.clone(), "VideoObject") || is_json_ld_type(e.clone(), "AudioObject") {
+            json_ld_extract_video_object(e.clone(), mut info)
+            if expected_type is .Some(_) {
+                stop = true
+            }
+        }
+        if !stop {
+            match j_obj_get(e.clone(), "video") {
+                .Some(v) => {
+                    if is_json_ld_type(v.clone(), "VideoObject") {
+                        json_ld_extract_video_object(v, mut info)
+                    }
+                },
+                .None => {},
+            }
+        }
+        if expected_type is .Some(_) {
+            stop = true
+        }
+    }
+}
+
+pub fn filter_nulls_json(info: Info) -> Json {
+    let out: Info = Info.new()
+    for e in info.entries() {
+        if !j_is_null(e.1.clone()) {
+            out.set(e.0.clone(), e.1.clone())
+        }
+    }
+    out.to_json()
+}
+
+pub fn json_object_len(v: Json) -> u64 {
+    match v {
+        Json.Object { keys, .. } => keys.len(),
+        _ => 0,
+    }
+}
+
+pub fn InfoExtractor.yield_json_ld_opts(ie: InfoExtractor, html_text: str, fatal: bool) -> Vec<Json> fails { DlpError } {
+    let out: Vec<Json> = []
+    let pat: str = r#"(?is)<script[^>]+type=(?:"application/ld\+json"|'application/ld\+json'|application/ld\+json)[^>]*>\s*(?P<json_ld>\{.+?\}|\[.+?\])\s*</script>"#
+    match re_compile_opt(pat) {
+        .Some(matcher) => {
+            let idx: u64 = matcher.capture_index("json_ld") ?? 1u64
+            let all: Vec<regex.Captures> = matcher.captures_all(html_text)
+            for caps in all {
+                match caps.text(html_text, idx) {
+                    .Some(js) => {
+                        let parsed: Result<Json, DlpError> = try { parse_json_local(js, true, false)? }
+                        match parsed {
+                            .Ok(v) => {
+                                for item in variadic_json(.Some(v)) {
+                                    match item {
+                                        Json.Object { .. } => out.push(item.clone()),
+                                        _ => {},
+                                    }
+                                }
+                            },
+                            .Err(err) => {
+                                if fatal {
+                                    fail err
+                                }
+                            },
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn InfoExtractor.yield_json_ld(ie: InfoExtractor, html_text: str, video_id: str) -> Vec<Json> {
+    let _ = video_id
+    let r: Result<Vec<Json>, DlpError> = try { ie.yield_json_ld_opts(html_text, false)? }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            let out: Vec<Json> = []
+            out
+        },
+    }
+}
+
+pub fn InfoExtractor.search_json_ld_opts(ie: InfoExtractor, html_text: str, video_id: str, expected_type: Option<str>, fatal: bool) -> Json fails { DlpError } {
+    let items: Vec<Json> = ie.yield_json_ld_opts(html_text, fatal)?
+    let info: Info = Info.new()
+    json_ld_traverse(items, true, expected_type, mut info)
+    let result: Json = filter_nulls_json(info)
+    if json_object_len(result.clone()) > 0u64 {
+        return result
+    }
+    if fatal {
+        fail DlpError.make(.Extractor, "Unable to extract JSON-LD")
+    }
+    let empty: Info = Info.new()
+    empty.to_json()
+}
+
+pub fn InfoExtractor.search_json_ld(ie: InfoExtractor, html_text: str, video_id: str) -> Json {
+    let r: Result<Json, DlpError> = try { ie.search_json_ld_opts(html_text, video_id, .None, false)? }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => {
+            let empty: Info = Info.new()
+            empty.to_json()
+        },
+    }
+}
+
+pub fn InfoExtractor.search_nextjs_data_opts(ie: InfoExtractor, html_text: str, video_id: str, fatal: bool, default: Option<Json>) -> Json fails { DlpError } {
+    let _ = ie
+    let _ = video_id
+    let pat: str = r#"(?s)<script[^>]+id=(?:"__NEXT_DATA__"|'__NEXT_DATA__'|__NEXT_DATA__)[^>]*>(?P<data>.*?)</script>"#
+    match re_text_named(pat, html_text, "data") {
+        .Some(js) => {
+            let parsed: Result<Json, DlpError> = try { parse_json_local(js.trim(), true, true)? }
+            match parsed {
+                .Ok(v) => return v,
+                .Err(err) => {
+                    match default.clone() {
+                        .Some(d) => {
+                            if d is Json.Str { v } && v == "{}" { let empty: Info = Info.new(); return empty.to_json() }
+                            return d
+                        },
+                        .None => {
+                            if fatal {
+                                fail err
+                            }
+                            let empty: Info = Info.new()
+                            return empty.to_json()
+                        },
+                    }
+                },
+            }
+        },
+        .None => {
+            match default.clone() {
+                .Some(d) => {
+                    if d is Json.Str { v } && v == "{}" { let empty: Info = Info.new(); return empty.to_json() }
+                    return d
+                },
+                .None => {
+                    if fatal {
+                        fail DlpError.make(.Extractor, "Unable to extract next.js data")
+                    }
+                    let empty: Info = Info.new()
+                    return empty.to_json()
+                },
+            }
+        },
+    }
+}
+
+pub fn InfoExtractor.search_nextjs_data(ie: InfoExtractor, html_text: str, video_id: str) -> Json fails { DlpError } {
+    ie.search_nextjs_data_opts(html_text, video_id, true, .None)?
+}
+
+priv fn nextjs_flatten(data: Json, mut out: Info) {
+    match data.clone() {
+        Json.List { items } => {
+            if items.len() == 4u64 && j_as_str(items[0].clone()) is .Some(s0) && s0 == "$" {
+                let name_v: Option<str> = j_as_str(items[1].clone())
+                let payload: Option<Info> = j_as_object(items[3].clone())
+                if payload is .Some(obj) {
+                    let obj2: Info = obj.clone()
+                    let children: Option<Json> = obj2.get("children")
+                    let obj2: Info = info_remove(obj2, "children")
+                    match name_v {
+                        .Some(name) => {
+                            if !obj2.is_empty() && re_is_match(r"^\$L[0-9a-f]+$", name.clone()) {
+                                out.set(sslice(name, 2, name.len()), obj2.to_json())
+                            }
+                        },
+                        .None => {},
+                    }
+                    match children {
+                        .Some(ch) => nextjs_flatten(ch, mut out),
+                        .None => {},
+                    }
+                }
+                return
+            }
+            for item in items {
+                nextjs_flatten(item.clone(), mut out)
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn InfoExtractor.search_nextjs_v13_data_opts(ie: InfoExtractor, html_text: str, video_id: str, fatal: bool) -> Json fails { DlpError } {
+    let _ = video_id
+    let out: Info = Info.new()
+    let pat: str = r#"(?s)<script\b[^>]*>self\.__next_f\.push\((\[.+?\])\)</script>"#
+    let segments: Vec<str> = re_find_all_group1(pat, html_text)
+    let flight_text: str = ""
+    for seg in segments {
+        let parsed: Result<Json, DlpError> = try { parse_json_local(seg, true, false)? }
+        match parsed {
+            .Ok(Json.List { items }) => {
+                if items.len() != 2u64 {
+                    continue
+                }
+                let ptype: Option<i64> = j_as_i64(items[0].clone())
+                let chunk: Option<str> = j_as_str(items[1].clone())
+                if ptype is .Some(t) && t == 1i64 && chunk is .Some(c) {
+                    flight_text.push(c.clone())
+                }
+            },
+            .Ok(_) => {},
+            .Err(err) => {
+                if fatal {
+                    fail err
+                }
+            },
+        }
+    }
+    for line in flight_text.lines() {
+        let trimmed: str = line.trim_start().clone()
+        match find_opt(trimmed, ":") {
+            .Some(colon) => {
+                let prefix: str = sslice(trimmed, 0, colon)
+                let body: str = sslice(trimmed, colon + 1, trimmed.len())
+                if prefix.len() == 0 || !re_is_match(r"^[0-9a-f]+$", prefix.clone()) {
+                    continue
+                }
+                if body.starts_with("[") && body.ends_with("]") {
+                    let r: Result<Json, DlpError> = try { parse_json_local(body, true, true)? }
+                    match r {
+                        .Ok(v) => nextjs_flatten(v, mut out),
+                        .Err(_) => {},
+                    }
+                } else if body.starts_with("{") && body.ends_with("}") {
+                    let r: Result<Json, DlpError> = try { parse_json_local(body, true, true)? }
+                    match r {
+                        .Ok(v) => out.set(prefix.clone(), v),
+                        .Err(_) => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    out.to_json()
+}
+
+pub fn InfoExtractor.search_nextjs_v13_data(ie: InfoExtractor, html_text: str, video_id: str) -> Json fails { DlpError } {
+    ie.search_nextjs_v13_data_opts(html_text, video_id, true)?
+}
+
+priv struct NuxtState {
+    pub fatal: bool,
+    pub failed: bool,
+    pub msg: str,
+}
+
+priv fn nuxt_resolve_index(idx: i64, parsed: Vec<Json>, mut memo: Map<i64, Json>, mut state: NuxtState, depth: u64) -> Json fails { DlpError } {
+    if idx < 0i64 {
+        if idx == -1i64 || idx == -2i64 {
+            return Json.Null
+        }
+        return Json.Null
+    }
+    if idx >= parsed.len().to_i64() {
+        state.failed = true
+        state.msg = "invalid index: $idx"
+        return Json.Null
+    }
+    if depth > 80u64 {
+        state.failed = true
+        state.msg = "too deep"
+        return Json.Null
+    }
+    match memo.lookup(idx) {
+        .Some(v) => return v,
+        .None => {},
+    }
+    memo.insert(idx, Json.Null)
+    let value: Json = parsed[idx.to_u64()].clone()
+    let result: Json = nuxt_resolve_value(value, parsed.clone(), mut memo, mut state, depth + 1u64)?
+    memo.insert(idx, result.clone())
+    result
+}
+
+priv fn nuxt_resolve_ref_index(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { .. } => j_as_i64(v.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn nuxt_resolve_value(value: Json, parsed: Vec<Json>, mut memo: Map<i64, Json>, mut state: NuxtState, depth: u64) -> Json fails { DlpError } {
+    match value.clone() {
+        Json.List { items } => {
+            if items.len() > 0u64 && j_as_str(items[0].clone()) is .Some(type_name) {
+                if type_name == "NuxtError" || type_name == "ShallowReactive" || type_name == "Reactive"
+                    || type_name == "ShallowRef" || type_name == "Ref" || type_name == "skipHydrate" {
+                    if items.len() < 2u64 {
+                        state.failed = true
+                        state.msg = "missing ref target"
+                        return Json.Null
+                    }
+                    match nuxt_resolve_ref_index(items[1].clone()) {
+                        .Some(target) => return nuxt_resolve_index(target, parsed, mut memo, mut state, depth)?
+                        .None => {
+                            state.failed = true
+                            state.msg = "bad ref target"
+                            return Json.Null
+                        },
+                    }
+                }
+                if type_name == "EmptyRef" || type_name == "EmptyShallowRef" {
+                    if items.len() < 2u64 {
+                        state.failed = true
+                        return Json.Null
+                    }
+                    let target: i64 = match nuxt_resolve_ref_index(items[1].clone()) {
+                        .Some(t) => t,
+                        .None => {
+                            state.failed = true
+                            return Json.Null
+                        },
+                    }
+                    let raw: Json = nuxt_resolve_index(target, parsed, mut memo, mut state, depth)?
+                    match j_as_str(raw) {
+                        .Some(s) => {
+                            let r: Result<Json, DlpError> = try { parse_json_local(s, false, false)? }
+                            match r {
+                                .Ok(v) => return v,
+                                .Err(_) => {
+                                    state.failed = true
+                                    state.msg = "failed to parse json ref"
+                                    return Json.Null
+                                },
+                            }
+                        },
+                        .None => {
+                            state.failed = true
+                            state.msg = "ref is not a string"
+                            return Json.Null
+                        },
+                    }
+                }
+                if type_name == "Set" {
+                    let out: Vec<Json> = []
+                    for k in 1..items.len() {
+                        match nuxt_resolve_ref_index(items[k].clone()) {
+                            .Some(target) => {
+                                let r: Json = nuxt_resolve_index(target, parsed, mut memo, mut state, depth)?
+                                out.push(r)
+                            },
+                            .None => {
+                                let r: Json = nuxt_resolve_value(items[k].clone(), parsed, mut memo, mut state, depth)?
+                                out.push(r)
+                            },
+                        }
+                    }
+                    return Json.List { items: out.clone() }
+                }
+                if type_name == "Map" {
+                    let out: Vec<Json> = []
+                    let k: u64 = 1
+                    while k + 1 < items.len() {
+                        let key_v: Json = nuxt_resolve_index(nuxt_resolve_ref_index(items[k].clone()) ?? 0i64, parsed, mut memo, mut state, depth)?
+                        let val_v: Json = nuxt_resolve_index(nuxt_resolve_ref_index(items[k + 1].clone()) ?? 0i64, parsed, mut memo, mut state, depth)?
+                        let pair: Vec<Json> = [key_v, val_v]
+                        out.push(Json.List { items: pair })
+                        k += 2
+                    }
+                    return Json.List { items: out.clone() }
+                }
+                if type_name == "Date" || type_name == "RegExp" || type_name == "BigInt" {
+                    if items.len() > 1u64 {
+                        return items[1].clone()
+                    }
+                    return Json.Null
+                }
+                if type_name == "Object" {
+                    if items.len() > 1u64 {
+                        return items[1].clone()
+                    }
+                    return Json.Null
+                }
+                if type_name == "null" {
+                    let obj: Info = Info.new()
+                    let k: u64 = 1
+                    while k + 1 < items.len() {
+                        let key: str = j_as_str(items[k].clone()) ?? ""
+                        let target: i64 = nuxt_resolve_ref_index(items[k + 1].clone()) ?? 0i64
+                        let v: Json = nuxt_resolve_index(target, parsed, mut memo, mut state, depth)?
+                        obj.set(key.clone(), v)
+                        k += 2
+                    }
+                    return obj.to_json()
+                }
+                state.failed = true
+                state.msg = "Invalid type: $type_name"
+                return Json.Null
+            }
+            // plain list of indices
+            let out: Vec<Json> = []
+            for item in items {
+                match nuxt_resolve_ref_index(item.clone()) {
+                    .Some(target) => {
+                        let r: Json = nuxt_resolve_index(target, parsed, mut memo, mut state, depth)?
+                        out.push(r)
+                    },
+                    .None => out.push(Json.Null),
+                }
+            }
+            Json.List { items: out.clone() }
+        },
+        Json.Object { keys, values } => {
+            let obj: Info = Info.new()
+            for i in 0..keys.len() {
+                let key: str = keys[i].clone()
+                match nuxt_resolve_ref_index(values[i].clone()) {
+                    .Some(target) => {
+                        let r: Json = nuxt_resolve_index(target, parsed, mut memo, mut state, depth)?
+                        obj.set(key.clone(), r)
+                    },
+                    .None => {
+                        let r: Json = nuxt_resolve_value(values[i].clone(), parsed, mut memo, mut state, depth)?
+                        obj.set(key.clone(), r)
+                    },
+                }
+            }
+            obj.to_json()
+        },
+        _ => value.clone(),
+    }
+}
+
+pub fn InfoExtractor.search_nuxt_json_opts(ie: InfoExtractor, html_text: str, video_id: str, fatal: bool, default: Option<Json>) -> Json fails { DlpError } {
+    let _ = ie
+    let _ = video_id
+    let pat: str = r#"(?s)<script\b[^>]*id=(?:"__NUXT_DATA__"|'__NUXT_DATA__'|__NUXT_DATA__)[^>]*>(?P<data>\[.*?\])\s*</script>"#
+    let array_opt: Option<Json> = .None
+    match re_text_named(pat, html_text, "data") {
+        .Some(js) => {
+            let r: Result<Json, DlpError> = try { parse_json_local(js.trim(), true, true)? }
+            match r {
+                .Ok(v) => array_opt = .Some(v),
+                .Err(err) => {
+                    match default.clone() {
+                        .Some(d) => return d,
+                        .None => {
+                            if fatal {
+                                fail err
+                            }
+                            let empty: Info = Info.new()
+                            return empty.to_json()
+                        },
+                    }
+                },
+            }
+        },
+        .None => {
+            match default.clone() {
+                .Some(d) => return d,
+                .None => {
+                    if fatal {
+                        fail DlpError.make(.Extractor, "Unable to extract Nuxt JSON data")
+                    }
+                    let empty: Info = Info.new()
+                    return empty.to_json()
+                },
+            }
+        },
+    }
+    let array: Json = match array_opt { .Some(v) => v.clone(), .None => Json.Null }
+    match array.clone() {
+        Json.List { items } => {
+            if items.len() == 0u64 {
+                match default.clone() {
+                    .Some(d) => return d,
+                    .None => {
+                        let empty: Info = Info.new()
+                        return empty.to_json()
+                    },
+                }
+            }
+            let memo: Map<i64, Json> = Map.new<i64, Json>()
+            let state: NuxtState = NuxtState { fatal: fatal, failed: false, msg: "" }
+            let root: Json = nuxt_resolve_index(0i64, items.clone(), mut memo, mut state, 0u64)?
+            if state.fatal && state.failed {
+                fail DlpError.make(.Extractor, "Error resolving Nuxt JSON: ${state.msg}")
+            }
+            if ec_json_truthy(root.clone()) {
+                return root
+            }
+            match default.clone() {
+                .Some(d) => d,
+                .None => {
+                    let empty: Info = Info.new()
+                    empty.to_json()
+                },
+            }
+        },
+        _ => {
+            match default.clone() {
+                .Some(d) => d,
+                .None => {
+                    let empty: Info = Info.new()
+                    empty.to_json()
+                },
+            }
+        },
+    }
+}
+
+pub fn InfoExtractor.search_nuxt_json(ie: InfoExtractor, html_text: str, video_id: str) -> Json fails { DlpError } {
+    ie.search_nuxt_json_opts(html_text, video_id, true, .None)?
+}
+
+// ---------------------------------------------------------------------------
+// InfoExtractor: HTTP downloads
+// ---------------------------------------------------------------------------
+
+pub fn InfoExtractor.download_webpage_handle_opts(ie: InfoExtractor, url: str, video_id: str, note: str, expected_status: Option<u16>, fatal: bool) -> Option<(str, HttpResponse)> needs { HttpClient } fails { DlpError } {
+    let _ = ie
     let _ = video_id
     let _ = note
+    match data_uri_decode(url) {
+        .Some(bytes) => {
+            let text: str = std.text.from_utf8_lossy(bytes.view_of())
+            let resp: HttpResponse = HttpResponse { status: 200u16, headers: [], body: bytes.clone(), url: url.clone(), final_url: url.clone() }
+            return .Some((text.clone(), resp))
+        },
+        .None => {},
+    }
     let req: HttpRequest = HttpRequest.get(url)
-    let resp: HttpResponse = HttpClient.fetch(req)?
-    resp.text()?
+    let fetched: Option<HttpResponse> = try { .Some(HttpClient.fetch(req)?) } catch { DlpError { .. } => .None }
+    let resp: HttpResponse = match fetched {
+        .Some(r) => r,
+        .None => {
+            if fatal {
+                fail DlpError.make(.Download, "Unable to download webpage: $url")
+            }
+            return Option.None
+        },
+    }
+    let ok_status: bool = (resp.status >= 200u16 && resp.status <= 299u16)
+        || match expected_status { .Some(s) => s == resp.status, .None => false }
+    if !ok_status {
+        if fatal {
+            fail DlpError.make(.Download, "HTTP Error ${resp.status}: $url")
+        }
+        return Option.None
+    }
+    let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+    .Some((text.clone(), resp))
+}
+
+pub fn InfoExtractor.download_webpage_opts(ie: InfoExtractor, url: str, video_id: str, note: str, expected_status: Option<u16>, fatal: bool) -> Option<str> needs { HttpClient } fails { DlpError } {
+    match ie.download_webpage_handle_opts(url, video_id, note, expected_status, fatal)? {
+        .Some(pair) => .Some(pair.0.clone()),
+        .None => Option.None,
+    }
+}
+
+pub fn InfoExtractor.download_webpage(ie: InfoExtractor, url: str, video_id: str, note: str) -> str needs { HttpClient } fails { DlpError } {
+    match ie.download_webpage_opts(url, video_id, note, .None, true)? {
+        .Some(t) => t,
+        .None => fail DlpError.make(.Download, "Unable to download webpage: $url"),
+    }
 }
 
 pub fn InfoExtractor.download_webpage_handle(ie: InfoExtractor, url: str, video_id: str, note: str) -> (str, HttpResponse) needs { HttpClient } fails { DlpError } {
-    let _ = video_id
-    let _ = note
-    let req: HttpRequest = HttpRequest.get(url)
-    let resp: HttpResponse = HttpClient.fetch(req)?
-    let text: str = resp.text()?
-    (text, resp)
+    match ie.download_webpage_handle_opts(url, video_id, note, .None, true)? {
+        .Some(pair) => pair,
+        .None => fail DlpError.make(.Download, "Unable to download webpage: $url"),
+    }
+}
+
+pub fn InfoExtractor.download_json_opts(ie: InfoExtractor, url: str, video_id: str, note: str, transform_source: Option<str>, fatal: bool) -> Option<Json> needs { HttpClient } fails { DlpError } {
+    let handle: Option<(str, HttpResponse)> = ie.download_webpage_handle_opts(url, video_id, note, .None, fatal)?
+    let (text, _resp) = match handle {
+        .Some(pair) => pair,
+        .None => return Option.None,
+    }
+    let source: str = text.clone()
+    match transform_source {
+        .Some(t) => {
+            if t == "strip_jsonp" {
+                source = strip_jsonp_local(source)
+            }
+        },
+        .None => {},
+    }
+    let parsed: Result<Json, DlpError> = try { parse_json_local(source, true, true)? }
+    match parsed {
+        .Ok(v) => .Some(v),
+        .Err(err) => {
+            if fatal {
+                fail DlpError.make(.Extractor, "Unable to download JSON metadata: ${err.msg}")
+            }
+            Option.None
+        },
+    }
 }
 
 pub fn InfoExtractor.download_json(ie: InfoExtractor, url: str, video_id: str, note: str, transform_source: Option<str>) -> Json needs { HttpClient } fails { DlpError } {
-    let _ = video_id
-    let _ = note
-    let _ = transform_source
-    let req: HttpRequest = HttpRequest.get(url)
-    let resp: HttpResponse = HttpClient.fetch(req)?
-    let text: str = resp.text()?
-    parse_json(text, true)?
+    match ie.download_json_opts(url, video_id, note, transform_source, true)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download JSON metadata: $url"),
+    }
 }
 
 pub fn InfoExtractor.parse_json(ie: InfoExtractor, json_string: str) -> Json fails { DlpError } {
-    if json_string.len() == 0 {
-        fail DlpError.make(.Extractor, "Invalid JSON")
+    let _ = ie
+    parse_json_local(json_string, true, true)?
+}
+
+pub fn InfoExtractor.parse_json_lenient(ie: InfoExtractor, json_string: str, lenient: bool, fatal: bool) -> Option<Json> {
+    let _ = ie
+    let r: Result<Json, DlpError> = try { parse_json_local(json_string, lenient, true)? }
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(_) => {
+            if fatal {
+                Option.None
+            } else {
+                Option.None
+            }
+        },
     }
-    fail DlpError.make(.Extractor, "InfoExtractor.parse_json is not implemented yet")
 }
 
 pub fn InfoExtractor.parse_xml(ie: InfoExtractor, xml_string: str, name: str, fatal: bool) -> Option<Json> {
-    let _ = xml_string
+    let _ = ie
     let _ = name
     let _ = fatal
+    match parse_xml_doc(xml_string) {
+        .Some(node) => .Some(xml_to_json(node)),
+        .None => Option.None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// InfoExtractor: netrc
+// ---------------------------------------------------------------------------
+
+pub fn netrc_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: Vec<u8> = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1
+            continue
+        }
+        if c == 35u8 {
+            while i < b.len() && b[i] != 10u8 {
+                i += 1
+            }
+            continue
+        }
+        if c == 34u8 || c == 39u8 {
+            let q: u8 = c
+            i += 1
+            let start: u64 = i
+            while i < b.len() && b[i] != q {
+                i += 1
+            }
+            out.push(std.text.from_utf8_lossy(sslice_bytes(b, start, i).view_of()))
+            if i < b.len() {
+                i += 1
+            }
+            continue
+        }
+        let start: u64 = i
+        while i < b.len() {
+            let d: u8 = b[i]
+            if d == 32u8 || d == 9u8 || d == 10u8 || d == 13u8 {
+                break
+            }
+            i += 1
+        }
+        out.push(std.text.from_utf8_lossy(sslice_bytes(b, start, i).view_of()))
+    }
+    out
+}
+
+pub fn netrc_lookup(text: str, machine: str) -> Option<(str, str)> {
+    let toks: Vec<str> = netrc_tokens(text)
+    let entries: Vec<(str, str, str)> = []
+    let i: u64 = 0
+    while i < toks.len() {
+        if toks[i] == "machine" && i + 1 < toks.len() {
+            let mname: str = toks[i + 1].clone()
+            i += 2
+            let login: str = ""
+            let password: str = ""
+            while i < toks.len() && toks[i] != "machine" && toks[i] != "default" && toks[i] != "macdef" {
+                let key: str = toks[i].clone()
+                if i + 1 < toks.len() {
+                    let val: str = toks[i + 1].clone()
+                    if key == "login" {
+                        login = val.clone()
+                    } else if key == "password" {
+                        password = val.clone()
+                    }
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            let updated: bool = false
+            for k in 0..entries.len() {
+                if entries[k].0 == mname {
+                    entries[k] = (mname.clone(), login.clone(), password.clone())
+                    updated = true
+                }
+            }
+            if !updated {
+                entries.push((mname.clone(), login.clone(), password.clone()))
+            }
+        } else {
+            i += 1
+        }
+    }
+    for e in entries {
+        if e.0 == machine {
+            return .Some((e.1.clone(), e.2.clone()))
+        }
+    }
     Option.None
 }
 
+pub fn InfoExtractor.get_netrc_login_info(ie: InfoExtractor, netrc_machine: str) -> (Option<str>, Option<str>) needs { std.sys.Fs, std.sys.Process } fails { DlpError } {
+    let machine: str = if netrc_machine.len() > 0 { netrc_machine.clone() } else { ie.netrc_machine.clone() }
+    if machine.len() == 0 {
+        fail DlpError.make(.Extractor, "Missing netrc_machine")
+    }
+    let mb: Vec<u8> = std.bytes.of_str(machine)
+    if mb.len() == 0 || mb[0] == 45u8 || mb[0] == 95u8 {
+        fail DlpError.make(.Extractor, "Invalid netrc machine: '$machine'")
+    }
+    for c in mb.clone() {
+        let ok: bool = is_ascii_alpha(c) || is_ascii_digit(c) || c == 46u8 || c == 45u8 || c == 95u8
+        if !ok {
+            fail DlpError.make(.Extractor, "Invalid netrc machine: '$machine'")
+        }
+    }
+    let content: str = match ie.netrc_cmd {
+        .Some(cmd) => {
+            let cmd_text: str = cmd.replace("{}", machine.clone())
+            let sh_cmd = std.sys.command("sh")
+            std.sys.arg(mut sh_cmd, "-c")
+            std.sys.arg(mut sh_cmd, cmd_text.clone())
+            let run_res: Option<std.sys.Output> = try { .Some(std.sys.Process.run(sh_cmd)?) } catch { std.sys.IoError { .. } => .None, std.sys.Nonzero { .. } => .None }
+            match run_res {
+                .Some(out) => out.stdout.clone(),
+                .None => fail DlpError.make(.Extractor, "netrc command failed"),
+            }
+        },
+        .None => {
+            if ie.usenetrc {
+                let path: str = match ie.netrc_location {
+                    .Some(p) => p.clone(),
+                    .None => "~",
+                }
+                if path.ends_with("/") {
+                    path = "${path}.netrc"
+                }
+                let read_res: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+                match read_res {
+                    .Some(t) => t,
+                    .None => fail DlpError.make(.Extractor, "Unable to read netrc file"),
+                }
+            } else {
+                return (Option.None, Option.None)
+            }
+        },
+    }
+    match netrc_lookup(content, machine) {
+        .Some((login, password)) => (.Some(login.clone()), .Some(password.clone())),
+        .None => (Option.None, Option.None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// InfoExtractor: results and format post-processing
+// ---------------------------------------------------------------------------
+
 pub fn InfoExtractor.url_result(ie: InfoExtractor, url: str, ie_key: Option<str>, video_id: str, video_title: str) -> IeResult {
-    let _ = video_id
-    let _ = video_title
-    IeResult.UrlTransparent { url: url.clone(), ie_key: ie_key.clone(), info: Info.new() }
+    let _ = ie
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url_transparent"))
+    info.set("url", Json.str(url.clone()))
+    if video_id.len() > 0 {
+        info.set("id", Json.str(video_id.clone()))
+    }
+    if video_title.len() > 0 {
+        info.set("title", Json.str(video_title.clone()))
+    }
+    match ie_key {
+        .Some(k) => info.set("ie_key", Json.str(k.clone())),
+        .None => {},
+    }
+    IeResult.UrlTransparent { url: url.clone(), ie_key: ie_key.clone(), info: info }
 }
 
 pub fn InfoExtractor.playlist_result(ie: InfoExtractor, entries: Vec<IeResult>, playlist_id: str, playlist_title: str) -> IeResult {
+    let _ = ie
     let info: Info = Info.new()
-    info.set("id", Json.str(playlist_id))
-    info.set("title", Json.str(playlist_title))
+    if playlist_id.len() > 0 {
+        info.set("id", Json.str(playlist_id.clone()))
+    }
+    if playlist_title.len() > 0 {
+        info.set("title", Json.str(playlist_title.clone()))
+    }
     IeResult.Playlist { entries: entries.clone(), info: info }
 }
 
+priv struct SortKey {
+    rank: i64,
+    num: f64,
+    text: str,
+}
+
+priv fn sortkey_num(v: Option<f64>) -> SortKey {
+    match v {
+        .Some(x) => SortKey { rank: 0, num: x, text: "" },
+        .None => SortKey { rank: -10, num: 0.0, text: "" },
+    }
+}
+
+priv fn sortkey_str(v: Option<str>) -> SortKey {
+    match v {
+        .Some(s) => SortKey { rank: 1, num: 0.0, text: s.clone() },
+        .None => SortKey { rank: -10, num: 0.0, text: "" },
+    }
+}
+
+pub fn sortkey_cmp(a: SortKey, b: SortKey) -> std.Ordering {
+    if a.rank < b.rank {
+        return std.Ordering.Less
+    }
+    if a.rank > b.rank {
+        return std.Ordering.Greater
+    }
+    if a.rank == 1i64 {
+        if a.text < b.text {
+            return std.Ordering.Less
+        }
+        if a.text > b.text {
+            return std.Ordering.Greater
+        }
+        return std.Ordering.Equal
+    }
+    if a.num < b.num {
+        return std.Ordering.Less
+    }
+    if a.num > b.num {
+        return std.Ordering.Greater
+    }
+    std.Ordering.Equal
+}
+
+pub fn re_match_start(pat: str, hay: str) -> bool {
+    re_is_match("^(?:${pat})", hay)
+}
+
+pub fn vcodec_score(v: Option<str>) -> f64 {
+    let pats: Vec<str> = ["av0?1", "vp0?9\\.0?2", "vp0?9", "[hx]265|he?vc?", "[hx]264|avc", "vp0?8", "mp4v|h263", "theora", "", "none"]
+    let len: f64 = 11.0
+    match v {
+        .None => len - 9.0,
+        .Some(raw) => {
+            let s: str = std.text.ascii_lower_str(raw)
+            for i in 0..pats.len() {
+                let p: str = pats[i].clone()
+                if p.len() == 0 {
+                    continue
+                }
+                if re_match_start(p, s) {
+                    return len - i.to_f64()
+                }
+            }
+            len - 8.0
+        },
+    }
+}
+
+pub fn acodec_score(v: Option<str>) -> f64 {
+    let pats: Vec<str> = ["[af]lac", "wav|aiff", "opus", "vorbis|ogg", "aac", "mp?4a?", "mp3", "ac-?4", "e-?a?c-?3", "ac-?3", "dts", "", "none"]
+    let len: f64 = 14.0
+    match v {
+        .None => len - 12.0,
+        .Some(raw) => {
+            let s: str = std.text.ascii_lower_str(raw)
+            for i in 0..pats.len() {
+                let p: str = pats[i].clone()
+                if p.len() == 0 {
+                    continue
+                }
+                if re_match_start(p, s) {
+                    return len - i.to_f64()
+                }
+            }
+            len - 11.0
+        },
+    }
+}
+
+pub fn hdr_score(v: Option<str>) -> f64 {
+    let pats: Vec<str> = ["dv", "(hdr)?12", "(hdr)?10\\+", "(hdr)?10", "hlg", "", "sdr"]
+    let len: f64 = 8.0
+    match v {
+        .None => len - 7.0,
+        .Some(raw) => {
+            let s: str = std.text.ascii_lower_str(raw)
+            for i in 0..pats.len() {
+                let p: str = pats[i].clone()
+                if p.len() == 0 {
+                    continue
+                }
+                if re_match_start(p, s) {
+                    return len - i.to_f64()
+                }
+            }
+            len - 5.0
+        },
+    }
+}
+
+pub fn proto_score(v: Option<str>) -> f64 {
+    let pats: Vec<str> = ["(ht|f)tps", "(ht|f)tp$", "m3u8.*", ".*dash", "websocket_frag", "rtmpe?", "", "ws|websocket", "f4"]
+    let len: f64 = 9.0
+    match v {
+        .None => len - 6.0,
+        .Some(raw) => {
+            let s: str = std.text.ascii_lower_str(raw)
+            for i in 0..pats.len() {
+                let p: str = pats[i].clone()
+                if p.len() == 0 {
+                    continue
+                }
+                if re_match_start(p, s) {
+                    return len - i.to_f64()
+                }
+            }
+            len - 6.0
+        },
+    }
+}
+
+pub fn vext_score(v: Option<str>) -> f64 {
+    let order: Vec<str> = ["mp4", "mov", "webm", "flv", "", "none"]
+    let len: f64 = 6.0
+    match v {
+        .Some(s) => {
+            for i in 0..order.len() {
+                if order[i] == s {
+                    return len - i.to_f64()
+                }
+            }
+            len - 4.0
+        },
+        .None => len - 4.0,
+    }
+}
+
+pub fn aext_score(v: Option<str>) -> f64 {
+    let pats: Vec<str> = ["m4a", "aac", "mp3", "ogg", "opus", "web[am]", "", "none"]
+    let len: f64 = 8.0
+    match v {
+        .None => len - 6.0,
+        .Some(raw) => {
+            let s: str = std.text.ascii_lower_str(raw)
+            for i in 0..pats.len() {
+                let p: str = pats[i].clone()
+                if p.len() == 0 {
+                    continue
+                }
+                if re_match_start(p, s) {
+                    return len - i.to_f64()
+                }
+            }
+            len - 6.0
+        },
+    }
+}
+
+pub fn opt_truthy_f64(v: Option<f64>) -> bool {
+    match v {
+        .Some(x) => x != 0.0,
+        .None => false,
+    }
+}
+
+pub fn nonzero_f64_opt(v: Option<f64>) -> Option<f64> {
+    match v {
+        .Some(x) => {
+            if x != 0.0 { .Some(x) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn fill_sorting_fields(mut f: Info) {
+    let url_opt: Option<str> = info_get_str(f, "url")
+    // protocol
+    if info_get_str(f, "protocol") is .None {
+        let proto: str = ""
+        match url_opt.clone() {
+            .Some(u) => {
+                if u.starts_with("rtmp") {
+                    proto = "rtmp"
+                } else {
+                    let ext0: str = determine_ext_local(u.clone())
+                    if ext0 == "m3u8" {
+                        proto = "m3u8_native"
+                    } else if ext0 == "f4m" {
+                        proto = "f4m"
+                    } else {
+                        match find_opt(u, ":") {
+                            .Some(c) => proto = sslice(u, 0, c),
+                            .None => proto = "",
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+        f.set("protocol", Json.str(proto))
+    }
+    // ext
+    if info_get_str(f, "ext") is .None {
+        match url_opt.clone() {
+            .Some(u) => f.set("ext", Json.str(std.text.ascii_lower_str(determine_ext_local(u)))),
+            .None => {},
+        }
+    }
+    let ext_opt: Option<str> = info_get_str(f, "ext")
+    let vcodec: Option<str> = info_get_str(f, "vcodec")
+    let acodec: Option<str> = info_get_str(f, "acodec")
+    let v_is_none: bool = match vcodec.clone() { .Some(v) => v == "none", .None => false }
+    let a_is_none: bool = match acodec.clone() { .Some(v) => v == "none", .None => false }
+    let ext_is_none: bool = match ext_opt.clone() { .Some(v) => v == "none", .None => false }
+    if v_is_none {
+        if !a_is_none {
+            match ext_opt.clone() {
+                .Some(e) => f.set("audio_ext", Json.str(e)),
+                .None => f.set("audio_ext", Json.Null),
+            }
+        } else {
+            f.set("audio_ext", Json.str("none"))
+        }
+        f.set("video_ext", Json.str("none"))
+    } else {
+        match ext_opt.clone() {
+            .Some(e) => f.set("video_ext", Json.str(e)),
+            .None => f.set("video_ext", Json.Null),
+        }
+        if ext_is_none {
+            f.set("audio_ext", Json.str("none"))
+        } else {
+            f.set("audio_ext", Json.str("none"))
+        }
+    }
+    // preference for hevc over flv
+    if info_get_str(f, "preference") is .None {
+        if ext_opt is .Some(e) && e == "flv" {
+            if vcodec is .Some(vc) {
+                let vcl: str = std.text.ascii_lower_str(vc)
+                if re_match_start("[hx]265|he?vc?", vcl) {
+                    f.set("preference", Json.int(-100))
+                }
+            }
+        }
+    }
+    // bitrates
+    if v_is_none {
+        f.set("vbr", Json.int(0))
+    }
+    if a_is_none {
+        f.set("abr", Json.int(0))
+    }
+    let vbr: Option<f64> = info_get_f64(f, "vbr")
+    let abr: Option<f64> = info_get_f64(f, "abr")
+    let tbr: Option<f64> = info_get_f64(f, "tbr")
+    if !opt_truthy_f64(vbr) && !v_is_none {
+        vbr = match (tbr.clone(), abr.clone()) {
+            (.Some(t), .Some(a)) => nonzero_f64_opt(.Some(t - a)),
+            _ => Option.None,
+        }
+        info_set_opt_f64(mut f, "vbr", vbr)
+    }
+    if !opt_truthy_f64(abr) && !a_is_none {
+        abr = match (tbr.clone(), vbr.clone()) {
+            (.Some(t), .Some(v)) => nonzero_f64_opt(.Some(t - v)),
+            _ => Option.None,
+        }
+        info_set_opt_f64(mut f, "abr", abr)
+    }
+    if !opt_truthy_f64(tbr) {
+        tbr = match (vbr.clone(), abr.clone()) {
+            (.Some(v), .Some(a)) => nonzero_f64_opt(.Some(v + a)),
+            _ => Option.None,
+        }
+        info_set_opt_f64(mut f, "tbr", tbr)
+    }
+}
+
+pub fn sort_keys_for(f: Info) -> Vec<SortKey> {
+    let keys: Vec<SortKey> = []
+    let vcodec: Option<str> = info_get_str(f, "vcodec")
+    let acodec: Option<str> = info_get_str(f, "acodec")
+    // aud_or_vid
+    let v_ne: bool = match vcodec.clone() { .Some(v) => v != "none", .None => true }
+    let a_ne: bool = match acodec.clone() { .Some(v) => v != "none", .None => true }
+    keys.push(sortkey_num(.Some(if v_ne || a_ne { 1.0 } else { 0.0 })))
+    // hasvid
+    keys.push(sortkey_num(.Some(if v_ne { 0.0 } else { -1.0 })))
+    // ie_pref
+    let pref: Option<f64> = info_get_f64(f, "preference")
+    keys.push(sortkey_num(.Some(match pref { .Some(v) => v, .None => -1.0 })))
+    // lang
+    let langp: Option<f64> = info_get_f64(f, "language_preference")
+    keys.push(sortkey_num(.Some(match langp { .Some(v) => v, .None => -1.0 })))
+    // quality
+    let qual: Option<f64> = info_get_f64(f, "quality")
+    keys.push(sortkey_num(.Some(match qual { .Some(v) => v, .None => -1.0 })))
+    // res: min of positive height/width, default 0
+    let h: Option<f64> = info_get_f64(f, "height")
+    let w: Option<f64> = info_get_f64(f, "width")
+    let resv: f64 = 0.0
+    let have_res: bool = false
+    match h { .Some(v) => if v != 0.0 { resv = v; have_res = true }, .None => {} }
+    match w {
+        .Some(v) => {
+            if v != 0.0 {
+                if !have_res || v < resv {
+                    resv = v
+                }
+                have_res = true
+            }
+        },
+        .None => {},
+    }
+    keys.push(sortkey_num(.Some(resv)))
+    // fps
+    keys.push(sortkey_num(info_get_f64(f, "fps")))
+    // hdr
+    keys.push(sortkey_num(.Some(hdr_score(info_get_str(f, "dynamic_range")))))
+    // vcodec
+    keys.push(sortkey_num(.Some(vcodec_score(vcodec.clone()))))
+    // channels
+    keys.push(sortkey_num(info_get_f64(f, "audio_channels")))
+    // acodec
+    keys.push(sortkey_num(.Some(acodec_score(acodec.clone()))))
+    // size
+    let sizev: Option<f64> = info_get_f64(f, "filesize")
+    if sizev is .None {
+        sizev = info_get_f64(f, "filesize_approx")
+    }
+    keys.push(sortkey_num(sizev))
+    // br: first truthy of tbr, vbr, abr
+    let tbrv: Option<f64> = info_get_f64(f, "tbr")
+    let vbrv: Option<f64> = info_get_f64(f, "vbr")
+    let abrv: Option<f64> = info_get_f64(f, "abr")
+    let brv: Option<f64> = .None
+    if opt_truthy_f64(tbrv) {
+        brv = tbrv
+    } else if opt_truthy_f64(vbrv) {
+        brv = vbrv
+    } else if opt_truthy_f64(abrv) {
+        brv = abrv
+    }
+    keys.push(sortkey_num(brv))
+    // asr
+    keys.push(sortkey_num(info_get_f64(f, "asr")))
+    // proto
+    keys.push(sortkey_num(.Some(proto_score(info_get_str(f, "protocol")))))
+    // vext
+    keys.push(sortkey_num(.Some(vext_score(info_get_str(f, "video_ext")))))
+    // aext
+    keys.push(sortkey_num(.Some(aext_score(info_get_str(f, "audio_ext")))))
+    // hasaud
+    keys.push(sortkey_num(.Some(if a_ne { 0.0 } else { -1.0 })))
+    // source
+    let srcp: Option<f64> = info_get_f64(f, "source_preference")
+    keys.push(sortkey_num(.Some(match srcp { .Some(v) => v, .None => -1.0 })))
+    // id
+    keys.push(sortkey_str(info_get_str(f, "format_id")))
+    keys
+}
+
+pub fn sort_keys_cmp(a: Vec<SortKey>, b: Vec<SortKey>) -> std.Ordering {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        match sortkey_cmp(a[i].clone(), b[i].clone()) {
+            std.Ordering.Less => return std.Ordering.Less,
+            std.Ordering.Greater => return std.Ordering.Greater,
+            _ => {},
+        }
+    }
+    std.Ordering.Equal
+}
+
 pub fn InfoExtractor.sort_formats(ie: InfoExtractor, formats: Vec<Info>) -> Vec<Info> {
-    formats.clone()
+    let _ = ie
+    let filled: Vec<Info> = []
+    for f in formats {
+        let g: Info = f.clone()
+        fill_sorting_fields(mut g)
+        filled.push(g)
+    }
+    let keys: Vec<Vec<SortKey>> = []
+    for f in filled.clone() {
+        keys.push(sort_keys_for(f.clone()))
+    }
+    let order: Vec<u64> = []
+    for i in 0..filled.len() {
+        order.push(i)
+    }
+    for i in 1..order.len() {
+        let j: u64 = i
+        while j > 0u64 {
+            let a: u64 = order[j - 1u64]
+            let b: u64 = order[j]
+            let do_swap: bool = false
+            match sort_keys_cmp(keys[a].clone(), keys[b].clone()) {
+                std.Ordering.Greater => do_swap = true,
+                _ => {},
+            }
+            if !do_swap {
+                break
+            }
+            order[j - 1u64] = b
+            order[j] = a
+            j -= 1u64
+        }
+    }
+    let out: Vec<Info> = []
+    for idx in order {
+        out.push(filled[idx].clone())
+    }
+    out
 }
 
 pub fn InfoExtractor.check_formats(ie: InfoExtractor, formats: Vec<Info>) -> Vec<Info> {
-    formats.clone()
+    let _ = ie
+    let out: Vec<Info> = []
+    for f in formats {
+        match info_get_str(f, "url") {
+            .Some(u) => {
+                if u.starts_with("http://") || u.starts_with("https://") || u.starts_with("//") {
+                    out.push(f.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+pub fn fragment_key_for(f: Info) -> Option<str> {
+    let frags: Option<Vec<Json>> = info_get_list(f, "fragments")
+    match frags {
+        .Some(list) => {
+            if list.len() == 0u64 {
+                return Option.None
+            }
+            let base: Option<str> = info_get_str(f, "fragment_base_url")
+            let parts: Vec<str> = []
+            for frag in list {
+                let url: str = match ec_jget_str(frag.clone(), "url") {
+                    .Some(u) => u,
+                    .None => match ec_jget_str(frag.clone(), "path") {
+                        .Some(p) => match base {
+                            .Some(b) => urljoin_local(b, p),
+                            .None => p,
+                        },
+                        .None => "",
+                    },
+                }
+                let br_key: str = "none"
+                match j_obj_get(frag.clone(), "byte_range") {
+                    .Some(br) => {
+                        let s: str = match j_obj_get(br.clone(), "start") { .Some(v) => match j_as_i64(v) { .Some(x) => std.text.show(x), .None => "" }, .None => "" }
+                        let e: str = match j_obj_get(br.clone(), "end") { .Some(v) => match j_as_i64(v) { .Some(x) => std.text.show(x), .None => "" }, .None => "" }
+                        br_key = "$s-$e"
+                    },
+                    .None => {},
+                }
+                parts.push("$url|$br_key")
+            }
+            parts.sort()
+            let uniq: Vec<str> = []
+            for p in parts {
+                if !uniq.contains(p.clone()) {
+                    uniq.push(p.clone())
+                }
+            }
+            .Some(std.text.join(uniq, ";"))
+        },
+        .None => Option.None,
+    }
 }
 
 pub fn InfoExtractor.remove_duplicate_formats(ie: InfoExtractor, formats: Vec<Info>) -> Vec<Info> {
-    formats.clone()
+    let _ = ie
+    let seen_urls: Vec<str> = []
+    let seen_frag_keys: Vec<str> = []
+    let out: Vec<Info> = []
+    for f in formats {
+        match fragment_key_for(f.clone()) {
+            .Some(fk) => {
+                if !seen_frag_keys.contains(fk.clone()) {
+                    seen_frag_keys.push(fk.clone())
+                    out.push(f.clone())
+                }
+            },
+            .None => {
+                let url: str = info_get_str(f, "url") ?? ""
+                if !seen_urls.contains(url.clone()) {
+                    seen_urls.push(url.clone())
+                    out.push(f.clone())
+                }
+            },
+        }
+    }
+    out
 }
 
 pub fn InfoExtractor.raise_geo_restricted(ie: InfoExtractor, msg: str) fails { DlpError } {
+    let _ = ie
     fail DlpError.make(.Geo, msg)
 }
 
 pub fn InfoExtractor.raise_login_required(ie: InfoExtractor, msg: str) fails { DlpError } {
+    let _ = ie
     fail DlpError.make(.Login, msg)
 }
 
 pub fn InfoExtractor.raise_no_formats(ie: InfoExtractor, info: Info, msg: str) fails { DlpError } {
+    let _ = ie
     let _ = info
     fail DlpError.make(.NoFormats, msg)
 }
 
 pub fn InfoExtractor.raise_unsupported_url(ie: InfoExtractor, msg: str) fails { DlpError } {
+    let _ = ie
     fail DlpError.make(.UnsupportedUrl, msg)
 }
 
 pub fn InfoExtractor.to_screen(ie: InfoExtractor, msg: str) needs { std.sys.Stdio } {
+    let _ = ie
     std.sys.Stdio.write_out("${msg}\n") ?? ()
 }
 
 pub fn InfoExtractor.report_warning(ie: InfoExtractor, msg: str) needs { std.sys.Stdio } {
+    let _ = ie
     std.sys.Stdio.eprintln("WARNING: $msg")
 }
 
 pub fn InfoExtractor.report_error(ie: InfoExtractor, msg: str) needs { std.sys.Stdio } {
+    let _ = ie
     std.sys.Stdio.eprintln("ERROR: $msg")
 }

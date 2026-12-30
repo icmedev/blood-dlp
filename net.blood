@@ -4,10 +4,15 @@ namespace bdlp
 // Networking seam: HTTP client wrapper over pkg/http + pkg/brotli + cookies,
 // plus ports of yt_dlp/networking utilities and exceptions.
 //
+// Proxy transport (HttpClient.Configured): --proxy http:// (HTTP CONNECT),
+// socks4/socks4a/socks5/socks5h (raw-socket handshakes), --source-address,
+// socket timeouts, and GET/HEAD retries over pkg/http's HttpStream. Proxied
+// responses are buffered (bounded by max_bytes); the direct path stays streaming.
+//
 // TLS gaps (documented, not faked): pkg/tls is TLS 1.3 only, there is no
-// skip-verify / custom CA per request / client certificate / HTTP CONNECT or
-// SOCKS proxy transport. Proxy helpers here are pure selection/option parsing
-// for parity and for callers that implement their own transport.
+// skip-verify / custom CA per request / client certificate, and pkg/http's
+// http.Tls cannot be nested over an https:// proxy. --no-check-certificates is
+// parsed but verification cannot be disabled; --client-certificate fails clearly.
 // ---------------------------------------------------------------------------
 
 /// Default browser-like User-Agent (yt-dlp `std_headers` shape).
@@ -531,6 +536,355 @@ pub fn select_proxy(url: str, proxies: Vec<(str, str)>) -> Option<str> {
         }
     }
     Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Proxy transport helpers: proxy URL parsing, HTTP CONNECT formatting/parsing,
+// and SOCKS4/4a/5 handshake framing (pure; no sockets).
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+pub enum ProxyScheme {
+    Http,
+    Https,
+    Socks4,
+    Socks4a,
+    Socks5,
+}
+
+@derive(Eq)
+pub struct ProxyUrl {
+    pub scheme: ProxyScheme = .Http,
+    pub host: str = "",
+    pub port: u16 = 80,
+    pub username: Option<str> = .None,
+    pub password: Option<str> = .None,
+    pub rdns: bool = false,
+}
+
+/// Parses a `--proxy` URL (`http://`, `https://`, `socks4://`, `socks4a://`,
+/// `socks5://`, `socks5h://`; userinfo is percent-decoded). Default ports:
+/// 80/443 for HTTP(S), 1080 for SOCKS.
+pub fn parse_proxy_url(proxy_url: str) -> ProxyUrl fails { DlpError } {
+    let parts: NetUrlParts = net_parse_url_parts(proxy_url)
+    let scheme: ProxyScheme = match parts.scheme {
+        "http" => ProxyScheme.Http,
+        "https" => ProxyScheme.Https,
+        "socks4" => ProxyScheme.Socks4,
+        "socks4a" => ProxyScheme.Socks4a,
+        "socks5" | "socks5h" => ProxyScheme.Socks5,
+        other => fail DlpError.make(.Usage, "unsupported proxy scheme: $other"),
+    }
+    let rdns: bool = parts.scheme == "socks4a" || parts.scheme == "socks5h"
+    if parts.host.len() == 0 {
+        fail DlpError.make(.Usage, "invalid proxy URL (missing host): $proxy_url")
+    }
+    let port: u16 = match parts.port {
+        .Some(p) => p,
+        .None => match scheme {
+            ProxyScheme.Http => 80u16,
+            ProxyScheme.Https => 443u16,
+            _ => 1080u16,
+        },
+    }
+    let username: Option<str> = Option.None
+    let password: Option<str> = Option.None
+    if parts.userinfo is .Some(ui) {
+        let colon: u64 = ui.find(":") ?? std.u64.MAX
+        if colon != std.u64.MAX {
+            username = Option.Some(net_percent_decode(ui[0..colon]))
+            password = Option.Some(net_percent_decode(ui[colon + 1u64..]))
+        } else {
+            username = Option.Some(net_percent_decode(ui))
+        }
+    }
+    ProxyUrl { scheme, host: parts.host.clone(), port, username, password, rdns }
+}
+
+/// `Proxy-Authorization` value for a proxy URL with credentials (`Basic`), or `None`.
+pub fn proxy_auth_header(proxy: ProxyUrl) -> Option<str> {
+    match proxy.username {
+        .Some(user) => Option.Some(net_basic_auth_value(user, proxy.password ?? "")),
+        .None => Option.None,
+    }
+}
+
+/// Authority text for a CONNECT target: `host:port`, or `[ipv6]:port`.
+pub fn proxy_authority(host: str, port: u16) -> str {
+    let h: str = host.clone()
+    if h.contains(":") && !h.starts_with("[") {
+        "[$h]:$port"
+    } else {
+        "$h:$port"
+    }
+}
+
+/// Formats the HTTP CONNECT request that opens a tunnel through an HTTP proxy.
+pub fn proxy_connect_request(target_host: str, target_port: u16, auth: Option<str>) -> str {
+    let authority: str = proxy_authority(target_host, target_port)
+    let out: str = "CONNECT $authority HTTP/1.1\r\nHost: $authority\r\n"
+    match auth {
+        .Some(a) => out.push("Proxy-Authorization: $a\r\n"),
+        .None => (),
+    }
+    out.push("\r\n")
+    out
+}
+
+/// Parsed HTTP response head to a CONNECT request.
+pub struct ConnectResponse {
+    pub status: u16 = 0,
+    pub reason: str = "",
+    pub headers: Vec<(str, str)> = [],
+    pub complete: bool = false,
+    pub head_len: u64 = 0,
+}
+
+/// Parses the status line and headers of a proxy response, returning `head_len = 0`
+/// until the terminating `\r\n\r\n` has arrived.
+pub fn parse_connect_response(data: [u8]) -> ConnectResponse {
+    let n: u64 = data.len
+    let end: u64 = std.u64.MAX
+    if n >= 4u64 {
+        for i in 0..(n - 3u64) {
+            if data[i] == 13u8 && data[i + 1u64] == 10u8 && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+                end = i
+                break
+            }
+        }
+    }
+    if end == std.u64.MAX {
+        return ConnectResponse {}
+    }
+    let head: str = std.text.from_utf8_lossy(data[0..end])
+    let lines: Vec<str> = head.split("\r\n")
+    let status: u16 = 0u16
+    let reason: str = ""
+    if lines.len() > 0u64 {
+        let first: str = lines[0].clone()
+        let sp1: u64 = first.find(" ") ?? std.u64.MAX
+        if sp1 != std.u64.MAX {
+            let rest: str = first[sp1 + 1u64..].clone()
+            let sp2: u64 = rest.find(" ") ?? std.u64.MAX
+            let code_str: str = if sp2 == std.u64.MAX { rest.clone() } else { rest[0..sp2].clone() }
+            let parsed: Option<u64> = try std.num.parse_u64(code_str.trim())
+            if parsed is .Some(c) {
+                if c >= 100u64 && c <= 999u64 {
+                    status = c.to_u16()
+                }
+            }
+            if sp2 != std.u64.MAX {
+                reason = rest[sp2 + 1u64..].clone().trim()
+            }
+        }
+    }
+    let headers: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let line: str = lines[i].clone()
+        let colon: u64 = line.find(":") ?? std.u64.MAX
+        if colon != std.u64.MAX {
+            headers.push((line[0..colon].clone().trim(), line[colon + 1u64..].clone().trim()))
+        }
+    }
+    ConnectResponse { status, reason, headers, complete: status > 0u16, head_len: end + 4u64 }
+}
+
+/// Maps a non-2xx CONNECT status to the error yt-dlp-style message.
+pub fn proxy_status_error(status: u16, reason: str) -> DlpError {
+    if status == 407u16 {
+        DlpError.make(.Download, "Proxy Authentication Required (HTTP 407): $reason")
+    } else {
+        DlpError.make(.Download, "proxy CONNECT failed with HTTP $status: $reason")
+    }
+}
+
+/// SOCKS5 client greeting: no-auth only, or no-auth + username/password.
+pub fn socks5_greeting(has_credentials: bool) -> Vec<u8> {
+    let out: Vec<u8> = [5u8]
+    if has_credentials {
+        out.push(2u8)
+        out.push(0u8)
+        out.push(2u8)
+    } else {
+        out.push(1u8)
+        out.push(0u8)
+    }
+    out
+}
+
+/// SOCKS5 username/password authentication request (RFC 1929).
+pub fn socks5_auth_request(username: str, password: str) -> Vec<u8> {
+    let out: Vec<u8> = [1u8]
+    out.push(username.len().to_u8())
+    let ub: Vec<u8> = std.bytes.of_str(username)
+    out.push_bytes(ub.view_of())
+    out.push(password.len().to_u8())
+    let pb: Vec<u8> = std.bytes.of_str(password)
+    out.push_bytes(pb.view_of())
+    out
+}
+
+/// SOCKS5 CONNECT request. IP literals use ATYP 1/4; hostnames need `rdns`
+/// (`socks5h`) and use ATYP 3.
+pub fn socks5_connect_request(host: str, port: u16, rdns: bool) -> Vec<u8> fails { DlpError } {
+    let out: Vec<u8> = [5u8, 1u8, 0u8]
+    let ip_opt: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(host)?) } catch { std.Malformed { .. } => Option.None }
+    match ip_opt {
+        .Some(ip) => match ip {
+            std.sys.IpAddr.V4(v4) => {
+                out.push(1u8)
+                let oct: [u8; 4] = v4.octets()
+                for i in 0..4u64 {
+                    out.push(oct[i])
+                }
+            },
+            std.sys.IpAddr.V6(v6) => {
+                out.push(4u8)
+                let oct: [u8; 16] = v6.octets()
+                for i in 0..16u64 {
+                    out.push(oct[i])
+                }
+            },
+        },
+        .None => {
+            if !rdns {
+                fail DlpError.make(.Download, "SOCKS5 proxy without remote DNS requires an IP target address: $host")
+            }
+            if host.len() == 0u64 || host.len() > 255u64 {
+                fail DlpError.make(.Download, "invalid SOCKS5 target host: $host")
+            }
+            out.push(3u8)
+            out.push(host.len().to_u8())
+            let hb: Vec<u8> = std.bytes.of_str(host)
+            out.push_bytes(hb.view_of())
+        },
+    }
+    out.push((port / 256u16).to_u8())
+    out.push((port % 256u16).to_u8())
+    out
+}
+
+/// Parsed SOCKS5 reply; `length` is the total reply length consumed.
+pub struct Socks5Reply {
+    pub complete: bool = false,
+    pub status: u8 = 0,
+    pub bound_host: str = "",
+    pub bound_port: u16 = 0,
+    pub length: u64 = 0,
+}
+
+pub fn parse_socks5_reply(data: [u8]) -> Socks5Reply {
+    if data.len < 4u64 {
+        return Socks5Reply {}
+    }
+    let status: u8 = data[1]
+    let atyp: u8 = data[3]
+    let addr_len: u64 = if atyp == 1u8 {
+        4u64
+    } else if atyp == 4u8 {
+        16u64
+    } else if atyp == 3u8 {
+        if data.len < 5u64 {
+            return Socks5Reply {}
+        }
+        1u64 + data[4].to_u64()
+    } else {
+        return Socks5Reply {}
+    }
+    let total: u64 = 4u64 + addr_len + 2u64
+    if data.len < total {
+        return Socks5Reply {}
+    }
+    let bound_host: str = ""
+    if atyp == 1u8 {
+        bound_host = "${data[4]}.${data[5]}.${data[6]}.${data[7]}"
+    } else if atyp == 3u8 {
+        let dlen: u64 = data[4].to_u64()
+        bound_host = std.text.from_utf8_lossy(data[5..5u64 + dlen])
+    }
+    let p_off: u64 = 4u64 + addr_len
+    let bound_port: u16 = (data[p_off].to_u16() * 256u16) + data[p_off + 1u64].to_u16()
+    Socks5Reply { complete: true, status, bound_host, bound_port, length: total }
+}
+
+/// Human-readable SOCKS5 reply code text.
+pub fn socks5_error_message(status: u8) -> str {
+    match status {
+        0u8 => "succeeded",
+        1u8 => "general SOCKS server failure",
+        2u8 => "connection not allowed by ruleset",
+        3u8 => "network unreachable",
+        4u8 => "host unreachable",
+        5u8 => "connection refused",
+        6u8 => "TTL expired",
+        7u8 => "command not supported",
+        8u8 => "address type not supported",
+        _ => "unknown SOCKS5 error",
+    }
+}
+
+/// SOCKS4/SOCKS4a CONNECT request; `rdns` (`socks4a`) sends the hostname after the userid.
+pub fn socks4_connect_request(host: str, port: u16, userid: str, rdns: bool) -> Vec<u8> fails { DlpError } {
+    let out: Vec<u8> = [4u8, 1u8]
+    out.push((port / 256u16).to_u8())
+    out.push((port % 256u16).to_u8())
+    let ip_opt: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(host)?) } catch { std.Malformed { .. } => Option.None }
+    let oct: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let host_is_v4: bool = false
+    match ip_opt {
+        .Some(ip) => match ip {
+            std.sys.IpAddr.V4(v4) => {
+                oct = v4.octets()
+                host_is_v4 = true
+            },
+            std.sys.IpAddr.V6(_) => (),
+        },
+        .None => (),
+    }
+    if host_is_v4 {
+        for i in 0..4u64 {
+            out.push(oct[i])
+        }
+    } else if rdns {
+        out.push(0u8)
+        out.push(0u8)
+        out.push(0u8)
+        out.push(1u8)
+    } else {
+        fail DlpError.make(.Download, "SOCKS4 proxy requires an IPv4 target address (use socks4a for hostnames): $host")
+    }
+    let ub: Vec<u8> = std.bytes.of_str(userid)
+    out.push_bytes(ub.view_of())
+    out.push(0u8)
+    if !host_is_v4 {
+        let hb: Vec<u8> = std.bytes.of_str(host)
+        out.push_bytes(hb.view_of())
+        out.push(0u8)
+    }
+    out
+}
+
+/// SOCKS4 reply: 8 bytes, status `0x5a` means granted.
+pub struct Socks4Reply {
+    pub complete: bool = false,
+    pub granted: bool = false,
+    pub status: u8 = 0,
+    pub bound_host: str = "",
+    pub bound_port: u16 = 0,
+}
+
+pub fn parse_socks4_reply(data: [u8]) -> Socks4Reply {
+    if data.len < 8u64 {
+        return Socks4Reply {}
+    }
+    let status: u8 = data[1]
+    Socks4Reply {
+        complete: true,
+        granted: status == 0x5au8,
+        status,
+        bound_host: "${data[4]}.${data[5]}.${data[6]}.${data[7]}",
+        bound_port: (data[2].to_u16() * 256u16) + data[3].to_u16(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1066,6 +1420,13 @@ pub fn HttpResponse.filter_status_ok(resp: HttpResponse) -> HttpResponse fails {
     }
 }
 
+pub fn HttpResponse.check_status(resp: HttpResponse, fail_on_err: bool, allow_error: bool) -> HttpResponse fails { DlpError } {
+    if fail_on_err && !allow_error && !resp.is_ok() {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: ${resp.reason}")
+    }
+    resp.clone()
+}
+
 pub fn HttpResponse.text(resp: HttpResponse) -> str fails { DlpError } {
     std.text.from_utf8_lossy(resp.body.view_of())
 }
@@ -1081,13 +1442,18 @@ pub struct StreamChunk {
     pub done: bool = false,
 }
 
+priv enum NetStreamBody {
+    Empty,
+    Client { handle: http.BodyHandle },
+}
+
 /// Streaming response handle; consume with `HttpClient.close_stream`.
 pub linear struct HttpStream {
     pub status: u16 = 0,
     pub headers: Vec<(str, str)> = [],
     pub url: str = "",
     pub final_url: str = "",
-    priv body: http.BodyHandle,
+    priv body: NetStreamBody,
     priv max_bytes: u64 = 0,
     priv seen: u64 = 0,
     priv done: bool = false,
@@ -1111,7 +1477,11 @@ pub struct HttpClientConfig {
     pub use_certifi: bool = true,
     pub allow_https_downgrade: bool = false,
     pub fail_on_http_error: bool = true,
-    pub retries: u32 = 0,
+    pub retries: u64 = 0,
+    pub proxy: Option<str> = .None,
+    pub source_address: Option<str> = .None,
+    pub client_certificate: Option<str> = .None,
+    pub client_certificate_key: Option<str> = .None,
 }
 
 pub fn HttpClientConfig.default() -> HttpClientConfig {
@@ -1125,8 +1495,66 @@ pub fn HttpClientConfig.default() -> HttpClientConfig {
     }
 }
 
-/// Shareable HTTP client service over pkg/http (cookies, decompression, redirects).
-pub shareable service HttpClient {
+/// TLS features requested by `config` that Blood's `pkg/tls` cannot provide.
+/// (pkg/tls is TLS 1.3 only, always verifies the server chain, and answers a
+/// server CertificateRequest with an empty Certificate.)
+pub fn net_tls_unsupported_reasons(config: HttpClientConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    if !config.verify {
+        out.push("--no-check-certificates: pkg/tls always verifies the server certificate chain (no skip-verify)")
+    }
+    if config.client_certificate is .Some(_) {
+        out.push("--client-certificate: pkg/tls TLS 1.3 client answers CertificateRequest with an empty Certificate")
+    }
+    out
+}
+
+/// Whether an HTTP method is safe to retry automatically (yt-dlp retry policy).
+pub fn net_is_idempotent_method(m: str) -> bool {
+    let u: str = m.ascii_upper_str()
+    u == "GET" || u == "HEAD" || u == "PUT" || u == "DELETE" || u == "OPTIONS" || u == "TRACE"
+}
+
+/// Statuses yt-dlp retries (408/425/429/500/502/503/504).
+pub fn net_is_retryable_status(status: u16) -> bool {
+    status == 408u16 || status == 425u16 || status == 429u16 || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16
+}
+
+/// Whether a DlpError message describes a transient failure worth retrying.
+pub fn net_error_retryable(msg: str) -> bool {
+    if msg.starts_with("HTTP Error ") {
+        let rest: str = msg[11u64..].clone()
+        let sp: u64 = rest.find(":") ?? std.u64.MAX
+        let code: str = if sp == std.u64.MAX { rest.clone() } else { rest[0..sp].clone() }
+        let parsed: Option<u64> = try std.num.parse_u64(code.trim())
+        if parsed is .Some(c) {
+            return net_is_retryable_status(c.to_u16())
+        }
+    }
+    msg.contains("timed out") || msg.contains("connection failed") || msg.contains("connection reset") || msg.contains("transport error") || msg.contains("DNS lookup failed") || msg.contains("proxy closed connection") || msg.contains("proxy read failed")
+}
+
+/// Attempts for a request: `1 + retries` for idempotent methods (capped at 11), else 1.
+pub fn net_attempts_for(config: HttpClientConfig, method: str) -> u64 {
+    if config.retries == 0u64 || !net_is_idempotent_method(method) {
+        return 1u64
+    }
+    if config.retries >= 10u64 {
+        11u64
+    } else {
+        config.retries + 1u64
+    }
+}
+
+pub fn net_proxy_enabled(config: HttpClientConfig) -> bool {
+    match config.proxy {
+        .Some(raw) => raw.trim().len() > 0u64,
+        .None => false,
+    }
+}
+
+/// HTTP client service over pkg/http (cookies, decompression, redirects, proxy).
+pub service HttpClient {
     fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError };
     fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError };
     fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError };
@@ -1707,7 +2135,7 @@ priv fn http_client_open_core(
             headers: raw_headers,
             url: original_url,
             final_url: cur_url,
-            body: move body,
+            body: NetStreamBody.Client { handle: move body },
             max_bytes: max_bytes,
             seen: 0u64,
             done: false,
@@ -1724,6 +2152,39 @@ priv fn net_is_identity_encoding(enc: str) -> bool {
     e.len() == 0 || e == "identity"
 }
 
+priv fn net_stream_body_set(mut stream: HttpStream, move body: NetStreamBody) needs { http.Client } {
+    let old: NetStreamBody = std.mem.replace<NetStreamBody>(mut stream.body, move body)
+    match move old {
+        NetStreamBody.Empty => (),
+        NetStreamBody.Client { handle } => http.Client.close_body_quiet(move handle),
+    }
+}
+
+priv fn net_stream_body_read(mut stream: HttpStream, ask: u64) -> (Vec<u8>, bool) needs { http.Client } fails { DlpError } {
+    let body: NetStreamBody = std.mem.replace<NetStreamBody>(mut stream.body, NetStreamBody.Empty)
+    match move body {
+        NetStreamBody.Empty => {
+            let none: Vec<u8> = []
+            (none, true)
+        },
+        NetStreamBody.Client { handle } => {
+            let res: Result<http.ClientBodyChunk, http.ClientError> = try http.Client.read_body(mut handle, ask)
+            match res {
+                .Ok(chunk) => {
+                    let data: Vec<u8> = chunk.data.clone()
+                    let done: bool = chunk.done
+                    net_stream_body_set(mut stream, NetStreamBody.Client { handle })
+                    (data, done)
+                },
+                .Err(err) => {
+                    net_stream_body_set(mut stream, NetStreamBody.Client { handle })
+                    fail net_map_client_error(err)
+                },
+            }
+        },
+    }
+}
+
 priv fn net_stream_read(mut stream: HttpStream, max_bytes: u64) -> StreamChunk needs { http.Client } fails { DlpError } {
     if !stream.buffered_ready && !net_is_identity_encoding(stream.encoding) {
         let raw: Vec<u8> = []
@@ -1735,12 +2196,7 @@ priv fn net_stream_read(mut stream: HttpStream, max_bytes: u64) -> StreamChunk n
             stream.max_bytes + 1_048_576u64
         }
         loop {
-            let chunk: http.ClientBodyChunk = match (try http.Client.read_body(mut stream.body, 65_536u64)) {
-                .Ok(c) => move c,
-                .Err(err) => fail net_map_client_error(err),
-            }
-            let data: Vec<u8> = chunk.data.clone()
-            let chunk_done: bool = chunk.done
+            let (data, chunk_done): (Vec<u8>, bool) = net_stream_body_read(mut stream, 65_536u64)?
             if data.len() > 0 {
                 raw.push_bytes(data.view_of())
             }
@@ -1789,12 +2245,7 @@ priv fn net_stream_read(mut stream: HttpStream, max_bytes: u64) -> StreamChunk n
             want
         }
     }
-    let chunk: http.ClientBodyChunk = match (try http.Client.read_body(mut stream.body, ask)) {
-        .Ok(c) => move c,
-        .Err(err) => fail net_map_client_error(err),
-    }
-    let data: Vec<u8> = chunk.data.clone()
-    let chunk_done: bool = chunk.done
+    let (data, chunk_done): (Vec<u8>, bool) = net_stream_body_read(mut stream, ask)?
     let n: u64 = data.len()
     if stream.max_bytes != 0 {
         let rem: u64 = stream.max_bytes - stream.seen
@@ -1828,7 +2279,10 @@ pub fn http_stream_discard(move stream: HttpStream) needs { http.Client } {
 
 priv fn net_stream_close(move stream: HttpStream) needs { http.Client } {
     let HttpStream { status: _, headers: _, url: _, final_url: _, body, max_bytes: _, seen: _, done: _, encoding: _, buffered: _, buffered_pos: _, buffered_ready: _ } = move stream
-    http.Client.close_body_quiet(move body)
+    match move body {
+        NetStreamBody.Empty => (),
+        NetStreamBody.Client { handle } => http.Client.close_body_quiet(move handle),
+    }
 }
 
 priv fn net_initial_jar(config: HttpClientConfig) -> YoutubeDLCookieJar {
@@ -1844,6 +2298,478 @@ priv fn net_jar_new(config: HttpClientConfig) -> std.sync.Mutex<YoutubeDLCookieJ
 
 priv fn net_jar_close(move m: std.sync.Mutex<YoutubeDLCookieJar>) {
     let _jar: YoutubeDLCookieJar = std.sync.Mutex.into_inner<YoutubeDLCookieJar>(move m)
+}
+
+// ---------------------------------------------------------------------------
+// Live proxy transport (HTTP CONNECT + SOCKS4/4a/5 over raw sockets, then
+// pkg/http's HttpStream over the tunneled TCP fd or http.Tls stream).
+// Proxied responses are buffered in memory (bounded by max_bytes); the direct
+// pkg/http.Client path stays streaming.
+// ---------------------------------------------------------------------------
+
+priv fn net_timeout_opt(ms: u64) -> Option<std.os.Timespec> {
+    if ms == 0u64 {
+        Option.None
+    } else {
+        Option.Some(std.os.Timespec { sec: (ms / 1000u64).to_i64(), nsec: ((ms % 1000u64) * 1_000_000u64).to_i64() })
+    }
+}
+
+priv fn net_dial_one(addr: std.sys.SocketAddr, timeout_ms: u64, source_address: Option<str>) -> std.os.Fd needs { std.sys.Net } fails { DlpError } {
+    match source_address {
+        .None => {
+            let res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, net_timeout_opt(timeout_ms))
+            match res {
+                .Ok(fd) => fd,
+                .Err(err) => fail DlpError.make(.Download, "connection failed: ${std.text.show(err)}"),
+            }
+        },
+        .Some(src) => {
+            let src_ip_opt: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(src)?) } catch { std.Malformed { .. } => Option.None }
+            let .Some(src_ip) = src_ip_opt else { fail DlpError.make(.Usage, "invalid source address: $src") }
+            let src_addr: std.sys.SocketAddr = std.sys.SocketAddr.from_ip(src_ip, 0u16)
+            let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.socket(addr.family(), std.sys.SockKind.Stream)
+            let fd: std.os.Fd = match fd_res {
+                .Ok(f) => f,
+                .Err(err) => fail DlpError.make(.Download, "socket failed: ${std.text.show(err)}"),
+            }
+            let op_res: Result<(), std.sys.IoError> = try {
+                std.sys.Net.bind(fd, src_addr)?
+                std.sys.Net.connect_fd(fd, addr)?
+                .Ok(())
+            } catch { err => .Err(err) }
+            match op_res {
+                .Ok(_) => fd,
+                .Err(err) => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail DlpError.make(.Download, "connection from $src failed: ${std.text.show(err)}")
+                },
+            }
+        },
+    }
+}
+
+priv fn net_dial_host(host: str, port: u16, timeout_ms: u64, source_address: Option<str>) -> std.os.Fd needs { http.HostLookup, std.sys.Net } fails { DlpError } {
+    let addrs: Vec<str> = try { http.HostLookup.resolve(host)? } catch { _ => fail DlpError.make(.Download, "DNS lookup failed for $host") }
+    if addrs.len() == 0u64 {
+        fail DlpError.make(.Download, "DNS lookup failed for $host: no address found")
+    }
+    let src_family: Option<std.sys.IpFamily> = Option.None
+    match source_address {
+        .Some(src) => {
+            let src_ip_opt: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(src)?) } catch { std.Malformed { .. } => Option.None }
+            match src_ip_opt {
+                .Some(ip) => { src_family = Option.Some(ip.family()) },
+                .None => fail DlpError.make(.Usage, "invalid source address: $src"),
+            }
+        },
+        .None => (),
+    }
+    let last_msg: str = "connection failed for $host"
+    for i in 0..addrs.len() {
+        let sock_opt: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(addrs[i].clone(), port)?) } catch { std.Malformed { .. } => Option.None }
+        let .Some(sock) = sock_opt else { continue }
+        if src_family is .Some(fam) {
+            if sock.family() != fam {
+                continue
+            }
+        }
+        let dial_res: Result<std.os.Fd, DlpError> = try { .Ok(net_dial_one(sock, timeout_ms, source_address)?) } catch { err => .Err(err) }
+        match dial_res {
+            .Ok(fd) => return fd,
+            .Err(err) => { last_msg = err.msg.clone() },
+        }
+    }
+    fail DlpError.make(.Download, last_msg)
+}
+
+priv fn net_proxy_http_connect(fd: std.os.Fd, proxy: ProxyUrl, target_host: str, target_port: u16) needs { std.sys.Net } fails { DlpError } {
+    let req: str = proxy_connect_request(target_host, target_port, proxy_auth_header(proxy))
+    let req_bytes: Vec<u8> = std.bytes.of_str(req)
+    let send_res: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, req_bytes.view_of())
+    match send_res {
+        .Ok(_) => (),
+        .Err(err) => fail DlpError.make(.Download, "proxy CONNECT write failed: ${std.text.show(err)}"),
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = match (try std.sys.Net.recv_upto(fd, mut buf, 4096u64)) {
+            .Ok(n) => n,
+            .Err(err) => fail DlpError.make(.Download, "proxy read failed: ${std.text.show(err)}"),
+        }
+        if got == 0u64 {
+            fail DlpError.make(.Download, "proxy closed connection during CONNECT")
+        }
+        if buf.len() > 65_536u64 {
+            fail DlpError.make(.Download, "proxy CONNECT response headers too large")
+        }
+        let cr: ConnectResponse = parse_connect_response(buf.view_of())
+        if cr.head_len > 0u64 {
+            if cr.status < 200u16 || cr.status >= 300u16 {
+                fail proxy_status_error(cr.status, cr.reason)
+            }
+            return
+        }
+    }
+}
+
+priv fn net_recv_exact(fd: std.os.Fd, n: u64) -> Vec<u8> needs { std.sys.Net } fails { DlpError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        if buf.len() >= n {
+            break
+        }
+        let want: u64 = n - buf.len()
+        let got: u64 = match (try std.sys.Net.recv_upto(fd, mut buf, want)) {
+            .Ok(v) => v,
+            .Err(err) => fail DlpError.make(.Download, "proxy read failed: ${std.text.show(err)}"),
+        }
+        if got == 0u64 {
+            fail DlpError.make(.Download, "proxy closed connection during handshake")
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn net_socks5_handshake(fd: std.os.Fd, proxy: ProxyUrl, target_host: str, target_port: u16) needs { std.sys.Net, http.HostLookup } fails { DlpError } {
+    let has_creds: bool = proxy.username is .Some(_)
+    let greet: Vec<u8> = socks5_greeting(has_creds)
+    let gres: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, greet.view_of())
+    match gres {
+        .Ok(_) => (),
+        .Err(err) => fail DlpError.make(.Download, "SOCKS5 write failed: ${std.text.show(err)}"),
+    }
+    let reply: Vec<u8> = net_recv_exact(fd, 2u64)?
+    if reply[0] != 5u8 {
+        fail DlpError.make(.Download, "SOCKS5 proxy sent an unexpected version")
+    }
+    let method: u8 = reply[1]
+    if method == 2u8 {
+        let u: str = proxy.username ?? ""
+        let p: str = proxy.password ?? ""
+        let areq: Vec<u8> = socks5_auth_request(u, p)
+        let ares: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, areq.view_of())
+        match ares {
+            .Ok(_) => (),
+            .Err(err) => fail DlpError.make(.Download, "SOCKS5 auth write failed: ${std.text.show(err)}"),
+        }
+        let ar: Vec<u8> = net_recv_exact(fd, 2u64)?
+        if ar[0] != 1u8 || ar[1] != 0u8 {
+            fail DlpError.make(.Download, "SOCKS5 proxy authentication failed")
+        }
+    } else if method == 0u8 {
+        ()
+    } else if method == 255u8 {
+        fail DlpError.make(.Download, "SOCKS5 proxy rejected all offered authentication methods")
+    } else {
+        fail DlpError.make(.Download, "SOCKS5 proxy selected unsupported authentication method $method")
+    }
+    let resolved_host: str = target_host.clone()
+    if !proxy.rdns {
+        let ip_opt: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(target_host)?) } catch { std.Malformed { .. } => Option.None }
+        if ip_opt is .None {
+            let addrs: Vec<str> = try { http.HostLookup.resolve(target_host)? } catch { _ => fail DlpError.make(.Download, "DNS lookup failed for $target_host") }
+            if addrs.len() == 0u64 {
+                fail DlpError.make(.Download, "DNS lookup failed for $target_host: no address found")
+            }
+            resolved_host = addrs[0].clone()
+        }
+    }
+    let creq: Vec<u8> = socks5_connect_request(resolved_host, target_port, proxy.rdns)?
+    let cres: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, creq.view_of())
+    match cres {
+        .Ok(_) => (),
+        .Err(err) => fail DlpError.make(.Download, "SOCKS5 CONNECT write failed: ${std.text.show(err)}"),
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = match (try std.sys.Net.recv_upto(fd, mut buf, 4096u64)) {
+            .Ok(n) => n,
+            .Err(err) => fail DlpError.make(.Download, "SOCKS5 read failed: ${std.text.show(err)}"),
+        }
+        if got == 0u64 {
+            fail DlpError.make(.Download, "SOCKS5 proxy closed connection during CONNECT")
+        }
+        if buf.len() > 1024u64 {
+            fail DlpError.make(.Download, "SOCKS5 reply too large")
+        }
+        let rep: Socks5Reply = parse_socks5_reply(buf.view_of())
+        if rep.complete {
+            if rep.status != 0u8 {
+                fail DlpError.make(.Download, "SOCKS5 connect failed: ${socks5_error_message(rep.status)}")
+            }
+            return
+        }
+    }
+}
+
+priv fn net_socks4_handshake(fd: std.os.Fd, proxy: ProxyUrl, target_host: str, target_port: u16) needs { std.sys.Net, http.HostLookup } fails { DlpError } {
+    let resolved_host: str = target_host.clone()
+    if !proxy.rdns {
+        let ip_opt: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(target_host)?) } catch { std.Malformed { .. } => Option.None }
+        match ip_opt {
+            .Some(std.sys.IpAddr.V4(_)) => (),
+            _ => {
+                let addrs: Vec<str> = try { http.HostLookup.resolve(target_host)? } catch { _ => fail DlpError.make(.Download, "DNS lookup failed for $target_host") }
+                let found: bool = false
+                for i in 0..addrs.len() {
+                    let cand_opt: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(addrs[i].clone())?) } catch { std.Malformed { .. } => Option.None }
+                    if cand_opt is .Some(ip) {
+                        if ip is std.sys.IpAddr.V4(_) {
+                            resolved_host = addrs[i].clone()
+                            found = true
+                            break
+                        }
+                    }
+                }
+                if !found {
+                    fail DlpError.make(.Download, "SOCKS4 proxy requires an IPv4 target address (use socks4a for hostnames): $target_host")
+                }
+            },
+        }
+    }
+    let userid: str = proxy.username ?? ""
+    let creq: Vec<u8> = socks4_connect_request(resolved_host, target_port, userid, proxy.rdns)?
+    let cres: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, creq.view_of())
+    match cres {
+        .Ok(_) => (),
+        .Err(err) => fail DlpError.make(.Download, "SOCKS4 CONNECT write failed: ${std.text.show(err)}"),
+    }
+    let rep: Vec<u8> = net_recv_exact(fd, 8u64)?
+    let pr: Socks4Reply = parse_socks4_reply(rep.view_of())
+    if !pr.granted {
+        fail DlpError.make(.Download, "SOCKS4 proxy rejected CONNECT (status ${pr.status})")
+    }
+}
+
+priv fn net_proxy_dial_tunnel(proxy: ProxyUrl, target_host: str, target_port: u16, timeout_ms: u64, source_address: Option<str>) -> std.os.Fd needs { http.HostLookup, std.sys.Net } fails { DlpError } {
+    if proxy.scheme is ProxyScheme.Https {
+        fail DlpError.make(.Download, "https:// proxies are not supported by Blood pkg/http: TLS cannot be nested over the proxy TlsStream for HTTPS targets (use an http:// or socks5h:// proxy)")
+    }
+    let fd: std.os.Fd = net_dial_host(proxy.host.clone(), proxy.port, timeout_ms, source_address)?
+    let hs_res: Result<(), DlpError> = try {
+        match proxy.scheme {
+            ProxyScheme.Http => net_proxy_http_connect(fd, proxy, target_host, target_port)?,
+            ProxyScheme.Socks5 => net_socks5_handshake(fd, proxy, target_host, target_port)?,
+            ProxyScheme.Socks4 | ProxyScheme.Socks4a => net_socks4_handshake(fd, proxy, target_host, target_port)?,
+            ProxyScheme.Https => (),
+        }
+        .Ok(())
+    } catch { err => .Err(err) }
+    match hs_res {
+        .Ok(_) => fd,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        },
+    }
+}
+
+priv fn net_proxy_open_hop(
+    proxy: ProxyUrl,
+    target_url: str,
+    cr: http.ClientRequest,
+    timeout: http.ClientTimeout,
+    source_address: Option<str>,
+    body_cap: Option<u64>,
+) -> (u16, Vec<(str, str)>, Vec<u8>) needs { http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup, std.sys.Clock } fails { DlpError } {
+    let parts: NetUrlParts = net_parse_url_parts(target_url)
+    let host: str = parts.host.clone()
+    let port: u16 = net_effective_port(parts) ?? 80u16
+    let target_https: bool = parts.scheme == "https"
+    let connect_ms: u64 = if timeout.connect_ms > 0u64 { timeout.connect_ms } else { 20_000u64 }
+    let fd: std.os.Fd = net_proxy_dial_tunnel(proxy, host.clone(), port, connect_ms, source_address)?
+    let hs: http.HttpStream = if target_https {
+        let raw_fd: i32 = std.os.into_raw(move fd)
+        if raw_fd < 0i32 {
+            std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+            fail DlpError.make(.Download, "invalid socket descriptor after proxy handshake")
+        }
+        let tls_res: Result<http.TlsStream, http.ClientError> = try http.Tls.connect_start(raw_fd.to_u64(), http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms: connect_ms })
+        let stream: http.TlsStream = match tls_res {
+            .Ok(s) => s,
+            .Err(err) => {
+                std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+                fail net_map_client_error(err)
+            },
+        }
+        let alpn_res: Result<http.TlsAlpn, http.ClientError> = try {
+            loop {
+                let step: Option<http.TlsAlpn> = http.Tls.handshake_within(stream, Option.None)?
+                if step is .Some(a) {
+                    break .Ok(a)
+                }
+            }
+        } catch { err => .Err(err) }
+        let alpn: http.TlsAlpn = match alpn_res {
+            .Ok(a) => a,
+            .Err(err) => {
+                http.Tls.close(move stream)
+                fail net_map_client_error(err)
+            },
+        }
+        if alpn is http.TlsAlpn.H2 {
+            http.Tls.close(move stream)
+            fail DlpError.make(.Download, "unexpected ALPN h2 for HTTP/1.1 stream")
+        }
+        let cfg: http.StreamConfig = http.StreamConfig { allow_http: false, allow_private_ips: true, max_body_bytes: body_cap }
+        let res: Result<http.HttpStream, http.ClientError> = try http.HttpStream.open_tls(move stream, cr, cfg)
+        match res {
+            .Ok(s) => s,
+            .Err(err) => fail net_map_client_error(err),
+        }
+    } else {
+        let cfg: http.StreamConfig = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: body_cap }
+        let res: Result<http.HttpStream, http.ClientError> = try http.HttpStream.open_fd(move fd, cr, cfg)
+        match res {
+            .Ok(s) => s,
+            .Err(err) => fail net_map_client_error(err),
+        }
+    }
+    let status: u16 = http.HttpStream.status(hs)
+    let raw_headers: Vec<(str, str)> = net_headers_from_client(http.HttpStream.headers(hs))
+    let body_res: Result<Vec<u8>, http.ClientError> = try http.HttpStream.read_all_bytes(mut hs)
+    let body: Vec<u8> = match body_res {
+        .Ok(b) => {
+            http.HttpStream.close(move hs)
+            b
+        },
+        .Err(err) => {
+            http.HttpStream.close(move hs)
+            fail net_map_client_error(err)
+        },
+    }
+    (status, raw_headers, body)
+}
+
+priv fn net_proxy_exchange_core(
+    config: HttpClientConfig,
+    jar: view std.sync.Mutex<YoutubeDLCookieJar>,
+    req: HttpRequest,
+) -> HttpResponse needs { http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup, std.sys.Clock } fails { DlpError } {
+    let prepared: PreparedRequest = http_prepare_request(config, jar, req, false)?
+    let raw_proxy: str = config.proxy ?? ""
+    let proxy: ProxyUrl = parse_proxy_url(raw_proxy.trim())?
+    let original_url: str = prepared.url.clone()
+    let max_bytes: u64 = prepared.max_bytes
+    let decode_content: bool = prepared.decode_content
+    let use_cookies: bool = prepared.use_cookies
+    let raw_cap_opt: Option<u64> = if max_bytes == 0u64 {
+        Option.Some(268_435_456u64)
+    } else if decode_content {
+        if max_bytes > std.u64.MAX - 1_048_576u64 {
+            Option.Some(std.u64.MAX)
+        } else {
+            Option.Some(max_bytes + 1_048_576u64)
+        }
+    } else {
+        Option.Some(max_bytes)
+    }
+    loop (
+        cur_url: str = prepared.url.clone(),
+        cur_method: str = prepared.method.clone(),
+        cur_headers: Vec<(str, str)> = prepared.headers.clone(),
+        cur_body: Option<Vec<u8>> = prepared.body.clone(),
+        hops: u32 = 0u32,
+    ) {
+        let cr: http.ClientRequest = net_build_client_request(cur_method, cur_url, cur_headers, cur_body, prepared.timeout, prepared.buffered_cap)?
+        let (status, raw_headers, raw_body): (u16, Vec<(str, str)>, Vec<u8>) = net_proxy_open_hop(proxy, cur_url, cr, prepared.timeout, config.source_address, raw_cap_opt)?
+        if use_cookies {
+            net_store_response_cookies(jar, cur_url, raw_headers)
+        }
+        let is_redirect: bool = prepared.follow_redirects && (status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16)
+        let loc_opt: Option<str> = if is_redirect { net_first_header(raw_headers, "Location") } else { Option.None }
+        if loc_opt is .Some(loc) {
+            if hops >= prepared.max_redirects {
+                fail DlpError.make(.Download, "too many redirects (max ${prepared.max_redirects})")
+            }
+            let next_url: str = net_resolve_url(cur_url, loc)
+            let old_parts: NetUrlParts = net_parse_url_parts(cur_url)
+            let new_parts: NetUrlParts = net_parse_url_parts(next_url)
+            if old_parts.scheme == "https" && new_parts.scheme == "http" && !config.allow_https_downgrade {
+                fail DlpError.make(.Download, "refusing https -> http redirect to $next_url")
+            }
+            let next_method: str = get_redirect_method(cur_method, status)
+            let next_headers: Vec<(str, str)> = cur_headers.clone()
+            if next_method != cur_method && next_method == "GET" {
+                next_headers = net_remove_header_pairs(next_headers, ["Content-Type", "Content-Length", "Transfer-Encoding"])
+            }
+            if should_strip_sensitive_headers(cur_url, next_url) {
+                next_headers = net_remove_header_pairs(next_headers, ["Authorization", "Cookie", "Proxy-Authorization"])
+            }
+            if use_cookies {
+                if net_first_header(next_headers, "Cookie") is .None {
+                    let copt: Option<str> = net_cookie_for_url(jar, next_url)
+                    if copt is .Some(ch) {
+                        next_headers.push(("Cookie", ch))
+                    }
+                }
+            }
+            let next_body: Option<Vec<u8>> = if next_method == cur_method { cur_body.clone() } else { Option.None }
+            continue(next_url, next_method, next_headers, next_body, hops + 1u32)
+        }
+        let reason: str = http_reason_phrase(status)
+        let encoding: str = net_first_header(raw_headers, "Content-Encoding") ?? ""
+        let body: Vec<u8> = if decode_content {
+            net_decode_body(encoding, raw_body, max_bytes)?
+        } else {
+            raw_body
+        }
+        return HttpResponse { status: status, headers: raw_headers, body: body, url: original_url, final_url: cur_url, reason: reason }
+    }
+}
+
+priv fn net_check_tls_options(config: HttpClientConfig) fails { DlpError } {
+    if config.client_certificate is .Some(_) {
+        fail DlpError.make(.Download, "client certificates are not supported by Blood pkg/tls: the TLS 1.3 client answers CertificateRequest with an empty Certificate")
+    }
+}
+
+priv fn net_configured_fetch_core(
+    config: HttpClientConfig,
+    jar: view std.sync.Mutex<YoutubeDLCookieJar>,
+    req: HttpRequest,
+) -> HttpResponse needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup, std.sys.Clock } fails { DlpError } {
+    net_check_tls_options(config)?
+    let method_raw: str = if req.method.len() == 0 {
+        if req.body is .Some(_) { "POST" } else { "GET" }
+    } else {
+        req.method.ascii_upper_str()
+    }
+    let attempts: u64 = net_attempts_for(config, method_raw)
+    let allow_error: bool = req.allow_error_status
+    loop (n: u64 = 0u64) {
+        let res: Result<HttpResponse, DlpError> = try {
+            if net_proxy_enabled(config) {
+                let resp: HttpResponse = net_proxy_exchange_core(config, jar, req)?
+                .Ok(HttpResponse.check_status(resp, config.fail_on_http_error, allow_error)?)
+            } else {
+                .Ok(http_client_fetch_core(config, jar, req)?)
+            }
+        } catch { err => .Err(err) }
+        match res {
+            .Ok(resp) => return resp,
+            .Err(err) => {
+                if n + 1u64 < attempts && net_error_retryable(err.msg) {
+                    continue(n + 1u64)
+                }
+                fail err
+            },
+        }
+    }
+}
+
+priv fn net_configured_fetch_text_core(
+    config: HttpClientConfig,
+    jar: view std.sync.Mutex<YoutubeDLCookieJar>,
+    req: HttpRequest,
+) -> (HttpResponse, str) needs { http.Client, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup, std.sys.Clock } fails { DlpError } {
+    let resp: HttpResponse = net_configured_fetch_core(config, jar, req)?
+    if !resp.is_ok() {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: ${resp.reason}")
+    }
+    let text: str = resp.text()?
+    (resp, text)
 }
 
 // ---------------------------------------------------------------------------
@@ -1886,23 +2812,46 @@ pub layer HttpClient.Live: HttpClient needs { http.Client, std.sys.Clock } {
 }
 
 /// Parameterized layer: `provide { http.Client.Stub(...), HttpClient.Configured(config) }`.
-pub layer HttpClient.Configured(config: HttpClientConfig): HttpClient needs { http.Client, std.sys.Clock } {
+/// Supports `--proxy` (HTTP CONNECT / SOCKS4/4a/5), `--source-address`, `--socket-timeout`,
+/// retries, and the direct pkg/http path when no proxy is configured.
+pub layer HttpClient.Configured(config: HttpClientConfig): HttpClient needs { http.Client, std.sys.Clock, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup } {
     let jar: std.sync.Mutex<YoutubeDLCookieJar> = net_jar_new(config)
     defer net_jar_close(move jar)
 
     fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
-        http_client_fetch_core(config, jar, req)?
+        net_configured_fetch_core(config, jar, req)?
     }
 
     fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
-        net_fetch_text_core(config, jar, req)?
+        net_configured_fetch_text_core(config, jar, req)?
     }
 
     fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
-        net_fetch_json_core(config, jar, req)?
+        let (resp, text): (HttpResponse, str) = net_configured_fetch_text_core(config, jar, req)?
+        let parsed: Json = parse_json(text, false)?
+        (resp, parsed)
     }
 
     fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        net_check_tls_options(config)?
+        if net_proxy_enabled(config) {
+            let resp: HttpResponse = net_proxy_exchange_core(config, jar, req)?
+            let HttpResponse { status, headers, body, url, final_url, reason: _ } = resp
+            return HttpStream {
+                status: status,
+                headers: headers,
+                url: url,
+                final_url: final_url,
+                body: NetStreamBody.Empty,
+                max_bytes: 0u64,
+                seen: 0u64,
+                done: false,
+                encoding: "",
+                buffered: body,
+                buffered_pos: 0u64,
+                buffered_ready: true,
+            }
+        }
         http_client_open_core(config, jar, req)?
     }
 

@@ -551,3 +551,180 @@ test "TestHttpFD.test_chunked" {
         net_test_download_all(1000u64, 24u64)?
     }
 }
+
+// ---------------------------------------------------------------------------
+// Proxy URL parsing, CONNECT/SOCKS framing, TLS/retry helpers, live CONNECT
+// ---------------------------------------------------------------------------
+
+test "TestProxy.test_parse_proxy_url" {
+    let p: ProxyUrl = parse_proxy_url("http://proxy.example:8080")?
+    assert p.scheme == ProxyScheme.Http && p.host == "proxy.example" && p.port == 8080u16 && !p.rdns
+    assert proxy_auth_header(p) == Option.None
+    let p2: ProxyUrl = parse_proxy_url("https://user:p%40ss@Proxy.Example")?
+    assert p2.scheme == ProxyScheme.Https && p2.host == "proxy.example" && p2.port == 443u16
+    assert p2.username == Option.Some("user") && p2.password == Option.Some("p@ss")
+    assert proxy_auth_header(p2) == Option.Some("Basic dXNlcjpwQHNz")
+    let s: ProxyUrl = parse_proxy_url("socks5h://127.0.0.1:1080")?
+    assert s.scheme == ProxyScheme.Socks5 && s.port == 1080u16 && s.rdns
+    let s4: ProxyUrl = parse_proxy_url("socks4a://host")?
+    assert s4.scheme == ProxyScheme.Socks4a && s4.port == 1080u16 && s4.rdns
+    let s4b: ProxyUrl = parse_proxy_url("socks4://u:p@host:9050")?
+    assert s4b.scheme == ProxyScheme.Socks4 && s4b.port == 9050u16 && !s4b.rdns
+    assert s4b.username == Option.Some("u") && s4b.password == Option.Some("p")
+    let bad: str = try { let _ = parse_proxy_url("ftp://host")?; "" } catch { DlpError { msg, .. } => msg }
+    assert bad == "unsupported proxy scheme: ftp"
+    let bad2: str = try { let _ = parse_proxy_url("http://")?; "" } catch { DlpError { msg, .. } => msg }
+    assert bad2.contains("missing host")
+}
+
+test "TestProxy.test_connect_request_format" {
+    assert proxy_connect_request("example.com", 443u16, Option.None) == "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+    assert proxy_connect_request("2001:db8::1", 443u16, Option.Some("Basic abc")) == "CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\nProxy-Authorization: Basic abc\r\n\r\n"
+    assert proxy_authority("example.com", 8080u16) == "example.com:8080"
+    assert proxy_authority("[::1]", 443u16) == "[::1]:443"
+}
+
+test "TestProxy.test_parse_connect_response" {
+    let partial_b: Vec<u8> = std.bytes.of_str("HTTP/1.1 200 Connection")
+    let partial: ConnectResponse = parse_connect_response(partial_b.view_of())
+    assert !partial.complete && partial.head_len == 0u64 && partial.status == 0u16
+    let full_b: Vec<u8> = std.bytes.of_str("HTTP/1.1 200 Connection established\r\nProxy-Agent: test\r\n\r\n")
+    let full: ConnectResponse = parse_connect_response(full_b.view_of())
+    assert full.complete && full.status == 200u16 && full.reason == "Connection established"
+    assert full.head_len == full_b.len() && full.headers.len() == 1u64
+    assert full.headers[0].0 == "Proxy-Agent" && full.headers[0].1 == "test"
+    let denied_b: Vec<u8> = std.bytes.of_str("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+    let denied: ConnectResponse = parse_connect_response(denied_b.view_of())
+    assert denied.complete && denied.status == 407u16
+    assert proxy_status_error(denied.status, denied.reason).msg.contains("HTTP 407")
+}
+
+test "TestProxy.test_socks5_framing" {
+    assert socks5_greeting(false) == [5u8, 1u8, 0u8]
+    assert socks5_greeting(true) == [5u8, 2u8, 0u8, 2u8]
+    assert socks5_auth_request("u", "p") == [1u8, 1u8, 117u8, 1u8, 112u8]
+    assert socks5_connect_request("1.2.3.4", 443u16, false)? == [5u8, 1u8, 0u8, 1u8, 1u8, 2u8, 3u8, 4u8, 1u8, 187u8]
+    assert socks5_connect_request("example.com", 80u16, true)? == [5u8, 1u8, 0u8, 3u8, 11u8, 101u8, 120u8, 97u8, 109u8, 112u8, 108u8, 101u8, 46u8, 99u8, 111u8, 109u8, 0u8, 80u8]
+    let err: str = try { let _ = socks5_connect_request("example.com", 80u16, false)?; "" } catch { DlpError { msg, .. } => msg }
+    assert err.contains("requires an IP target")
+    let rep: Socks5Reply = parse_socks5_reply([5u8, 0u8, 0u8, 1u8, 127u8, 0u8, 0u8, 1u8, 31u8, 144u8])
+    assert rep.complete && rep.status == 0u8 && rep.bound_host == "127.0.0.1" && rep.bound_port == 8080u16 && rep.length == 10u64
+    let partial: Socks5Reply = parse_socks5_reply([5u8, 0u8, 0u8, 3u8, 5u8, 104u8])
+    assert !partial.complete
+    let rep2: Socks5Reply = parse_socks5_reply([5u8, 5u8, 0u8, 3u8, 2u8, 104u8, 105u8, 0u8, 80u8])
+    assert rep2.complete && rep2.status == 5u8 && rep2.bound_host == "hi" && rep2.bound_port == 80u16
+    assert socks5_error_message(rep2.status) == "connection refused"
+}
+
+test "TestProxy.test_socks4_framing" {
+    assert socks4_connect_request("1.2.3.4", 80u16, "", false)? == [4u8, 1u8, 0u8, 80u8, 1u8, 2u8, 3u8, 4u8, 0u8]
+    let r4a: Vec<u8> = socks4_connect_request("example.com", 443u16, "user", true)?
+    assert r4a == [4u8, 1u8, 1u8, 187u8, 0u8, 0u8, 0u8, 1u8, 117u8, 115u8, 101u8, 114u8, 0u8, 101u8, 120u8, 97u8, 109u8, 112u8, 108u8, 101u8, 46u8, 99u8, 111u8, 109u8, 0u8]
+    let err: str = try { let _ = socks4_connect_request("example.com", 80u16, "", false)?; "" } catch { DlpError { msg, .. } => msg }
+    assert err.contains("SOCKS4 proxy requires an IPv4")
+    let rep: Socks4Reply = parse_socks4_reply([0u8, 90u8, 0u8, 80u8, 127u8, 0u8, 0u8, 1u8])
+    assert rep.complete && rep.granted && rep.bound_host == "127.0.0.1" && rep.bound_port == 80u16
+    let denied: Socks4Reply = parse_socks4_reply([0u8, 91u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert denied.complete && !denied.granted
+}
+
+test "TestProxy.test_tls_support_and_retry_helpers" {
+    let cfg: HttpClientConfig = HttpClientConfig.default()
+    assert net_tls_unsupported_reasons(cfg).len() == 0u64
+    cfg.verify = false
+    cfg.client_certificate = Option.Some("/tmp/cert.pem")
+    let reasons: Vec<str> = net_tls_unsupported_reasons(cfg)
+    assert reasons.len() == 2u64
+    assert reasons[0].contains("--no-check-certificates")
+    assert reasons[1].contains("--client-certificate")
+    assert net_is_idempotent_method("GET") && net_is_idempotent_method("head") && !net_is_idempotent_method("POST")
+    assert net_is_retryable_status(429u16) && net_is_retryable_status(503u16) && !net_is_retryable_status(404u16)
+    assert net_error_retryable("HTTP Error 503: Service Unavailable")
+    assert !net_error_retryable("HTTP Error 404: Not Found")
+    assert net_error_retryable("request timed out (Connect): http://x")
+    assert net_attempts_for(HttpClientConfig { retries: 3 }, "GET") == 4u64
+    assert net_attempts_for(HttpClientConfig { retries: 3 }, "POST") == 1u64
+    assert net_proxy_enabled(HttpClientConfig { proxy: Option.Some("http://p") })
+    assert !net_proxy_enabled(cfg)
+}
+
+priv fn net_test_proxy_read_head(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+        let s: str = buf.to_str() ?? ""
+        if s.contains("\r\n\r\n") {
+            return s
+        }
+        if got == 0u64 {
+            return s
+        }
+    }
+}
+
+priv fn net_test_proxy_serve(listener: std.os.Fd, count: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let served: u64 = 0u64
+    while served < count {
+        let conn: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let head: str = net_test_proxy_read_head(conn)?
+        let ok: bool = head.starts_with("CONNECT 127.0.0.1:8443 HTTP/1.1\r\n")
+            && head.contains("Host: 127.0.0.1:8443\r\n")
+            && head.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n")
+        if !ok {
+            let denied: Vec<u8> = std.bytes.of_str("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+            std.sys.Net.send(conn, denied.view_of())?
+            served += 1u64
+            continue
+        }
+        let established: Vec<u8> = std.bytes.of_str("HTTP/1.1 200 Connection established\r\n\r\n")
+        std.sys.Net.send(conn, established.view_of())?
+        let inner: str = net_test_proxy_read_head(conn)?
+        let good: bool = inner.starts_with("GET /file HTTP/1.1\r\n")
+        let resp: str = if good {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-proxy"
+        } else {
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        }
+        let resp_bytes: Vec<u8> = std.bytes.of_str(resp)
+        std.sys.Net.send(conn, resp_bytes.view_of())?
+        served += 1u64
+    }
+}
+
+@timeout(ms: 20000)
+test "TestProxy.test_http_connect_fetch_and_stream" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.tls.Live, http.DnsLookup, http.Client.Stub(.empty()) } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        cfg.proxy = Option.Some("http://user:pass@127.0.0.1:$port")
+        cfg.timeout_ms = 5000u64
+        let srv_ok: bool = scope {
+            let srv = fork { net_test_proxy_serve(listener, 2u64)? }
+            let loop_res: Result<(), DlpError> = try {
+                provide { HttpClient.Configured(cfg) } {
+                    let req: HttpRequest = HttpRequest.get("http://127.0.0.1:8443/file").with_cookies(false)
+                    let resp: HttpResponse = HttpClient.fetch(req.clone())?
+                    assert resp.status == 200u16
+                    assert resp.body == std.bytes.of_str("hello-proxy")
+                    assert resp.final_url == "http://127.0.0.1:8443/file"
+                    let stream: HttpStream = HttpClient.open_stream(req.clone())?
+                    defer { HttpClient.close_stream(move stream) ?? () }
+                    assert stream.status == 200u16
+                    let data: Vec<u8> = HttpClient.read_stream_all(mut stream)?
+                    assert data == std.bytes.of_str("hello-proxy")
+                }
+                ()
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match loop_res {
+                .Ok(_) => true,
+                .Err(e) => fail e,
+            }
+        }
+        assert srv_ok
+    }
+}

@@ -528,8 +528,31 @@ priv fn load_info_file(ydl: YoutubeDL, path: str) -> Result<Info, str> needs { s
     }
 }
 
+/// Maps parsed CLI options to the net seam's HttpClientConfig (proxy, source
+/// address, TLS flags, socket timeout, retries).
+pub fn http_client_config_from_options(options: Options) -> HttpClientConfig {
+    let cfg: HttpClientConfig = HttpClientConfig.default()
+    cfg.proxy = options.proxy.clone()
+    cfg.source_address = options.source_address.clone()
+    cfg.verify = !options.no_check_certificates
+    cfg.client_certificate = options.client_certificate.clone()
+    cfg.client_certificate_key = options.client_certificate_key.clone()
+    cfg.retries = options.retries
+    if options.socket_timeout > 0.0 {
+        let ms: u64 = (options.socket_timeout * 1000.0).to_u64()
+        if ms > 0u64 {
+            cfg.timeout_ms = ms
+        }
+    }
+    cfg
+}
+
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, HttpClient } {
     let parsed: Result<ParseOutcome, DlpError> = try parse_args(args.view_of())
+    run_cli_parsed(parsed)
+}
+
+priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, HttpClient } {
     match parsed {
         .Err(err) => {
             match err.kind {
@@ -663,8 +686,22 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
 }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, HttpClient.Live } {
+    provide { std.sys.Host } {
         let args: Vec<str> = std.os.args()
-        run_cli(args)
+        let parsed: Result<ParseOutcome, DlpError> = try { .Ok(parse_args(args.view_of())?) } catch { err => .Err(err) }
+        match parsed {
+            .Err(err) => {
+                let config: HttpClientConfig = HttpClientConfig.default()
+                provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, http.tls.Live, HttpClient.Configured(config) } {
+                    run_cli_parsed(.Err(err))
+                }
+            },
+            .Ok(outcome) => {
+                let config: HttpClientConfig = http_client_config_from_options(outcome.options)
+                provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, http.tls.Live, HttpClient.Configured(config) } {
+                    run_cli_parsed(.Ok(outcome))
+                }
+            },
+        }
     }
 }

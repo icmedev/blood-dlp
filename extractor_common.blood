@@ -2244,7 +2244,10 @@ pub fn parse_iso8601_local(date_str: str) -> Option<i64> {
 
 pub fn unified_timestamp_local(v: Option<str>) -> Option<i64> {
     match v {
-        .Some(s) => parse_iso8601_local(s),
+        .Some(s) => match unified_timestamp(s.clone()) {
+            .Some(ts) => .Some(ts.to_i64()),
+            .None => parse_iso8601_local(s),
+        },
         .None => Option.None,
     }
 }
@@ -3784,25 +3787,33 @@ pub fn InfoExtractor.search_nuxt_json(ie: InfoExtractor, html_text: str, video_i
 // InfoExtractor: HTTP downloads
 // ---------------------------------------------------------------------------
 
-pub fn InfoExtractor.download_webpage_handle_opts(ie: InfoExtractor, url: str, video_id: str, note: str, expected_status: Option<u16>, fatal: bool) -> Option<(str, HttpResponse)> needs { HttpClient } fails { DlpError } {
+pub fn InfoExtractor.download_webpage_handle_full(ie: InfoExtractor, url: str, video_id: str, note: str, expected_status: Option<u16>, fatal: bool, headers: Vec<(str, str)>, query: Vec<(str, Option<str>)>) -> Option<(str, HttpResponse)> needs { HttpClient } fails { DlpError } {
     let _ = ie
     let _ = video_id
     let _ = note
-    match data_uri_decode(url) {
+    let full_url: str = if query.len() > 0u64 {
+        update_url_query_opt(url.clone(), query.clone())
+    } else {
+        url.clone()
+    }
+    match data_uri_decode(full_url.clone()) {
         .Some(bytes) => {
             let text: str = std.text.from_utf8_lossy(bytes.view_of())
-            let resp: HttpResponse = HttpResponse { status: 200u16, headers: [], body: bytes.clone(), url: url.clone(), final_url: url.clone() }
+            let resp: HttpResponse = HttpResponse { status: 200u16, headers: [], body: bytes.clone(), url: full_url.clone(), final_url: full_url.clone() }
             return .Some((text.clone(), resp))
         },
         .None => {},
     }
-    let req: HttpRequest = HttpRequest.get(url)
+    let req: HttpRequest = HttpRequest.get(full_url.clone())
+    for h in headers {
+        req = req.with_header(h.0.clone(), h.1.clone())
+    }
     let fetched: Option<HttpResponse> = try { .Some(HttpClient.fetch(req)?) } catch { DlpError { .. } => .None }
     let resp: HttpResponse = match fetched {
         .Some(r) => r,
         .None => {
             if fatal {
-                fail DlpError.make(.Download, "Unable to download webpage: $url")
+                fail DlpError.make(.Download, "Unable to download webpage: $full_url")
             }
             return Option.None
         },
@@ -3811,7 +3822,7 @@ pub fn InfoExtractor.download_webpage_handle_opts(ie: InfoExtractor, url: str, v
         || match expected_status { .Some(s) => s == resp.status, .None => false }
     if !ok_status {
         if fatal {
-            fail DlpError.make(.Download, "HTTP Error ${resp.status}: $url")
+            fail DlpError.make(.Download, "HTTP Error ${resp.status}: $full_url")
         }
         return Option.None
     }
@@ -3819,11 +3830,23 @@ pub fn InfoExtractor.download_webpage_handle_opts(ie: InfoExtractor, url: str, v
     .Some((text.clone(), resp))
 }
 
-pub fn InfoExtractor.download_webpage_opts(ie: InfoExtractor, url: str, video_id: str, note: str, expected_status: Option<u16>, fatal: bool) -> Option<str> needs { HttpClient } fails { DlpError } {
-    match ie.download_webpage_handle_opts(url, video_id, note, expected_status, fatal)? {
+pub fn InfoExtractor.download_webpage_handle_opts(ie: InfoExtractor, url: str, video_id: str, note: str, expected_status: Option<u16>, fatal: bool) -> Option<(str, HttpResponse)> needs { HttpClient } fails { DlpError } {
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    ie.download_webpage_handle_full(url, video_id, note, expected_status, fatal, no_headers, no_query)?
+}
+
+pub fn InfoExtractor.download_webpage_full(ie: InfoExtractor, url: str, video_id: str, note: str, expected_status: Option<u16>, fatal: bool, headers: Vec<(str, str)>, query: Vec<(str, Option<str>)>) -> Option<str> needs { HttpClient } fails { DlpError } {
+    match ie.download_webpage_handle_full(url, video_id, note, expected_status, fatal, headers, query)? {
         .Some(pair) => .Some(pair.0.clone()),
         .None => Option.None,
     }
+}
+
+pub fn InfoExtractor.download_webpage_opts(ie: InfoExtractor, url: str, video_id: str, note: str, expected_status: Option<u16>, fatal: bool) -> Option<str> needs { HttpClient } fails { DlpError } {
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    ie.download_webpage_full(url, video_id, note, expected_status, fatal, no_headers, no_query)?
 }
 
 pub fn InfoExtractor.download_webpage(ie: InfoExtractor, url: str, video_id: str, note: str) -> str needs { HttpClient } fails { DlpError } {
@@ -3840,8 +3863,8 @@ pub fn InfoExtractor.download_webpage_handle(ie: InfoExtractor, url: str, video_
     }
 }
 
-pub fn InfoExtractor.download_json_opts(ie: InfoExtractor, url: str, video_id: str, note: str, transform_source: Option<str>, fatal: bool) -> Option<Json> needs { HttpClient } fails { DlpError } {
-    let handle: Option<(str, HttpResponse)> = ie.download_webpage_handle_opts(url, video_id, note, .None, fatal)?
+pub fn InfoExtractor.download_json_full(ie: InfoExtractor, url: str, video_id: str, note: str, transform_source: Option<str>, fatal: bool, headers: Vec<(str, str)>, query: Vec<(str, Option<str>)>) -> Option<Json> needs { HttpClient } fails { DlpError } {
+    let handle: Option<(str, HttpResponse)> = ie.download_webpage_handle_full(url, video_id, note, .None, fatal, headers, query)?
     let (text, _resp) = match handle {
         .Some(pair) => pair,
         .None => return Option.None,
@@ -3865,6 +3888,12 @@ pub fn InfoExtractor.download_json_opts(ie: InfoExtractor, url: str, video_id: s
             Option.None
         },
     }
+}
+
+pub fn InfoExtractor.download_json_opts(ie: InfoExtractor, url: str, video_id: str, note: str, transform_source: Option<str>, fatal: bool) -> Option<Json> needs { HttpClient } fails { DlpError } {
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    ie.download_json_full(url, video_id, note, transform_source, fatal, no_headers, no_query)?
 }
 
 pub fn InfoExtractor.download_json(ie: InfoExtractor, url: str, video_id: str, note: str, transform_source: Option<str>) -> Json needs { HttpClient } fails { DlpError } {
@@ -4068,6 +4097,83 @@ pub fn InfoExtractor.url_result(ie: InfoExtractor, url: str, ie_key: Option<str>
         .None => {},
     }
     IeResult.UrlTransparent { url: url.clone(), ie_key: ie_key.clone(), info: info }
+}
+
+/// Merge two subtitle item lists, dropping items already present by `(url, data)`.
+pub fn merge_subtitle_items(list1: Vec<Json>, list2: Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = list1.clone()
+    for item in list2 {
+        let u: str = ec_jget_str(item.clone(), "url") ?? ""
+        let d: str = match j_obj_get(item.clone(), "data") {
+            .Some(Json.Str { v }) => v.clone(),
+            _ => "",
+        }
+        let dup: bool = false
+        for e in out.clone() {
+            let eu: str = ec_jget_str(e.clone(), "url") ?? ""
+            let ed: str = match j_obj_get(e.clone(), "data") {
+                .Some(Json.Str { v }) => v.clone(),
+                _ => "",
+            }
+            if eu == u && ed == d {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Port of yt-dlp `_merge_subtitles`: merge subtitle dicts language by language into `target`.
+pub fn merge_subtitles(target: Info, source: Info) -> Info {
+    let out: Info = Info.new()
+    for e in target.entries() {
+        out.set(e.0.clone(), e.1.clone())
+    }
+    for lang in source.keys() {
+        let src_list: Vec<Json> = match source.get(lang.clone()) {
+            .Some(Json.List { items }) => items,
+            _ => [],
+        }
+        let cur_list: Vec<Json> = match out.get(lang.clone()) {
+            .Some(Json.List { items }) => items,
+            _ => [],
+        }
+        let merged: Vec<Json> = merge_subtitle_items(cur_list, src_list)
+        out.set(lang.clone(), Json.List { items: merged })
+    }
+    out
+}
+
+pub fn InfoExtractor.merge_subtitles(ie: InfoExtractor, target: Info, source: Info) -> Info {
+    let _ = ie
+    merge_subtitles(target, source)
+}
+
+/// Port of SRGSSRIE._get_tokenized_src: fetch an Akamai auth token and append `authparams`.
+pub fn InfoExtractor.get_tokenized_src(ie: InfoExtractor, url: str, video_id: str, format_id: str) -> str needs { HttpClient } fails { DlpError } {
+    let token_opt: Option<Json> = ie.download_json_opts("http://tp.srgssr.ch/akahd/token?acl=*".clone(), video_id, "Downloading $format_id token", Option.None, false)?
+    let auth_params: Option<str> = match token_opt {
+        .Some(token) => {
+            let t: Json = j_obj_get(token, "token") ?? Json.Null
+            ec_jget_str(t, "authparams")
+        },
+        .None => Option.None,
+    }
+    match auth_params {
+        .Some(ap) => {
+            if ap.len() > 0u64 {
+                let sep: str = if url.contains("?") { "&" } else { "?" }
+                "${url}${sep}${ap}"
+            } else {
+                url.clone()
+            }
+        },
+        .None => url.clone(),
+    }
 }
 
 pub fn InfoExtractor.playlist_result(ie: InfoExtractor, entries: Vec<IeResult>, playlist_id: str, playlist_title: str) -> IeResult {

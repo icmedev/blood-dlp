@@ -102,3 +102,21 @@ test "registry: extract_with rejects an unknown ie_key" {
         assert ok
     }
 }
+
+test "fixture replay matches POST request bodies" {
+    let manifest_text: str = "{\"requests\":[{\"url\":\"https://example.com/api\",\"method\":\"POST\",\"status\":200,\"file\":\"req-01.json\",\"request_body\":\"{\\\"video\\\":1}\"},{\"url\":\"https://example.com/api\",\"method\":\"POST\",\"status\":200,\"file\":\"req-02.json\",\"request_body\":\"{\\\"video\\\":2}\"},{\"url\":\"https://example.com/get\",\"method\":\"GET\",\"status\":200,\"file\":\"req-03.json\"}]}"
+    let manifest: Json = parse_json_local(manifest_text, true, true)?
+    match fixture_find_entry_body(manifest.clone(), "POST", "https://example.com/api", "{\"video\":2}") {
+        .Some(e) => assert j_as_str(j_obj_get(e, "file") ?? Json.Null) == Option.Some("req-02.json"),
+        .None => assert false,
+    }
+    match fixture_find_entry_body(manifest.clone(), "POST", "https://example.com/api", "{\"video\":1}") {
+        .Some(e) => assert j_as_str(j_obj_get(e, "file") ?? Json.Null) == Option.Some("req-01.json"),
+        .None => assert false,
+    }
+    assert fixture_find_entry_body(manifest.clone(), "POST", "https://example.com/api", "{\"video\":9}").is_none()
+    match fixture_find_entry(manifest, "GET", "https://example.com/get") {
+        .Some(e) => assert j_as_str(j_obj_get(e, "file") ?? Json.Null) == Option.Some("req-03.json"),
+        .None => assert false,
+    }
+}

@@ -97,13 +97,20 @@ priv fn fixture_manifest_requests(manifest: Json) -> Vec<Json> {
     }
 }
 
-pub fn fixture_find_entry(manifest: Json, method: str, url: str) -> Option<Json> {
+priv fn fixture_entry_body_matches(e: Json, body_text: str) -> bool {
+    match j_obj_get(e, "request_body") {
+        .Some(v) => (j_as_str(v) ?? "") == body_text,
+        .None => true,
+    }
+}
+
+pub fn fixture_find_entry_body(manifest: Json, method: str, url: str, body_text: str) -> Option<Json> {
     let want_method: str = ascii_upper_str(method)
     let entries: Vec<Json> = fixture_manifest_requests(manifest.clone())
     for e in entries.clone() {
         let e_url: str = match j_obj_get(e.clone(), "url") { .Some(v) => j_as_str(v) ?? "", .None => "" }
         let e_method: str = match j_obj_get(e.clone(), "method") { .Some(v) => ascii_upper_str(j_as_str(v) ?? "GET"), .None => "GET" }
-        if e_method == want_method && e_url == url {
+        if e_method == want_method && e_url == url && fixture_entry_body_matches(e.clone(), body_text.clone()) {
             return .Some(e.clone())
         }
     }
@@ -111,11 +118,15 @@ pub fn fixture_find_entry(manifest: Json, method: str, url: str) -> Option<Json>
     for e in entries.clone() {
         let e_url: str = match j_obj_get(e.clone(), "url") { .Some(v) => j_as_str(v) ?? "", .None => "" }
         let e_method: str = match j_obj_get(e.clone(), "method") { .Some(v) => ascii_upper_str(j_as_str(v) ?? "GET"), .None => "GET" }
-        if e_method == want_method && fixture_norm_url(e_url) == want_norm {
+        if e_method == want_method && fixture_norm_url(e_url) == want_norm && fixture_entry_body_matches(e.clone(), body_text.clone()) {
             return .Some(e.clone())
         }
     }
     Option.None
+}
+
+pub fn fixture_find_entry(manifest: Json, method: str, url: str) -> Option<Json> {
+    fixture_find_entry_body(manifest, method, url, "")
 }
 
 priv fn fixture_entry_headers(entry: Json) -> Vec<(str, str)> {
@@ -162,9 +173,14 @@ pub fn fixture_fetch(dir: str, req: HttpRequest) -> HttpResponse needs { std.sys
     let original_url: str = req.url.clone()
     let cur_url: str = req.url.clone()
     let cur_method: str = ascii_upper_str(req.method.clone())
+    let cur_body: str = match req.body.clone() {
+        .Some(b) => std.text.from_utf8_lossy(b.view_of()),
+        .None => "",
+    }
+    let body_text: str = cur_body
     let hops: u32 = 0u32
     while hops <= 10u32 {
-        let entry: Json = match fixture_find_entry(manifest.clone(), cur_method.clone(), cur_url.clone()) {
+        let entry: Json = match fixture_find_entry_body(manifest.clone(), cur_method.clone(), cur_url.clone(), body_text.clone()) {
             .Some(e) => e,
             .None => fail DlpError.make(.Download, "fixture replay: no recorded response for $cur_method $cur_url (fixture $dir)"),
         }
@@ -177,6 +193,7 @@ pub fn fixture_fetch(dir: str, req: HttpRequest) -> HttpResponse needs { std.sys
                     let next_url: str = urljoin_local(cur_url.clone(), loc)
                     if status == 303u16 || ((status == 301u16 || status == 302u16) && cur_method == "POST") {
                         cur_method = "GET"
+                        body_text = ""
                     }
                     cur_url = next_url
                     hops += 1u32

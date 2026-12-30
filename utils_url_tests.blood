@@ -223,3 +223,17 @@ test "test_clean_podcast_url" {
     assert clean_podcast_url("https://pdst.fm/e/2.gum.fm/chtbl.com/track/chrt.fm/track/34D33/pscrb.fm/rss/p/traffic.megaphone.fm/ITLLC7765286967.mp3?updated=1687282661") == "https://traffic.megaphone.fm/ITLLC7765286967.mp3?updated=1687282661"
     assert clean_podcast_url("https://pdst.fm/e/https://mgln.ai/e/441/www.buzzsprout.com/1121972/13019085-ep-252-the-deep-life-stack.mp3") == "https://www.buzzsprout.com/1121972/13019085-ep-252-the-deep-life-stack.mp3"
 }
+
+test "test_update_url_query_opt_deletes_keys" {
+    let q: Vec<(str, Option<str>)> = [("manifest", Option.None), ("width", .Some("1080"))]
+    let got: str = update_url_query_opt("http://example.com/path?manifest=f4m&height=720", q)
+    assert parse_qs(got) == parse_qs("http://example.com/path?height=720&width=1080")
+    let q2: Vec<(str, Option<str>)> = [("a", Option.None)]
+    assert update_url_query_opt("http://example.com/path?a=1&b=2", q2) == "http://example.com/path?b=2"
+    let q3: Vec<(str, Option<str>)> = [("missing", Option.None)]
+    assert update_url_query_opt("http://example.com/path?b=2", q3) == "http://example.com/path?b=2"
+    let q4: Vec<(str, Option<str>)> = [("empty", .Some(""))]
+    assert update_url_query_opt("http://example.com/path", q4) == "http://example.com/path?empty="
+    let q5: Vec<(str, Option<str>)> = [("system", .Some("LINUX")), ("format", Option.None)]
+    assert update_url_query_opt("http://example.com/path?system=WINDOWS&format=mp4", q5) == "http://example.com/path?system=LINUX"
+}

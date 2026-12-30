@@ -5,6 +5,38 @@ namespace bdlp
 // TestFormatSelection (17) lives in format_select_tests.blood (+ test_format_note);
 // test_parse_outtmpl / test_prepare_outtmpl_and_filename live in outtmpl_tests.blood.
 
+priv layer TcHttpClient: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "TcHttpClient: offline")
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "TcHttpClient: offline")
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "TcHttpClient: offline")
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "TcHttpClient: offline")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "TcHttpClient: offline")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "TcHttpClient: offline")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+        fail DlpError.make(.Download, "TcHttpClient: offline")
+    }
+}
+
 priv const TC_URL: str = "http://localhost/sample.mp4"
 
 priv fn tc_params(pairs: Vec<(str, Json)>) -> Info {
@@ -340,7 +372,7 @@ priv fn tc_mf_custom(v: Info, incomplete: bool) -> Option<str> {
     Option.Some("Video id is not 1")
 }
 
-priv fn tc_match_videos(videos: Vec<Info>, spec: Option<str>, custom: Option<fn(Info, bool) -> Option<str>>) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
+priv fn tc_match_videos(videos: Vec<Info>, spec: Option<str>, custom: Option<fn(Info, bool) -> Option<str>>) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, HttpClient } fails { DlpError } {
     let ydl: YoutubeDL = YoutubeDL.from_params(tc_params([("simulate", Json.bool(true))]))
     match spec {
         .Some(s) => ydl.match_filter_obj = .Some(match_filter_func([s.clone()])),
@@ -361,7 +393,7 @@ priv fn tc_match_videos(videos: Vec<Info>, spec: Option<str>, custom: Option<fn(
 }
 
 test "test_match_filter" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TcHttpClient } {
         let first: Info = Info.new()
         first.set("id", Json.str("1"))
         first.set("url", Json.str(TC_URL))
@@ -459,7 +491,7 @@ priv fn tc_pl_info() -> Info {
     pl
 }
 
-priv fn tc_pl_downloaded(params: Info, kind: u64) -> Vec<(u64, i64, i64)> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
+priv fn tc_pl_downloaded(params: Info, kind: u64) -> Vec<(u64, i64, i64)> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, HttpClient } fails { DlpError } {
     let ydl: YoutubeDL = YoutubeDL.from_params(params.clone())
     let src: LazyEntries = tc_pl_source(kind)
     let _ = ydl.process_playlist_source(tc_pl_info(), src, true)?
@@ -479,7 +511,7 @@ priv fn tc_pl_evaluated(params: Info, kind: u64) -> Vec<u64> fails { DlpError } 
     src.evaluated
 }
 
-priv fn tc_pl_check(params: Info, expected_ids: Vec<i64>, evaluate_all: bool) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
+priv fn tc_pl_check(params: Info, expected_ids: Vec<i64>, evaluate_all: bool) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, HttpClient } fails { DlpError } {
     let ids: Vec<u64> = []
     for e in expected_ids.clone() {
         ids.push(e.to_u64())
@@ -548,7 +580,7 @@ priv fn tc_int_list(items: Vec<i64>) -> Json {
 }
 
 test "test_playlist_items_selection" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TcHttpClient } {
         let all: Vec<i64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         let rev: Vec<i64> = [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
 
@@ -620,7 +652,7 @@ priv fn tc_foo3_extract(url: str) -> FnExtractResult {
 }
 
 test "test_do_not_override_ie_key_in_url_transparent" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TcHttpClient } {
         let ydl: YoutubeDL = YoutubeDL.from_params(Info.new())
         ydl.add_fn_extractor("Foo1", "Foo1", "foo1:", tc_foo1_extract)
         ydl.add_fn_extractor("Foo2", "Foo2", "foo2:", tc_foo2_extract)
@@ -682,7 +714,7 @@ priv fn tc_playlist_extract(url: str) -> FnExtractResult {
 }
 
 test "test_ignoreerrors_for_playlist_with_url_transparent_iterable_entries" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TcHttpClient } {
         let ydl: YoutubeDL = YoutubeDL.from_params(tc_params([
             ("format", Json.str("extra")),
             ("ignoreerrors", Json.bool(true)),
@@ -891,7 +923,7 @@ priv fn tc_cookies_field(info: Info) -> str {
     }
 }
 
-priv fn tc_infojson_check(initial_info: Info, test_file: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError, std.sys.IoError, std.Malformed } {
+priv fn tc_infojson_check(initial_info: Info, test_file: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, HttpClient } fails { DlpError, std.sys.IoError, std.Malformed } {
     let cookies: str = "a=b; Domain=.example.com; c=d; Domain=.example.com"
     let test_url: str = "https://example.com/example.mp4"
     let ydl: YoutubeDL = YoutubeDL.from_params(tc_params([("writeinfojson", Json.bool(true))]))
@@ -916,7 +948,7 @@ priv fn tc_infojson_check(initial_info: Info, test_file: str) -> () needs { std.
 }
 
 test "test_infojson_cookies" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TcHttpClient } {
         let test_file: str = "test_infojson_cookies.info.json"
         let test_url: str = "https://example.com/example.mp4"
 
@@ -981,7 +1013,7 @@ priv fn tc_has_cookie_header(result: Info) -> bool {
 }
 
 test "test_add_headers_cookie" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TcHttpClient } {
         let headers: Info = Info.new()
         headers.set("Cookie", Json.str("a=b"))
         let params: Info = Info.new()
@@ -1131,4 +1163,40 @@ test "test_render_subtitles_table" {
     assert table == "Language Name    Formats\nen       English vtt, srt, json3\nde               vtt"
     let empty: Info = Info.new()
     assert ydl.render_subtitles_table(empty) == ""
+}
+
+test "registry: extract_info_full dispatches explicit ie_key and playlist url entries" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/vocaroo") } {
+        let ydl: YoutubeDL = YoutubeDL.from_params(Info.new())
+        let info: Info = ydl.extract_info_full("https://vocaroo.com/1de8yA3LNe77", false, Option.Some("Vocaroo"), Info.new(), false)?
+        assert info.get_str("id") == Option.Some("1de8yA3LNe77")
+        assert info.get_str("extractor_key") == Option.Some("Vocaroo")
+        let info2: Info = ydl.extract_info("https://vocaroo.com/1de8yA3LNe77", false)?
+        assert info2.get_str("id") == Option.Some("1de8yA3LNe77")
+        assert info2.get_str("extractor") == Option.Some("Vocaroo")
+
+        let entry: Info = Info.new()
+        entry.set("_type", Json.str("url"))
+        entry.set("url", Json.str("https://vocaroo.com/1de8yA3LNe77"))
+        entry.set("ie_key", Json.str("Vocaroo"))
+        let pl: Info = Info.new()
+        pl.set("_type", Json.str("playlist"))
+        pl.set("id", Json.str("pl1"))
+        pl.set("title", Json.str("pl1"))
+        pl.set("entries", Json.list([entry.to_json()]))
+        let res: Info = ydl.process_ie_result_info(pl, false, Info.new())?
+        let entries: Vec<Json> = ytdl_info_l(res, "entries") ?? []
+        assert entries.len() == 1u64
+        let first: Info = entries[0].as_object() ?? Info.new()
+        assert first.get_str("id") == Option.Some("1de8yA3LNe77")
+
+        let ut: Info = Info.new()
+        ut.set("_type", Json.str("url_transparent"))
+        ut.set("url", Json.str("https://vocaroo.com/1de8yA3LNe77"))
+        ut.set("ie_key", Json.str("Vocaroo"))
+        ut.set("title", Json.str("Overridden title"))
+        let res2: Info = ydl.process_ie_result_info(ut, false, Info.new())?
+        assert res2.get_str("id") == Option.Some("1de8yA3LNe77")
+        assert res2.get_str("title") == Option.Some("Overridden title")
+    }
 }

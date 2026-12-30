@@ -507,15 +507,38 @@ pub fn update_url_query_full(url: str, query: Vec<(str, Vec<str>)>, safe: str) -
     Result.Ok(urlunsplit_parts(p.scheme, p.netloc, p.path, p.params, new_query, p.fragment))
 }
 
-pub fn update_url_query(url: str, query: Vec<(str, str)>) -> str {
+/// Query update with optional values: `.None` removes the key (yt-dlp passes `None`).
+pub fn update_url_query_opt_full(url: str, query: Vec<(str, Option<str>)>, safe: str) -> Result<str, str> {
     let q: Vec<(str, Vec<str>)> = []
     for pair in query {
-        q.push((pair.0.clone(), [pair.1.clone()].to_vec()))
+        match pair.1 {
+            .Some(v) => {
+                let vals: Vec<str> = []
+                vals.push(v.clone())
+                q.push((pair.0.clone(), vals))
+            },
+            .None => {
+                let none_vals: Vec<str> = []
+                q.push((pair.0.clone(), none_vals))
+            },
+        }
     }
-    match update_url_query_full(url, q, "") {
+    update_url_query_full(url, q, safe)
+}
+
+pub fn update_url_query_opt(url: str, query: Vec<(str, Option<str>)>) -> str {
+    match update_url_query_opt_full(url, query, "") {
         .Ok(v) => v,
         .Err(_) => url.clone(),
     }
+}
+
+pub fn update_url_query(url: str, query: Vec<(str, str)>) -> str {
+    let q: Vec<(str, Option<str>)> = []
+    for pair in query {
+        q.push((pair.0.clone(), .Some(pair.1.clone())))
+    }
+    update_url_query_opt(url, q)
 }
 
 pub fn bytes_contains(hay: [u8], needle: [u8]) -> bool {

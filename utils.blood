@@ -91,6 +91,29 @@ pub fn pad_right(s: str, width: u64, ch: str) -> str {
     out
 }
 
+/// Byte-safe port of yt-dlp `truncate_string(s, left, right=0)`: when `s` is longer
+/// than `left + right` bytes, keep at most `left - 3` leading bytes and `right`
+/// trailing bytes around `...`, snapping both cuts to UTF-8 char boundaries.
+pub fn truncate_string(s: str, left: u64, right: u64) -> str {
+    assert left > 3u64
+    if s.len() <= left + right {
+        return s.clone()
+    }
+    let l: u64 = left - 3u64
+    let lead: u64 = s.floor_char_boundary(l)
+    let tail_start_raw: u64 = s.len() - right
+    let tail_start: u64 = tail_start_raw
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1u64
+    }
+    let out: str = s[0..lead].clone()
+    out.push("...")
+    if right > 0u64 {
+        out.push(s[tail_start..s.len()].clone())
+    }
+    out
+}
+
 priv fn utf8_at(s: str, at: u64) -> (u32, u64) {
     let b0: u8 = s.byte(at)
     if b0 < 128u8 { return (b0.to_u32(), 1u64) }

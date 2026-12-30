@@ -124,7 +124,16 @@ priv fn t_opt_is(v: Option<str>, want: str) -> bool {
 }
 
 priv fn t_http_fetch(req: HttpRequest) -> HttpResponse needs { http.Client } fails { DlpError } {
-    let creq = http.ClientRequest.get(req.url)
+    let creq0: http.ClientRequest = http.ClientRequest.get(req.url)
+    let creq: http.ClientRequest = creq0
+    for h in req.headers.clone() {
+        let base: http.ClientRequest = creq.clone()
+        let next: Result<http.ClientRequest, http.InvalidHeader> = try base.with_header(h.0.clone(), h.1.clone())
+        match next {
+            .Ok(c) => creq = c,
+            .Err(_) => {},
+        }
+    }
     let res = try { http.Client.execute(creq)? } catch { e => fail DlpError.make(.Download, "http failed: $e") }
     let body: Vec<u8> = res.bytes().to_vec()
     HttpResponse { status: res.status, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
@@ -367,6 +376,158 @@ test "test_search_nuxt_json" {
     }
 }
 
+test "unified_timestamp_local parses RFC 2822 and Last-Modified" {
+    assert unified_timestamp_local(.Some("Wed, 21 Oct 2015 07:28:00 GMT")) == .Some(1445412480i64)
+    assert unified_timestamp_local(.Some("Sun, 06 Nov 1994 08:49:37 GMT")) == .Some(784111777i64)
+    assert unified_timestamp_local(.Some("Wed, 30 Dec 2026 05:42:12 GMT")) == .Some(1798609332i64)
+    assert unified_timestamp_local(.Some("Thu, 01 Jan 1970 00:00:00 +0000")) == .Some(0i64)
+    assert unified_timestamp_local(.Some("2018-03-14T08:32:43.1493874+00:00")) == .Some(1521016363i64)
+    assert unified_timestamp_local(.Some("garbage")).is_none()
+    assert unified_timestamp_local(Option.None).is_none()
+}
+
+test "download_json_full and download_webpage_full send headers and query" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestHttpClient } {
+        let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/api?keep=2&x=1" }, 200u16, "{\"ok\":true}")
+        let headers: Vec<(str, str)> = [("X-Token", "abc"), ("Referer", "https://ref.example/")]
+        let query: Vec<(str, Option<str>)> = [("drop", Option.None), ("x", .Some("1"))]
+        let j_opt: Option<Json> = ie.download_json_full("http://127.0.0.1:9/api?drop=0&keep=2", "id", "note", Option.None, true, headers.clone(), query.clone())?
+        match j_opt {
+            .Some(j) => assert j_as_bool(j_obj_get(j, "ok") ?? Json.Null) == Option.Some(true),
+            .None => assert false,
+        }
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].url == "http://127.0.0.1:9/api?keep=2&x=1"
+        assert reqs[0].headers.get("X-Token") == Option.Some("abc")
+        assert reqs[0].headers.get("Referer") == Option.Some("https://ref.example/")
+
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/page?a=1" }, 200u16, "hello")
+        let body_opt: Option<str> = ie.download_webpage_full("http://127.0.0.1:9/page", "id", "note", Option.None, true, headers, [("a", .Some("1"))])?
+        assert body_opt == .Some("hello")
+        let reqs2: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs2.len() == 1u64
+        assert reqs2[0].url == "http://127.0.0.1:9/page?a=1"
+        assert reqs2[0].headers.get("X-Token") == Option.Some("abc")
+    }
+}
+
+test "extract_m3u8_formats_opts passes params, headers, query and ext fallback" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestHttpClient } {
+        let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+        let m3u8_doc: str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360,CODECS=\"avc1.4d401f,mp4a.40.2\"\n360p.m3u8\n"
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/live/master.m3u8?token=abc" }, 200u16, m3u8_doc)
+        let headers: Vec<(str, str)> = [("X-Play", "yes")]
+        let query: Vec<(str, Option<str>)> = [("token", .Some("abc")), ("old", Option.None)]
+        let (formats, subs) = ie.extract_m3u8_formats_and_subtitles_opts("http://127.0.0.1:9/live/master.m3u8?old=1", "vid", Option.None, "m3u8_native", Option.Some("hls"), true, true, headers, query)?
+        assert formats.len() == 1u64
+        assert info_get_str(formats[0].clone(), "format_id") == Option.Some("hls")
+        assert info_get_str(formats[0].clone(), "ext") == Option.Some("mp4")
+        assert info_get_str(formats[0].clone(), "protocol") == Option.Some("m3u8_native")
+        assert subs.len() == 0u64
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].url == "http://127.0.0.1:9/live/master.m3u8?token=abc"
+        assert reqs[0].headers.get("X-Play") == Option.Some("yes")
+        // non-fatal fetch failure returns empty formats/subs and warns
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/missing.m3u8" }, 404u16, "nope")
+        let no_h: Vec<(str, str)> = []
+        let no_q: Vec<(str, Option<str>)> = []
+        let (empty_f, empty_s) = ie.extract_m3u8_formats_and_subtitles_opts("http://127.0.0.1:9/missing.m3u8", "vid", Option.Some("mp4"), "m3u8_native", Option.None, false, false, no_h, no_q)?
+        assert empty_f.len() == 0u64
+        assert empty_s.len() == 0u64
+    }
+}
+
+test "extract_mpd_formats_opts passes mpd_id and fatal" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestHttpClient } {
+        let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+        let mpd_doc: str = t_fixture("mpd/float_duration.mpd")?
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/dash/manifest.mpd?x=1" }, 200u16, mpd_doc)
+        let headers: Vec<(str, str)> = [("X-Dash", "1")]
+        let query: Vec<(str, Option<str>)> = [("x", .Some("1"))]
+        let formats: Vec<Info> = ie.extract_mpd_formats_opts("http://127.0.0.1:9/dash/manifest.mpd", "vid", Option.Some("dash"), true, headers, query)?
+        assert formats.len() > 0u64
+        assert info_get_str(formats[0].clone(), "format_id") == Option.Some("dash-318597")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/dash/missing.mpd" }, 404u16, "nope")
+        let no_h: Vec<(str, str)> = []
+        let no_q: Vec<(str, Option<str>)> = []
+        let empty: Vec<Info> = ie.extract_mpd_formats_opts("http://127.0.0.1:9/dash/missing.mpd", "vid", Option.None, false, no_h, no_q)?
+        assert empty.len() == 0u64
+    }
+}
+
+test "merge_subtitles dedups by url and data" {
+    let target: Info = Info.new()
+    let en1: Info = Info.new()
+    en1.set("url", Json.str("https://x/en.vtt"))
+    en1.set("ext", Json.str("vtt"))
+    target.set("en", Json.List { items: [en1.to_json()] })
+    let source: Info = Info.new()
+    let en_dup: Info = Info.new()
+    en_dup.set("url", Json.str("https://x/en.vtt"))
+    en_dup.set("ext", Json.str("vtt"))
+    let en2: Info = Info.new()
+    en2.set("url", Json.str("https://x/en2.vtt"))
+    let fr: Info = Info.new()
+    fr.set("url", Json.str("https://x/fr.vtt"))
+    source.set("en", Json.List { items: [en_dup.to_json(), en2.to_json()] })
+    source.set("fr", Json.List { items: [fr.to_json()] })
+    let merged: Info = merge_subtitles(target.clone(), source)
+    assert (info_get_list(merged.clone(), "en") ?? []).len() == 2u64
+    assert (info_get_list(merged.clone(), "fr") ?? []).len() == 1u64
+    let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+    let merged2: Info = ie.merge_subtitles(Info.new(), source.clone())
+    assert (info_get_list(merged2, "en") ?? []).len() == 2u64
+}
+
+test "get_tokenized_src appends akamai authparams" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestHttpClient } {
+        let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/akahd/token?acl=*" }, 200u16, "{\"token\":{\"authparams\":\"hdnts=abc\"}}")
+        assert ie.get_tokenized_src("http://example.com/x.m3u8", "id", "HLS")? == "http://example.com/x.m3u8?hdnts=abc"
+        assert ie.get_tokenized_src("http://example.com/x.m3u8?a=1", "id", "HLS")? == "http://example.com/x.m3u8?a=1&hdnts=abc"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/akahd/token?acl=*" }, 500u16, "err")
+        assert ie.get_tokenized_src("http://example.com/x.m3u8", "id", "HLS")? == "http://example.com/x.m3u8"
+    }
+}
+
+test "extract_akamai_formats_and_subtitles derives f4m and m3u8 manifests" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestHttpClient } {
+        let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
+        let f4m_doc: str = t_fixture("f4m/custom_base_url.f4m")?
+        let m3u8_doc: str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360,CODECS=\"avc1.4d401f,mp4a.40.2\"\n360p.m3u8\n"
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/z/events/0000000000673980/manifest.f4m?hdcore=3.7.0" }, 200u16, f4m_doc)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/i/events/0000000000673980/master.m3u8" }, 200u16, m3u8_doc)
+        let (formats, subs) = ie.extract_akamai_formats_and_subtitles("https://vod.livestream.com/i/events/0000000000673980/master.m3u8?b=100-200", "vid", Info.new())?
+        assert subs.len() == 0u64
+        let saw_f4m: bool = false
+        let saw_hls: bool = false
+        for f in formats.clone() {
+            let proto: str = info_get_str(f.clone(), "protocol") ?? ""
+            if proto == "f4m" {
+                saw_f4m = true
+                assert (info_get_str(f.clone(), "format_id") ?? "").starts_with("hds-")
+                assert info_get_str(f.clone(), "extra_param_to_segment_url") == Option.Some("hdcore=3.7.0")
+            }
+            if proto == "m3u8_native" {
+                saw_hls = true
+                assert info_get_str(f.clone(), "format_id") == Option.Some("hls-1000")
+                assert info_get_str(f.clone(), "ext") == Option.Some("mp4")
+            }
+        }
+        assert saw_f4m && saw_hls
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+    }
+}
+
 test "test_extract_m3u8_formats" {
     provide { std.sys.Host } {
         let fixture: str = t_fixture("m3u8/bipbop_16x9.m3u8")?
@@ -374,7 +535,9 @@ test "test_extract_m3u8_formats" {
             let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
             http.ClientStubCtrl.on_get("/bipbop.m3u8", 200u16, fixture)
             std.sys.Stdio.Capture.clear_stderr()
-            let r1 = ie.extract_m3u8_formats_and_subtitles_opts("http://127.0.0.1:9/bipbop.m3u8", "", Option.None, false)?
+            let no_h: Vec<(str, str)> = []
+            let no_q: Vec<(str, Option<str>)> = []
+            let r1 = ie.extract_m3u8_formats_and_subtitles_opts("http://127.0.0.1:9/bipbop.m3u8", "", Option.None, "m3u8_native", Option.None, false, false, no_h, no_q)?
             let err1: str = std.sys.Stdio.Capture.stderr_text()?
             assert !err1.contains("WARNING")
             assert r1.0.len() > 0u64
@@ -393,7 +556,9 @@ test "test_extract_m3u8_formats_warning" {
             let ie: InfoExtractor = InfoExtractor.new("Generic", "generic")
             http.ClientStubCtrl.on_get("/fake.m3u8", 200u16, fake)
             std.sys.Stdio.Capture.clear_stderr()
-            let r2 = ie.extract_m3u8_formats_and_subtitles_opts("http://127.0.0.1:9/fake.m3u8", "", Option.None, false)?
+            let no_h2: Vec<(str, str)> = []
+            let no_q2: Vec<(str, Option<str>)> = []
+            let r2 = ie.extract_m3u8_formats_and_subtitles_opts("http://127.0.0.1:9/fake.m3u8", "", Option.None, "m3u8_native", Option.None, false, false, no_h2, no_q2)?
             let err2: str = std.sys.Stdio.Capture.stderr_text()?
             assert err2.contains("WARNING")
             assert r2.0.len() == 0u64

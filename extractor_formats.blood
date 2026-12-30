@@ -203,7 +203,7 @@ pub fn InfoExtractor.parse_m3u8_formats_and_subtitles_opts(ie: InfoExtractor, m3
                         }
                         match ext {
                             .Some(e) => f.set("ext", Json.str(e)),
-                            .None => f.set("ext", Json.Null),
+                            .None => if is_audio { f.set("ext", Json.str("m4a")) } else { f.set("ext", Json.str("mp4")) },
                         }
                         f.set("protocol", Json.str(entry_protocol))
                         f.set("preference", Json.Null)
@@ -480,7 +480,7 @@ pub fn InfoExtractor.parse_m3u8_formats_and_subtitles(ie: InfoExtractor, m3u8_do
     ie.parse_m3u8_formats_and_subtitles_opts(m3u8_doc, m3u8_url, video_id, .None, "m3u8_native", false, .None)?
 }
 
-pub fn InfoExtractor.extract_m3u8_formats_and_subtitles_opts(ie: InfoExtractor, m3u8_url: str, video_id: str, ext: Option<str>, fatal: bool) -> (Vec<Info>, Info) needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+pub fn InfoExtractor.extract_m3u8_formats_and_subtitles_opts(ie: InfoExtractor, m3u8_url: str, video_id: str, ext: Option<str>, entry_protocol: str, m3u8_id: Option<str>, live: bool, fatal: bool, headers: Vec<(str, str)>, query: Vec<(str, Option<str>)>) -> (Vec<Info>, Info) needs { HttpClient, std.sys.Stdio } fails { DlpError } {
     let empty_formats: Vec<Info> = []
     let empty_subs: Info = Info.new()
     if m3u8_url.len() == 0 {
@@ -490,7 +490,7 @@ pub fn InfoExtractor.extract_m3u8_formats_and_subtitles_opts(ie: InfoExtractor, 
         ie.report_warning("Failed to obtain m3u8 URL")
         return (empty_formats, empty_subs)
     }
-    let fetched: Option<(str, HttpResponse)> = ie.download_webpage_handle_opts(m3u8_url, video_id, "Downloading m3u8 information", .None, fatal)?
+    let fetched: Option<(str, HttpResponse)> = ie.download_webpage_handle_full(m3u8_url.clone(), video_id, "Downloading m3u8 information", .None, fatal, headers, query)?
     let (content, resp) = match fetched {
         .Some(pair) => pair,
         .None => return (empty_formats, empty_subs),
@@ -504,16 +504,24 @@ pub fn InfoExtractor.extract_m3u8_formats_and_subtitles_opts(ie: InfoExtractor, 
         return (empty_formats, empty_subs)
     }
     let final_url: str = if resp.final_url.len() > 0 { resp.final_url.clone() } else { m3u8_url.clone() }
-    ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, video_id, ext, "m3u8_native", false, .None)?
+    ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, video_id, ext, entry_protocol, live, m3u8_id)?
+}
+
+pub fn InfoExtractor.extract_m3u8_formats_opts(ie: InfoExtractor, m3u8_url: str, video_id: str, ext: Option<str>, entry_protocol: str, m3u8_id: Option<str>, live: bool, fatal: bool, headers: Vec<(str, str)>, query: Vec<(str, Option<str>)>) -> Vec<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let (formats, _subs) = ie.extract_m3u8_formats_and_subtitles_opts(m3u8_url, video_id, ext, entry_protocol, m3u8_id, live, fatal, headers, query)?
+    formats
 }
 
 pub fn InfoExtractor.extract_m3u8_formats_and_subtitles(ie: InfoExtractor, m3u8_url: str, video_id: str) -> (Vec<Info>, Info) needs { HttpClient, std.sys.Stdio } fails { DlpError } {
-    ie.extract_m3u8_formats_and_subtitles_opts(m3u8_url, video_id, .None, true)?
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    ie.extract_m3u8_formats_and_subtitles_opts(m3u8_url, video_id, .None, "m3u8_native", .None, false, true, no_headers, no_query)?
 }
 
 pub fn InfoExtractor.extract_m3u8_formats(ie: InfoExtractor, m3u8_url: str, video_id: str) -> Vec<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
-    let (formats, _subs) = ie.extract_m3u8_formats_and_subtitles_opts(m3u8_url, video_id, .None, true)?
-    formats
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    ie.extract_m3u8_formats_opts(m3u8_url, video_id, .None, "m3u8_native", .None, false, true, no_headers, no_query)?
 }
 
 // ---------------------------------------------------------------------------
@@ -1199,12 +1207,24 @@ pub fn InfoExtractor.parse_mpd_formats_and_subtitles_node(ie: InfoExtractor, mpd
     (all_formats, all_subs)
 }
 
-pub fn InfoExtractor.parse_mpd_formats_and_subtitles(ie: InfoExtractor, mpd_doc: str, mpd_url: str, video_id: str) -> (Vec<Info>, Info) needs { std.sys.Stdio } fails { DlpError } {
+pub fn InfoExtractor.parse_mpd_formats_and_subtitles_opts(ie: InfoExtractor, mpd_doc: str, mpd_url: str, video_id: str, mpd_id: Option<str>, fatal: bool) -> (Vec<Info>, Info) needs { std.sys.Stdio } fails { DlpError } {
     let mpd_base: str = base_url_local(mpd_url.clone())
     match parse_xml_doc(mpd_doc) {
-        .Some(node) => ie.parse_mpd_formats_and_subtitles_node(node, mpd_url, video_id, .Some(mpd_base), .None)?,
-        .None => fail DlpError.make(.Extractor, "Unable to parse MPD manifest"),
+        .Some(node) => ie.parse_mpd_formats_and_subtitles_node(node, mpd_url, video_id, .Some(mpd_base), mpd_id)?,
+        .None => {
+            if fatal {
+                fail DlpError.make(.Extractor, "Unable to parse MPD manifest")
+            }
+            ie.report_warning("Unable to parse MPD manifest")
+            let empty_formats: Vec<Info> = []
+            let empty_subs: Info = Info.new()
+            (empty_formats, empty_subs)
+        },
     }
+}
+
+pub fn InfoExtractor.parse_mpd_formats_and_subtitles(ie: InfoExtractor, mpd_doc: str, mpd_url: str, video_id: str) -> (Vec<Info>, Info) needs { std.sys.Stdio } fails { DlpError } {
+    ie.parse_mpd_formats_and_subtitles_opts(mpd_doc, mpd_url, video_id, .None, true)?
 }
 
 pub fn InfoExtractor.parse_mpd_formats_and_subtitles_base(ie: InfoExtractor, mpd_doc: str, mpd_url: str, video_id: str, mpd_base_url: Option<str>) -> (Vec<Info>, Info) needs { std.sys.Stdio } fails { DlpError } {
@@ -1218,22 +1238,43 @@ pub fn InfoExtractor.parse_mpd_formats_and_subtitles_base(ie: InfoExtractor, mpd
     }
 }
 
-pub fn InfoExtractor.extract_mpd_formats_and_subtitles(ie: InfoExtractor, mpd_url: str, video_id: str) -> (Vec<Info>, Info) needs { HttpClient, std.sys.Stdio } fails { DlpError } {
-    let content: Option<str> = ie.download_webpage_opts(mpd_url, video_id, "Downloading MPD manifest", .None, true)?
-    let text: str = match content {
-        .Some(t) => t,
-        .None => fail DlpError.make(.Download, "Unable to download MPD manifest"),
+pub fn InfoExtractor.extract_mpd_formats_and_subtitles_opts(ie: InfoExtractor, mpd_url: str, video_id: str, mpd_id: Option<str>, fatal: bool, headers: Vec<(str, str)>, query: Vec<(str, Option<str>)>) -> (Vec<Info>, Info) needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let empty_formats: Vec<Info> = []
+    let empty_subs: Info = Info.new()
+    let fetched: Option<(str, HttpResponse)> = ie.download_webpage_handle_full(mpd_url.clone(), video_id, "Downloading MPD manifest", .None, fatal, headers, query)?
+    let (text, resp) = match fetched {
+        .Some(pair) => pair,
+        .None => return (empty_formats, empty_subs),
     }
-    let mpd_base: str = base_url_local(mpd_url.clone())
+    let final_url: str = if resp.final_url.len() > 0 { resp.final_url.clone() } else { mpd_url.clone() }
+    let mpd_base: str = base_url_local(final_url.clone())
     match parse_xml_doc(text) {
-        .Some(node) => ie.parse_mpd_formats_and_subtitles_node(node, mpd_url, video_id, .Some(mpd_base), .None)?,
-        .None => fail DlpError.make(.Extractor, "Unable to parse MPD manifest"),
+        .Some(node) => ie.parse_mpd_formats_and_subtitles_node(node, final_url, video_id, .Some(mpd_base), mpd_id)?,
+        .None => {
+            if fatal {
+                fail DlpError.make(.Extractor, "Unable to parse MPD manifest")
+            }
+            ie.report_warning("Unable to parse MPD manifest")
+            (empty_formats, empty_subs)
+        },
     }
 }
 
-pub fn InfoExtractor.extract_mpd_formats(ie: InfoExtractor, mpd_url: str, video_id: str) -> Vec<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
-    let (formats, _subs) = ie.extract_mpd_formats_and_subtitles(mpd_url, video_id)?
+pub fn InfoExtractor.extract_mpd_formats_and_subtitles(ie: InfoExtractor, mpd_url: str, video_id: str) -> (Vec<Info>, Info) needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    ie.extract_mpd_formats_and_subtitles_opts(mpd_url, video_id, .None, true, no_headers, no_query)?
+}
+
+pub fn InfoExtractor.extract_mpd_formats_opts(ie: InfoExtractor, mpd_url: str, video_id: str, mpd_id: Option<str>, fatal: bool, headers: Vec<(str, str)>, query: Vec<(str, Option<str>)>) -> Vec<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let (formats, _subs) = ie.extract_mpd_formats_and_subtitles_opts(mpd_url, video_id, mpd_id, fatal, headers, query)?
     formats
+}
+
+pub fn InfoExtractor.extract_mpd_formats(ie: InfoExtractor, mpd_url: str, video_id: str) -> Vec<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    ie.extract_mpd_formats_opts(mpd_url, video_id, .None, true, no_headers, no_query)?
 }
 
 // ---------------------------------------------------------------------------
@@ -1612,16 +1653,32 @@ pub fn InfoExtractor.parse_f4m_formats(ie: InfoExtractor, f4m_doc: str, f4m_url:
     }
 }
 
-pub fn InfoExtractor.extract_f4m_formats(ie: InfoExtractor, f4m_url: str, video_id: str) -> Vec<Info> needs { HttpClient } fails { DlpError } {
-    let content: Option<str> = ie.download_webpage_opts(f4m_url, video_id, "Downloading f4m manifest", .None, true)?
+pub fn InfoExtractor.extract_f4m_formats_opts(ie: InfoExtractor, f4m_url: str, video_id: str, f4m_id: Option<str>, fatal: bool) -> Vec<Info> needs { HttpClient } fails { DlpError } {
+    let content: Option<str> = ie.download_webpage_opts(f4m_url.clone(), video_id, "Downloading f4m manifest", .None, fatal)?
     let text: str = match content {
         .Some(t) => t,
-        .None => fail DlpError.make(.Download, "Unable to download f4m manifest"),
+        .None => {
+            if fatal {
+                fail DlpError.make(.Download, "Unable to download f4m manifest")
+            }
+            let empty: Vec<Info> = []
+            return empty
+        },
     }
     match parse_xml_doc(text) {
-        .Some(node) => ie.parse_f4m_formats_node(node, f4m_url, video_id, .None),
-        .None => fail DlpError.make(.Extractor, "Unable to parse f4m manifest"),
+        .Some(node) => ie.parse_f4m_formats_node(node, f4m_url, video_id, f4m_id),
+        .None => {
+            if fatal {
+                fail DlpError.make(.Extractor, "Unable to parse f4m manifest")
+            }
+            let empty: Vec<Info> = []
+            empty
+        },
     }
+}
+
+pub fn InfoExtractor.extract_f4m_formats(ie: InfoExtractor, f4m_url: str, video_id: str) -> Vec<Info> needs { HttpClient } fails { DlpError } {
+    ie.extract_f4m_formats_opts(f4m_url, video_id, .None, true)?
 }
 
 // ---------------------------------------------------------------------------
@@ -2465,4 +2522,129 @@ pub fn InfoExtractor.extract_jwplayer_data_html(ie: InfoExtractor, webpage: str,
 
 pub fn InfoExtractor.extract_jwplayer_data(ie: InfoExtractor, jwplayer_data: Json, video_id: str) -> Vec<Info> fails { DlpError } {
     ie.parse_jwplayer_data_entries(jwplayer_data, video_id, true, .None)?
+}
+
+// ---------------------------------------------------------------------------
+// Akamai formats (port of InfoExtractor._extract_akamai_formats_and_subtitles)
+// ---------------------------------------------------------------------------
+
+priv fn akamai_replace_after_host(url: str, from: str, to: str) -> str {
+    let sep: u64 = url.find("://") ?? std.u64.MAX
+    if sep == std.u64.MAX {
+        return url.clone()
+    }
+    let host_start: u64 = sep + 3u64
+    let rest: str = url[host_start..].clone()
+    let slash_rel: u64 = rest.find("/") ?? std.u64.MAX
+    if slash_rel == std.u64.MAX {
+        return url.clone()
+    }
+    let path_start: u64 = host_start + slash_rel
+    if url[path_start..].starts_with(from.clone()) {
+        return "${url[0..path_start]}${to}${url[path_start + from.len()..]}"
+    }
+    url.clone()
+}
+
+priv fn akamai_replace_host(url: str, new_host: str) -> str {
+    let sep: u64 = url.find("://") ?? std.u64.MAX
+    if sep == std.u64.MAX {
+        return url.clone()
+    }
+    let host_start: u64 = sep + 3u64
+    let rest: str = url[host_start..].clone()
+    let slash_rel: u64 = rest.find("/") ?? std.u64.MAX
+    let host_end: u64 = if slash_rel == std.u64.MAX { url.len() } else { host_start + slash_rel }
+    "${url[0..host_start]}${new_host}${url[host_end..]}"
+}
+
+pub fn InfoExtractor.extract_akamai_formats_and_subtitles(ie: InfoExtractor, manifest_url_in: str, video_id: str, hosts: Info) -> (Vec<Info>, Info) needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let manifest_url: str = manifest_url_in.clone()
+    let signed: bool = manifest_url.contains("hdnea=")
+    if !signed {
+        manifest_url = trim_char(re_replace_all("(?:b=[\\d,-]+|(?:__a__|attributes)=off|__b__=\\d+)&?", manifest_url.clone(), ""), 63u8)
+    }
+    let formats: Vec<Info> = []
+    let subtitles: Info = Info.new()
+    let hdcore_sign: str = "hdcore=3.7.0"
+    let f4m_url0: str = akamai_replace_after_host(manifest_url.clone(), "/i/", "/z/")
+    let f4m_url1: str = f4m_url0.replace("/master.m3u8", "/manifest.f4m")
+    let f4m_url: str = f4m_url1
+    match info_get_str(hosts.clone(), "hds") {
+        .Some(h) => if h.len() > 0u64 {
+            f4m_url = akamai_replace_host(f4m_url.clone(), h)
+        },
+        .None => {},
+    }
+    if !f4m_url.contains("hdcore=") {
+        let sep: str = if f4m_url.contains("?") { "&" } else { "?" }
+        f4m_url = "${f4m_url}${sep}${hdcore_sign}"
+    }
+    let f4m_formats: Vec<Info> = ie.extract_f4m_formats_opts(f4m_url.clone(), video_id.clone(), .Some("hds"), false)?
+    for i in 0..f4m_formats.len() {
+        let entry: Info = f4m_formats[i].clone()
+        entry.set("extra_param_to_segment_url", Json.str(hdcore_sign.clone()))
+        formats.push(entry.clone())
+    }
+    let m3u8_url0: str = akamai_replace_after_host(manifest_url.clone(), "/z/", "/i/")
+    let m3u8_url1: str = m3u8_url0.replace("/manifest.f4m", "/master.m3u8")
+    let m3u8_url: str = m3u8_url1
+    match info_get_str(hosts.clone(), "hls") {
+        .Some(h) => if h.len() > 0u64 {
+            m3u8_url = akamai_replace_host(m3u8_url.clone(), h)
+        },
+        .None => {},
+    }
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let m3u8_pair: (Vec<Info>, Info) = ie.extract_m3u8_formats_and_subtitles_opts(m3u8_url.clone(), video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, false, no_headers, no_query)?
+    let m3u8_formats: Vec<Info> = m3u8_pair.0
+    let m3u8_subtitles: Info = m3u8_pair.1
+    for f in m3u8_formats.clone() {
+        formats.push(f.clone())
+    }
+    subtitles = merge_subtitles(subtitles.clone(), m3u8_subtitles)
+    match info_get_str(hosts, "http") {
+        .Some(http_host) => if http_host.len() > 0u64 && m3u8_formats.len() > 0u64 && !signed {
+            let repl_regex: str = "https?://[^/]+/i/([^,]+),([^,]+),([^/]+)\\.csmil/.+"
+            match re_text_idx(repl_regex, m3u8_url.clone(), 2u64) {
+                .Some(qualities_str) => {
+                    let qualities: Vec<str> = qualities_str.split(",")
+                    let qlen: u64 = qualities.len()
+                    if m3u8_formats.len() == qlen || m3u8_formats.len() == qlen + 1u64 {
+                        let idx: u64 = 0u64
+                        for f in m3u8_formats.clone() {
+                            let vc: Option<str> = info_get_str(f.clone(), "vcodec")
+                            let v_is_none: bool = match vc { .Some(v) => v == "none", .None => false }
+                            if !v_is_none {
+                                let f_url: str = info_get_str(f.clone(), "url") ?? ""
+                                match re_text_idx(repl_regex, f_url.clone(), 1u64) {
+                                    .Some(g1s) => match re_text_idx(repl_regex, f_url.clone(), 3u64) {
+                                        .Some(g3s) => {
+                                            for protocol in ["http", "https"] {
+                                                let http_f: Info = info_remove(f.clone(), "manifest_url")
+                                                let fid_old: str = info_get_str(http_f.clone(), "format_id") ?? ""
+                                                let fid_new: str = fid_old.replace("hls-", "${protocol}-")
+                                                let http_url: str = "${protocol}://${http_host}/${g1s}${qualities[idx]}${g3s}"
+                                                http_f.set("format_id", Json.str(fid_new))
+                                                http_f.set("url", Json.str(http_url))
+                                                http_f.set("protocol", Json.str(protocol))
+                                                formats.push(http_f)
+                                            }
+                                            idx += 1u64
+                                        },
+                                        .None => {},
+                                    },
+                                    .None => {},
+                                }
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    (formats, subtitles)
 }

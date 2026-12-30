@@ -4299,7 +4299,7 @@ pub fn ytdl_extract_flat_active(params: Info, extra: Info) -> bool {
     }
 }
 
-pub fn YoutubeDL.process_playlist(mut ydl: YoutubeDL, ie_result_in: Info, download: bool, source_opt: Option<LazyEntries>) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
+pub fn YoutubeDL.process_playlist(mut ydl: YoutubeDL, ie_result_in: Info, download: bool, source_opt: Option<LazyEntries>) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, HttpClient } fails { DlpError } {
     let ie_result: Info = ie_result_in.clone()
     let common_info: Info = ydl.playlist_infodict(ie_result.clone(), true, Option.None)
     let _title: str = match ytdl_info_s(common_info.clone(), "playlist") {
@@ -4472,11 +4472,11 @@ pub fn YoutubeDL.find_fn_extractor(ydl: YoutubeDL, url: str, ie_key: Option<str>
     }
 }
 
-pub fn YoutubeDL.extract_info(mut ydl: YoutubeDL, url: str, download: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
+pub fn YoutubeDL.extract_info(mut ydl: YoutubeDL, url: str, download: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, HttpClient } fails { DlpError } {
     ydl.extract_info_full(url, download, Option.None, Info.new(), true)?
 }
 
-pub fn YoutubeDL.extract_info_full(mut ydl: YoutubeDL, url: str, download: bool, ie_key: Option<str>, extra: Info, process: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
+pub fn YoutubeDL.extract_info_full(mut ydl: YoutubeDL, url: str, download: bool, ie_key: Option<str>, extra: Info, process: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, HttpClient } fails { DlpError } {
     ydl.apply_header_cookies(url.clone())
     let chosen: Option<FnExtractor> = ydl.find_fn_extractor(url.clone(), ie_key.clone())
     match chosen {
@@ -4506,12 +4506,38 @@ pub fn YoutubeDL.extract_info_full(mut ydl: YoutubeDL, url: str, download: bool,
                     return ie_result
                 }
             }
-            fail DlpError.make(.UnsupportedUrl, "No suitable extractor found for URL $url")
+            let dispatch_key: Option<str> = match ie_key.clone() {
+                .Some(k) => match get_info_extractor(k.clone()) {
+                    .Some(_) => .Some(k.clone()),
+                    .None => Option.None,
+                },
+                .None => match suitable_extractor(url.clone()) {
+                    .Some(d) => .Some(d.ie_key.clone()),
+                    .None => Option.None,
+                },
+            }
+            match dispatch_key {
+                .Some(k) => {
+                    let info: Info = extract_with_all(k.clone(), url.clone(), Option.Some(ydl.params.clone()), [])?
+                    let ext_def: Option<ExtractorDef> = get_info_extractor(k.clone())
+                    let fake: FnExtractor = match ext_def {
+                        .Some(d) => FnExtractor { key: d.ie_key.clone(), name: d.name.clone(), prefix: "", func: default_extractor },
+                        .None => FnExtractor { key: k.clone(), name: k.clone(), prefix: "", func: default_extractor },
+                    }
+                    let ie_result: Info = ytdl_add_default_extra_info(info.clone(), .Some(fake), url.clone())
+                    if process {
+                        ydl.process_ie_result_info(ie_result, download, extra)?
+                    } else {
+                        ie_result
+                    }
+                },
+                .None => fail DlpError.make(.UnsupportedUrl, "No suitable extractor found for URL $url"),
+            }
         },
     }
 }
 
-pub fn YoutubeDL.process_ie_result(mut ydl: YoutubeDL, result: IeResult, download: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
+pub fn YoutubeDL.process_ie_result(mut ydl: YoutubeDL, result: IeResult, download: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, HttpClient } fails { DlpError } {
     match result {
         IeResult.Single { info } => ydl.process_ie_result_info(info.clone(), download, Info.new())?,
         IeResult.Playlist { entries, info } => {
@@ -4557,7 +4583,7 @@ pub fn YoutubeDL.process_ie_result(mut ydl: YoutubeDL, result: IeResult, downloa
     }
 }
 
-pub fn YoutubeDL.process_ie_result_info(mut ydl: YoutubeDL, ie_result_in: Info, download: bool, extra: Info) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
+pub fn YoutubeDL.process_ie_result_info(mut ydl: YoutubeDL, ie_result_in: Info, download: bool, extra: Info) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, HttpClient } fails { DlpError } {
     let ie_result: Info = ie_result_in.clone()
     let extra_info: Info = extra.clone()
     let result_type: str = ytdl_info_s_or(ie_result.clone(), "_type", "video")
@@ -4689,7 +4715,7 @@ pub fn YoutubeDL.process_ie_result_info(mut ydl: YoutubeDL, ie_result_in: Info, 
     fail DlpError.make(.Extractor, "Invalid result type: $result_type")
 }
 
-pub fn YoutubeDL.process_playlist_source(mut ydl: YoutubeDL, ie_result: Info, source: LazyEntries, download: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
+pub fn YoutubeDL.process_playlist_source(mut ydl: YoutubeDL, ie_result: Info, source: LazyEntries, download: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, HttpClient } fails { DlpError } {
     let pl: Info = ytdl_fill_common_fields(ie_result.clone(), false)
     ydl.process_playlist(pl, download, .Some(source.clone()))?.clone()
 }

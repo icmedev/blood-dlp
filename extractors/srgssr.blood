@@ -8,8 +8,8 @@ namespace bdlp
 // Upstream SRGSSRPlayIE is a pure URL redirector to `srgssr:<bu>:<type>:<id>` (SRGSSRIE).
 // The Blood core does not resolve `url_transparent` entries to unregistered IEs, so this
 // extractor performs the SRGSSRIE mediaComposition extraction inline and returns the final
-// video Info. `_extract_akamai_formats_and_subtitles` is not available in the framework;
-// AKAMAI-tokenized HLS/HDS streams fail with a clear Extractor error.
+// video Info. AKAMAI-tokenized HLS/HDS streams use the framework helpers
+// get_tokenized_src + extract_akamai_formats_and_subtitles.
 
 pub const SRGSSR_IE_KEY: str = "SRGSSRPlay"
 pub const SRGSSR_IE_NAME: str = "SRGSSRPlay"
@@ -76,18 +76,6 @@ priv fn srgssr_append_subtitle(mut subtitles: Info, lang: str, sub: Json) {
     subtitles.set(lang.clone(), Json.list(existing))
 }
 
-priv fn srgssr_merge_subtitles(mut target: Info, source: Info) {
-    for lang in source.keys() {
-        let items: Vec<Json> = match source.get(lang.clone()) {
-            .Some(Json.List { items: list }) => list,
-            _ => [],
-        }
-        for item in items {
-            srgssr_append_subtitle(mut target, lang.clone(), item)
-        }
-    }
-}
-
 pub fn srgssr_media_api_url(bu: str, media_type: str, media_id: str) -> str {
     let base: str = "https://il.srgssr.ch/integrationlayer/2.0/$bu/mediaComposition/$media_type/$media_id.json"
     if media_type == "video" {
@@ -97,7 +85,7 @@ pub fn srgssr_media_api_url(bu: str, media_type: str, media_id: str) -> str {
     }
 }
 
-pub fn srgssr_extract_from_json(bu: str, media_type: str, media_id: str, api: Json) -> Info needs { HttpClient } fails { DlpError } {
+pub fn srgssr_extract_from_json(bu: str, media_type: str, media_id: str, api: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
     let ie: InfoExtractor = InfoExtractor.new(SRGSSR_IE_KEY, SRGSSR_IE_NAME)
     let chapters: Vec<Json> = ec_jget_list(api, "chapterList") ?? []
     let media_data: Option<Json> = Option.None
@@ -144,24 +132,20 @@ pub fn srgssr_extract_from_json(bu: str, media_type: str, media_id: str, api: Js
         if protocol == "HDS" || protocol == "HLS" {
             let token_type: str = ec_jget_str(source.clone(), "tokenType") ?? ""
             if token_type == "AKAMAI" {
-                fail DlpError.make(.Extractor, "SRGSSR AKAMAI-tokenized $protocol streams require _extract_akamai_formats_and_subtitles, which the framework does not provide")
-            } else if protocol == "HLS" {
-                let handle: Option<(str, HttpResponse)> = ie.download_webpage_handle_opts(format_url.clone(), media_id.clone(), "Downloading m3u8 information", Option.None, false)?
-                match handle {
-                    .Some(pair) => {
-                        let doc: str = pair.0
-                        let resp: HttpResponse = pair.1
-                        let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { format_url.clone() }
-                        if doc.starts_with("#EXTM3U") {
-                            let (fmts, subs) = ie.parse_m3u8_formats_and_subtitles_opts(doc, final_url, media_id.clone(), .Some("mp4"), "m3u8_native", false, .Some(format_id.clone()))?
-                            for f in fmts {
-                                formats.push(f.to_json())
-                            }
-                            srgssr_merge_subtitles(mut subtitles, subs)
-                        }
-                    },
-                    .None => {},
+                let token_url: str = ie.get_tokenized_src(format_url.clone(), media_id.clone(), format_id.clone())?
+                let akamai_pair: (Vec<Info>, Info) = ie.extract_akamai_formats_and_subtitles(token_url, media_id.clone(), Info.new())?
+                for f in akamai_pair.0 {
+                    formats.push(f.to_json())
                 }
+                subtitles = merge_subtitles(subtitles.clone(), akamai_pair.1)
+            } else if protocol == "HLS" {
+                let no_h: Vec<(str, str)> = []
+                let no_q: Vec<(str, Option<str>)> = []
+                let (fmts, subs) = ie.extract_m3u8_formats_and_subtitles_opts(format_url.clone(), media_id.clone(), .Some("mp4"), "m3u8_native", .Some(format_id.clone()), false, false, no_h, no_q)?
+                for f in fmts {
+                    formats.push(f.to_json())
+                }
+                subtitles = merge_subtitles(subtitles.clone(), subs)
             }
         } else if protocol == "HTTP" || protocol == "HTTPS" {
             let f: Info = Info.new()
@@ -245,7 +229,7 @@ pub fn srgssr_extract_from_json(bu: str, media_type: str, media_id: str, api: Js
     info
 }
 
-pub fn srgssr_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+pub fn srgssr_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
     if !srgssr_suitable(url.clone()) {
         fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
     }

@@ -122,6 +122,22 @@ def slim_reference(info: dict) -> dict:
     return info
 
 
+def request_body_bytes(request) -> bytes:
+    data = getattr(request, "data", None)
+    if data is None:
+        return b""
+    if isinstance(data, bytes):
+        return data
+    if isinstance(data, bytearray):
+        return bytes(data)
+    if isinstance(data, str):
+        return data.encode("utf-8")
+    if isinstance(data, dict):
+        from urllib.parse import urlencode
+        return urlencode(data, doseq=True).encode("utf-8")
+    return str(data).encode("utf-8")
+
+
 class Recorder:
     def __init__(self, out_dir: str, max_bytes: int, allow_truncate: bool):
         self.out_dir = out_dir
@@ -132,8 +148,9 @@ class Recorder:
         self.counter = 0
         self.warnings = []
 
-    def _add(self, url: str, method: str, status: int, headers: dict, body: bytes, note: str = "") -> None:
-        key = (method.upper(), url)
+    def _add(self, url: str, method: str, status: int, headers: dict, body: bytes, note: str = "",
+             req_body: bytes = b"") -> None:
+        key = (method.upper(), url, req_body)
         ct = headers.get("content-type", "")
         file_name = ""
         saved = 0
@@ -174,6 +191,8 @@ class Recorder:
             entry["truncated"] = True
         if note:
             entry["note"] = note
+        if req_body:
+            entry["request_body"] = req_body.decode("utf-8", "replace")
         if key in self.seen:
             idx = self.seen[key]
             # keep the latest capture for the same method+url
@@ -202,7 +221,7 @@ def install_recorder(rec: Recorder):
         resp = orig_session_send(self, request, **kwargs)
         if resp.status_code >= 400 and not resp.is_redirect:
             headers = headers_to_dict(resp.headers)
-            rec._add(request.url, request.method, resp.status_code, headers, b"", note="error")
+            rec._add(request.url, request.method, resp.status_code, headers, b"", note="error", req_body=request_body_bytes(request))
         return resp
 
     def resolve_redirects(self, resp, req, **kwargs):
@@ -210,7 +229,7 @@ def install_recorder(rec: Recorder):
         # handed to resolve_redirects before any hop is followed, so record it here.
         if resp.is_redirect or 300 <= resp.status_code < 400:
             headers = headers_to_dict(resp.headers)
-            rec._add(req.url, req.method, resp.status_code, headers, b"", note="redirect")
+            rec._add(req.url, req.method, resp.status_code, headers, b"", note="redirect", req_body=request_body_bytes(req))
         yield from orig_resolve(self, resp, req, **kwargs)
 
     def handler_send(self, request):
@@ -234,7 +253,7 @@ def install_recorder(rec: Recorder):
                         rec.warnings.append(f"aborted capture >16MB for {final_url}")
                         break
                 body = b"".join(chunks)
-        rec._add(final_url, request.method, resp.status, headers, body)
+        rec._add(final_url, request.method, resp.status, headers, body, req_body=request_body_bytes(request))
         if request.url != final_url:
             # alias the original URL too: replay follows the recorded redirect chain,
             # but a direct original-URL lookup also resolves to the final body.

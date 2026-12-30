@@ -51,10 +51,10 @@ pub fn vocaroo_extract(url: str) -> Info needs { HttpClient } fails { DlpError }
 ```
 
 Rules:
-- The metadata header is a `//` line comment (not `///` — `///` must attach to the next item with no blank line). `valid_url` is written in Blood string-literal escaping (regex `\.` is `\\.`). The generator emits it verbatim into `extractor_registry.blood`.
+- The metadata header is a `//` line comment (not `///` — `///` must attach to the next item with no blank line). `valid_url` may be written as a raw regex (single backslashes, e.g. `\.`) or already Blood-escaped (double backslashes); `tools/gen_registry.py` normalizes either spelling into a proper Blood string literal in `extractor_registry.blood`.
 - `ie_key` = yt-dlp `ie_key()` = class name minus trailing `IE` (`VocarooIE` → `Vocaroo`). `name` = yt-dlp `IE_NAME` (`wikimedia.org`, `soundgasm`, ...). `ie_key` and `name` must be unique across the registry.
 - `suitable(url)` is a regex match on `_VALID_URL` (`re_is_match`). For extractors with `_VALID_URL = False` (embed-only) use the embed regex or `false`.
-- `extract(url)` returns `Info needs { HttpClient } fails { DlpError }` (no `std.sys.Stdio` needed unless you print). It should reject non-matching URLs with `DlpError.make(.UnsupportedUrl, ...)`.
+- `extract(url)` returns `Info needs { HttpClient } fails { DlpError }`; add `std.sys.Stdio` to its `needs` if it calls helpers that need it (`extract_m3u8_formats*`, `parse_mpd_formats*`, `report_warning`). `registry_extract` provides both `HttpClient` and `std.sys.Stdio`. It should reject non-matching URLs with `DlpError.make(.UnsupportedUrl, ...)`.
 - Provide a pure helper when practical (`<name>_extract_from_html(url, html)` / `<name>_extract_from_json(url, id, json)`) and have `extract` fetch + call it. Unit tests then test the parser directly as well as the full `extract` path through `HttpClient.Fixture`.
 - Multi-IE upstream modules (e.g. `soundgasm.py` has `SoundgasmIE` + `SoundgasmProfileIE`): either add one file per IE, or put several `@bdlp-extractor` lines in one file with distinct `ie_key` / `suitable` / `extract` names. The generator sorts by file name, then declaration order.
 - Do not modify `extractor_common.blood`, `extractors.blood`, `main.blood` or `ytdl_core.blood` unless the framework is missing something you need — report it instead.
@@ -79,7 +79,7 @@ python3 tools/gen_registry.py --check  # CI-style staleness check
 | `self._match_valid_url(url).group('name')` | `re_text_named(<X>_VALID_URL, url.clone(), "name")` |
 | `self._match_valid_url(url).group(1)` | `re_text_idx(<X>_VALID_URL, url.clone(), 1u64)` |
 | `urllib.parse.unquote(s)` | `url_percent_decode(s, false)` (utils_url) |
-| `urllib.parse.urlencode(pairs)` / `update_url_query` | `urlencode_pairs([("k", "v"), ...])` / `update_url_query(url, pairs)` (utils_url) |
+| `urllib.parse.urlencode(pairs)` / `update_url_query` | `urlencode_pairs([("k", "v"), ...])` / `update_url_query(url, pairs)`; `update_url_query_opt(url, [(k, Option<str>)])` supports `None` to delete a key (utils_url) |
 | `urljoin(base, path)` | `urljoin_local(base, path)` (extractor_common) |
 
 ### Fetching
@@ -92,6 +92,8 @@ python3 tools/gen_registry.py --check  # CI-style staleness check
 | `self._download_json(url, id, ...)` | `ie.download_json(url, id, "JSON metadata", Option.None)?` (returns `Json`) |
 | `self._download_json(..., fatal=False)` | `ie.download_json_opts(url, id, "JSON metadata", Option.None, false)?` → `Option<Json>` |
 | `self._download_json(..., transform_source='strip_jsonp')` | `ie.download_json(url, id, note, .Some("strip_jsonp"))` |
+| `self._download_json(..., headers=..., query=..., fatal=...)` | `ie.download_json_full(url, id, note, transform, fatal, headers, query)?` → `Option<Json>` (`headers: Vec<(str,str)>`, `query: Vec<(str, Option<str>)>`) |
+| `self._download_webpage(..., headers=..., query=...)` | `ie.download_webpage_full(url, id, note, expected_status, fatal, headers, query)?` → `Option<str>`; `ie.download_webpage_handle_full(...)` → `Option<(str, HttpResponse)>` |
 | `self._request_webpage(HEADRequest(url), id, headers=...)` | `HttpClient.fetch(HttpRequest.head(url).with_header("Referer", "..."))?` |
 | `self._request_webpage(Request(url, method=...), ...)` | `HttpClient.fetch(HttpRequest.new("GET", url).with_header(...))?` |
 | `self._download_xml(url, id)` | `parse_xml_local(ie.download_webpage(url, id, "XML")?, false, true)?` then walk `EcXmlNode` (or `parse_xml` → `Json`) — no `download_xml` wrapper yet |
@@ -123,16 +125,20 @@ python3 tools/gen_registry.py --check  # CI-style staleness check
 | `clean_html(s)` | `clean_html_local(s)` |
 | `mimetype2ext(mt)` | `mimetype2ext_local(mt)` → `Option<str>` |
 | `parse_codecs(s)` | `parse_codecs_info(s)` → `Info`; read `info_get_str(ci, "vcodec")` / `"acodec"` |
-| `parse_iso8601(s)` / `unified_timestamp(s)` | `parse_iso8601_local(s)` / `unified_timestamp_local(Some(s))` → `Option<i64>` |
+| `parse_iso8601(s)` / `unified_timestamp(s)` | `parse_iso8601_local(s)` / `unified_timestamp_local(Some(s))` → `Option<i64>`; `unified_timestamp_local` handles ISO 8601, RFC 2822 and HTTP Last-Modified dates |
+| `truncate_string(s, left, right=0)` | `truncate_string(s, left, right)` (utils.blood; byte/UTF-8-safe) |
 | `unified_strdate(s)` | `unified_strdate(s)` (utils_time) |
 | `int_or_none(v, scale=...)` | `ec_parse_i64_opt(s)` / `jget_i64`; for scale use floor division (see pitfalls) |
 | `float_or_none(v, scale=...)` | `ec_parse_f64_opt(s)` / `jget_f64`; divide by scale as `f64` |
 | `url_or_none(v)` | `url_or_none_local(Some(v))` |
 | `determine_ext(url)` | `determine_ext_local(url)` / `determine_ext_opt(url, default)` |
-| `self._extract_m3u8_formats(...)` | `ie.extract_m3u8_formats(url, id)?` → `Vec<Info>` (extractor_formats) |
-| `self._extract_m3u8_formats_and_subtitles(...)` | `ie.extract_m3u8_formats_and_subtitles_opts(...)` / `_and_subtitles` |
-| `self._extract_mpd_formats(...)` | `ie.extract_mpd_formats(url, id)?` / `extract_mpd_formats_and_subtitles` |
-| `self._extract_ism_formats(...)` / `_extract_f4m_formats(...)` / `_extract_xspf_playlist(...)` | same names in extractor_formats |
+| `self._extract_m3u8_formats(...)` | `ie.extract_m3u8_formats(url, id)?` → `Vec<Info>`; full params: `ie.extract_m3u8_formats_opts(url, id, ext, entry_protocol, m3u8_id, live, fatal, headers, query)` (extractor_formats) |
+| `self._extract_m3u8_formats_and_subtitles(...)` | `ie.extract_m3u8_formats_and_subtitles_opts(url, id, ext, entry_protocol, m3u8_id, live, fatal, headers, query)` / `_and_subtitles`; ext None falls back to `m4a` (audio-only) / `mp4` |
+| `self._extract_mpd_formats(...)` | `ie.extract_mpd_formats(url, id)?` / `extract_mpd_formats_and_subtitles`; full params: `ie.extract_mpd_formats_opts(url, id, mpd_id, fatal, headers, query)` / `extract_mpd_formats_and_subtitles_opts(...)` |
+| `self._extract_akamai_formats_and_subtitles(manifest_url, id, hosts)` | `ie.extract_akamai_formats_and_subtitles(manifest_url, id, hosts)` → `(Vec<Info>, Info)` (`hosts` is an `Info` with optional `hds`/`hls`/`http` keys) |
+| `self._get_tokenized_src(url, id, format_id)` (SRGSSR) | `ie.get_tokenized_src(url, id, format_id)` → `str` |
+| `self._merge_subtitles(target, source)` | `merge_subtitles(target, source)` / `ie.merge_subtitles(target, source)` → merged `Info` |
+| `self._extract_ism_formats(...)` / `_extract_f4m_formats(...)` / `_extract_xspf_playlist(...)` | same names in extractor_formats; `ie.extract_f4m_formats_opts(url, id, f4m_id, fatal)` for id/fatal |
 | `self._parse_html5_media_entries(...)` / `_parse_jwplayer_data(...)` | **not exported yet** — private copies exist in `generic.blood` (`g_parse_html5_media_entries`, `g_parse_jwplayer_data`); promote them to `extractor_common.blood` before porting sites that need them |
 | `traverse_obj(data, ...)` | hand-written navigation with `j_obj_get`, `j_as_str`, `j_as_list`, `j_as_i64`, `j_as_f64`, `j_as_object`, `jget_i64`, `jget_f64`, `ec_jget_str` |
 
@@ -198,7 +204,7 @@ fixtures/extractors/<name>/
   validation.json  written by validate_extractor.py --write-validation (ok/passed/failed/fields)
 ```
 
-`capture_fixture.py` records redirect hops (`301`/`302`/`307`/`308` with `Location`) and the final 200 under its final URL; `HttpClient.Fixture` replays the chain. `HEAD` responses keep headers (e.g. Vocaroo's `x-bz-upload-timestamp`). Bodies over `--max-bytes` (default 1 MB) fail unless `--allow-truncate`; media content types are recorded without a body.
+`capture_fixture.py` records redirect hops (`301`/`302`/`307`/`308` with `Location`) and the final 200 under its final URL; `HttpClient.Fixture` replays the chain. `HEAD` responses keep headers (e.g. Vocaroo's `x-bz-upload-timestamp`). Bodies over `--max-bytes` (default 1 MB) fail unless `--allow-truncate`; media content types are recorded without a body. POST/PUT/PATCH requests are deduplicated by `(method, url, request body)` and the body is stored as `request_body` in the manifest; `HttpClient.Fixture` matches `request_body` so per-video POST responses replay distinctly.
 
 Offline test pattern (see `extractors/*_tests.blood`):
 

@@ -504,7 +504,7 @@ pub fn tv_eq(a: Tv, b: Tv) -> bool {
             }
             true
         },
-        (Tv.Xml { el: x }, Tv.Xml { el: y }) => xml_eq(x, y),
+        (Tv.Xml { el: x }, Tv.Xml { el: y }) => trav_xml_eq(x, y),
         (Tv.Morsel { m: x }, Tv.Morsel { m: y }) => {
             if x.key != y.key || x.value != y.value || x.coded_value != y.coded_value || x.attrs.len() != y.attrs.len() {
                 return false
@@ -545,7 +545,7 @@ priv fn tv_seq_eq(xs: Vec<Tv>, ys: Vec<Tv>) -> bool {
     true
 }
 
-priv fn xml_eq(x: XmlElem, y: XmlElem) -> bool {
+priv fn trav_xml_eq(x: XmlElem, y: XmlElem) -> bool {
     if x.tag != y.tag || x.attrib.len() != y.attrib.len() || x.children.len() != y.children.len() {
         return false
     }
@@ -567,7 +567,7 @@ priv fn xml_eq(x: XmlElem, y: XmlElem) -> bool {
     }
     let k: u64 = 0
     while k < x.children.len() {
-        if !xml_eq(x.children[k].clone(), y.children[k].clone()) {
+        if !trav_xml_eq(x.children[k].clone(), y.children[k].clone()) {
             return false
         }
         k += 1
@@ -1294,10 +1294,10 @@ pub fn xml_parse(s: str) -> Option<XmlElem> {
     p.parse_elem()
 }
 
-priv fn xml_descendants(el: XmlElem, mut out: Vec<XmlElem>) {
+priv fn trav_xml_descendants(el: XmlElem, mut out: Vec<XmlElem>) {
     for c in el.children {
         out.push(c.clone())
-        xml_descendants(c, mut out)
+        trav_xml_descendants(c, mut out)
     }
 }
 
@@ -1414,7 +1414,7 @@ priv fn xml_step_matches(el: XmlElem, step: str) -> bool {
     true
 }
 
-priv fn xml_find(el: XmlElem, xpath: str) -> Vec<XmlElem> {
+priv fn trav_xml_find(el: XmlElem, xpath: str) -> Vec<XmlElem> {
     let xp: str = xpath.clone()
     let descendant: bool = false
     if xp.starts_with(".//") {
@@ -1443,7 +1443,7 @@ priv fn xml_find(el: XmlElem, xpath: str) -> Vec<XmlElem> {
             let candidates: Vec<XmlElem> = []
             if first {
                 if descendant {
-                    xml_descendants(el, mut candidates)
+                    trav_xml_descendants(el, mut candidates)
                 } else {
                     let kids: Vec<XmlElem> = el.children.clone()
                     for c in move kids {
@@ -1558,7 +1558,7 @@ priv fn xml_key_lookup(el: XmlElem, s: str) -> Vec<Tv> fails { TravError } {
         xpath = "./${xpath}"
     }
     if xpath.len() > 0 {
-        let nodes: Vec<XmlElem> = xml_find(el, xpath)
+        let nodes: Vec<XmlElem> = trav_xml_find(el, xpath)
         let out: Vec<Tv> = []
         for n in nodes {
             out.push(xml_apply_special(n, special.clone())?)

@@ -91,47 +91,1706 @@ pub fn pad_right(s: str, width: u64, ch: str) -> str {
     out
 }
 
+priv fn utf8_at(s: str, at: u64) -> (u32, u64) {
+    let b0: u8 = s.byte(at)
+    if b0 < 128u8 { return (b0.to_u32(), 1u64) }
+    if b0 < 224u8 {
+        let b1: u8 = s.byte(at + 1u64)
+        return ((((b0 & 31u8).to_u32()) << 6u32) | ((b1 & 63u8).to_u32()), 2u64)
+    }
+    if b0 < 240u8 {
+        let b1: u8 = s.byte(at + 1u64)
+        let b2: u8 = s.byte(at + 2u64)
+        return ((((b0 & 15u8).to_u32()) << 12u32) | (((b1 & 63u8).to_u32()) << 6u32) | ((b2 & 63u8).to_u32()), 3u64)
+    }
+    let b1: u8 = s.byte(at + 1u64)
+    let b2: u8 = s.byte(at + 2u64)
+    let b3: u8 = s.byte(at + 3u64)
+    return ((((b0 & 7u8).to_u32()) << 18u32) | (((b1 & 63u8).to_u32()) << 12u32) | (((b2 & 63u8).to_u32()) << 6u32) | ((b3 & 63u8).to_u32()), 4u64)
+}
+
+priv fn accent_char(cp: u32) -> Option<str> {
+    match cp {
+    194u32 => Option.Some("A"),
+    195u32 => Option.Some("A"),
+    196u32 => Option.Some("A"),
+    192u32 => Option.Some("A"),
+    193u32 => Option.Some("A"),
+    197u32 => Option.Some("A"),
+    198u32 => Option.Some("AE"),
+    199u32 => Option.Some("C"),
+    200u32 => Option.Some("E"),
+    201u32 => Option.Some("E"),
+    202u32 => Option.Some("E"),
+    203u32 => Option.Some("E"),
+    204u32 => Option.Some("I"),
+    205u32 => Option.Some("I"),
+    206u32 => Option.Some("I"),
+    207u32 => Option.Some("I"),
+    208u32 => Option.Some("D"),
+    209u32 => Option.Some("N"),
+    210u32 => Option.Some("O"),
+    211u32 => Option.Some("O"),
+    212u32 => Option.Some("O"),
+    213u32 => Option.Some("O"),
+    214u32 => Option.Some("O"),
+    336u32 => Option.Some("O"),
+    216u32 => Option.Some("O"),
+    338u32 => Option.Some("OE"),
+    217u32 => Option.Some("U"),
+    218u32 => Option.Some("U"),
+    219u32 => Option.Some("U"),
+    220u32 => Option.Some("U"),
+    368u32 => Option.Some("U"),
+    221u32 => Option.Some("Y"),
+    222u32 => Option.Some("TH"),
+    223u32 => Option.Some("ss"),
+    224u32 => Option.Some("a"),
+    225u32 => Option.Some("a"),
+    226u32 => Option.Some("a"),
+    227u32 => Option.Some("a"),
+    228u32 => Option.Some("a"),
+    229u32 => Option.Some("a"),
+    230u32 => Option.Some("ae"),
+    231u32 => Option.Some("c"),
+    232u32 => Option.Some("e"),
+    233u32 => Option.Some("e"),
+    234u32 => Option.Some("e"),
+    235u32 => Option.Some("e"),
+    236u32 => Option.Some("i"),
+    237u32 => Option.Some("i"),
+    238u32 => Option.Some("i"),
+    239u32 => Option.Some("i"),
+    240u32 => Option.Some("o"),
+    241u32 => Option.Some("n"),
+    242u32 => Option.Some("o"),
+    243u32 => Option.Some("o"),
+    244u32 => Option.Some("o"),
+    245u32 => Option.Some("o"),
+    246u32 => Option.Some("o"),
+    337u32 => Option.Some("o"),
+    248u32 => Option.Some("o"),
+    339u32 => Option.Some("oe"),
+    249u32 => Option.Some("u"),
+    250u32 => Option.Some("u"),
+    251u32 => Option.Some("u"),
+    252u32 => Option.Some("u"),
+    369u32 => Option.Some("u"),
+    253u32 => Option.Some("y"),
+    254u32 => Option.Some("th"),
+    255u32 => Option.Some("y"),
+        _ => Option.None,
+    }
+}
+
+priv fn is_combining_mark(cp: u32) -> bool {
+    (cp >= 768u32 && cp <= 879u32) || (cp >= 6832u32 && cp <= 6911u32) || (cp >= 7616u32 && cp <= 7679u32) || (cp >= 8400u32 && cp <= 8447u32) || (cp >= 65056u32 && cp <= 65071u32)
+}
+
+priv fn is_space_cp(cp: u32) -> bool {
+    cp == 32u32 || (cp >= 9u32 && cp <= 13u32) || cp == 133u32 || cp == 160u32 || cp == 5760u32 || (cp >= 8192u32 && cp <= 8202u32) || cp == 8232u32 || cp == 8233u32 || cp == 8239u32 || cp == 8287u32 || cp == 12288u32
+}
+
+priv fn sanitize_filename_mode(s: str, restricted: bool, is_id: Option<bool>) -> str {
+    if s.len() == 0u64 { return "" }
+    let default_mode: bool = match is_id { .None => true, _ => false }
+    let is_id_flag: bool = match is_id { .Some(v) => v, .None => false }
+    let nul: str = std.text.from_scalar(1u32)
+    let out: str = ""
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c0: u8 = b[i]
+        if c0 >= '0' && c0 <= '9' {
+            let j: u64 = i
+            while j < b.len() && b[j] >= '0' && b[j] <= '9' { j += 1u64 }
+            if j < b.len() && b[j] == ':' {
+                let k: u64 = j
+                let ok: bool = true
+                while k < b.len() && b[k] == ':' {
+                    k += 1u64
+                    let d: u64 = k
+                    while k < b.len() && b[k] >= '0' && b[k] <= '9' { k += 1u64 }
+                    if k == d { ok = false; break }
+                }
+                if ok {
+                    out.push(s[i..j])
+                    let m: u64 = j
+                    while m < k {
+                        if b[m] == ':' { out.push("_") } else { out.push(s[m..m + 1u64]) }
+                        m += 1u64
+                    }
+                    i = k
+                    continue
+                }
+            }
+        }
+        let dec: (u32, u64) = utf8_at(s, i)
+        let cp: u32 = dec.0
+        let n: u64 = dec.1
+        let mut_done: bool = false
+        if restricted {
+            match accent_char(cp) {
+                .Some(r) => { out.push(r); mut_done = true },
+                .None => {},
+            }
+        }
+        if mut_done { i += n; continue }
+        if !restricted && cp == 10u32 { out.push(nul); out.push(" "); i += n; continue }
+        if default_mode && !restricted && (cp == 34u32 || cp == 42u32 || cp == 58u32 || cp == 60u32 || cp == 62u32 || cp == 63u32 || cp == 124u32 || cp == 47u32 || cp == 92u32) {
+            let repl: u32 = if cp == 47u32 { 0x29F8u32 } else if cp == 92u32 { 0x29F9u32 } else { cp + 0xFEE0u32 }
+            std.text.push_scalar(mut out, repl)
+            i += n
+            continue
+        }
+        if cp == 63u32 || cp < 32u32 || cp == 127u32 { i += n; continue }
+        if cp == 34u32 { if !restricted { out.push("'") }; i += n; continue }
+        if cp == 58u32 {
+            out.push(nul)
+            if restricted { out.push("_") } else { out.push(" ") }
+            out.push(nul)
+            out.push("-")
+            i += n
+            continue
+        }
+        if cp == 92u32 || cp == 47u32 || cp == 124u32 || cp == 42u32 || cp == 60u32 || cp == 62u32 {
+            out.push(nul)
+            out.push("_")
+            i += n
+            continue
+        }
+        if restricted && (cp == 33u32 || cp == 38u32 || cp == 39u32 || cp == 40u32 || cp == 41u32 || cp == 91u32 || cp == 93u32 || cp == 123u32 || cp == 125u32 || cp == 36u32 || cp == 59u32 || cp == 96u32 || cp == 94u32 || cp == 44u32 || cp == 35u32 || is_space_cp(cp) || cp > 127u32) {
+            if !is_combining_mark(cp) {
+                out.push(nul)
+                out.push("_")
+            }
+            i += n
+            continue
+        }
+        std.text.push_scalar(mut out, cp)
+        i += n
+    }
+    let res: str = out
+    if default_mode {
+        let n1: str = std.text.from_scalar(1u32)
+        let collapsed: str = ""
+        let rb: [u8] = res
+        let j: u64 = 0u64
+        while j < rb.len() {
+            if j + 3u64 < rb.len() && rb[j] == 1u8 && rb[j + 2u64] == 1u8 && rb[j + 1u64] == rb[j + 3u64] {
+                j += 2u64
+                continue
+            }
+            let dec_c: (u32, u64) = utf8_at(res, j)
+            collapsed.push(res[j..j + dec_c.1])
+            j += dec_c.1
+        }
+        let _ = n1
+        res = collapsed
+    }
+    let out2: str = res.clone()
+    if default_mode {
+        out2 = strip_subst_start(out2, nul)
+        out2 = strip_subst_end(out2, nul)
+    }
+    out2 = out2.replace(nul, "")
+    if out2.len() == 0u64 { out2 = "_" }
+    if !default_mode && !is_id_flag {
+        while out2.contains("__") { out2 = out2.replace("__", "_") }
+        out2 = trim_underscores(out2)
+        if restricted && out2.starts_with("-_") { out2 = out2[2u64..out2.len()].clone() }
+        if out2.starts_with("-") { out2 = "_${out2[1u64..out2.len()]}" }
+        while out2.starts_with(".") { out2 = out2[1u64..out2.len()].clone() }
+        if out2.len() == 0u64 { out2 = "_" }
+    }
+    out2.clone()
+}
+
+priv fn strip_subst_start(s: str, nul: str) -> str {
+    if !s.starts_with(nul) || s.len() < 2u64 { return s.clone() }
+    let i: u64 = 2u64
+    while i < s.len() {
+        if s.byte(i) == 1u8 && i + 1u64 < s.len() {
+            i += 2u64
+        } else if s.byte(i) == ' ' || s.byte(i) == '_' || s.byte(i) == '-' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn strip_subst_end(s: str, nul: str) -> str {
+    if s.len() < 2u64 || s.byte(s.len() - 2u64) != 1u8 { return s.clone() }
+    let i: u64 = s.len() - 2u64
+    while i > 0u64 {
+        if i >= 2u64 && s.byte(i - 2u64) == 1u8 {
+            i -= 2u64
+        } else if s.byte(i - 1u64) == ' ' || s.byte(i - 1u64) == '_' || s.byte(i - 1u64) == '-' {
+            i -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0..i].clone()
+}
+
+priv fn trim_underscores(s: str) -> str {
+    let a: u64 = 0u64
+    let b: u64 = s.len()
+    while a < b && s.byte(a) == '_' { a += 1u64 }
+    while b > a && s.byte(b - 1u64) == '_' { b -= 1u64 }
+    s[a..b].clone()
+}
+
 pub fn sanitize_filename(s: str, restricted: bool, is_id: bool) -> str {
-    if restricted && is_id && s.len() == 0 {
-        return ""
+    sanitize_filename_mode(s, restricted, Option.Some(is_id))
+}
+
+pub fn sanitize_filename_opt(s: str, restricted: bool, is_id: Option<bool>) -> str {
+    sanitize_filename_mode(s, restricted, is_id)
+}
+
+pub fn sanitize_filename_default(s: str, restricted: bool) -> str {
+    sanitize_filename_mode(s, restricted, Option.None)
+}
+
+priv fn sanitize_path_parts(parts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in parts {
+        if part.len() == 0u64 || part == "." {
+            continue
+        }
+        if part == ".." {
+            if out.len() > 0u64 && out[out.len() - 1u64] != ".." {
+                let trimmed: Vec<str> = []
+                for k in 0..out.len() - 1u64 { trimmed.push(out[k].clone()) }
+                out = trimmed
+            } else {
+                out.push("..")
+            }
+            continue
+        }
+        let clean: str = ""
+        let pb: [u8] = part
+        for i in 0..pb.len() {
+            let c: u8 = pb[i]
+            let last: bool = i + 1u64 == pb.len()
+            if c == '/' || c == '<' || c == '>' || c == ':' || c == '"' || c == '|' || c == '\\' || c == '?' || c == '*' {
+                clean.push("#")
+            } else if last && (c == '.' || c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                clean.push("#")
+            } else {
+                clean.push(part[i..i + 1u64])
+            }
+        }
+        out.push(clean)
+    }
+    out
+}
+
+pub fn sanitize_path(s: str) -> str {
+    let normed: str = s.replace("/", "\\")
+    let root: str = ""
+    let rest: str = ""
+    if normed.starts_with("\\\\") {
+        let parts: Vec<str> = split_char(normed, '\\')
+        let upto: u64 = if parts.len() < 4u64 { parts.len() } else { 4u64 }
+        let r: str = ""
+        for i in 0..upto {
+            if i > 0u64 { r.push("\\") }
+            r.push(parts[i])
+        }
+        root = "${r}\\"
+        let tail: Vec<str> = []
+        for i in upto..parts.len() { tail.push(parts[i].clone()) }
+        let p: Vec<str> = sanitize_path_parts(tail)
+        rest = std.text.join(p, "\\")
+    } else if normed.len() >= 2u64 && normed.byte(1u64) == ':' {
+        let offset: u64 = if normed.len() >= 3u64 && normed.byte(2u64) == '\\' { 3u64 } else { 2u64 }
+        root = normed[0..offset].clone()
+        let p: Vec<str> = sanitize_path_parts(split_char(normed[offset..normed.len()], '\\'))
+        rest = std.text.join(p, "\\")
+    } else {
+        root = if normed.starts_with("\\") { "\\" } else { "" }
+        let p: Vec<str> = sanitize_path_parts(split_char(normed, '\\'))
+        rest = std.text.join(p, "\\")
+    }
+    if root.len() > 0u64 || rest.len() > 0u64 {
+        "${root}${rest}"
+    } else {
+        "."
+    }
+}
+
+priv fn split_char(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let start: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == sep {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..b.len()].clone())
+    out
+}
+
+pub fn sanitize_url(url: str) -> str {
+    if url.starts_with("//") {
+        return "http:${url}"
+    }
+    if url.starts_with("httpss://") {
+        return "https://${url[9u64..url.len()]}"
+    }
+    if url.starts_with("rmtps://") || url.starts_with("rmtp://") || url.starts_with("rmtpe://") || url.starts_with("rmtpes://") {
+        let rest: str = url[4u64..url.len()]
+        return "rtmp${rest}"
+    }
+    url.clone()
+}
+
+pub fn expand_path(s: str) -> str needs { std.sys.Env } {
+    let expanded: str = expand_vars(s)
+    if expanded == "~" {
+        match std.sys.Env.var_non_empty("HOME") {
+            .Some(h) => return h.clone(),
+            .None => return expanded,
+        }
+    }
+    if expanded.starts_with("~/") {
+        match std.sys.Env.var_non_empty("HOME") {
+            .Some(h) => return "${h}${expanded[1u64..expanded.len()]}",
+            .None => return expanded,
+        }
+    }
+    expanded
+}
+
+priv fn expand_vars(s: str) -> str needs { std.sys.Env } {
+    let out: str = ""
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == '$' {
+            if i + 1u64 < b.len() && b[i + 1u64] == '{' {
+                let j: u64 = i + 2u64
+                while j < b.len() && b[j] != '}' { j += 1u64 }
+                if j < b.len() {
+                    let name: str = s[i + 2u64..j]
+                    match std.sys.Env.var_non_empty(name) {
+                        .Some(v) => out.push(v),
+                        .None => {},
+                    }
+                    i = j + 1u64
+                    continue
+                }
+            } else if i + 1u64 < b.len() && ((b[i + 1u64] >= 'A' && b[i + 1u64] <= 'Z') || (b[i + 1u64] >= 'a' && b[i + 1u64] <= 'z') || b[i + 1u64] == '_') {
+                let j: u64 = i + 1u64
+                while j < b.len() && ((b[j] >= 'A' && b[j] <= 'Z') || (b[j] >= 'a' && b[j] <= 'z') || (b[j] >= '0' && b[j] <= '9') || b[j] == '_') { j += 1u64 }
+                let name: str = s[i + 1u64..j]
+                match std.sys.Env.var_non_empty(name) {
+                    .Some(v) => out.push(v),
+                    .None => {},
+                }
+                i = j
+                continue
+            }
+        }
+        if c == '%' {
+            let j: u64 = i + 1u64
+            while j < b.len() && ((b[j] >= 'A' && b[j] <= 'Z') || (b[j] >= 'a' && b[j] <= 'z') || (b[j] >= '0' && b[j] <= '9') || b[j] == '_') { j += 1u64 }
+            if j > i + 1u64 && j < b.len() && b[j] == '%' {
+                let name: str = s[i + 1u64..j]
+                match std.sys.Env.var_non_empty(name) {
+                    .Some(v) => out.push(v),
+                    .None => {},
+                }
+                i = j + 1u64
+                continue
+            }
+        }
+        out.push(s[i..i + 1u64])
+        i += 1u64
+    }
+    out
+}
+
+pub fn clean_html(html_text: str) -> str {
+    let s: str = re_replace("\\s+", html_text, " ")
+    s = re_replace("(?u)\\s?<\\s?br\\s?/?\\s?>\\s?", s, "\n")
+    s = re_replace("(?u)<\\s?/\\s?p\\s?>\\s?<\\s?p[^>]*>", s, "\n")
+    s = re_replace("<.*?>", s, "")
+    s = html_decode_entities(s)
+    s.trim().clone()
+}
+
+pub fn html_decode_entities(s: str) -> str {
+    html.decode_entities(s)
+}
+
+pub fn js_to_json(code: str) -> str {
+    js_to_json_vars(code, [])
+}
+
+pub fn js_to_json_vars(code: str, vars: Vec<(str, str)>) -> str {
+    let c: str = js_preprocess_arrays(code)
+    c = js_preprocess_maps(c, vars.clone())
+    c = js_preprocess_dates(c)
+    js_main_scan(c, vars)
+}
+
+priv fn js_find_unescaped(s: str, quote: u8, from: u64) -> Option<u64> {
+    let b: [u8] = s
+    let i: u64 = from
+    while i < b.len() {
+        if b[i] == '\\' { i += 2u64; continue }
+        if b[i] == quote { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn js_starts_at(code: str, i: u64, pat: str) -> bool {
+    let pb: [u8] = pat
+    if i + pb.len() > code.len() { return false }
+    for k in 0..pb.len() {
+        if code.byte(i + k) != pb[k] { return false }
+    }
+    true
+}
+
+priv fn js_preprocess_arrays(code: str) -> str {
+    let out: str = ""
+    let b: [u8] = code
+    let i: u64 = 0u64
+    while i < b.len() {
+        let starts_array: bool = js_starts_at(code, i, "Array(")
+        let starts_new: bool = js_starts_at(code, i, "new Array(")
+        if starts_array || starts_new {
+            let open: u64 = if starts_array { i + 5u64 } else { i + 9u64 }
+            match js_find_matching_paren(code, open) {
+                .Some(close) => {
+                    out.push("[")
+                    out.push(code[open + 1u64..close])
+                    out.push("]")
+                    i = close + 1u64
+                    continue
+                },
+                .None => {},
+            }
+        }
+        let dec: (u32, u64) = utf8_at(code, i)
+        out.push(code[i..i + dec.1])
+        i += dec.1
+    }
+    out
+}
+
+priv fn js_find_matching_paren(s: str, open: u64) -> Option<u64> {
+    let b: [u8] = s
+    let depth: i64 = 0i64
+    let i: u64 = open
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == '(' { depth += 1i64 }
+        else if c == ')' {
+            depth -= 1i64
+            if depth == 0i64 { return Option.Some(i) }
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn js_preprocess_maps(code: str, vars: Vec<(str, str)>) -> str {
+    let out: str = ""
+    let b: [u8] = code
+    let i: u64 = 0u64
+    while i < b.len() {
+        if js_starts_at(code, i, "new Map(") {
+            let open: u64 = i + 7u64;
+            match js_find_matching_paren(code, open) {
+                .Some(close) => {
+                    let mut_inner: str = code[open + 1u64..close].trim().clone()
+                    if mut_inner.len() == 0u64 { mut_inner = "[]" }
+                    let inner_js: str = js_to_json_vars(mut_inner, vars.clone())
+                    let parsed: Json = match json_decode_raw(inner_js, false) { .Ok(v) => v, .Err(_) => Json.List { items: [] } }
+                    let obj: Json = js_pairs_to_object(parsed)
+                    out.push(js_py_dumps(obj))
+                    i = close + 1u64
+                    continue
+                },
+                .None => {},
+            }
+        }
+        let dec: (u32, u64) = utf8_at(code, i)
+        out.push(code[i..i + dec.1])
+        i += dec.1
+    }
+    out
+}
+
+priv fn js_pairs_to_object(v: Json) -> Json {
+    let keys: Vec<str> = []
+    let vals: Vec<Json> = []
+    match v {
+        Json.List { items } => {
+            for item in items {
+                match item {
+                    Json.List { items: pair } => {
+                        if pair.len() >= 2u64 {
+                            let k: str = match pair[0].clone() {
+                                Json.Str { v: sv } => sv,
+                                Json.Num { text, is_int } => text,
+                                _ => "",
+                            }
+                            let mut_found: bool = false
+                            for j in 0..keys.len() {
+                                if keys[j] == k {
+                                    vals[j] = pair[1].clone()
+                                    mut_found = true
+                                    break
+                                }
+                            }
+                            if !mut_found {
+                                keys.push(k)
+                                vals.push(pair[1].clone())
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    Json.Object { keys: keys, values: vals }
+}
+
+pub fn js_py_dumps(v: Json) -> str {
+    let out: str = ""
+    match v {
+        Json.Null => { out = "null" },
+        Json.Bool { v: b } => { out = if b { "true" } else { "false" } },
+        Json.Num { text, is_int } => { out = text.clone() },
+        Json.Str { v: s } => { out = json_escape_py(s) },
+        Json.List { items } => {
+            let parts: Vec<str> = []
+            for it in items { parts.push(js_py_dumps(it.clone())) }
+            out = "[${std.text.join(parts, ", ")}]"
+        },
+        Json.Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() {
+                parts.push("${json_escape_py(keys[i])}: ${js_py_dumps(values[i].clone())}")
+            }
+            out = "{${std.text.join(parts, ", ")}}"
+        },
+    }
+    out.clone()
+}
+
+priv fn json_escape_py(s: str) -> str {
+    let out: str = "\""
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c < 32u8 { out.push("\\u00${std.enc.hex_str([c])}") }
+        else if c < 128u8 { std.text.push_byte(mut out, c) }
+        else {
+            let dec: (u32, u64) = utf8_at(s, i)
+            out.push(s[i..i + dec.1])
+            i += dec.1
+            continue
+        }
+        i += 1u64
+    }
+    out.push("\"")
+    out
+}
+
+priv fn js_preprocess_dates(code: str) -> str {
+    let out: str = ""
+    let b: [u8] = code
+    let i: u64 = 0u64
+    while i < b.len() {
+        if js_starts_at(code, i, "new Date(") {
+            let qpos: u64 = i + 9u64
+            let q: u8 = b[qpos]
+            if q == '"' || q == '\'' || q == '`' {
+                match js_find_unescaped(code, q, qpos + 1u64) {
+                    .Some(close) => {
+                        if close + 1u64 < b.len() && b[close + 1u64] == ')' {
+                            out.push(code[qpos..close + 1u64])
+                            i = close + 2u64
+                            continue
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        let dec: (u32, u64) = utf8_at(code, i)
+        out.push(code[i..i + dec.1])
+        i += dec.1
+    }
+    out
+}
+
+priv fn js_skip_ws_comments(s: str, from: u64) -> u64 {
+    let b: [u8] = s
+    let i: u64 = from
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { i += 1u64; continue }
+        if c == '/' && i + 1u64 < b.len() && b[i + 1u64] == '*' {
+            match find_substr(s, "*/", i + 2u64) {
+                .Some(e) => { i = e + 2u64; continue },
+                .None => { i = b.len(); continue },
+            }
+        }
+        if c == '/' && i + 1u64 < b.len() && b[i + 1u64] == '/' {
+            while i < b.len() && b[i] != '\n' && b[i] != '\r' && !(b[i] == 0xE2u8 && i + 2u64 < b.len() && b[i + 1u64] == 0x80u8 && (b[i + 2u64] == 0xA8u8 || b[i + 2u64] == 0xA9u8)) { i += 1u64 }
+            if i < b.len() {
+                if b[i] == '\r' && i + 1u64 < b.len() && b[i + 1u64] == '\n' { i += 2u64 }
+                else if b[i] == 0xE2u8 { i += 3u64 }
+                else { i += 1u64 }
+            }
+            continue
+        }
+        break
+    }
+    i
+}
+
+priv fn js_process_escape(content: str) -> str {
+    let out: str = ""
+    let b: [u8] = content
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == '"' {
+            out.push("\\\"")
+            i += 1u64
+            continue
+        }
+        if c == '\\' && i + 1u64 < b.len() {
+            let e: u8 = b[i + 1u64]
+            if e == '"' || e == '\\' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' || e == 'u' {
+                out.push("\\")
+                std.text.push_byte(mut out, e)
+            } else if e == 'x' {
+                out.push("\\u00")
+            } else if e == '\n' {
+            } else if e < 128u8 {
+                std.text.push_byte(mut out, e)
+            } else {
+                let dec_e: (u32, u64) = utf8_at(content, i + 1u64)
+                out.push(content[i + 1u64..i + 1u64 + dec_e.1])
+                i += 1u64 + dec_e.1
+                continue
+            }
+            i += 2u64
+            continue
+        }
+        let dec: (u32, u64) = utf8_at(content, i)
+        out.push(content[i..i + dec.1])
+        i += dec.1
+    }
+    out
+}
+
+priv fn js_template_substitute(content: str, vars: Vec<(str, str)>) -> str {
+    let out: str = ""
+    let b: [u8] = content
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == '$' && i + 1u64 < b.len() && b[i + 1u64] == '{' {
+            let j: u64 = i + 2u64
+            while j < b.len() && b[j] != '}' { j += 1u64 }
+            if j < b.len() {
+                let expr: str = content[i + 2u64..j].clone()
+                let evaluated: str = js_to_json_vars(expr, vars.clone())
+                if evaluated.starts_with("\"") {
+                    match json_decode_raw(evaluated.clone(), false) {
+                        .Ok(Json.Str { v: sv }) => out.push(sv),
+                        .Ok(_) => out.push(evaluated.clone()),
+                        .Err(_) => out.push(evaluated.clone()),
+                    }
+                } else {
+                    out.push(evaluated.clone())
+                }
+                i = j + 1u64
+                continue
+            }
+        }
+        let dec: (u32, u64) = utf8_at(content, i)
+        out.push(content[i..i + dec.1])
+        i += dec.1
+    }
+    out
+}
+
+priv fn js_var_lookup(vars: Vec<(str, str)>, name: str) -> Option<str> {
+    for v in vars {
+        if v.0 == name { return Option.Some(v.1.clone()) }
+    }
+    Option.None
+}
+
+priv fn js_is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+priv fn js_is_ident_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '.'
+}
+
+pub fn js_main_scan(code: str, vars: Vec<(str, str)>) -> str {
+    let out: str = ""
+    let b: [u8] = code
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == '\'' || c == '"' || c == '`' {
+            match js_find_unescaped(code, c, i + 1u64) {
+                .Some(close) => {
+                    let mut_content: str = code[i + 1u64..close].clone()
+                    if c == '`' {
+                        mut_content = js_template_substitute(mut_content, vars.clone())
+                    }
+                    let escaped: str = js_process_escape(mut_content)
+                    out.push("\"")
+                    out.push(escaped)
+                    out.push("\"")
+                    i = close + 1u64
+                    continue
+                },
+                .None => {},
+            }
+        }
+        if c == '/' && i + 1u64 < b.len() && (b[i + 1u64] == '*' || b[i + 1u64] == '/') {
+            i = js_skip_ws_comments(code, i)
+            continue
+        }
+        if c == ',' {
+            let j: u64 = js_skip_ws_comments(code, i + 1u64)
+            if j < b.len() && (b[j] == ']' || b[j] == '}') {
+                i += 1u64
+                continue
+            }
+            out.push(",")
+            i += 1u64
+            continue
+        }
+        if c == '!' {
+            while i < b.len() && b[i] == '!' { i += 1u64 }
+            continue
+        }
+        if c >= '0' && c <= '9' {
+            let mut_end: u64 = i
+            if c == '0' && i + 1u64 < b.len() && (b[i + 1u64] == 'x' || b[i + 1u64] == 'X') {
+                let hs: u64 = i + 2u64
+                let mut_k: u64 = hs
+                let mut_val: i64 = 0i64
+                while mut_k < b.len() {
+                    match hex_digit_u32(b[mut_k]) {
+                        .Some(d) => { mut_val = mut_val * 16i64 + d.to_i64(); mut_k += 1u64 },
+                        .None => break,
+                    }
+                }
+                if mut_k > hs {
+                    let j: u64 = js_skip_ws_comments(code, mut_k)
+                    if j < b.len() && b[j] == ':' {
+                        out.push("\"${std.text.show(mut_val)}\":")
+                        i = j + 1u64
+                    } else {
+                        out.push(std.text.show(mut_val))
+                        i = mut_k
+                    }
+                    continue
+                }
+            }
+            if c == '0' && i + 1u64 < b.len() && b[i + 1u64] >= '0' && b[i + 1u64] <= '7' {
+                let mut_k: u64 = i
+                let mut_val: i64 = 0i64
+                let prev_dot: bool = i > 0u64 && b[i - 1u64] == '.'
+                while mut_k < b.len() && b[mut_k] >= '0' && b[mut_k] <= '7' {
+                    mut_val = mut_val * 8i64 + (b[mut_k] - '0').to_i64()
+                    mut_k += 1u64
+                }
+                if !prev_dot && !(mut_k < b.len() && b[mut_k] >= '8' && b[mut_k] <= '9') {
+                    let j: u64 = js_skip_ws_comments(code, mut_k)
+                    if j < b.len() && b[j] == ':' {
+                        out.push("\"${std.text.show(mut_val)}\":")
+                        i = j + 1u64
+                    } else {
+                        out.push(std.text.show(mut_val))
+                        i = mut_k
+                    }
+                    continue
+                }
+            }
+            while mut_end < b.len() && b[mut_end] >= '0' && b[mut_end] <= '9' { mut_end += 1u64 }
+            let digits: str = code[i..mut_end].clone()
+            let j: u64 = js_skip_ws_comments(code, mut_end)
+            if j < b.len() && b[j] == ':' {
+                out.push("\"${digits}\":")
+                i = j + 1u64
+            } else {
+                out.push(digits)
+                i = mut_end
+            }
+            continue
+        }
+        if js_is_ident_start(c) {
+            let prev_digit: bool = i > 0u64 && b[i - 1u64] >= '0' && b[i - 1u64] <= '9'
+            if !(prev_digit && (c == 'e' || c == 'E')) {
+                let mut_end: u64 = i + 1u64
+                while mut_end < b.len() && js_is_ident_char(b[mut_end]) { mut_end += 1u64 }
+                let word: str = code[i..mut_end].clone()
+                if word == "true" || word == "false" || word == "null" {
+                    out.push(word)
+                    i = mut_end
+                    continue
+                }
+                if word == "undefined" {
+                    out.push("null")
+                    i = mut_end
+                    continue
+                }
+                if word == "void" {
+                    let j: u64 = js_skip_ws_comments(code, mut_end)
+                    if j < b.len() && b[j] == '0' {
+                        out.push("null")
+                        i = j + 1u64
+                        continue
+                    }
+                }
+                match js_var_lookup(vars.clone(), word.clone()) {
+                    .Some(v) => {
+                        match json_decode_raw(v.clone(), false) {
+                            .Ok(_) => out.push(v),
+                            .Err(_) => out.push(json_escape_py(v)),
+                        }
+                        i = mut_end
+                        continue
+                    },
+                    .None => {},
+                }
+                out.push(json_escape_py(word))
+                i = mut_end
+                continue
+            }
+        }
+        let dec: (u32, u64) = utf8_at(code, i)
+        out.push(code[i..i + dec.1])
+        i += dec.1
+    }
+    out
+}
+
+pub fn extract_attributes(html_text: str) -> Vec<(str, Option<str>)> {
+    parse_tag_attrs(html_text)
+}
+
+pub fn html_lower_ascii(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            std.text.push_byte(mut out, c + 32u8)
+            i += 1u64
+        } else if c < 128u8 {
+            std.text.push_byte(mut out, c)
+            i += 1u64
+        } else {
+            let dec: (u32, u64) = utf8_at(s, i)
+            out.push(s[i..i + dec.1])
+            i += dec.1
+        }
+    }
+    out
+}
+
+priv fn is_tag_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ':' || c == '-' || c == '.'
+}
+
+priv fn is_attr_name_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '-' || c == '.'
+}
+
+pub fn parse_tag_attrs(html_text: str) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    let b: [u8] = html_text
+    let i: u64 = 0u64
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1u64 }
+    if i >= b.len() || b[i] != '<' { return out }
+    i += 1u64
+    if i >= b.len() || !is_tag_char(b[i]) { return out }
+    while i < b.len() && is_tag_char(b[i]) { i += 1u64 }
+    while i < b.len() {
+        while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1u64 }
+        if i >= b.len() { break }
+        if b[i] == '>' { break }
+        if b[i] == '/' { i += 1u64; continue }
+        if !is_attr_name_char(b[i]) {
+            return []
+        }
+        let ns: u64 = i
+        while i < b.len() && is_attr_name_char(b[i]) { i += 1u64 }
+        let name: str = html_lower_ascii(html_text[ns..i])
+        while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1u64 }
+        let mut_val: Option<str> = Option.None
+        if i < b.len() && b[i] == '=' {
+            i += 1u64
+            while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1u64 }
+            if i >= b.len() { mut_val = Option.Some("") }
+            else if b[i] == '"' || b[i] == '\'' {
+                let q: u8 = b[i]
+                i += 1u64
+                let vs: u64 = i
+                while i < b.len() && b[i] != q { i += 1u64 }
+                let raw: str = html_text[vs..i].clone()
+                if i < b.len() { i += 1u64 }
+                mut_val = Option.Some(html_decode_entities(raw))
+            } else {
+                let vs: u64 = i
+                while i < b.len() && !(b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r' || b[i] == '>') { i += 1u64 }
+                mut_val = Option.Some(html_decode_entities(html_text[vs..i].clone()))
+            }
+        }
+        let mut_found: bool = false
+        for k in 0..out.len() {
+            if out[k].0 == name {
+                out[k] = (name.clone(), mut_val.clone())
+                mut_found = true
+                break
+            }
+        }
+        if !mut_found {
+            out.push((name.clone(), mut_val.clone()))
+        }
+    }
+    out
+}
+
+pub fn get_element_text_and_html_by_tag(tag: str, html_text: str) -> Result<(str, str), str> {
+    let open_pat: str = "<${tag}"
+    let b: [u8] = html_text
+    let whole_start: u64 = match find_substr(html_text, open_pat, 0u64) {
+        .Some(v) => v,
+        .None => return Result.Err("opening ${tag} tag not found"),
+    }
+    let gt_rel: u64 = match find_substr(html_text, ">", whole_start) {
+        .Some(v) => v,
+        .None => return Result.Err("malformed opening ${tag} tag"),
+    }
+    let content_start: u64 = gt_rel + 1u64
+    let stack: Vec<str> = [tag.clone()]
+    let pos: u64 = content_start
+    while pos < b.len() {
+        let lt: u64 = match find_substr(html_text, "<", pos) {
+            .Some(v) => v,
+            .None => break,
+        }
+        if lt + 1u64 >= b.len() { break }
+        let nc: u8 = b[lt + 1u64]
+        if nc == '!' || nc == '?' {
+            pos = lt + 1u64
+            continue
+        }
+        let closing: bool = nc == '/'
+        let mut_j: u64 = lt + 1u64
+        if closing { mut_j += 1u64 }
+        while mut_j < b.len() && (b[mut_j] == ' ' || b[mut_j] == '\t' || b[mut_j] == '\n' || b[mut_j] == '\r') { mut_j += 1u64 }
+        let ns: u64 = mut_j
+        while mut_j < b.len() && is_tag_char(b[mut_j]) { mut_j += 1u64 }
+        let tname: str = html_lower_ascii(html_text[ns..mut_j])
+        let gt2: u64 = match find_substr(html_text, ">", lt) {
+            .Some(v) => v,
+            .None => return Result.Err("unexpected end of html"),
+        }
+        if closing {
+            let mut_k: i64 = stack.len().to_i64() - 1i64
+            while mut_k >= 0i64 {
+                if stack[mut_k.to_u64()] == tname {
+                    let newlen: u64 = mut_k.to_u64()
+                    let trimmed: Vec<str> = []
+                    for q in 0..newlen { trimmed.push(stack[q].clone()) }
+                    stack = trimmed
+                    break
+                }
+                mut_k -= 1i64
+            }
+            if stack.len() == 0u64 {
+                return Result.Ok((html_text[content_start..lt].clone(), html_text[whole_start..gt2 + 1u64].clone()))
+            }
+        } else {
+            let self_close: bool = gt2 > lt && b[gt2 - 1u64] == '/'
+            if !self_close {
+                stack.push(tname.clone())
+            }
+        }
+        pos = gt2 + 1u64
+    }
+    Result.Err("closing ${tag} tag not found")
+}
+
+pub fn find_substr(s: str, needle: str, from: u64) -> Option<u64> {
+    let sb: [u8] = s
+    let nb: [u8] = needle
+    if nb.len() == 0u64 { return Option.Some(from) }
+    if from + nb.len() > sb.len() { return Option.None }
+    let mut_i: u64 = from
+    while mut_i + nb.len() <= sb.len() {
+        let mut_ok: bool = true
+        for k in 0..nb.len() {
+            if sb[mut_i + k] != nb[k] { mut_ok = false; break }
+        }
+        if mut_ok { return Option.Some(mut_i) }
+        mut_i += 1u64
+    }
+    Option.None
+}
+
+pub fn get_elements_text_and_html_by_attribute(attribute: str, value: str, html_text: str, tag: Option<str>, escape_value: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if value.len() == 0u64 { return out }
+    let b: [u8] = html_text
+    let mut_i: u64 = 0u64
+    while mut_i < b.len() {
+        let lt: u64 = match find_substr(html_text, "<", mut_i) {
+            .Some(v) => v,
+            .None => break,
+        }
+        if lt + 1u64 >= b.len() { break }
+        let mut_j: u64 = lt + 1u64
+        if !is_tag_char(b[mut_j]) { mut_i = lt + 1u64; continue }
+        let ns: u64 = mut_j
+        while mut_j < b.len() && is_tag_char(b[mut_j]) { mut_j += 1u64 }
+        let tname_raw: str = html_text[ns..mut_j].clone()
+        let tname: str = html_lower_ascii(tname_raw)
+        let gt: u64 = match find_substr(html_text, ">", lt) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let tag_slice: str = html_text[lt..gt + 1u64].clone()
+        let attrs: Vec<(str, Option<str>)> = parse_tag_attrs(tag_slice)
+        let tag_ok: bool = match tag {
+            .None => true,
+            .Some(t) => t == tname,
+        }
+        if tag_ok {
+            for a in attrs.clone() {
+                if a.0 == attribute {
+                    match a.1 {
+                        .Some(av) => {
+                            let matched: bool = if escape_value { av == value } else { re_pcre(value).is_match(std.bytes.of_str(av)) }
+                            if matched {
+                                let sub: str = html_text[lt..b.len()].clone()
+                                match get_element_text_and_html_by_tag(tname_raw, sub) {
+                                    .Ok(pair) => {
+                                        let content: str = strip_wrapping_quotes(pair.0)
+                                        let decoded: str = unescape_html(content)
+                                        out.push((decoded, pair.1.clone()))
+                                    },
+                                    .Err(_) => {},
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+        mut_i = gt + 1u64
+    }
+    out
+}
+
+priv fn strip_wrapping_quotes(s: str) -> str {
+    if s.len() >= 2u64 {
+        let f: u8 = s.byte(0u64)
+        let l: u8 = s.byte(s.len() - 1u64)
+        if (f == '"' && l == '"') || (f == '\'' && l == '\'') {
+            return s[1u64..s.len() - 1u64].clone()
+        }
     }
     s.clone()
 }
 
-pub fn sanitize_path(s: str) -> str {
-    s.clone()
-}
-
-pub fn sanitize_url(url: str) -> str {
-    url.clone()
-}
-
-pub fn expand_path(s: str) -> str {
-    s.clone()
-}
-
-pub fn clean_html(html_text: str) -> str {
-    html_text.clone()
-}
-
-pub fn extract_attributes(html_text: str) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
+pub fn get_elements_by_attribute(attribute: str, value: str, html_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in get_elements_text_and_html_by_attribute(attribute, value, html_text, Option.None, true) {
+        out.push(pair.0.clone())
+    }
     out
 }
 
-pub fn js_to_json(code: str) -> str {
-    code.clone()
+pub fn get_elements_html_by_attribute(attribute: str, value: str, html_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in get_elements_text_and_html_by_attribute(attribute, value, html_text, Option.None, true) {
+        out.push(pair.1.clone())
+    }
+    out
 }
 
+pub fn get_element_by_attribute(attribute: str, value: str, html_text: str) -> Option<str> {
+    let items: Vec<str> = get_elements_by_attribute(attribute, value, html_text)
+    if items.len() > 0u64 { Option.Some(items[0].clone()) } else { Option.None }
+}
+
+pub fn get_element_html_by_attribute(attribute: str, value: str, html_text: str) -> Option<str> {
+    let items: Vec<str> = get_elements_html_by_attribute(attribute, value, html_text)
+    if items.len() > 0u64 { Option.Some(items[0].clone()) } else { Option.None }
+}
+
+priv fn class_attr_matches(attr_val: str, class_name: str) -> bool {
+    let parts: Vec<str> = attr_val.split_whitespace()
+    for p in parts {
+        if p == class_name { return true }
+    }
+    false
+}
+
+pub fn get_elements_by_class(class_name: str, html_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pairs: Vec<(str, str)> = get_elements_text_and_html_by_attribute("class", class_name, html_text, Option.None, false)
+    let _ = pairs
+    let b: [u8] = html_text
+    let mut_i: u64 = 0u64
+    while mut_i < b.len() {
+        let lt: u64 = match find_substr(html_text, "<", mut_i) {
+            .Some(v) => v,
+            .None => break,
+        }
+        if lt + 1u64 >= b.len() { break }
+        let mut_j: u64 = lt + 1u64
+        if !is_tag_char(b[mut_j]) { mut_i = lt + 1u64; continue }
+        let ns: u64 = mut_j
+        while mut_j < b.len() && is_tag_char(b[mut_j]) { mut_j += 1u64 }
+        let tname_raw: str = html_text[ns..mut_j].clone()
+        let gt: u64 = match find_substr(html_text, ">", lt) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let tag_slice: str = html_text[lt..gt + 1u64].clone()
+        let attrs: Vec<(str, Option<str>)> = parse_tag_attrs(tag_slice)
+        for a in attrs {
+            if a.0 == "class" {
+                match a.1 {
+                    .Some(av) => {
+                        if class_attr_matches(av, class_name) {
+                            let sub: str = html_text[lt..b.len()].clone()
+                            match get_element_text_and_html_by_tag(tname_raw, sub) {
+                                .Ok(pair) => {
+                                    out.push(unescape_html(strip_wrapping_quotes(pair.0)))
+                                },
+                                .Err(_) => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        mut_i = gt + 1u64
+    }
+    out
+}
+
+pub fn get_elements_html_by_class(class_name: str, html_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = html_text
+    let mut_i: u64 = 0u64
+    while mut_i < b.len() {
+        let lt: u64 = match find_substr(html_text, "<", mut_i) {
+            .Some(v) => v,
+            .None => break,
+        }
+        if lt + 1u64 >= b.len() { break }
+        let mut_j: u64 = lt + 1u64
+        if !is_tag_char(b[mut_j]) { mut_i = lt + 1u64; continue }
+        let ns: u64 = mut_j
+        while mut_j < b.len() && is_tag_char(b[mut_j]) { mut_j += 1u64 }
+        let tname_raw: str = html_text[ns..mut_j].clone()
+        let gt: u64 = match find_substr(html_text, ">", lt) {
+            .Some(v) => v,
+            .None => break,
+        }
+        let tag_slice: str = html_text[lt..gt + 1u64].clone()
+        let attrs: Vec<(str, Option<str>)> = parse_tag_attrs(tag_slice)
+        for a in attrs {
+            if a.0 == "class" {
+                match a.1 {
+                    .Some(av) => {
+                        if class_attr_matches(av, class_name) {
+                            let sub: str = html_text[lt..b.len()].clone()
+                            match get_element_text_and_html_by_tag(tname_raw, sub) {
+                                .Ok(pair) => out.push(pair.1.clone()),
+                                .Err(_) => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        mut_i = gt + 1u64
+    }
+    out
+}
+
+pub fn get_element_by_class(class_name: str, html_text: str) -> Option<str> {
+    let items: Vec<str> = get_elements_by_class(class_name, html_text)
+    if items.len() > 0u64 { Option.Some(items[0].clone()) } else { Option.None }
+}
+
+pub fn get_element_html_by_class(class_name: str, html_text: str) -> Option<str> {
+    let items: Vec<str> = get_elements_html_by_class(class_name, html_text)
+    if items.len() > 0u64 { Option.Some(items[0].clone()) } else { Option.None }
+}
+
+pub fn render_table(header: Vec<str>, data: Vec<Vec<str>>, delim: Option<str>, extra_gap: u64, hide_empty: bool) -> str {
+    let max_lens: Vec<u64> = if hide_empty { table_max_lens(data.clone()) } else { [] }
+    let header_f: Vec<str> = filter_row(header, max_lens)
+    let data_f: Vec<Vec<str>> = []
+    for row in data { data_f.push(filter_row(row, max_lens)) }
+    let mut_table: Vec<Vec<str>> = [header_f.clone()]
+    for row in data_f.clone() { mut_table.push(row.clone()) }
+    let lens: Vec<u64> = table_max_lens(mut_table.clone())
+    let gap: u64 = extra_gap + 1u64
+    let mut_table2: Vec<Vec<str>> = []
+    match delim {
+        .Some(d) => {
+            mut_table2.push(header_f.clone())
+            let sep_row: Vec<str> = []
+            for ml in lens { sep_row.push(std.text.repeat(d, ml + gap)) }
+            if sep_row.len() > 0u64 {
+                let last: u64 = sep_row.len() - 1u64
+                let s0: str = sep_row[last]
+                let cut: u64 = gap * d.len()
+                let cutv: u64 = if cut < s0.len() { cut } else { s0.len() }
+                sep_row[last] = s0[0..s0.len() - cutv].clone()
+            }
+            mut_table2.push(sep_row)
+            for row in data_f.clone() { mut_table2.push(row.clone()) }
+        },
+        .None => {
+            for row in mut_table.clone() { mut_table2.push(row.clone()) }
+        },
+    }
+    let lines: Vec<str> = []
+    for row in mut_table2 {
+        let mut_row: Vec<str> = row.clone()
+        for pos in 0..mut_row.len() {
+            let text: str = mut_row[pos].clone()
+            let w: u64 = text_width(text)
+            let mlen: u64 = if pos < lens.len() { lens[pos] } else { 0u64 }
+            if text.contains("\t") {
+                let padn: u64 = if mlen > w { mlen - w } else { 0u64 }
+                let replaced: str = text.replace("\t", std.text.repeat(" ", padn))
+                mut_row[pos] = "${replaced}${std.text.repeat(" ", gap)}"
+            } else {
+                let total: u64 = if mlen + gap > w { mlen + gap - w } else { 0u64 }
+                mut_row[pos] = "${text}${std.text.repeat(" ", total)}"
+            }
+        }
+        let joined: str = std.text.join(mut_row, "")
+        lines.push(joined.trim_end().clone())
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn text_width(s: str) -> u64 {
+    let n: u64 = 0u64
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == '\t' { i += 1u64; continue }
+        let dec: (u32, u64) = utf8_at(s, i)
+        let _ = dec
+        n += 1u64
+        i += dec.1
+    }
+    n
+}
+
+priv fn table_max_lens(table: Vec<Vec<str>>) -> Vec<u64> {
+    let cols: u64 = 0u64
+    for row in table.clone() {
+        if row.len() > cols { cols = row.len() }
+    }
+    let lens: Vec<u64> = []
+    for c in 0..cols {
+        let m: u64 = 0u64
+        for row in table.clone() {
+            if c < row.len() {
+                let w: u64 = text_width(row[c].clone())
+                if w > m { m = w }
+            }
+        }
+        lens.push(m)
+    }
+    lens
+}
+
+priv fn filter_row(row: Vec<str>, filter_array: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..row.len() {
+        let take: bool = if i < filter_array.len() { filter_array[i] > 0u64 } else { true }
+        if take { out.push(row[i].clone()) }
+    }
+    out
+}
+
+pub fn merge_dicts_ytdlp(dicts: Vec<Info>) -> Info {
+    let merged: Info = Info.new()
+    for d in dicts {
+        let entries: Vec<(str, Json)> = d.entries()
+        for e in entries {
+            let k: str = e.0
+            let v: Json = e.1
+            let v_none: bool = v is Json.Null
+            let v_str: bool = v is Json.Str { .. }
+            let existing: Option<Json> = merged.get(k)
+            let mut_set: bool = false
+            if !v_none && existing.is_none() {
+                mut_set = true
+            } else {
+                match existing {
+                    .Some(ev) => {
+                        if v_str {
+                            match ev {
+                                Json.Str { v: s } => { if s.len() == 0u64 { mut_set = true } },
+                                _ => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if mut_set {
+                merged.set(k, v)
+            }
+        }
+    }
+    merged
+}
+
+pub struct IntOrNonePartial {
+    pub scale: f64,
+}
+
+pub fn int_or_none_partial(scale: f64) -> IntOrNonePartial {
+    IntOrNonePartial { scale: scale }
+}
+
+pub fn IntOrNonePartial.apply(p: IntOrNonePartial, v: i64) -> i64 {
+    (v.to_f64() * p.scale).to_i64()
+}
+
+pub struct LazyList {
+    pub src: Vec<i64>,
+    pub infinite: bool,
+    pub cache: Vec<i64>,
+    pub reversed: bool,
+}
+
+pub fn LazyList.from_vec(items: Vec<i64>) -> LazyList {
+    LazyList { src: items.clone(), infinite: false, cache: [], reversed: false }
+}
+
+pub fn LazyList.from_range(n: i64) -> LazyList {
+    let items: Vec<i64> = []
+    let i: i64 = 0i64
+    while i < n { items.push(i); i += 1i64 }
+    LazyList { src: items.clone(), infinite: false, cache: [], reversed: false }
+}
+
+pub fn LazyList.count() -> LazyList {
+    LazyList { src: [], infinite: true, cache: [], reversed: false }
+}
+
+pub fn LazyList.with_reverse(ll: LazyList, rev: bool) -> LazyList {
+    LazyList { src: ll.src.clone(), infinite: ll.infinite, cache: ll.cache.clone(), reversed: rev }
+}
+
+pub fn LazyList.reversed(ll: LazyList) -> LazyList {
+    LazyList { src: ll.src.clone(), infinite: ll.infinite, cache: ll.cache.clone(), reversed: !ll.reversed }
+}
+
+pub fn LazyList.ensure(mut ll: LazyList, upto: u64) {
+    while ll.cache.len() <= upto {
+        let idx: u64 = ll.cache.len()
+        if ll.infinite {
+            ll.cache.push(idx.to_i64())
+        } else if idx < ll.src.len() {
+            ll.cache.push(ll.src[idx])
+        } else {
+            break
+        }
+    }
+}
+
+pub fn LazyList.exhaust(mut ll: LazyList) -> Vec<i64> {
+    if !ll.infinite {
+        ll.ensure(ll.src.len())
+    }
+    if ll.reversed {
+        let out: Vec<i64> = []
+        let i: i64 = ll.cache.len().to_i64() - 1i64
+        while i >= 0i64 { out.push(ll.cache[i.to_u64()]); i -= 1i64 }
+        out
+    } else {
+        ll.cache.clone()
+    }
+}
+
+pub fn LazyList.get(mut ll: LazyList, idx: i64) -> Option<i64> {
+    let mut_idx: i64 = if ll.reversed { -idx - 1i64 } else { idx }
+    if mut_idx < 0i64 {
+        let _ = ll.exhaust()
+        let n: i64 = ll.cache.len().to_i64()
+        let real: i64 = n + mut_idx
+        if real < 0i64 || real >= n { return Option.None }
+        return Option.Some(ll.cache[real.to_u64()])
+    }
+    ll.ensure(mut_idx.to_u64())
+    if mut_idx.to_u64() < ll.cache.len() { Option.Some(ll.cache[mut_idx.to_u64()]) } else { Option.None }
+}
+
+pub fn LazyList.len(mut ll: LazyList) -> u64 {
+    let v: Vec<i64> = ll.exhaust()
+    v.len()
+}
+
+pub fn LazyList.is_empty(mut ll: LazyList) -> bool {
+    if ll.reversed {
+        let v: Vec<i64> = ll.exhaust()
+        v.len() == 0u64
+    } else {
+        match ll.get(0i64) { .Some(_) => false, .None => true }
+    }
+}
+
+pub fn LazyList.slice(mut ll: LazyList, start: Option<i64>, stop: Option<i64>, step: i64) -> Vec<i64> {
+    let seq: Vec<i64> = ll.exhaust()
+    py_slice(seq, start, stop, step)
+}
+
+pub fn py_slice(seq: Vec<i64>, start: Option<i64>, stop: Option<i64>, step: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let n: i64 = seq.len().to_i64()
+    if step == 0i64 { return out }
+    if step > 0i64 {
+        let mut_s: i64 = match start { .Some(v) => v, .None => 0i64 }
+        let mut_e: i64 = match stop { .Some(v) => v, .None => n }
+        if mut_s < 0i64 { mut_s += n }
+        if mut_e < 0i64 { mut_e += n }
+        if mut_s < 0i64 { mut_s = 0i64 }
+        if mut_e > n { mut_e = n }
+        if mut_e < 0i64 { mut_e = 0i64 }
+        let mut_i: i64 = mut_s
+        while mut_i < mut_e {
+            out.push(seq[mut_i.to_u64()])
+            mut_i += step
+        }
+    } else {
+        let mut_s: i64 = match start { .Some(v) => v, .None => n - 1i64 }
+        let mut_e: i64 = match stop { .Some(v) => v, .None => -1i64 }
+        if mut_s < 0i64 { mut_s += n }
+        if mut_s >= n { mut_s = n - 1i64 }
+        if mut_s < -1i64 { mut_s = -1i64 }
+        if stop is .Some(_) {
+            if mut_e < 0i64 { mut_e += n }
+            if mut_e < -1i64 { mut_e = -1i64 }
+            if mut_e >= n { mut_e = n - 1i64 }
+        }
+        let mut_i: i64 = mut_s
+        while mut_i > mut_e {
+            out.push(seq[mut_i.to_u64()])
+            mut_i += step
+        }
+    }
+    out
+}
+
+pub fn LazyList.repr(mut ll: LazyList) -> str {
+    let v: Vec<i64> = ll.exhaust()
+    let parts: Vec<str> = []
+    for x in v { parts.push(std.text.show(x)) }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+pub struct OnDemandPagedList {
+    pub size: u64,
+    pub pagesize: u64,
+    pub cache: Vec<(u64, Vec<i64>)>,
+    pub pagecount: i64,
+}
+
+pub fn OnDemandPagedList.new(size: u64, pagesize: u64) -> OnDemandPagedList {
+    OnDemandPagedList { size: size, pagesize: pagesize, cache: [], pagecount: -1i64 }
+}
+
+pub fn OnDemandPagedList.getpage(mut pl: OnDemandPagedList, pagenum: u64) -> Vec<i64> {
+    for c in pl.cache.clone() {
+        if c.0 == pagenum { return c.1.clone() }
+    }
+    let page: Vec<i64> = []
+    if pl.pagecount < 0i64 || pagenum.to_i64() <= pl.pagecount {
+        let first: u64 = pagenum * pl.pagesize
+        let mut_upto: u64 = first + pl.pagesize
+        if mut_upto > pl.size { mut_upto = pl.size }
+        let mut_i: u64 = first
+        while mut_i < mut_upto {
+            page.push(mut_i.to_i64())
+            mut_i += 1u64
+        }
+    }
+    pl.cache.push((pagenum, page.clone()))
+    page
+}
+
+pub fn OnDemandPagedList.getslice(mut pl: OnDemandPagedList, start: Option<u64>, end: Option<u64>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let s0: u64 = match start { .Some(v) => v, .None => 0u64 }
+    match end {
+        .Some(e) => { if s0 >= e { return out } },
+        .None => {},
+    }
+    let mut_pagenum: u64 = s0 / pl.pagesize
+    while true {
+        let firstid: u64 = mut_pagenum * pl.pagesize
+        let nextfirstid: u64 = firstid + pl.pagesize
+        if s0 < nextfirstid {
+            let startv: u64 = if firstid <= s0 && s0 < nextfirstid { s0 % pl.pagesize } else { 0u64 }
+            let mut_endv: Option<u64> = Option.None
+            match end {
+                .Some(e) => {
+                    if firstid <= e && e <= nextfirstid {
+                        mut_endv = Option.Some(((e - 1u64) % pl.pagesize) + 1u64)
+                    }
+                },
+                .None => {},
+            }
+            let page_full: Vec<i64> = pl.getpage(mut_pagenum)
+            let page: Vec<i64> = py_slice_i64(page_full.clone(), Option.Some(startv.to_i64()), match mut_endv { .Some(e) => Option.Some(e.to_i64()), .None => Option.None }, 1i64)
+            for v in page.clone() { out.push(v) }
+            if page.len() + startv < pl.pagesize { break }
+            match end {
+                .Some(e) => { if e == nextfirstid { break } },
+                .None => {},
+            }
+        }
+        mut_pagenum += 1u64
+    }
+    out
+}
+
+priv fn py_slice_i64(seq: Vec<i64>, start: Option<i64>, stop: Option<i64>, step: i64) -> Vec<i64> {
+    py_slice(seq, start, stop, step)
+}
+
+pub struct InAdvancePagedList {
+    pub size: u64,
+    pub pagecount: u64,
+    pub pagesize: u64,
+    pub cache: Vec<(u64, Vec<i64>)>,
+}
+
+pub fn InAdvancePagedList.new(size: u64, pagecount: u64, pagesize: u64) -> InAdvancePagedList {
+    InAdvancePagedList { size: size, pagecount: pagecount, pagesize: pagesize, cache: [] }
+}
+
+pub fn InAdvancePagedList.getpage(mut pl: InAdvancePagedList, pagenum: u64) -> Vec<i64> {
+    for c in pl.cache.clone() {
+        if c.0 == pagenum { return c.1.clone() }
+    }
+    let page: Vec<i64> = []
+    if pagenum < pl.pagecount {
+        let first: u64 = pagenum * pl.pagesize
+        let mut_upto: u64 = first + pl.pagesize
+        if mut_upto > pl.size { mut_upto = pl.size }
+        let mut_i: u64 = first
+        while mut_i < mut_upto {
+            page.push(mut_i.to_i64())
+            mut_i += 1u64
+        }
+    }
+    pl.cache.push((pagenum, page.clone()))
+    page
+}
+
+pub fn InAdvancePagedList.getslice(mut pl: InAdvancePagedList, start: Option<u64>, end: Option<u64>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let s0: u64 = match start { .Some(v) => v, .None => 0u64 }
+    match end {
+        .Some(e) => { if s0 >= e { return out } },
+        .None => {},
+    }
+    let start_page: u64 = s0 / pl.pagesize
+    let end_page: u64 = match end {
+        .Some(e) => {
+            let a: u64 = e / pl.pagesize + 1u64
+            if a < pl.pagecount { a } else { pl.pagecount }
+        },
+        .None => pl.pagecount,
+    }
+    let mut_skip: u64 = s0 - start_page * pl.pagesize
+    let mut_more: Option<u64> = match end { .Some(e) => Option.Some(e - s0), .None => Option.None }
+    let mut_pagenum: u64 = start_page
+    while mut_pagenum < end_page {
+        let page_full: Vec<i64> = pl.getpage(mut_pagenum)
+        let mut_page: Vec<i64> = page_full.clone()
+        if mut_skip > 0u64 {
+            let cut: u64 = if mut_skip < mut_page.len() { mut_skip } else { mut_page.len() }
+            let trimmed: Vec<i64> = []
+            for q in cut..mut_page.len() { trimmed.push(mut_page[q]) }
+            mut_page = trimmed
+            mut_skip = 0u64
+        }
+        let mut_take: Option<u64> = Option.None
+        match mut_more {
+            .Some(m) => {
+                if mut_page.len() < m {
+                    mut_more = Option.Some(m - mut_page.len())
+                } else {
+                    mut_more = Option.Some(0u64)
+                    mut_take = Option.Some(m)
+                }
+            },
+            .None => {},
+        }
+        let mut_restrict: Option<i64> = match mut_take { .Some(m) => Option.Some(m.to_i64()), .None => Option.None }
+        let page: Vec<i64> = py_slice(mut_page.clone(), Option.None, mut_restrict, 1i64)
+        for v in page.clone() { out.push(v) }
+        match mut_more {
+            .Some(0u64) => break,
+            _ => {},
+        }
+        mut_pagenum += 1u64
+    }
+    out
+}
 pub fn match_str(expr: str, str_or_none: Option<str>) -> bool {
     let _ = str_or_none
     expr.len() > 0 && false
-}
-
-pub fn render_table(rows: Vec<Vec<str>>, header: bool) -> str {
-    let _ = rows
-    let _ = header
-    ""
 }
 
 pub fn ordered_set(items: Vec<str>) -> Vec<str> {
@@ -252,11 +1911,1418 @@ pub fn strftime_or_none(timestamp: Option<f64>, format: str) -> Option<str> {
     Option.Some(strftime_dt(dt, format))
 }
 
-pub fn smuggle_url(url: str, data: str) -> str {
-    let _ = data
-    url.clone()
+
+priv fn rfind_byte(s: str, c: u8) -> Option<u64> {
+    let b: [u8] = s
+    let i: i64 = b.len().to_i64() - 1i64
+    while i >= 0i64 {
+        if b[i.to_u64()] == c { return Option.Some(i.to_u64()) }
+        i -= 1i64
+    }
+    Option.None
+}
+
+pub fn remove_start(s: Option<str>, start: str) -> Option<str> {
+    match s {
+        .Some(v) => {
+            if v.starts_with(start) { Option.Some(v[start.len()..v.len()].clone()) } else { Option.Some(v.clone()) }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn remove_end(s: Option<str>, end: str) -> Option<str> {
+    match s {
+        .Some(v) => {
+            if end.len() > 0u64 && v.ends_with(end) { Option.Some(v[0..v.len() - end.len()].clone()) } else { Option.Some(v.clone()) }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn remove_quotes(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(v) => {
+            if v.len() < 2u64 { return Option.Some(v.clone()) }
+            let first: u8 = v.byte(0u64)
+            let last: u8 = v.byte(v.len() - 1u64)
+            if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+                Option.Some(v[1u64..v.len() - 1u64].clone())
+            } else {
+                Option.Some(v.clone())
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn hex_digit_u32(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return Option.Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return Option.Some((c - 'a' + 10u8).to_u32()) }
+    if c >= 'A' && c <= 'F' { return Option.Some((c - 'A' + 10u8).to_u32()) }
+    Option.None
+}
+
+pub fn uppercase_escape(s: str) -> str {
+    let out: str = ""
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == '\\' && i + 9u64 < b.len() && b[i + 1u64] == 'U' {
+            let v: u32 = 0u32
+            let ok: bool = true
+            for k in 0..8u64 {
+                match hex_digit_u32(b[i + 2u64 + k]) {
+                    .Some(d) => v = (v << 4u32) | d,
+                    .None => { ok = false; break },
+                }
+            }
+            if ok && v < 1114112u32 && (v < 55296u32 || v > 57343u32) {
+                std.text.push_scalar(mut out, v)
+                i += 10u64
+                continue
+            }
+        }
+        let dec_u: (u32, u64) = utf8_at(s, i)
+        out.push(s[i..i + dec_u.1])
+        i += dec_u.1
+    }
+    out
+}
+
+pub fn lowercase_escape(s: str) -> str {
+    let out: str = ""
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == '\\' && i + 5u64 < b.len() && b[i + 1u64] == 'u' {
+            let v: u32 = 0u32
+            let ok: bool = true
+            for k in 0..4u64 {
+                match hex_digit_u32(b[i + 2u64 + k]) {
+                    .Some(d) => v = (v << 4u32) | d,
+                    .None => { ok = false; break },
+                }
+            }
+            if ok && v < 111552u32 && (v < 55296u32 || v > 57343u32) {
+                std.text.push_scalar(mut out, v)
+                i += 6u64
+                continue
+            }
+        }
+        let dec_l: (u32, u64) = utf8_at(s, i)
+        out.push(s[i..i + dec_l.1])
+        i += dec_l.1
+    }
+    out
+}
+
+priv fn shell_safe(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '@' || c == '%' || c == '+' || c == '=' || c == ':' || c == ',' || c == '.' || c == '/' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn shell_quote_arg(s: str) -> str {
+    if shell_safe(s) { return s.clone() }
+    "'${s.replace("'", "'\"'\"'")}'"
+}
+
+pub fn shell_quote_args(args: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for a in args {
+        parts.push(shell_quote_arg(a))
+    }
+    std.text.join(parts, " ")
 }
 
 pub fn shell_quote(s: str) -> str {
-    s.clone()
+    shell_quote_arg(s)
+}
+
+pub fn args_to_str(args: Vec<str>) -> str {
+    shell_quote_args(args)
+}
+
+pub fn desktop_entry_localestring(s: str) -> str {
+    let out: str = ""
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == ' ' { out.push("\\s") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\\' { out.push("\\\\") }
+        else { out.push(s[i..i + 1u64]) }
+    }
+    out
+}
+
+pub fn split_ext(filename: str) -> (str, str) {
+    let sep: u64 = match rfind_byte(filename, '/') {
+        .Some(v) => v + 1u64,
+        .None => 0u64,
+    }
+    let dot: i64 = -1i64
+    let i: u64 = sep
+    let b: [u8] = filename
+    let first_non_dot: u64 = sep
+    let _ = first_non_dot
+    let seen_non_dot: bool = false
+    while i < b.len() {
+        if b[i] == '.' {
+            if seen_non_dot { dot = i.to_i64() }
+        } else {
+            seen_non_dot = true
+        }
+        i += 1u64
+    }
+    if dot < 0i64 {
+        return (filename.clone(), "")
+    }
+    let d: u64 = dot.to_u64()
+    (filename[0..d].clone(), filename[d..filename.len()].clone())
+}
+
+pub fn allowed_extension(ext_lower: str) -> bool {
+    let allowed: [str] = [
+    "3g2",
+    "3ga",
+    "3gp",
+    "aac",
+    "ac3",
+    "adts",
+    "aif",
+    "ape",
+    "asf",
+    "ass",
+    "asx",
+    "au",
+    "avif",
+    "bmp",
+    "description",
+    "dfxp",
+    "divx",
+    "dts",
+    "f4a",
+    "f4b",
+    "f4f",
+    "f4m",
+    "f4v",
+    "fs",
+    "gif",
+    "heic",
+    "ico",
+    "image",
+    "ism",
+    "isma",
+    "ismt",
+    "ismv",
+    "it",
+    "jfif",
+    "jng",
+    "jpe",
+    "jpeg",
+    "jpg",
+    "json",
+    "json3",
+    "jxl",
+    "lrc",
+    "m2t",
+    "m2ts",
+    "m2v",
+    "m3u",
+    "m3u8",
+    "m4b",
+    "m4r",
+    "m4s",
+    "m4v",
+    "meta",
+    "mhtml",
+    "mid",
+    "mk3d",
+    "mng",
+    "mod",
+    "mp1",
+    "mp2",
+    "mp2v",
+    "mp4a",
+    "mp4v",
+    "mpa",
+    "mpd",
+    "mpe",
+    "mpeg",
+    "mpeg1",
+    "mpeg2",
+    "mpeg4",
+    "mpg",
+    "mpga",
+    "mxf",
+    "oga",
+    "ogm",
+    "ogv",
+    "ogx",
+    "orig",
+    "part",
+    "png",
+    "qt",
+    "ra",
+    "rm",
+    "sami",
+    "sbv",
+    "scc",
+    "shn",
+    "smil",
+    "spx",
+    "srt",
+    "srv1",
+    "srv2",
+    "srv3",
+    "ssa",
+    "svg",
+    "swf",
+    "temp",
+    "tif",
+    "tiff",
+    "ts",
+    "tt",
+    "ttml",
+    "uncut",
+    "unknown_video",
+    "vid",
+    "vob",
+    "vorbis",
+    "vp9",
+    "vtt",
+    "wbmp",
+    "weba",
+    "webp",
+    "wma",
+    "wmv",
+    "xm",
+    "xml",
+    "ytdl",
+    ]
+    for a in allowed {
+        if a == ext_lower { return true }
+    }
+    false
+}
+
+pub fn sanitize_extension(ext: str, prepend: bool) -> Result<str, str> {
+    if ext.contains("/") || ext.contains("\\") {
+        return Result.Err("unsafe file extension: ${ext}")
+    }
+    if !prepend {
+        let last: str = match rfind_byte(ext, '.') {
+            .Some(v) => ext[v + 1u64..ext.len()].clone(),
+            .None => ext.clone(),
+        }
+        let last2: str = if last == "bin" { "unknown_video" } else { last }
+        let lowered: str = std.text.ascii_lower_str(last2)
+        if !allowed_extension(lowered) {
+            return Result.Err("unsafe file extension: ${last2}")
+        }
+        if last == "bin" {
+            return Result.Ok("unknown_video")
+        }
+    }
+    Result.Ok(ext.clone())
+}
+
+pub fn prepend_extension(filename: str, ext: str, expected_real_ext: Option<str>) -> Result<str, str> {
+    change_extension(true, filename, ext, expected_real_ext, true)
+}
+
+pub fn replace_extension(filename: str, ext: str, expected_real_ext: Option<str>) -> Result<str, str> {
+    change_extension(false, filename, ext, expected_real_ext, true)
+}
+
+pub fn prepend_extension_unchecked(filename: str, ext: str, expected_real_ext: Option<str>) -> Result<str, str> {
+    change_extension(true, filename, ext, expected_real_ext, false)
+}
+
+pub fn replace_extension_unchecked(filename: str, ext: str, expected_real_ext: Option<str>) -> Result<str, str> {
+    change_extension(false, filename, ext, expected_real_ext, false)
+}
+
+priv fn change_extension(prepend: bool, filename: str, ext: str, expected_real_ext: Option<str>, check: bool) -> Result<str, str> {
+    let pair: (str, str) = split_ext(filename)
+    let name: str = pair.0
+    let real_ext: str = pair.1
+    let mut_name: str = filename.clone()
+    let mut_ree: bool = false
+    match expected_real_ext {
+        .Some(e) => {
+            if real_ext.len() > 0u64 && real_ext[1u64..real_ext.len()] == e {
+                mut_name = name
+                mut_ree = true
+            } else if real_ext.len() == 0u64 {
+                mut_name = name
+                mut_ree = true
+            }
+        },
+        .None => {
+            mut_name = name
+            mut_ree = true
+        },
+    }
+    if mut_ree && prepend && real_ext.len() > 0u64 {
+        if check {
+            let se: str = match sanitize_extension(ext, true) {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            }
+            return Result.Ok("${mut_name}.${se}${real_ext}")
+        }
+        return Result.Ok("${mut_name}.${ext}${real_ext}")
+    }
+    if check {
+        let se: str = match sanitize_extension(ext, false) {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(e),
+        }
+        return Result.Ok("${mut_name}.${se}")
+    }
+    Result.Ok("${mut_name}.${ext}")
+}
+
+pub fn subtitles_filename(filename: str, sub_lang: str, sub_format: str, expected_real_ext: Option<str>) -> Result<str, str> {
+    replace_extension(filename, "${sub_lang}.${sub_format}", expected_real_ext)
+}
+
+pub fn fix_xml_ampersands(xml_str: str) -> str {
+    let out: str = ""
+    let b: [u8] = xml_str
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == '&' {
+            let rest: str = xml_str[i..xml_str.len()]
+            let keep: bool = rest.starts_with("&amp;") || rest.starts_with("&lt;") || rest.starts_with("&gt;") || rest.starts_with("&apos;") || rest.starts_with("&quot;")
+            let numeric: bool = fix_numeric_entity(rest)
+            if keep || numeric {
+                out.push("&")
+            } else {
+                out.push("&amp;")
+            }
+            i += 1u64
+            continue
+        }
+        out.push(xml_str[i..i + 1u64])
+        i += 1u64
+    }
+    out
+}
+
+priv fn fix_numeric_entity(rest: str) -> bool {
+    let b: [u8] = rest
+    if b.len() < 3u64 || b[0] != '&' || b[1] != '#' { return false }
+    let mut_i: u64 = 2u64
+    if mut_i < b.len() && b[mut_i] == 'x' {
+        mut_i += 1u64
+        let start: u64 = mut_i
+        while mut_i < b.len() && ((b[mut_i] >= '0' && b[mut_i] <= '9') || (b[mut_i] >= 'a' && b[mut_i] <= 'f') || (b[mut_i] >= 'A' && b[mut_i] <= 'F')) { mut_i += 1u64 }
+        return mut_i > start && mut_i < b.len() && b[mut_i] == ';'
+    }
+    let start: u64 = mut_i
+    while mut_i < b.len() && b[mut_i] >= '0' && b[mut_i] <= '9' { mut_i += 1u64 }
+    mut_i > start && mut_i < b.len() && b[mut_i] == ';'
+}
+
+pub fn unsmuggle_url(smug_url: str) -> (str, Option<Json>) {
+    if !smug_url.contains("#__youtubedl_smuggle") {
+        return (smug_url.clone(), Option.None)
+    }
+    let hash: u64 = match rfind_byte(smug_url, '#') {
+        .Some(v) => v,
+        .None => return (smug_url.clone(), Option.None),
+    }
+    let url: str = smug_url[0..hash].clone()
+    let sdata: str = smug_url[hash + 1u64..smug_url.len()].clone()
+    let pairs: Vec<(str, Vec<str>)> = parse_qs_raw(sdata, false)
+    let mut_json: Option<str> = Option.None
+    for pair in pairs {
+        if pair.0 == "__youtubedl_smuggle" && pair.1.len() > 0u64 {
+            mut_json = Option.Some(pair.1[0].clone())
+        }
+    }
+    match mut_json {
+        .Some(js) => match json_decode_raw(js, false) {
+            .Ok(v) => (url, Option.Some(v)),
+            .Err(_) => (url, Option.None),
+        },
+        .None => (url, Option.None),
+    }
+}
+
+pub fn smuggle_url(url: str, data: str) -> str {
+    let parsed_data: Json = match json_decode_raw(data, false) {
+        .Ok(v) => v,
+        .Err(_) => Json.Null,
+    }
+    let prev: (str, Option<Json>) = unsmuggle_url(url)
+    let base_url: str = prev.0
+    let base_obj: Json = match prev.1 {
+        .Some(v) => v,
+        .None => Json.Object { keys: [], values: [] },
+    }
+    let merged: Json = json_merge_objects(base_obj, parsed_data)
+    let js: str = json_compact(merged)
+    let encoded: str = quote_plus(js, "")
+    "${base_url}#__youtubedl_smuggle=${encoded}"
+}
+
+pub fn json_merge_objects(base: Json, extra: Json) -> Json {
+    let keys: Vec<str> = match base.clone() { Json.Object { keys, values } => keys, _ => [] }
+    let vals: Vec<Json> = match base.clone() { Json.Object { keys, values } => values, _ => [] }
+    let ekeys: Vec<str> = match extra.clone() { Json.Object { keys, values } => keys, _ => [] }
+    let evals: Vec<Json> = match extra.clone() { Json.Object { keys, values } => values, _ => [] }
+    let out_keys: Vec<str> = keys.clone()
+    let out_vals: Vec<Json> = vals.clone()
+    for i in 0..ekeys.len() {
+        let k: str = ekeys[i].clone()
+        let mut_found: bool = false
+        for j in 0..out_keys.len() {
+            if out_keys[j] == k {
+                out_vals[j] = evals[i].clone()
+                mut_found = true
+                break
+            }
+        }
+        if !mut_found {
+            out_keys.push(k)
+            out_vals.push(evals[i].clone())
+        }
+    }
+    Json.Object { keys: out_keys, values: out_vals }
+}
+
+pub fn setproctitle(title: str) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str(title)
+    out.push(0u8)
+    out
+}
+
+pub fn read_batch_urls(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines: Vec<str> = split_lines_any(text)
+    for line in lines {
+        let mut_url: str = line.clone()
+        if mut_url.starts_with("\u{feff}") {
+            mut_url = mut_url[3u64..mut_url.len()].clone()
+        }
+        if mut_url.len() >= 3u64 && mut_url.byte(0u64) == 0xEFu8 && mut_url.byte(1u64) == 0xBBu8 && mut_url.byte(2u64) == 0xBFu8 {
+            mut_url = mut_url[3u64..mut_url.len()].clone()
+        }
+        mut_url = mut_url.trim().clone()
+        if mut_url.len() == 0u64 || mut_url.starts_with("#") || mut_url.starts_with(";") || mut_url.starts_with("]") {
+            continue
+        }
+        let mut_cut: bool = false
+        for i in 0..mut_url.len() {
+            let c: u8 = mut_url.byte(i)
+            if (c == ' ' || c == '\t') && i + 1u64 < mut_url.len() && mut_url.byte(i + 1u64) == '#' {
+                mut_url = mut_url[0..i].trim_end().clone()
+                mut_cut = true
+                break
+            }
+        }
+        let _ = mut_cut
+        out.push(mut_url)
+    }
+    out
+}
+
+priv fn split_lines_any(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == '\n' || b[i] == '\r' {
+            out.push(text[start..i].clone())
+            if b[i] == '\r' && i + 1u64 < b.len() && b[i + 1u64] == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            start = i
+            continue
+        }
+        i += 1u64
+    }
+    if start < b.len() {
+        out.push(text[start..b.len()].clone())
+    }
+    out
+}
+
+pub fn hide_login_info(opts: Vec<str>) -> Vec<str> {
+    let privs: [str; 7] = ["-p", "--password", "-u", "--username", "--video-password", "--ap-password", "--ap-username"]
+    let out: Vec<str> = []
+    for o in opts {
+        let mut_o: str = o.clone()
+        for po in privs {
+            if mut_o.starts_with("${po}=") {
+                mut_o = "${po}=PRIVATE"
+                break
+            }
+        }
+        out.push(mut_o)
+    }
+    for idx in 0..out.len() {
+        let is_priv: bool = out[idx] == "-p" || out[idx] == "--password" || out[idx] == "-u" || out[idx] == "--username" || out[idx] == "--video-password" || out[idx] == "--ap-password" || out[idx] == "--ap-username"
+        if is_priv && idx + 1u64 < out.len() {
+            out[idx + 1u64] = "PRIVATE"
+        }
+    }
+    out
+}
+
+pub fn cli_option(params: Vec<(str, Option<str>)>, command_option: str, param: str, separator: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in params {
+        if p.0 == param {
+            match p.1 {
+                .Some(v) => {
+                    match separator {
+                        .Some(sep) => out.push("${command_option}${sep}${v}"),
+                        .None => {
+                            out.push(command_option.clone())
+                            out.push(v.clone())
+                        },
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum CliVal {
+    Str { v: str },
+    Bool { v: bool },
+}
+
+pub fn cli_valueless_option(params: Vec<(str, CliVal)>, command_option: str, param: str, expected_value: CliVal) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in params {
+        if p.0 == param {
+            let eq: bool = match (p.1, expected_value) {
+                (CliVal.Str { v: a }, CliVal.Str { v: b }) => a == b,
+                (CliVal.Bool { v: a }, CliVal.Bool { v: b }) => a == b,
+                _ => false,
+            }
+            if eq { out.push(command_option.clone()) }
+        }
+    }
+    out
+}
+
+pub fn cli_bool_option(params: Vec<(str, bool)>, command_option: str, param: str, true_value: str, false_value: str, separator: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in params {
+        if p.0 == param {
+            let val: str = if p.1 { true_value.clone() } else { false_value.clone() }
+            match separator {
+                .Some(sep) => out.push("${command_option}${sep}${val}"),
+                .None => {
+                    out.push(command_option.clone())
+                    out.push(val)
+                },
+            }
+        }
+    }
+    out
+}
+
+pub fn caesar(s: str, alphabet: str, shift: i64) -> str {
+    if shift == 0i64 { return s.clone() }
+    let al: Vec<u32> = scalars_of(alphabet)
+    let l: i64 = al.len().to_i64()
+    let out: str = ""
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let dec: (u32, u64) = utf8_at(s, i)
+        let cp: u32 = dec.0
+        let n: u64 = dec.1
+        let mut_idx: i64 = -1i64
+        for k in 0..al.len() {
+            if al[k] == cp { mut_idx = k.to_i64(); break }
+        }
+        if mut_idx >= 0i64 {
+            let pos: i64 = std.i64.rem_floor(mut_idx + shift, l)
+            std.text.push_scalar(mut out, al[pos.to_u64()])
+        } else {
+            out.push(s[i..i + n])
+        }
+        i += n
+    }
+    out
+}
+
+priv fn scalars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let dec: (u32, u64) = utf8_at(s, i)
+        out.push(dec.0)
+        i += dec.1
+    }
+    out
+}
+
+pub fn rot47(s: str) -> str {
+    caesar(s, "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~", 47)
+}
+
+pub fn urshift(val: i64, n: u64) -> u64 {
+    if val >= 0i64 {
+        val.to_u64() >> n
+    } else {
+        ((val + 0x100000000i64).to_u64()) >> n
+    }
+}
+
+pub fn encode_base_n(num: i64, n: Option<u64>, table: Option<str>) -> Result<str, str> {
+    let default_table: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let mut_table: str = match table { .Some(t) => t.clone(), .None => default_table }
+    let mut_n: u64 = match n { .Some(v) => v, .None => 0u64 }
+    if mut_table.len() == 0u64 && mut_n == 0u64 {
+        return Result.Err("Either table or n must be specified")
+    }
+    if mut_n > 0u64 {
+        if mut_n > mut_table.len() { return Result.Err("base ${mut_n} exceeds table length ${mut_table.len()}") }
+        mut_table = mut_table[0..mut_n].clone()
+    } else {
+        mut_n = mut_table.len()
+    }
+    if mut_n != mut_table.len() { return Result.Err("base ${mut_n} exceeds table length ${mut_table.len()}") }
+    let base: i64 = mut_table.len().to_i64()
+    if num == 0i64 {
+        return Result.Ok(mut_table[0..1u64].clone())
+    }
+    let mut_num: i64 = num
+    let res: str = ""
+    while mut_num > 0i64 {
+        let rem: i64 = mut_num % base
+        res = "${mut_table[rem.to_u64()..rem.to_u64() + 1u64]}${res}"
+        mut_num = mut_num / base
+    }
+    Result.Ok(res)
+}
+
+pub fn pkcs1pad(data: Vec<u8>, length: u64) -> Result<Vec<u8>, str> {
+    if length < 11u64 || data.len() > length - 11u64 {
+        return Result.Err("Input data too long for EME-PKCS1-v1_5 encoding")
+    }
+    let out: Vec<u8> = []
+    out.push(0u8)
+    out.push(2u8)
+    let pad: u64 = length - data.len() - 3u64
+    for i in 0..pad {
+        out.push((i % 255u64).to_u8() + 1u8)
+    }
+    out.push(0u8)
+    for b in data { out.push(b) }
+    Result.Ok(out)
+}
+
+pub fn ohdave_rsa_encrypt(data: [u8], exponent: u64, modulus_hex: str) -> Result<str, str> {
+    let rev: Vec<u8> = []
+    let mut_i: i64 = data.len().to_i64() - 1i64
+    while mut_i >= 0i64 {
+        rev.push(data[mut_i.to_u64()])
+        mut_i -= 1i64
+    }
+    let hex: str = std.enc.hex_str(rev)
+    let payload: std.bigint.BigInt = match try std.bigint.BigInt.parse_radix(hex, 16u32) {
+        .Ok(v) => v,
+        .Err(_) => std.bigint.BigInt.zero(),
+    }
+    let modulus: std.bigint.BigInt = match try std.bigint.BigInt.parse_radix(modulus_hex, 16u32) {
+        .Ok(v) => v,
+        .Err(_) => return Result.Err("bad modulus"),
+    }
+    let enc: std.bigint.BigInt = std.bigint.BigInt.pow(payload, exponent.to_u32())
+    let qr: (std.bigint.BigInt, std.bigint.BigInt) = match try std.bigint.BigInt.div_rem(enc, modulus) {
+        .Ok(v) => v,
+        .Err(_) => return Result.Err("div by zero"),
+    }
+    Result.Ok(std.bigint.BigInt.to_str_radix(qr.1, 16u32))
+}
+
+pub fn jwt_encode(payload_json: str, key: str, headers_json: Option<str>) -> Result<str, str> {
+    let payload: Json = match json_decode_raw(payload_json, false) {
+        .Ok(v) => v,
+        .Err(_) => return Result.Err("bad payload"),
+    }
+    let mut_header: Json = Json.Object { keys: ["alg", "typ"], values: [Json.Str { v: "HS256" }, Json.Str { v: "JWT" }] }
+    match headers_json {
+        .Some(hj) => {
+            let h: Json = match json_decode_raw(hj, false) {
+                .Ok(v) => v,
+                .Err(_) => return Result.Err("bad headers"),
+            }
+            let hkeys: Vec<str> = match h.clone() { Json.Object { keys, values } => keys, _ => [] }
+            let has_alg: bool = hkeys.contains("alg")
+            let has_typ: bool = hkeys.contains("typ")
+            if has_alg && has_typ {
+                mut_header = h
+            } else {
+                mut_header = json_merge_objects(mut_header, h)
+            }
+        },
+        .None => {},
+    }
+    let header_b64: str = b64url_nopad(std.bytes.of_str(json_compact(mut_header)))
+    let payload_b64: str = b64url_nopad(std.bytes.of_str(json_compact(payload)))
+    let signing: str = "${header_b64}.${payload_b64}"
+    let mut_hmac: std.crypto.HmacSha256 = std.crypto.HmacSha256.new(std.bytes.of_str(key))
+    std.crypto.HmacSha256.update(mut mut_hmac, std.bytes.of_str(signing))
+    let digest: [u8; 32] = std.crypto.HmacSha256.finish(mut mut_hmac)
+    let sig: str = b64url_nopad(digest)
+    Result.Ok("${signing}.${sig}")
+}
+
+priv fn b64url_nopad(data: [u8]) -> str {
+    let s: str = std.enc.base64_str(data, std.enc.Base64.UrlNoPad)
+    s
+}
+
+pub fn jwt_decode_hs256(jwt: str) -> Option<Json> {
+    let parts: Vec<str> = split_char(jwt, '.')
+    if parts.len() < 2u64 { return Option.None }
+    let payload_b64: str = parts[1]
+    let mut_b64: str = payload_b64.replace("-", "+").replace("_", "/")
+    while mut_b64.len() % 4u64 != 0u64 { mut_b64.push("=") }
+    let bytes: Vec<u8> = match try std.enc.base64_decode_vec_with(std.bytes.of_str(mut_b64), std.enc.Base64.Standard, std.enc.Base64Mode.Lenient) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    let text: str = match try std.text.from_utf8_slice(bytes) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    match json_decode_raw(text, false) {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+pub enum TryFn {
+    NoneFn,
+    One,
+    Dict,
+    TakesI64,
+    Total { args: Vec<i64>, kwargs: Vec<(str, i64)> },
+}
+
+pub enum TryVal {
+    Int { v: i64 },
+    Dict,
+}
+
+pub fn try_call(fns: Vec<TryFn>, expected_type: Option<str>, args: Vec<i64>, kwargs: Vec<(str, i64)>) -> Option<TryVal> {
+    for f in fns {
+        let res: Option<TryVal> = match f {
+            TryFn.NoneFn => Option.None,
+            TryFn.One => Option.Some(TryVal.Int { v: 1i64 }),
+            TryFn.Dict => Option.Some(TryVal.Dict),
+            TryFn.TakesI64 => Option.Some(TryVal.Dict),
+            TryFn.Total { args: fa, kwargs: fk } => {
+                let mut_sum: i64 = 0i64
+                for a in fa { mut_sum += a }
+                for kv in fk { mut_sum += kv.1 }
+                Option.Some(TryVal.Int { v: mut_sum })
+            },
+        }
+        match res {
+            .Some(v) => {
+                let ok: bool = match expected_type {
+                    .None => true,
+                    .Some(t) => match v {
+                        TryVal.Int { v: x } => t == "int",
+                        TryVal.Dict => t == "dict",
+                    },
+                }
+                if ok { return Option.Some(v) }
+            },
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+pub enum VariadicResult {
+    Wrapped { items: Vec<Option<str>> },
+    Unwrapped { item: Option<str> },
+}
+
+pub fn variadic_str(x: Option<str>, allowed_types: Option<Vec<str>>) -> VariadicResult {
+    match allowed_types {
+        .None => VariadicResult.Wrapped { items: [x.clone()] },
+        .Some(ts) => {
+            let blocked: bool = ts.contains("str") || ts.contains("bytes")
+            if blocked {
+                VariadicResult.Wrapped { items: [x.clone()] }
+            } else {
+                VariadicResult.Unwrapped { item: x.clone() }
+            }
+        },
+    }
+}
+
+pub fn locked_file_try(path: str, mode: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let exclusive: bool = !mode.contains("r")
+    let how: std.os.FlockMode = if exclusive { std.os.FlockMode.ExclusiveNonBlocking } else { std.os.FlockMode.SharedNonBlocking }
+    let open_how: std.sys.OpenHow = if exclusive { std.sys.OpenHow.ReadWriteCreate } else { std.sys.OpenHow.Read }
+    let fd: std.os.Fd = match try std.sys.Fs.open(path, open_how) {
+        .Ok(v) => v,
+        .Err(_) => return Result.Err("open"),
+    }
+    match try std.sys.Fs.lock(fd, how) {
+        .Ok(_) => {
+            let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)
+            std.sys.Fs.close_quiet(move fd)
+            Result.Ok(true)
+        },
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            Result.Ok(false)
+        },
+    }
+}
+
+pub fn locked_file_write(path: str, text: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.with_lock(path, std.os.FlockMode.Exclusive, || -> Result<(), str> {
+        let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))
+        Result.Ok(())
+    })
+    ()
+}
+
+pub fn locked_file_read(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    match try std.sys.Fs.with_lock(path, std.os.FlockMode.Shared, || -> Result<str, str> {
+        let v: str = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => return Result.Err("io"),
+            std.Malformed { .. } => return Result.Err("malformed"),
+        }
+        Result.Ok(v)
+    }) {
+        .Ok(r) => r,
+        .Err(_) => Result.Err("io"),
+    }
+}
+
+pub fn locked_file_append(path: str, text: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.with_lock(path, std.os.FlockMode.Exclusive, || -> Result<(), str> {
+        let cur: str = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => return Result.Err("io"),
+            std.Malformed { .. } => return Result.Err("malformed"),
+        }
+        let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str("${cur}${text}"))
+        Result.Ok(())
+    })
+    ()
+}
+
+@derive(Eq, Show)
+pub enum XmlItem {
+    Text { s: str },
+    Child { node: XmlNode },
+}
+
+@derive(Eq, Show)
+pub struct XmlNode {
+    pub name: str,
+    pub ns: str,
+    pub local: str,
+    pub attrs: Vec<(str, str)>,
+    pub text: str,
+    pub children: Vec<XmlNode>,
+    pub items: Vec<XmlItem>,
+}
+
+pub fn XmlNode.element(tag: str) -> XmlNode {
+    XmlNode { name: tag.clone(), ns: "", local: tag.clone(), attrs: [], text: "", children: [], items: [] }
+}
+
+pub fn XmlNode.get(node: XmlNode, key: str) -> Option<str> {
+    for a in node.attrs {
+        if a.0 == key { return Option.Some(a.1.clone()) }
+    }
+    Option.None
+}
+
+pub fn xml_serialize(node: XmlNode) -> str {
+    let out: str = "<${node.name}"
+    for a in node.attrs.clone() {
+        out.push(" ${a.0}=\"${a.1}\"")
+    }
+    out.push(">")
+    for it in node.items.clone() {
+        match it {
+            XmlItem.Text { s } => out.push(s),
+            XmlItem.Child { node: c } => out.push(xml_serialize(c)),
+        }
+    }
+    if node.items.len() == 0u64 {
+        out.push(node.text.clone())
+        for c in node.children.clone() { out.push(xml_serialize(c)) }
+    }
+    out.push("</${node.name}>")
+    out
+}
+
+pub fn xml_eq(a: XmlNode, b: XmlNode) -> bool {
+    xml_serialize(a) == xml_serialize(b)
+}
+
+priv fn xml_find_prefix_end(s: str, from: u64) -> u64 {
+    let b: [u8] = s
+    let i: u64 = from
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' { break }
+        i += 1u64
+    }
+    i
+}
+
+pub fn xml_unescape(s: str) -> str {
+    let out: str = ""
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == '&' {
+            let rest: str = s[i..s.len()].clone()
+            if rest.starts_with("&amp;") { out.push("&"); i += 5u64; continue }
+            if rest.starts_with("&lt;") { out.push("<"); i += 4u64; continue }
+            if rest.starts_with("&gt;") { out.push(">"); i += 4u64; continue }
+            if rest.starts_with("&quot;") { out.push("\""); i += 6u64; continue }
+            if rest.starts_with("&apos;") { out.push("'"); i += 6u64; continue }
+            if rest.starts_with("&#") {
+                let semi: u64 = match find_substr(s, ";", i) { .Some(v) => v, .None => 0u64 }
+                if semi > i + 2u64 {
+                    let body: str = s[i + 2u64..semi].clone()
+                    let mut_cp: u32 = 0u32
+                    let mut_ok: bool = true
+                    if body.starts_with("x") {
+                        let mut_k: u64 = 1u64
+                        while mut_k < body.len() {
+                            match hex_digit_u32(body.byte(mut_k)) { .Some(d) => mut_cp = (mut_cp << 4u32) | d, .None => { mut_ok = false; break } }
+                            mut_k += 1u64
+                        }
+                    } else {
+                        for mut_k in 0..body.len() {
+                            let c: u8 = body.byte(mut_k)
+                            if c >= '0' && c <= '9' { mut_cp = mut_cp * 10u32 + (c - '0').to_u32() } else { mut_ok = false; break }
+                        }
+                    }
+                    if mut_ok && mut_cp < 1114112u32 && (mut_cp < 55296u32 || mut_cp > 57343u32) {
+                        std.text.push_scalar(mut out, mut_cp)
+                        i = semi + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        out.push(s[i..i + 1u64])
+        i += 1u64
+    }
+    out
+}
+
+pub fn parse_xml(s: str) -> Result<XmlNode, str> {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    let stack: Vec<XmlNode> = []
+    let ns_stack: Vec<Vec<(str, str)>> = []
+    let root: Option<XmlNode> = Option.None
+    let cur_ns: Vec<(str, str)> = [("xml", "http://www.w3.org/XML/1998/namespace")]
+    while i < b.len() {
+        if b[i] != '<' {
+            let start: u64 = i
+            while i < b.len() && b[i] != '<' { i += 1u64 }
+            if stack.len() > 0u64 {
+                let txt: str = xml_unescape(s[start..i].clone())
+                let top: u64 = stack.len() - 1u64
+                if stack[top].children.len() == 0u64 {
+                    stack[top].text = "${stack[top].text}${txt}"
+                } else {
+                    let cl: u64 = stack[top].children.len() - 1u64
+                    let child: XmlNode = stack[top].children[cl].clone()
+                    let _ = child
+                }
+                stack[top].items.push(XmlItem.Text { s: txt })
+            }
+            continue
+        }
+        if i + 3u64 < b.len() && b[i + 1u64] == '!' && b[i + 2u64] == '-' && b[i + 3u64] == '-' {
+            match find_substr(s, "-->", i + 4u64) {
+                .Some(e) => i = e + 3u64,
+                .None => break,
+            }
+            continue
+        }
+        if i + 1u64 < b.len() && b[i + 1u64] == '?' {
+            match find_substr(s, "?>", i + 2u64) {
+                .Some(e) => i = e + 2u64,
+                .None => break,
+            }
+            continue
+        }
+        if i + 1u64 < b.len() && b[i + 1u64] == '!' {
+            match find_substr(s, ">", i + 2u64) {
+                .Some(e) => i = e + 1u64,
+                .None => break,
+            }
+            continue
+        }
+        if i + 1u64 < b.len() && b[i + 1u64] == '/' {
+            let e: u64 = match find_substr(s, ">", i) {
+                .Some(v) => v,
+                .None => return Result.Err("unclosed close tag"),
+            }
+            if stack.len() == 0u64 { return Result.Err("unexpected close tag") }
+            let top: u64 = stack.len() - 1u64
+            let done: XmlNode = stack[top].clone()
+            let trimmed: Vec<XmlNode> = []
+            for k in 0..top { trimmed.push(stack[k].clone()) }
+            stack = trimmed
+            if ns_stack.len() > 0u64 {
+                let tl: u64 = ns_stack.len() - 1u64
+                let nstr: Vec<Vec<(str, str)>> = []
+                for k in 0..tl { nstr.push(ns_stack[k].clone()) }
+                ns_stack = nstr
+            }
+            if stack.len() > 0u64 {
+                let ptop: u64 = stack.len() - 1u64
+                stack[ptop].children.push(done.clone())
+                stack[ptop].items.push(XmlItem.Child { node: done.clone() })
+            } else {
+                root = Option.Some(done.clone())
+            }
+            i = e + 1u64
+            continue
+        }
+        let ns_start: u64 = i + 1u64
+        let ns_end: u64 = xml_find_prefix_end(s, ns_start)
+        let raw_name: str = s[ns_start..ns_end].clone()
+        let mut_j: u64 = ns_end
+        let mut_attrs: Vec<(str, str)> = []
+        let mut_self: bool = false
+        while mut_j < b.len() {
+            while mut_j < b.len() && (b[mut_j] == ' ' || b[mut_j] == '\t' || b[mut_j] == '\n' || b[mut_j] == '\r') { mut_j += 1u64 }
+            if mut_j >= b.len() { break }
+            if b[mut_j] == '>' { mut_j += 1u64; break }
+            if b[mut_j] == '/' {
+                mut_self = true
+                mut_j += 1u64
+                continue
+            }
+            let as_: u64 = mut_j
+            while mut_j < b.len() && !(b[mut_j] == '=' || b[mut_j] == ' ' || b[mut_j] == '\t' || b[mut_j] == '\n' || b[mut_j] == '\r' || b[mut_j] == '>' || b[mut_j] == '/') { mut_j += 1u64 }
+            let aname: str = s[as_..mut_j].clone()
+            while mut_j < b.len() && (b[mut_j] == ' ' || b[mut_j] == '\t' || b[mut_j] == '\n' || b[mut_j] == '\r') { mut_j += 1u64 }
+            let mut_aval: str = ""
+            if mut_j < b.len() && b[mut_j] == '=' {
+                mut_j += 1u64
+                while mut_j < b.len() && (b[mut_j] == ' ' || b[mut_j] == '\t' || b[mut_j] == '\n' || b[mut_j] == '\r') { mut_j += 1u64 }
+                if mut_j < b.len() && (b[mut_j] == '"' || b[mut_j] == '\'') {
+                    let q: u8 = b[mut_j]
+                    mut_j += 1u64
+                    let vs: u64 = mut_j
+                    while mut_j < b.len() && b[mut_j] != q { mut_j += 1u64 }
+                    mut_aval = s[vs..mut_j].clone()
+                    if mut_j < b.len() { mut_j += 1u64 }
+                } else {
+                    let vs: u64 = mut_j
+                    while mut_j < b.len() && !(b[mut_j] == ' ' || b[mut_j] == '\t' || b[mut_j] == '\n' || b[mut_j] == '\r' || b[mut_j] == '>') { mut_j += 1u64 }
+                    mut_aval = s[vs..mut_j].clone()
+                }
+            }
+            mut_attrs.push((aname, xml_unescape(mut_aval)))
+        }
+        let mut_ns: Vec<(str, str)> = cur_ns.clone()
+        if stack.len() > 0u64 {
+            let _ = stack
+        }
+        if ns_stack.len() > 0u64 {
+            let last_ns: u64 = ns_stack.len() - 1u64
+            mut_ns = ns_stack[last_ns].clone()
+        }
+        for a in mut_attrs.clone() {
+            if a.0 == "xmlns" {
+                mut_ns.push(("", a.1.clone()))
+            } else if a.0.starts_with("xmlns:") {
+                mut_ns.push((a.0[6u64..a.0.len()].clone(), a.1.clone()))
+            }
+        }
+        let resolved: (str, str, str) = xml_resolve_name(raw_name, mut_ns.clone())
+        let resolved_attrs: Vec<(str, str)> = []
+        for a in mut_attrs.clone() {
+            if a.0 == "xmlns" || a.0.starts_with("xmlns:") {
+                resolved_attrs.push((a.0.clone(), a.1.clone()))
+            } else {
+                let ra: (str, str, str) = xml_resolve_name(a.0, mut_ns.clone())
+                resolved_attrs.push((ra.0, a.1.clone()))
+            }
+        }
+        let node: XmlNode = XmlNode { name: raw_name.clone(), ns: resolved.1.clone(), local: resolved.2.clone(), attrs: resolved_attrs, text: "", children: [], items: [] }
+        ns_stack.push(mut_ns.clone())
+        if mut_self {
+            let tl: u64 = ns_stack.len() - 1u64
+            let nstr: Vec<Vec<(str, str)>> = []
+            for k in 0..tl { nstr.push(ns_stack[k].clone()) }
+            ns_stack = nstr
+            if stack.len() > 0u64 {
+                let ptop: u64 = stack.len() - 1u64
+                stack[ptop].children.push(node.clone())
+                stack[ptop].items.push(XmlItem.Child { node: node.clone() })
+            } else {
+                root = Option.Some(node.clone())
+            }
+        } else {
+            stack.push(node)
+        }
+        i = mut_j
+    }
+    if stack.len() > 0u64 {
+        let top: u64 = stack.len() - 1u64
+        return Result.Ok(stack[top].clone())
+    }
+    match root {
+        .Some(r) => Result.Ok(r),
+        .None => Result.Err("no root"),
+    }
+}
+
+priv fn xml_resolve_name(raw: str, ns: Vec<(str, str)>) -> (str, str, str) {
+    match rfind_byte(raw, ':') {
+        .Some(ci) => {
+            let prefix: str = raw[0..ci].clone()
+            let local: str = raw[ci + 1u64..raw.len()].clone()
+            for p in ns {
+                if p.0 == prefix {
+                    return ("{${p.1}}${local}".clone(), p.1.clone(), local)
+                }
+            }
+            (raw.clone(), "", raw.clone())
+        },
+        .None => (raw.clone(), "", raw.clone()),
+    }
+}
+
+pub fn xpath_with_ns(path: str, ns_map: Vec<(str, str)>) -> str {
+    let parts: Vec<str> = path.split("/")
+    let out: Vec<str> = []
+    for p in parts {
+        match rfind_byte(p, ':') {
+            .Some(ci) => {
+                let prefix: str = p[0..ci].clone()
+                let tag: str = p[ci + 1u64..p.len()].clone()
+                let mut_uri: str = ""
+                for m in ns_map.clone() {
+                    if m.0 == prefix { mut_uri = m.1.clone() }
+                }
+                out.push("{${mut_uri}}${tag}")
+            },
+            .None => out.push(p.clone()),
+        }
+    }
+    std.text.join(out, "/")
+}
+
+priv fn xml_node_matches(node: XmlNode, pat: str) -> bool {
+    if pat.starts_with("{") {
+        match find_substr(pat, "}", 0u64) {
+            .Some(e) => {
+                let uri: str = pat[1u64..e].clone()
+                let local: str = pat[e + 1u64..pat.len()].clone()
+                return node.ns == uri && node.local == local
+            },
+            .None => return node.name == pat,
+        }
+    }
+    node.name == pat
+}
+
+priv fn xml_descendants(node: XmlNode, mut out: Vec<XmlNode>) {
+    for c in node.children.clone() {
+        out.push(c.clone())
+        xml_descendants(c, mut out)
+    }
+}
+
+pub fn split_xpath(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = path
+    let start: u64 = 0u64
+    let depth: u64 = 0u64
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c == '{' { depth += 1u64 }
+        else if c == '}' { if depth > 0u64 { depth -= 1u64 } }
+        else if c == '/' && depth == 0u64 {
+            out.push(path[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(path[start..b.len()].clone())
+    out
+}
+
+pub fn xml_find(node: XmlNode, path: str) -> Option<XmlNode> {
+    if path.len() == 0u64 { return Option.Some(node.clone()) }
+    if path.starts_with(".//") {
+        let pat: str = path[3u64..path.len()].clone()
+        let desc: Vec<XmlNode> = []
+        xml_descendants(node, mut desc)
+        for d in desc {
+            if xml_node_matches(d.clone(), pat.clone()) { return Option.Some(d.clone()) }
+        }
+        return Option.None
+    }
+    let comps: Vec<str> = split_xpath(path)
+    let cur: Vec<XmlNode> = [node.clone()]
+    let mut_found: Vec<XmlNode> = []
+    for comp in comps {
+        mut_found = []
+        for c in cur.clone() {
+            for ch in c.children.clone() {
+                if xml_node_matches(ch.clone(), comp.clone()) { mut_found.push(ch.clone()) }
+            }
+        }
+        if mut_found.len() == 0u64 { return Option.None }
+        cur = mut_found.clone()
+    }
+    if mut_found.len() > 0u64 { Option.Some(mut_found[0].clone()) } else { Option.None }
+}
+
+pub fn xml_find_all(node: XmlNode, path: str) -> Vec<XmlNode> {
+    let out: Vec<XmlNode> = []
+    if path.starts_with(".//") {
+        let pat: str = path[3u64..path.len()].clone()
+        let desc: Vec<XmlNode> = []
+        xml_descendants(node, mut desc)
+        for d in desc {
+            if xml_node_matches(d.clone(), pat.clone()) { out.push(d.clone()) }
+        }
+        return out
+    }
+    let comps: Vec<str> = split_xpath(path)
+    let cur: Vec<XmlNode> = [node.clone()]
+    for comp in comps {
+        let nxt: Vec<XmlNode> = []
+        for c in cur.clone() {
+            for ch in c.children.clone() {
+                if xml_node_matches(ch.clone(), comp.clone()) { nxt.push(ch.clone()) }
+            }
+        }
+        cur = nxt.clone()
+    }
+    cur
+}
+
+pub fn find_xpath_attr(node: XmlNode, xpath: str, key: str, val: Option<str>) -> Option<XmlNode> {
+    let found: Vec<XmlNode> = xml_find_all(node, xpath)
+    for n in found {
+        let has: bool = n.get(key.clone()).is_some()
+        if !has { continue }
+        match val {
+            .None => return Option.Some(n.clone()),
+            .Some(v) => {
+                match n.get(key.clone()) {
+                    .Some(av) => { if av == v { return Option.Some(n.clone()) } },
+                    .None => {},
+                }
+            },
+        }
+    }
+    Option.None
+}
+
+pub fn xpath_element(node: XmlNode, xpaths: Vec<str>, default: Option<str>, fatal: bool) -> Result<Option<XmlNode>, str> {
+    for xp in xpaths.clone() {
+        match xml_find(node.clone(), xp) {
+            .Some(n) => return Result.Ok(Option.Some(n)),
+            .None => {},
+        }
+    }
+    match default {
+        .Some(_) => Result.Ok(Option.None),
+        .None => {
+            if fatal {
+                Result.Err("Could not find XML element")
+            } else {
+                Result.Ok(Option.None)
+            }
+        },
+    }
+}
+
+pub fn xpath_element_or(node: XmlNode, xpaths: Vec<str>, default: str, fatal: bool) -> Result<str, str> {
+    for xp in xpaths.clone() {
+        match xml_find(node.clone(), xp) {
+            .Some(n) => return Result.Ok(xml_serialize(n)),
+            .None => {},
+        }
+    }
+    Result.Ok(default.clone())
+}
+
+pub fn xpath_text(node: XmlNode, xpath: str, default: Option<str>, fatal: bool) -> Result<Option<str>, str> {
+    match xml_find(node, xpath.clone()) {
+        .Some(n) => {
+            let t: str = n.text.clone();
+            if t.len() == 0u64 {
+                match default {
+                    .Some(d) => Result.Ok(Option.Some(d.clone())),
+                    .None => {
+                        if fatal { Result.Err("Could not find XML element's text ${xpath}") } else { Result.Ok(Option.None) }
+                    },
+                }
+            } else {
+                Result.Ok(Option.Some(t))
+            }
+        },
+        .None => match default {
+            .Some(d) => Result.Ok(Option.Some(d.clone())),
+            .None => {
+                if fatal { Result.Err("Could not find XML element's text ${xpath}") } else { Result.Ok(Option.None) }
+            },
+        },
+    }
+}
+
+pub fn xpath_attr(node: XmlNode, xpath: str, key: str, default: Option<str>, fatal: bool) -> Result<Option<str>, str> {
+    match xml_find(node, xpath.clone()) {
+        .Some(n) => match n.get(key.clone()) {
+            .Some(v) => Result.Ok(Option.Some(v)),
+            .None => match default {
+                .Some(d) => Result.Ok(Option.Some(d.clone())),
+                .None => {
+                    if fatal { Result.Err("Could not find XML attribute ${xpath}[@${key}]") } else { Result.Ok(Option.None) }
+                },
+            },
+        },
+        .None => match default {
+            .Some(d) => Result.Ok(Option.Some(d.clone())),
+            .None => {
+                if fatal { Result.Err("Could not find XML attribute ${xpath}[@${key}]") } else { Result.Ok(Option.None) }
+            },
+        },
+    }
 }

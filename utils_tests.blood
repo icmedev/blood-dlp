@@ -1,8 +1,1114 @@
 namespace bdlp
 
-test "ordered_set keeps first occurrence order" {
-    let items: Vec<str> = ["b", "a", "b", "c", "a"]
-    let got: Vec<str> = ordered_set(items)
-    let want: Vec<str> = ["b", "a", "c"]
-    assert got == want
+priv fn ok_str(r: Result<str, str>, want: str) {
+    match r {
+        .Ok(v) => assert v == want,
+        .Err(_) => assert false,
+    }
+}
+
+test "test_sanitize_filename" {
+    assert sanitize_filename_default("", false) == ""
+    assert sanitize_filename_default("abc", false) == "abc"
+    assert sanitize_filename_default("abc_d-e", false) == "abc_d-e"
+    assert sanitize_filename_default("123", false) == "123"
+    assert sanitize_filename_default("abc/de", false) == "abc⧸de"
+    assert !sanitize_filename_default("abc/de///", false).contains("/")
+    assert sanitize_filename("abc/<>\\*|de", false, false) == "abc_de"
+    assert sanitize_filename("xxx/<>\\*|", false, false) == "xxx"
+    assert sanitize_filename("yes? no", false, false) == "yes no"
+    assert sanitize_filename("this: that", false, false) == "this - that"
+    assert sanitize_filename_default("AT&T", false) == "AT&T"
+    assert sanitize_filename_default("ä", false) == "ä"
+    assert sanitize_filename_default("кириллица", false) == "кириллица"
+    assert sanitize_filename_default("New World record at 0:12:34", false) == "New World record at 0_12_34"
+    assert sanitize_filename_default("--gasdgf", false) == "--gasdgf"
+    assert sanitize_filename("--gasdgf", false, true) == "--gasdgf"
+    assert sanitize_filename("--gasdgf", false, false) == "_-gasdgf"
+    assert sanitize_filename_default(".gasdgf", false) == ".gasdgf"
+    assert sanitize_filename(".gasdgf", false, true) == ".gasdgf"
+    assert sanitize_filename(".gasdgf", false, false) == "gasdgf"
+    let forbidden: Vec<str> = ["\"", std.text.from_scalar(0u32), "\\", "/"]
+    for fc in forbidden {
+        for fbc in forbidden.clone() {
+            assert !sanitize_filename_default(fc, false).contains(fbc)
+        }
+    }
+}
+
+test "test_sanitize_filename_restricted" {
+    assert sanitize_filename_default("abc", true) == "abc"
+    assert sanitize_filename_default("abc_d-e", true) == "abc_d-e"
+    assert sanitize_filename_default("123", true) == "123"
+    assert sanitize_filename_default("abc/de", true) == "abc_de"
+    assert !sanitize_filename_default("abc/de///", true).contains("/")
+    assert sanitize_filename_default("abc/<>\\*|de", true) == "abc_de"
+    assert sanitize_filename_default("xxx/<>\\*|", true) == "xxx"
+    assert sanitize_filename_default("yes? no", true) == "yes_no"
+    assert sanitize_filename_default("this: that", true) == "this_-_that"
+    assert sanitize_filename_default("aäb中国的c", true) == "aab_c"
+    assert sanitize_filename_default("ö", true) != ""
+    let forbidden: Vec<str> = ["\"", std.text.from_scalar(0u32), "\\", "/", "&", "!", ":", " ", "'", "\t", "\n", "(", ")", "[", "]", "{", "}", "$", ";", "`", "^", ",", "#"]
+    for fc in forbidden {
+        for fbc in forbidden.clone() {
+            assert !sanitize_filename_default(fc, true).contains(fbc)
+        }
+    }
+    assert sanitize_filename_default("大声带 - Song", true) == "Song"
+    assert sanitize_filename_default("总统: Speech", true) == "Speech"
+    assert sanitize_filename_default("-", true) != ""
+    assert sanitize_filename_default(":", true) != ""
+    assert sanitize_filename_default("ÂÃÄÀÁÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖŐØŒÙÚÛÜŰÝÞßàáâãäåæçèéêëìíîïðñòóôõöőøœùúûüűýþÿ", true) == "AAAAAAAECEEEEIIIIDNOOOOOOOOEUUUUUYTHssaaaaaaaeceeeeiiiionooooooooeuuuuuythy"
+}
+
+test "test_sanitize_ids" {
+    assert sanitize_filename("_n_cd26wFpw", false, true) == "_n_cd26wFpw"
+    assert sanitize_filename("_BD_eEpuzXw", false, true) == "_BD_eEpuzXw"
+    assert sanitize_filename("N0Y__7-UOdI", false, true) == "N0Y__7-UOdI"
+}
+
+test "test_sanitize_path" {
+    assert sanitize_path("abc") == "abc"
+    assert sanitize_path("abc/def") == "abc\\def"
+    assert sanitize_path("abc\\def") == "abc\\def"
+    assert sanitize_path("abc|def") == "abc#def"
+    assert sanitize_path("<>:\"|?*") == "#######"
+    assert sanitize_path("C:/abc/def") == "C:\\abc\\def"
+    assert sanitize_path("C?:/abc/def") == "C##\\abc\\def"
+    assert sanitize_path("\\\\?\\UNC\\ComputerName\\abc") == "\\\\?\\UNC\\ComputerName\\abc"
+    assert sanitize_path("\\\\?\\UNC/ComputerName/abc") == "\\\\?\\UNC\\ComputerName\\abc"
+    assert sanitize_path("\\\\?\\C:\\abc") == "\\\\?\\C:\\abc"
+    assert sanitize_path("\\\\?\\C:/abc") == "\\\\?\\C:\\abc"
+    assert sanitize_path("\\\\?\\C:\\ab?c\\de:f") == "\\\\?\\C:\\ab#c\\de#f"
+    assert sanitize_path("youtube/%(uploader)s/%(autonumber)s-%(title)s-%(upload_date)s.%(ext)s") == "youtube\\%(uploader)s\\%(autonumber)s-%(title)s-%(upload_date)s.%(ext)s"
+    assert sanitize_path("youtube/TheWreckingYard ./00001-Not bad, Especially for Free! (1987 Yamaha 700)-20141116.mp4.part") == "youtube\\TheWreckingYard #\\00001-Not bad, Especially for Free! (1987 Yamaha 700)-20141116.mp4.part"
+    assert sanitize_path("abc/def...") == "abc\\def..#"
+    assert sanitize_path("abc.../def") == "abc..#\\def"
+    assert sanitize_path("abc.../def...") == "abc..#\\def..#"
+    assert sanitize_path("C:\\abc:%(title)s.%(ext)s") == "C:\\abc#%(title)s.%(ext)s"
+    let cases: Vec<(str, str)> = [
+        ("C:\\", "C:\\"),
+        ("../abc", "..\\abc"),
+        ("../../abc", "..\\..\\abc"),
+        ("./abc", "abc"),
+        ("./../abc", "..\\abc"),
+        ("\\abc", "\\abc"),
+        ("C:abc", "C:abc"),
+        ("C:abc\\..\\", "C:"),
+        ("C:abc\\..\\def\\..\\..\\", "C:.."),
+        ("C:\\abc\\xyz///..\\def\\", "C:\\abc\\def"),
+        ("abc/../", "."),
+        ("./abc/../", "."),
+    ]
+    for tc in cases {
+        let result: str = sanitize_path(tc.0)
+        assert result == tc.1
+        assert result == sanitize_path(result)
+    }
+}
+
+test "test_sanitize_url" {
+    assert sanitize_url("//foo.bar") == "http://foo.bar"
+    assert sanitize_url("httpss://foo.bar") == "https://foo.bar"
+    assert sanitize_url("rmtps://foo.bar") == "rtmps://foo.bar"
+    assert sanitize_url("https://foo.bar") == "https://foo.bar"
+    assert sanitize_url("foo bar") == "foo bar"
+}
+
+test "test_expand_path" {
+    let test_str: str = "C:\\Documents and Settings\\тест\\Application Data"
+    let map: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", test_str.clone()), ("yt_dlp_EXPATH_PATH", "expanded")])?
+    provide { std.sys.Env.Fixed(map) } {
+        assert expand_path("$$yt_dlp_EXPATH_PATH") == "expanded"
+        assert expand_path("$$HOME") == test_str
+        assert expand_path("~") == test_str
+        assert expand_path("~/$$yt_dlp_EXPATH_PATH") == "${test_str}/expanded"
+    }
+}
+
+test "test_prepend_extension" {
+    ok_str(prepend_extension("abc.ext", "temp", Option.None), "abc.temp.ext")
+    ok_str(prepend_extension("abc.ext", "temp", Option.Some("ext")), "abc.temp.ext")
+    ok_str(prepend_extension("abc.unexpected_ext", "temp", Option.Some("ext")), "abc.unexpected_ext.temp")
+    ok_str(prepend_extension("abc", "temp", Option.None), "abc.temp")
+    ok_str(prepend_extension(".abc", "temp", Option.None), ".abc.temp")
+    ok_str(prepend_extension(".abc.ext", "temp", Option.None), ".abc.temp.ext")
+    ok_str(prepend_extension("abc.ext", "bin", Option.None), "abc.bin.ext")
+    let uncommon: Vec<(str, Option<str>)> = [
+        ("exe", Option.Some("abc.exe.ext")),
+        ("de", Option.Some("abc.de.ext")),
+        ("../.mp4", Option.None),
+        ("..\\.mp4", Option.None),
+    ]
+    for tc in uncommon {
+        assert prepend_extension("abc", tc.0, Option.None).is_err()
+        match tc.1 {
+            .Some(res) => ok_str(prepend_extension("abc.ext", tc.0, Option.Some("ext")), res),
+            .None => assert prepend_extension("abc.ext", tc.0, Option.Some("ext")).is_err(),
+        }
+        assert prepend_extension("abc.unexpected_ext", tc.0, Option.Some("ext")).is_err()
+    }
+    ok_str(prepend_extension_unchecked("abc.ext", "un/safe", Option.None), "abc.un/safe.ext")
+}
+
+test "test_replace_extension" {
+    ok_str(replace_extension("abc.ext", "temp", Option.None), "abc.temp")
+    ok_str(replace_extension("abc.ext", "temp", Option.Some("ext")), "abc.temp")
+    ok_str(replace_extension("abc.unexpected_ext", "temp", Option.Some("ext")), "abc.unexpected_ext.temp")
+    ok_str(replace_extension("abc", "temp", Option.None), "abc.temp")
+    ok_str(replace_extension(".abc", "temp", Option.None), ".abc.temp")
+    ok_str(replace_extension(".abc.ext", "temp", Option.None), ".abc.temp")
+    ok_str(replace_extension("abc.ext", "bin", Option.None), "abc.unknown_video")
+    let uncommon: Vec<str> = ["exe", "de", "../.mp4", "..\\.mp4"]
+    for ext in uncommon {
+        assert replace_extension("abc", ext, Option.None).is_err()
+        assert replace_extension("abc.ext", ext, Option.Some("ext")).is_err()
+        assert replace_extension("abc.unexpected_ext", ext, Option.Some("ext")).is_err()
+    }
+    ok_str(replace_extension_unchecked("abc.ext", "bin", Option.None), "abc.bin")
+}
+
+test "test_subtitles_filename" {
+    ok_str(subtitles_filename("abc.ext", "en", "vtt", Option.None), "abc.en.vtt")
+    ok_str(subtitles_filename("abc.ext", "en", "vtt", Option.Some("ext")), "abc.en.vtt")
+    ok_str(subtitles_filename("abc.unexpected_ext", "en", "vtt", Option.Some("ext")), "abc.unexpected_ext.en.vtt")
+}
+
+test "test_remove_start" {
+    assert remove_start(Option.None, "A - ") == Option.None
+    assert remove_start(Option.Some("A - B"), "A - ") == Option.Some("B")
+    assert remove_start(Option.Some("B - A"), "A - ") == Option.Some("B - A")
+    assert remove_start(Option.Some("non-empty"), "") == Option.Some("non-empty")
+}
+
+test "test_remove_end" {
+    assert remove_end(Option.None, " - B") == Option.None
+    assert remove_end(Option.Some("A - B"), " - B") == Option.Some("A")
+    assert remove_end(Option.Some("B - A"), " - B") == Option.Some("B - A")
+    assert remove_end(Option.Some("non-empty"), "") == Option.Some("non-empty")
+}
+
+test "test_remove_quotes" {
+    assert remove_quotes(Option.None) == Option.None
+    assert remove_quotes(Option.Some("\"")) == Option.Some("\"")
+    assert remove_quotes(Option.Some("'")) == Option.Some("'")
+    assert remove_quotes(Option.Some(";")) == Option.Some(";")
+    assert remove_quotes(Option.Some("\";")) == Option.Some("\";")
+    assert remove_quotes(Option.Some("\"\"")) == Option.Some("")
+    assert remove_quotes(Option.Some("\";\"")) == Option.Some(";")
+}
+
+test "test_ordered_set" {
+    let items: Vec<str> = ["1", "1", "2", "3", "4", "4", "5", "6", "7", "3", "5"]
+    let want: Vec<str> = ["1", "2", "3", "4", "5", "6", "7"]
+    assert ordered_set(items) == want
+    let empty: Vec<str> = []
+    assert ordered_set(empty).len() == 0u64
+    assert ordered_set(["1"]) == ["1"]
+    assert ordered_set(["135", "1", "1", "1"]) == ["135", "1"]
+}
+
+test "test_uppercase_escape" {
+    assert uppercase_escape("aä") == "aä"
+    assert uppercase_escape("\\U0001d550") == "𝕐"
+}
+
+test "test_lowercase_escape" {
+    assert lowercase_escape("aä") == "aä"
+    assert lowercase_escape("\\u0026") == "&"
+}
+
+test "test_shell_quote" {
+    assert shell_quote_args(["ffmpeg", "-i", "ñ€ß'.mp4"]) == "ffmpeg -i 'ñ€ß'\"'\"'.mp4'"
+}
+
+test "test_args_to_str" {
+    assert args_to_str(["foo", "ba/r", "-baz", "2 be", ""]) == "foo ba/r -baz '2 be' ''"
+}
+
+test "test_desktop_entry_localestring" {
+    assert desktop_entry_localestring("A B") == "A\\sB"
+    assert desktop_entry_localestring("A\nB") == "A\\nB"
+    assert desktop_entry_localestring("A\tB") == "A\\tB"
+    assert desktop_entry_localestring("A\rB") == "A\\rB"
+    assert desktop_entry_localestring("A\\B") == "A\\\\B"
+}
+
+test "test_fix_xml_ampersands" {
+    assert fix_xml_ampersands("\"&x=y&z=a") == "\"&amp;x=y&amp;z=a"
+    assert fix_xml_ampersands("\"&amp;x=y&wrong;&z=a") == "\"&amp;x=y&amp;wrong;&amp;z=a"
+    assert fix_xml_ampersands("&amp;&apos;&gt;&lt;&quot;") == "&amp;&apos;&gt;&lt;&quot;"
+    assert fix_xml_ampersands("&#1234;&#x1abC;") == "&#1234;&#x1abC;"
+    assert fix_xml_ampersands("&#128512;&#x1F600;") == "&#128512;&#x1F600;"
+    assert fix_xml_ampersands("&#;&#x;") == "&amp;#;&amp;#x;"
+    assert fix_xml_ampersands("&#&#") == "&amp;#&amp;#"
+}
+
+test "test_smuggle_url" {
+    let url: str = "https://foo.bar/baz?x=y#a"
+    let smug_url: str = smuggle_url(url, "{\"ö\":\"ö\",\"abc\":[3]}")
+    let unsmug: (str, Option<Json>) = unsmuggle_url(smug_url)
+    assert unsmug.0 == url
+    match unsmug.1 {
+        .Some(v) => assert json_compact(v) == "{\"ö\":\"ö\",\"abc\":[3]}",
+        .None => assert false,
+    }
+    let plain: (str, Option<Json>) = unsmuggle_url(url)
+    assert plain.0 == url
+    assert plain.1.is_none()
+    let smug1: str = smuggle_url(url, "{\"a\":\"b\",\"c\":\"old\"}")
+    let data: str = "{\"c\":\"d\"}"
+    let smug2: str = smuggle_url(smug1, data)
+    let res: (str, Option<Json>) = unsmuggle_url(smug2)
+    assert res.0 == url
+    match res.1 {
+        .Some(v) => assert json_compact(v) == "{\"a\":\"b\",\"c\":\"d\"}",
+        .None => assert false,
+    }
+}
+
+test "test_setproctitle" {
+    for title in ["yt-dlp", "café"] {
+        let buf: Vec<u8> = setproctitle(title)
+        let want: Vec<u8> = std.bytes.of_str(title)
+        want.push(0u8)
+        assert buf == want
+    }
+}
+
+test "test_read_batch_urls" {
+    let text: str = "\u{feff} foo\n            bar\r\n            baz\n            # More after this line\r\n            ; or after this\n            bam"
+    assert read_batch_urls(text) == ["foo", "bar", "baz", "bam"]
+}
+
+test "test_hide_login_info" {
+    assert hide_login_info(["-u", "foo", "-p", "bar"]) == ["-u", "PRIVATE", "-p", "PRIVATE"]
+    assert hide_login_info(["-u"]) == ["-u"]
+    assert hide_login_info(["-u", "foo", "-u", "bar"]) == ["-u", "PRIVATE", "-u", "PRIVATE"]
+    assert hide_login_info(["--username=foo"]) == ["--username=PRIVATE"]
+}
+
+test "test_cli_option" {
+    let p1: Vec<(str, Option<str>)> = [("proxy", Option.Some("127.0.0.1:3128"))]
+    assert cli_option(p1, "--proxy", "proxy", Option.None) == ["--proxy", "127.0.0.1:3128"]
+    let p2: Vec<(str, Option<str>)> = [("proxy", Option.None)]
+    assert cli_option(p2, "--proxy", "proxy", Option.None).len() == 0u64
+    let p3: Vec<(str, Option<str>)> = []
+    assert cli_option(p3, "--proxy", "proxy", Option.None).len() == 0u64
+    let p4: Vec<(str, Option<str>)> = [("retries", Option.Some("10"))]
+    assert cli_option(p4, "--retries", "retries", Option.None) == ["--retries", "10"]
+}
+
+test "test_cli_valueless_option" {
+    let p1: Vec<(str, CliVal)> = [("downloader", CliVal.Str { v: "external" })]
+    assert cli_valueless_option(p1, "--external-downloader", "downloader", CliVal.Str { v: "external" }) == ["--external-downloader"]
+    let p2: Vec<(str, CliVal)> = [("downloader", CliVal.Str { v: "internal" })]
+    assert cli_valueless_option(p2, "--external-downloader", "downloader", CliVal.Str { v: "external" }).len() == 0u64
+    let p3: Vec<(str, CliVal)> = [("nocheckcertificate", CliVal.Bool { v: true })]
+    assert cli_valueless_option(p3, "--no-check-certificate", "nocheckcertificate", CliVal.Bool { v: true }) == ["--no-check-certificate"]
+    let p4: Vec<(str, CliVal)> = [("nocheckcertificate", CliVal.Bool { v: false })]
+    assert cli_valueless_option(p4, "--no-check-certificate", "nocheckcertificate", CliVal.Bool { v: true }).len() == 0u64
+    let p5: Vec<(str, CliVal)> = [("checkcertificate", CliVal.Bool { v: true })]
+    assert cli_valueless_option(p5, "--no-check-certificate", "checkcertificate", CliVal.Bool { v: false }).len() == 0u64
+    let p6: Vec<(str, CliVal)> = [("checkcertificate", CliVal.Bool { v: false })]
+    assert cli_valueless_option(p6, "--no-check-certificate", "checkcertificate", CliVal.Bool { v: false }) == ["--no-check-certificate"]
+}
+
+test "test_cli_bool_option" {
+    let p1: Vec<(str, bool)> = [("nocheckcertificate", true)]
+    assert cli_bool_option(p1, "--no-check-certificate", "nocheckcertificate", "true", "false", Option.None) == ["--no-check-certificate", "true"]
+    let p2: Vec<(str, bool)> = [("nocheckcertificate", true)]
+    assert cli_bool_option(p2, "--no-check-certificate", "nocheckcertificate", "true", "false", Option.Some("=")) == ["--no-check-certificate=true"]
+    let p3: Vec<(str, bool)> = [("nocheckcertificate", true)]
+    assert cli_bool_option(p3, "--check-certificate", "nocheckcertificate", "false", "true", Option.None) == ["--check-certificate", "false"]
+    let p4: Vec<(str, bool)> = [("nocheckcertificate", true)]
+    assert cli_bool_option(p4, "--check-certificate", "nocheckcertificate", "false", "true", Option.Some("=")) == ["--check-certificate=false"]
+    let p5: Vec<(str, bool)> = [("nocheckcertificate", false)]
+    assert cli_bool_option(p5, "--check-certificate", "nocheckcertificate", "false", "true", Option.None) == ["--check-certificate", "true"]
+    let p6: Vec<(str, bool)> = [("nocheckcertificate", false)]
+    assert cli_bool_option(p6, "--check-certificate", "nocheckcertificate", "false", "true", Option.Some("=")) == ["--check-certificate=true"]
+    let p7: Vec<(str, bool)> = []
+    assert cli_bool_option(p7, "--check-certificate", "nocheckcertificate", "false", "true", Option.Some("=")).len() == 0u64
+}
+
+test "test_encode_base_n" {
+    ok_str(encode_base_n(0i64, Option.Some(30u64), Option.None), "0")
+    ok_str(encode_base_n(80i64, Option.Some(30u64), Option.None), "2k")
+    let custom: str = "9876543210ZYXWVUTSRQPONMLKJIHGFEDCBA"
+    ok_str(encode_base_n(0i64, Option.Some(30u64), Option.Some(custom.clone())), "9")
+    ok_str(encode_base_n(80i64, Option.Some(30u64), Option.Some(custom.clone())), "7P")
+    assert encode_base_n(0i64, Option.Some(70u64), Option.None).is_err()
+    assert encode_base_n(0i64, Option.Some(60u64), Option.Some(custom.clone())).is_err()
+}
+
+test "test_caesar" {
+    assert caesar("ace", "abcdef", 2i64) == "cea"
+    assert caesar("cea", "abcdef", -2i64) == "ace"
+    assert caesar("ace", "abcdef", -2i64) == "eac"
+    assert caesar("eac", "abcdef", 2i64) == "ace"
+    assert caesar("ace", "abcdef", 0i64) == "ace"
+    assert caesar("xyz", "abcdef", 2i64) == "xyz"
+    assert caesar("abc", "acegik", 2i64) == "ebg"
+    assert caesar("ebg", "acegik", -2i64) == "abc"
+}
+
+test "test_rot47" {
+    assert rot47("yt-dlp") == "JE\\5=A"
+    assert rot47("YT-DLP") == "*%\\s{!"
+}
+
+test "test_urshift" {
+    assert urshift(3i64, 1u64) == 1u64
+    assert urshift(-3i64, 1u64) == 2147483646u64
+}
+
+test "test_ohdave_rsa_encrypt" {
+    let modulus: str = "ab86b6371b5318aaa1d3c9e612a9f1264f372323c8c0f19875b5fc3b3fd3afcc1e5bec527aa94bfa85bffc157e4245aebda05389a5357b75115ac94f074aefcd"
+    ok_str(ohdave_rsa_encrypt(b"aa111222", 65537u64, modulus), "726664bd9a23fd0c70f9f1b84aab5e3905ce1e45a584e9cbcf9bcc7510338fc1986d6c599ff990d923aa43c51c0d9013cd572e13bc58f4ae48f2ed8c0b0ba881")
+}
+
+test "test_pkcs1pad" {
+    let data: Vec<u8> = [1u8, 2u8, 3u8]
+    match pkcs1pad(data, 32u64) {
+        .Ok(padded) => {
+            assert padded[0] == 0u8
+            assert padded[1] == 2u8
+            assert padded[28] == 0u8
+            assert padded[29] == 1u8
+            assert padded[30] == 2u8
+            assert padded[31] == 3u8
+        },
+        .Err(_) => assert false,
+    }
+    let data2: Vec<u8> = [1u8, 2u8, 3u8]
+    assert pkcs1pad(data2, 8u64).is_err()
+}
+
+test "test_jwt_encode" {
+    let payload: str = "{\"foo\":\"bar\",\"qux\":\"baz\"}"
+    ok_str(jwt_encode(payload, "12345678", Option.None), "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJmb28iOiJiYXIiLCJxdXgiOiJiYXoifQ.fKojvTWqnjNTbsdoDTmYNc4tgYAG3h_SWRzM77iLH0U")
+    ok_str(jwt_encode(payload, "12345678", Option.Some("{\"a\":\"b\"}")), "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImEiOiJiIn0.eyJmb28iOiJiYXIiLCJxdXgiOiJiYXoifQ.Ia91-B77yasfYM7jsB6iVKLew-3rO6ITjNmjWUVXCvQ")
+    ok_str(jwt_encode(payload, "12345678", Option.Some("{\"typ\":\"JWT\",\"alg\":\"HS256\"}")), "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJmb28iOiJiYXIiLCJxdXgiOiJiYXoifQ.slg-7COta5VOfB36p3tqV4MGPV6TTA_ouGnD48UEVq4")
+    ok_str(jwt_encode(payload, "12345678", Option.Some("{\"typ\":\"JWT\",\"alg\":\"RS256\"}")), "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJmb28iOiJiYXIiLCJxdXgiOiJiYXoifQ.XWp496oVgQnoits0OOocutdjxoaQwn4GUWWxUsKENPM")
+    ok_str(jwt_encode(payload, "12345678", Option.Some("{\"c\":\"d\",\"alg\":\"ES256\"}")), "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImMiOiJkIn0.eyJmb28iOiJiYXIiLCJxdXgiOiJiYXoifQ.oM_tc7IkfrwkoRh43rFFE1wOi3J3mQGwx7_lMyKQqDg")
+}
+
+test "test_jwt_decode_hs256" {
+    let inputs: Vec<str> = [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJmb28iOiJiYXIiLCJxdXgiOiJiYXoifQ.fKojvTWqnjNTbsdoDTmYNc4tgYAG3h_SWRzM77iLH0U",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImEiOiJiIn0.eyJmb28iOiJiYXIiLCJxdXgiOiJiYXoifQ.Ia91-B77yasfYM7jsB6iVKLew-3rO6ITjNmjWUVXCvQ",
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJmb28iOiJiYXIiLCJxdXgiOiJiYXoifQ.slg-7COta5VOfB36p3tqV4MGPV6TTA_ouGnD48UEVq4",
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJmb28iOiJiYXIiLCJxdXgiOiJiYXoifQ.XWp496oVgQnoits0OOocutdjxoaQwn4GUWWxUsKENPM",
+        "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImMiOiJkIn0.eyJmb28iOiJiYXIiLCJxdXgiOiJiYXoifQ.oM_tc7IkfrwkoRh43rFFE1wOi3J3mQGwx7_lMyKQqDg",
+    ]
+    for inp in inputs {
+        match jwt_decode_hs256(inp) {
+            .Some(v) => assert json_compact(v) == "{\"foo\":\"bar\",\"qux\":\"baz\"}",
+            .None => assert false,
+        }
+    }
+}
+
+test "test_try_call" {
+    assert try_call([], Option.None, [], []).is_none()
+    match try_call([TryFn.One], Option.None, [], []) {
+        .Some(v) => match v { TryVal.Int { v: x } => assert x == 1i64, _ => assert false },
+        .None => assert false,
+    }
+    match try_call([TryFn.One], Option.Some("int"), [], []) {
+        .Some(v) => match v { TryVal.Int { v: x } => assert x == 1i64, _ => assert false },
+        .None => assert false,
+    }
+    assert try_call([TryFn.One], Option.Some("dict"), [], []).is_none()
+    match try_call([TryFn.Total { args: [0i64, 1i64, 0i64], kwargs: [] }], Option.Some("int"), [], []) {
+        .Some(v) => match v { TryVal.Int { v: x } => assert x == 1i64, _ => assert false },
+        .None => assert false,
+    }
+    match try_call([TryFn.Total { args: [], kwargs: [("a", 0i64), ("b", 1i64), ("c", 0i64)] }], Option.Some("int"), [], []) {
+        .Some(v) => match v { TryVal.Int { v: x } => assert x == 1i64, _ => assert false },
+        .None => assert false,
+    }
+    match try_call([TryFn.TakesI64, TryFn.Total { args: [42i64], kwargs: [] }], Option.Some("int"), [], []) {
+        .Some(v) => match v { TryVal.Int { v: x } => assert x == 42i64, _ => assert false },
+        .None => assert false,
+    }
+}
+
+test "test_variadic" {
+    match variadic_str(Option.None, Option.None) {
+        VariadicResult.Wrapped { items } => {
+            assert items.len() == 1u64
+            assert items[0].is_none()
+        },
+        _ => assert false,
+    }
+    match variadic_str(Option.Some("spam"), Option.None) {
+        VariadicResult.Wrapped { items } => {
+            assert items.len() == 1u64
+            assert items[0] == Option.Some("spam")
+        },
+        _ => assert false,
+    }
+    match variadic_str(Option.Some("spam"), Option.Some(["dict"])) {
+        VariadicResult.Unwrapped { item } => assert item == Option.Some("spam"),
+        _ => assert false,
+    }
+    match variadic_str(Option.Some("spam"), Option.Some(["dict"])) {
+        VariadicResult.Unwrapped { item } => assert item == Option.Some("spam"),
+        _ => assert false,
+    }
+}
+
+test "test_locked_file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bdlp_locked")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file: str = std.path.join(std.r#test.TempDir.path(dir), "test_locked_file.ytdl")
+        let text: str = "test_locked_file\n"
+        let modes: Vec<str> = ["w", "a", "r"]
+        for lock_mode in modes.clone() {
+            if lock_mode == "w" {
+                let _ = try std.sys.Fs.with_lock(file, std.os.FlockMode.Exclusive, || -> Result<(), str> {
+                    let fd: std.os.Fd = std.sys.Fs.open(file, std.sys.OpenHow.Truncate)?
+                    let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+                    std.sys.Fs.close_quiet(move fd)
+                    for test_mode in modes.clone() {
+                        match locked_file_try(file, test_mode) {
+                            .Ok(v) => assert !v,
+                            .Err(_) => assert true,
+                        }
+                    }
+                    Result.Ok(())
+                })
+            } else if lock_mode == "a" {
+                let _ = try std.sys.Fs.with_lock(file, std.os.FlockMode.Exclusive, || -> Result<(), str> {
+                    let cur: str = match try std.sys.Fs.read_regular_bounded(file, 1000000u64) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" }
+                    let fd2: std.os.Fd = std.sys.Fs.open(file, std.sys.OpenHow.Truncate)?
+                    let _ = try std.sys.Fs.write_all(fd2, std.bytes.of_str("${cur}${text}"))
+                    std.sys.Fs.close_quiet(move fd2)
+                    for test_mode in modes.clone() {
+                        match locked_file_try(file, test_mode) {
+                            .Ok(v) => assert !v,
+                            .Err(_) => assert true,
+                        }
+                    }
+                    Result.Ok(())
+                })
+            } else {
+                let _ = try std.sys.Fs.with_lock(file, std.os.FlockMode.Shared, || -> Result<(), str> {
+                    let cur: str = match try std.sys.Fs.read_regular_bounded(file, 1000000u64) { .Ok(b) => b.to_str() ?? "", .Err(_) => "" }
+                    assert cur == "${text}${text}"
+                    for test_mode in modes.clone() {
+                        let testing_write: bool = test_mode != "r"
+                        match locked_file_try(file, test_mode) {
+                            .Ok(v) => assert !testing_write || !v,
+                            .Err(_) => assert testing_write,
+                        }
+                    }
+                    Result.Ok(())
+                })
+            }
+        }
+    }
+}
+
+test "test_clean_html" {
+    assert clean_html("a:\nb") == "a: b"
+    assert clean_html("a:\n   \"b\"") == "a: \"b\""
+    assert clean_html("a<br>\u{a0}b") == "a\nb"
+}
+
+priv fn attr_eq(got: Vec<(str, Option<str>)>, want: Vec<(str, Option<str>)>) {
+    assert got.len() == want.len()
+    for w in want {
+        let mut_found: bool = false
+        for g in got.clone() {
+            if g.0 == w.0 {
+                mut_found = true
+                match (g.1, w.1) {
+                    (Option.Some(a), Option.Some(b)) => assert a == b,
+                    (Option.None, Option.None) => {},
+                    _ => assert false,
+                }
+            }
+        }
+        assert mut_found
+    }
+}
+
+test "test_extract_attributes" {
+    attr_eq(extract_attributes("<e x=\"y\">"), [("x", Option.Some("y"))])
+    attr_eq(extract_attributes("<e x='y'>"), [("x", Option.Some("y"))])
+    attr_eq(extract_attributes("<e x=y>"), [("x", Option.Some("y"))])
+    attr_eq(extract_attributes("<e x=\"a 'b' c\">"), [("x", Option.Some("a 'b' c"))])
+    attr_eq(extract_attributes("<e x='a \"b\" c'>"), [("x", Option.Some("a \"b\" c"))])
+    attr_eq(extract_attributes("<e x=\"&#121;\">"), [("x", Option.Some("y"))])
+    attr_eq(extract_attributes("<e x=\"&#x79;\">"), [("x", Option.Some("y"))])
+    attr_eq(extract_attributes("<e x=\"&amp;\">"), [("x", Option.Some("&"))])
+    attr_eq(extract_attributes("<e x=\"&quot;\">"), [("x", Option.Some("\""))])
+    attr_eq(extract_attributes("<e x=\"&pound;\">"), [("x", Option.Some("£"))])
+    attr_eq(extract_attributes("<e x=\"&lambda;\">"), [("x", Option.Some("λ"))])
+    attr_eq(extract_attributes("<e x=\"&foo\">"), [("x", Option.Some("&foo"))])
+    attr_eq(extract_attributes("<e x=\"'\">"), [("x", Option.Some("'"))])
+    attr_eq(extract_attributes("<e x='\"'>"), [("x", Option.Some("\""))])
+    attr_eq(extract_attributes("<e x >"), [("x", Option.None)])
+    attr_eq(extract_attributes("<e x=y a>"), [("x", Option.Some("y")), ("a", Option.None)])
+    attr_eq(extract_attributes("<e x= y>"), [("x", Option.Some("y"))])
+    attr_eq(extract_attributes("<e x=1 y=2 x=3>"), [("x", Option.Some("3")), ("y", Option.Some("2"))])
+    attr_eq(extract_attributes("<e \nx=\ny\n>"), [("x", Option.Some("y"))])
+    attr_eq(extract_attributes("<e \nx=\n\"y\"\n>"), [("x", Option.Some("y"))])
+    attr_eq(extract_attributes("<e \nx=\n'y'\n>"), [("x", Option.Some("y"))])
+    attr_eq(extract_attributes("<e \nx=\"\ny\n\">"), [("x", Option.Some("\ny\n"))])
+    attr_eq(extract_attributes("<e CAPS=x>"), [("caps", Option.Some("x"))])
+    attr_eq(extract_attributes("<e x=1 X=2>"), [("x", Option.Some("2"))])
+    attr_eq(extract_attributes("<e X=1 x=2>"), [("x", Option.Some("2"))])
+    attr_eq(extract_attributes("<e _:funny-name1=1>"), [("_:funny-name1", Option.Some("1"))])
+    attr_eq(extract_attributes("<e x=\"Fáilte 世界 😀\">"), [("x", Option.Some("Fáilte 世界 😀"))])
+    attr_eq(extract_attributes("<e x=\"décompose&#769;\">"), [("x", Option.Some("décompose\u{301}"))])
+    attr_eq(extract_attributes("<e x=\"Smile &#128512;!\">"), [("x", Option.Some("Smile 😀!"))])
+    attr_eq(extract_attributes("<mal\"formed/>"), [])
+}
+
+priv fn jc_opt(v: Option<Json>) -> str {
+    match v {
+        .Some(j) => json_compact(j),
+        .None => "MISSING",
+    }
+}
+
+test "test_merge_dicts" {
+    let d = Info.new()
+    d.set("a", Json.int(1i64))
+    let d2 = Info.new()
+    d2.set("b", Json.int(2i64))
+    let r1: Info = merge_dicts_ytdlp([d.clone(), d2.clone()])
+    assert jc_opt(r1.get("a")) == "1"
+    assert jc_opt(r1.get("b")) == "2"
+
+    let e1 = Info.new()
+    e1.set("a", Json.int(1i64))
+    let e2 = Info.new()
+    e2.set("a", Json.int(2i64))
+    assert jc_opt(merge_dicts_ytdlp([e1.clone(), e2.clone()]).get("a")) == "1"
+
+    let n1 = Info.new()
+    n1.set("a", Json.int(1i64))
+    let n2 = Info.new()
+    n2.set("a", Json.Null)
+    assert jc_opt(merge_dicts_ytdlp([n1.clone(), n2.clone()]).get("a")) == "1"
+
+    let em1 = Info.new()
+    em1.set("a", Json.int(1i64))
+    let em2 = Info.new()
+    em2.set("a", Json.str(""))
+    assert jc_opt(merge_dicts_ytdlp([em1.clone(), em2.clone()]).get("a")) == "1"
+
+    let empty = Info.new()
+    assert jc_opt(merge_dicts_ytdlp([em1.clone(), empty.clone()]).get("a")) == "1"
+
+    let nn = Info.new()
+    nn.set("a", Json.Null)
+    let nv = Info.new()
+    nv.set("a", Json.int(1i64))
+    assert jc_opt(merge_dicts_ytdlp([nn.clone(), nv.clone()]).get("a")) == "1"
+
+    let es = Info.new()
+    es.set("a", Json.str(""))
+    assert jc_opt(merge_dicts_ytdlp([es.clone(), nv.clone()]).get("a")) == "\"\""
+
+    let ab = Info.new()
+    ab.set("a", Json.str("abc"))
+    assert jc_opt(merge_dicts_ytdlp([es.clone(), ab.clone()]).get("a")) == "\"abc\""
+
+    let r3: Info = merge_dicts_ytdlp([nn.clone(), es.clone(), ab.clone()])
+    assert jc_opt(r3.get("a")) == "\"abc\""
+}
+
+test "test_strip_jsonp" {
+    assert strip_jsonp("cb ([ {\"id\":\"532cb\",\n\n\n\"x\":\n3}\n]\n);") == "[ {\"id\":\"532cb\",\n\n\n\"x\":\n3}\n]"
+    assert strip_jsonp("parseMetadata({\"STATUS\":\"OK\"})\n\n\n//epc") == "{\"STATUS\":\"OK\"}"
+    assert strip_jsonp("ps.embedHandler({\"status\": \"success\"});") == "{\"status\": \"success\"}"
+    assert strip_jsonp("window.cb && window.cb({\"status\": \"success\"});") == "{\"status\": \"success\"}"
+    assert strip_jsonp("window.cb && cb({\"status\": \"success\"});") == "{\"status\": \"success\"}"
+    assert strip_jsonp("({\"status\": \"success\"});") == "{\"status\": \"success\"}"
+}
+
+test "test_render_table" {
+    assert render_table(["a", "empty", "bcd"], [["123", "", "4"], ["9999", "", "51"]], Option.None, 0u64, false) == "a    empty bcd\n123        4\n9999       51"
+    assert render_table(["a", "empty", "bcd"], [["123", "", "4"], ["9999", "", "51"]], Option.None, 0u64, true) == "a    bcd\n123  4\n9999 51"
+    assert render_table(["\ta", "bcd"], [["1\t23", "4"], ["\t9999", "51"]], Option.None, 0u64, false) == "   a bcd\n1 23 4\n9999 51"
+    assert render_table(["a", "bcd"], [["123", "4"], ["9999", "51"]], Option.Some("-"), 0u64, false) == "a    bcd\n--------\n123  4\n9999 51"
+    assert render_table(["a", "bcd"], [["123", "4"], ["9999", "51"]], Option.Some("-"), 2u64, false) == "a      bcd\n----------\n123    4\n9999   51"
+}
+
+test "test_LazyList" {
+    let it: Vec<i64> = [0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64]
+    let ll: LazyList = LazyList.from_vec(it.clone())
+    assert ll.exhaust() == it
+    let ll2: LazyList = LazyList.from_vec(it.clone())
+    assert ll2.exhaust() == it
+    assert ll.get(5i64) == Option.Some(5i64)
+    assert ll.slice(Option.Some(5i64), Option.None, 1i64) == [5i64, 6i64, 7i64, 8i64, 9i64]
+    assert ll.slice(Option.None, Option.Some(5i64), 1i64) == [0i64, 1i64, 2i64, 3i64, 4i64]
+    assert ll.slice(Option.None, Option.None, 2i64) == [0i64, 2i64, 4i64, 6i64, 8i64]
+    assert ll.slice(Option.Some(1i64), Option.None, 2i64) == [1i64, 3i64, 5i64, 7i64, 9i64]
+    assert ll.slice(Option.Some(5i64), Option.None, -1i64) == [5i64, 4i64, 3i64, 2i64, 1i64, 0i64]
+    assert ll.slice(Option.Some(6i64), Option.Some(2i64), -2i64) == [6i64, 4i64]
+    assert ll.slice(Option.None, Option.None, -1i64) == [9i64, 8i64, 7i64, 6i64, 5i64, 4i64, 3i64, 2i64, 1i64, 0i64]
+    let ll3: LazyList = LazyList.from_vec(it.clone())
+    assert !ll3.is_empty()
+    let ll0: LazyList = LazyList.from_range(0i64)
+    assert ll0.is_empty()
+    assert ll.len() == 10u64
+    assert ll.repr() == "[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]"
+    let llw: LazyList = LazyList.with_reverse(LazyList.from_vec(it.clone()), true)
+    assert llw.exhaust() == [9i64, 8i64, 7i64, 6i64, 5i64, 4i64, 3i64, 2i64, 1i64, 0i64]
+    let rev: LazyList = LazyList.reversed(LazyList.from_vec(it.clone()))
+    let rev_sliced: Vec<i64> = rev.slice(Option.None, Option.None, -1i64)
+    assert rev_sliced == it
+    let llrs: LazyList = LazyList.reversed(LazyList.from_vec(it.clone()))
+    assert llrs.slice(Option.Some(1i64), Option.Some(3i64), 7i64) == [8i64]
+}
+
+test "test_LazyList_laziness" {
+    let ll: LazyList = LazyList.from_range(10i64)
+    assert ll.get(0i64) == Option.Some(0i64)
+    assert ll.cache == [0i64]
+    assert ll.get(5i64) == Option.Some(5i64)
+    assert ll.cache == [0i64, 1i64, 2i64, 3i64, 4i64, 5i64]
+    assert ll.get(-3i64) == Option.Some(7i64)
+    assert ll.cache == [0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64]
+
+    let lr: LazyList = LazyList.with_reverse(LazyList.from_range(10i64), true)
+    assert lr.get(-1i64) == Option.Some(0i64)
+    assert lr.cache == [0i64]
+    assert lr.get(3i64) == Option.Some(6i64)
+    assert lr.cache == [0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64]
+
+    let lc: LazyList = LazyList.count()
+    assert lc.get(10i64) == Option.Some(10i64)
+    assert lc.cache == [0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64]
+    let lcr: LazyList = LazyList.reversed(lc)
+    assert lcr.get(-15i64) == Option.Some(14i64)
+    assert lcr.cache == [0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64]
+}
+
+test "test_paged_list" {
+    let cases: Vec<(Option<u64>, Option<u64>, Vec<i64>)> = [
+        (Option.None, Option.None, [0i64, 1i64, 2i64, 3i64, 4i64]),
+        (Option.Some(1u64), Option.None, [1i64, 2i64, 3i64, 4i64]),
+        (Option.Some(2u64), Option.None, [2i64, 3i64, 4i64]),
+        (Option.Some(4u64), Option.None, [4i64]),
+        (Option.Some(0u64), Option.Some(3u64), [0i64, 1i64, 2i64]),
+        (Option.Some(1u64), Option.Some(4u64), [1i64, 2i64, 3i64]),
+        (Option.Some(2u64), Option.Some(99u64), [2i64, 3i64, 4i64]),
+        (Option.Some(0u64), Option.Some(0u64), []),
+        (Option.Some(2u64), Option.Some(1u64), []),
+        (Option.Some(20u64), Option.Some(99u64), []),
+    ]
+    for tc in cases {
+        let pl: OnDemandPagedList = OnDemandPagedList.new(5u64, 2u64)
+        assert pl.getslice(tc.0, tc.1) == tc.2
+        let iapl: InAdvancePagedList = InAdvancePagedList.new(5u64, 5u64 / 2u64 + 1u64, 2u64)
+        assert iapl.getslice(tc.0, tc.1) == tc.2
+    }
+}
+
+test "test_partial_application" {
+    let partial: IntOrNonePartial = int_or_none_partial(10.0)
+    assert partial.apply(10i64) == 100i64
+    let partial2: IntOrNonePartial = int_or_none_partial(0.1)
+    assert partial2.apply(10i64) == 1i64
+    assert IntOrNonePartial.apply(IntOrNonePartial { scale: 0.1 }, 10i64) == 1i64
+}
+
+test "test_get_element_by_class" {
+    let html: str = "\n        <span class=\"foo bar\">nice</span>\n    "
+    assert get_element_by_class("foo", html) == Option.Some("nice")
+    assert get_element_by_class("no-such-class", html).is_none()
+}
+
+test "test_get_element_html_by_class" {
+    let html: str = "\n        <span class=\"foo bar\">nice</span>\n    "
+    assert get_element_html_by_class("foo", html) == Option.Some(html.trim().clone())
+    assert get_element_by_class("no-such-class", html).is_none()
+}
+
+test "test_get_element_by_attribute" {
+    let html: str = "\n        <span class=\"foo bar\">nice</span>\n    "
+    assert get_element_by_attribute("class", "foo bar", html) == Option.Some("nice")
+    assert get_element_by_attribute("class", "foo", html).is_none()
+    assert get_element_by_attribute("class", "no-such-foo", html).is_none()
+    let html2: str = "\n        <div itemprop=\"author\" itemscope>foo</div>\n    "
+    assert get_element_by_attribute("itemprop", "author", html2) == Option.Some("foo")
+}
+
+test "test_get_element_html_by_attribute" {
+    let html: str = "\n        <span class=\"foo bar\">nice</span>\n    "
+    assert get_element_html_by_attribute("class", "foo bar", html) == Option.Some(html.trim().clone())
+    assert get_element_html_by_attribute("class", "foo", html).is_none()
+    assert get_element_html_by_attribute("class", "no-such-foo", html).is_none()
+    let html2: str = "\n        <div itemprop=\"author\" itemscope>foo</div>\n    "
+    assert get_element_html_by_attribute("itemprop", "author", html2) == Option.Some(html2.trim().clone())
+}
+
+test "test_get_elements_by_class" {
+    let html: str = "\n        <span class=\"foo bar\">nice</span><span class=\"foo bar\">also nice</span>\n    "
+    assert get_elements_by_class("foo", html) == ["nice", "also nice"]
+    assert get_elements_by_class("no-such-class", html).len() == 0u64
+}
+
+test "test_get_elements_html_by_class" {
+    let html: str = "\n        <span class=\"foo bar\">nice</span><span class=\"foo bar\">also nice</span>\n    "
+    let res: Vec<str> = ["<span class=\"foo bar\">nice</span>", "<span class=\"foo bar\">also nice</span>"]
+    assert get_elements_html_by_class("foo", html) == res
+    assert get_elements_html_by_class("no-such-class", html).len() == 0u64
+}
+
+test "test_get_elements_by_attribute" {
+    let html: str = "\n        <span class=\"foo bar\">nice</span><span class=\"foo bar\">also nice</span>\n    "
+    assert get_elements_by_attribute("class", "foo bar", html) == ["nice", "also nice"]
+    assert get_elements_by_attribute("class", "foo", html).len() == 0u64
+    assert get_elements_by_attribute("class", "no-such-foo", html).len() == 0u64
+}
+
+test "test_get_elements_html_by_attribute" {
+    let html: str = "\n        <span class=\"foo bar\">nice</span><span class=\"foo bar\">also nice</span>\n    "
+    let res: Vec<str> = ["<span class=\"foo bar\">nice</span>", "<span class=\"foo bar\">also nice</span>"]
+    assert get_elements_html_by_attribute("class", "foo bar", html) == res
+    assert get_elements_html_by_attribute("class", "foo", html).len() == 0u64
+    assert get_elements_html_by_attribute("class", "no-such-foo", html).len() == 0u64
+}
+
+test "test_get_elements_text_and_html_by_attribute" {
+    let html: str = "\n        <span class=\"foo bar\">nice</span><span class=\"foo bar\">also nice</span>\n    "
+    let got: Vec<(str, str)> = get_elements_text_and_html_by_attribute("class", "foo bar", html, Option.None, true)
+    assert got.len() == 2u64
+    assert got[0].0 == "nice"
+    assert got[0].1 == "<span class=\"foo bar\">nice</span>"
+    assert got[1].0 == "also nice"
+    assert got[1].1 == "<span class=\"foo bar\">also nice</span>"
+    assert get_elements_text_and_html_by_attribute("class", "foo", html, Option.None, true).len() == 0u64
+    assert get_elements_text_and_html_by_attribute("class", "no-such-foo", html, Option.None, true).len() == 0u64
+    let got2: Vec<(str, str)> = get_elements_text_and_html_by_attribute("class", "foo", "<a class=\"foo\">nice</a><span class=\"foo\">nice</span>", Option.Some("a"), true)
+    assert got2.len() == 1u64
+    assert got2[0].0 == "nice"
+    assert got2[0].1 == "<a class=\"foo\">nice</a>"
+}
+
+test "test_get_element_text_and_html_by_tag" {
+    let html: str = "random text lorem ipsum</p>\n    <div>\n        this should be returned\n        <span>this should also be returned</span>\n        <div>\n            this should also be returned\n        </div>\n        closing tag above should not trick, so this should also be returned\n    </div>\n    but this text should not be returned"
+    let outer_text: str = "\n        this should be returned\n        <span>this should also be returned</span>\n        <div>\n            this should also be returned\n        </div>\n        closing tag above should not trick, so this should also be returned\n    "
+    let outer_html: str = "<div>\n        this should be returned\n        <span>this should also be returned</span>\n        <div>\n            this should also be returned\n        </div>\n        closing tag above should not trick, so this should also be returned\n    </div>"
+    match get_element_text_and_html_by_tag("div", html) {
+        .Ok(pair) => {
+            assert pair.0 == outer_text
+            assert pair.1 == outer_html
+        },
+        .Err(_) => assert false,
+    }
+    match get_element_text_and_html_by_tag("span", html) {
+        .Ok(pair) => {
+            assert pair.0 == "this should also be returned"
+            assert pair.1 == "<span>this should also be returned</span>"
+        },
+        .Err(_) => assert false,
+    }
+    assert get_element_text_and_html_by_tag("article", html).is_err()
+}
+
+priv fn pairs_same(got: Vec<(str, str)>, want: Vec<(str, str)>) {
+    assert got.len() == want.len()
+    for w in want {
+        let mut_found: bool = false
+        for g in got.clone() {
+            if g.0 == w.0 && g.1 == w.1 { mut_found = true }
+        }
+        assert mut_found
+    }
+}
+
+test "test_http_header_dict" {
+    let headers: HTTPHeaderDict = HTTPHeaderDict.new()
+    headers.set("ytdl-test", "0")
+    assert headers.items() == [("Ytdl-Test", "0")]
+    assert headers.sensitive() == [("ytdl-test", "0")]
+    headers.set("ytdl-test", "1")
+    assert headers.items() == [("Ytdl-Test", "1")]
+    assert headers.sensitive() == [("ytdl-test", "1")]
+    headers.set("Ytdl-test", "2")
+    assert headers.items() == [("Ytdl-Test", "2")]
+    assert headers.sensitive() == [("Ytdl-test", "2")]
+    assert headers.contains("ytDl-Test")
+    assert headers.get("ytdl-test") == Option.Some("2")
+
+    headers.update_pairs([("X-dlp", "data")])
+    pairs_same(headers.items(), [("Ytdl-Test", "2"), ("X-Dlp", "data")])
+    pairs_same(headers.sensitive(), [("Ytdl-test", "2"), ("X-dlp", "data")])
+    assert headers.len() == 2u64
+    assert headers.duplicate().equals(headers)
+    let headers2: HTTPHeaderDict = HTTPHeaderDict.from_pairs([("X-dlp", "data3")])
+    headers2.update(headers.duplicate())
+    headers2.set("X-dlP", "data2")
+    pairs_same(headers2.items(), [("Ytdl-Test", "2"), ("X-Dlp", "data2")])
+    pairs_same(headers2.sensitive(), [("Ytdl-test", "2"), ("X-dlP", "data2")])
+    assert headers2.len() == 2u64
+    headers2.clear()
+    assert headers2.len() == 0u64
+
+    let headers3: HTTPHeaderDict = HTTPHeaderDict.new()
+    headers3.set("Ytdl-TeSt", "1")
+    headers3.set("Ytdl-test", "2")
+    pairs_same(headers3.items(), [("Ytdl-Test", "2")])
+    pairs_same(headers3.sensitive(), [("Ytdl-test", "2")])
+    let _ = headers3.remove("ytdl-tesT")
+    assert headers3.len() == 0u64
+
+    let headers4: HTTPHeaderDict = HTTPHeaderDict.new()
+    headers4.set("ytdl-test", "data;")
+    pairs_same(headers4.items(), [("Ytdl-Test", "data;")])
+    pairs_same(headers4.sensitive(), [("ytdl-test", "data;")])
+
+    let headers5: HTTPHeaderDict = HTTPHeaderDict.new()
+    headers5.set("ytdl-test", " data; ")
+    pairs_same(headers5.items(), [("Ytdl-Test", "data;")])
+    pairs_same(headers5.sensitive(), [("ytdl-test", "data;")])
+
+    let headers6: HTTPHeaderDict = HTTPHeaderDict.new()
+    headers6.set("a", "1")
+    headers6.set("b", "2")
+    assert headers6.duplicate().equals(headers6)
+
+    let headers7: HTTPHeaderDict = HTTPHeaderDict.new()
+    headers7.update_pairs([("X-dlp", "data")])
+    pairs_same(headers7.sensitive(), [("X-dlp", "data")])
+}
+
+@skip("Only relevant on Windows")
+test "test_windows_escaping" {
+    assert true
+}
+
+priv fn xnode_ok(got: Result<Option<XmlNode>, str>, want: XmlNode) {
+    match got {
+        .Ok(opt) => match opt {
+            .Some(n) => assert xml_eq(n, want),
+            .None => assert false,
+        },
+        .Err(_) => assert false,
+    }
+}
+
+priv fn xnode_none(got: Result<Option<XmlNode>, str>) {
+    match got {
+        .Ok(opt) => assert opt.is_none(),
+        .Err(_) => assert false,
+    }
+}
+
+test "test_find_xpath_attr" {
+    let testxml: str = "<root>\n            <node/>\n            <node x=\"a\"/>\n            <node x=\"a\" y=\"c\" />\n            <node x=\"b\" y=\"d\" />\n            <node x=\"\" />\n            <node x=\"a'b&quot;c\" y=\"1\" />\n        </root>"
+    let doc: XmlNode = match parse_xml(testxml) { .Ok(v) => v, .Err(_) => XmlNode.element("bad") }
+    let ch: Vec<XmlNode> = doc.children.clone()
+    assert find_xpath_attr(doc.clone(), ".//fourohfour", "n", Option.None).is_none()
+    assert find_xpath_attr(doc.clone(), ".//fourohfour", "n", Option.Some("v")).is_none()
+    assert find_xpath_attr(doc.clone(), ".//node", "n", Option.None).is_none()
+    assert find_xpath_attr(doc.clone(), ".//node", "n", Option.Some("v")).is_none()
+    match find_xpath_attr(doc.clone(), ".//node", "x", Option.None) { .Some(n) => assert xml_eq(n, ch[1].clone()), .None => assert false }
+    match find_xpath_attr(doc.clone(), ".//node", "x", Option.Some("a")) { .Some(n) => assert xml_eq(n, ch[1].clone()), .None => assert false }
+    match find_xpath_attr(doc.clone(), ".//node", "x", Option.Some("b")) { .Some(n) => assert xml_eq(n, ch[3].clone()), .None => assert false }
+    match find_xpath_attr(doc.clone(), ".//node", "y", Option.None) { .Some(n) => assert xml_eq(n, ch[2].clone()), .None => assert false }
+    match find_xpath_attr(doc.clone(), ".//node", "y", Option.Some("c")) { .Some(n) => assert xml_eq(n, ch[2].clone()), .None => assert false }
+    match find_xpath_attr(doc.clone(), ".//node", "y", Option.Some("d")) { .Some(n) => assert xml_eq(n, ch[3].clone()), .None => assert false }
+    match find_xpath_attr(doc.clone(), ".//node", "x", Option.Some("")) { .Some(n) => assert xml_eq(n, ch[4].clone()), .None => assert false }
+    match find_xpath_attr(doc.clone(), ".//node", "x", Option.Some("a'b\"c")) { .Some(n) => assert xml_eq(n, ch[5].clone()), .None => assert false }
+    match find_xpath_attr(doc.clone(), ".//node", "y", Option.Some("1")) { .Some(n) => assert xml_eq(n, ch[5].clone()), .None => assert false }
+}
+
+test "test_xpath_with_ns" {
+    let testxml: str = "<root xmlns:media=\"http://example.com/\">\n            <media:song>\n                <media:author>The Author</media:author>\n                <url>http://server.com/download.mp3</url>\n            </media:song>\n        </root>"
+    let doc: XmlNode = match parse_xml(testxml) { .Ok(v) => v, .Err(_) => XmlNode.element("bad") }
+    let ns: Vec<(str, str)> = [("media", "http://example.com/")]
+    assert xml_find(doc.clone(), xpath_with_ns("media:song", ns.clone())).is_some()
+    match xml_find(doc.clone(), xpath_with_ns("media:song/media:author", ns.clone())) {
+        .Some(n) => assert n.text == "The Author",
+        .None => assert false,
+    }
+    match xml_find(doc.clone(), xpath_with_ns("media:song/url", ns.clone())) {
+        .Some(n) => assert n.text == "http://server.com/download.mp3",
+        .None => assert false,
+    }
+}
+
+test "test_xpath_element" {
+    let doc: XmlNode = XmlNode.element("root")
+    let div: XmlNode = XmlNode.element("div")
+    let p: XmlNode = XmlNode.element("p")
+    p.text = "Foo"
+    div.children.push(p.clone())
+    doc.children.push(div.clone())
+    xnode_ok(xpath_element(doc.clone(), ["div/p"], Option.None, false), p.clone())
+    xnode_ok(xpath_element(doc.clone(), ["div/p"], Option.None, false), p.clone())
+    xnode_ok(xpath_element(doc.clone(), ["div/bar", "div/p"], Option.None, false), p.clone())
+    match xpath_element_or(doc.clone(), ["div/bar"], "default", false) { .Ok(v) => assert v == "default", .Err(_) => assert false }
+    match xpath_element_or(doc.clone(), ["div/bar"], "default", false) { .Ok(v) => assert v == "default", .Err(_) => assert false }
+    let empty: Vec<str> = []
+    match xpath_element_or(doc.clone(), empty.clone(), "default", false) { .Ok(v) => assert v == "default", .Err(_) => assert false }
+    match xpath_element_or(doc.clone(), empty.clone(), "default", true) { .Ok(v) => assert v == "default", .Err(_) => assert false }
+    xnode_none(xpath_element(doc.clone(), ["div/bar"], Option.None, false))
+    xnode_none(xpath_element(doc.clone(), ["div/bar"], Option.None, false))
+    xnode_none(xpath_element(doc.clone(), ["div/bar", "div/baz"], Option.None, false))
+    xnode_none(xpath_element(doc.clone(), empty.clone(), Option.None, false))
+    assert xpath_element(doc.clone(), ["div/bar"], Option.None, true).is_err()
+    assert xpath_element(doc.clone(), ["div/bar"], Option.None, true).is_err()
+    assert xpath_element(doc.clone(), ["div/bar", "div/baz"], Option.None, true).is_err()
+    assert xpath_element(doc.clone(), empty.clone(), Option.None, true).is_err()
+}
+
+test "test_xpath_text" {
+    let testxml: str = "<root>\n            <div>\n                <p>Foo</p>\n            </div>\n        </root>"
+    let doc: XmlNode = match parse_xml(testxml) { .Ok(v) => v, .Err(_) => XmlNode.element("bad") }
+    assert xpath_text(doc.clone(), "div/p", Option.None, false) == Result.Ok(Option.Some("Foo"))
+    assert xpath_text(doc.clone(), "div/bar", Option.Some("default"), false) == Result.Ok(Option.Some("default"))
+    assert xpath_text(doc.clone(), "div/bar", Option.None, false) == Result.Ok(Option.None)
+    assert xpath_text(doc.clone(), "div/bar", Option.None, true).is_err()
+}
+
+test "test_xpath_attr" {
+    let testxml: str = "<root>\n            <div>\n                <p x=\"a\">Foo</p>\n            </div>\n        </root>"
+    let doc: XmlNode = match parse_xml(testxml) { .Ok(v) => v, .Err(_) => XmlNode.element("bad") }
+    assert xpath_attr(doc.clone(), "div/p", "x", Option.None, false) == Result.Ok(Option.Some("a"))
+    assert xpath_attr(doc.clone(), "div/bar", "x", Option.None, false) == Result.Ok(Option.None)
+    assert xpath_attr(doc.clone(), "div/p", "y", Option.None, false) == Result.Ok(Option.None)
+    assert xpath_attr(doc.clone(), "div/bar", "x", Option.Some("default"), false) == Result.Ok(Option.Some("default"))
+    assert xpath_attr(doc.clone(), "div/p", "y", Option.Some("default"), false) == Result.Ok(Option.Some("default"))
+    assert xpath_attr(doc.clone(), "div/bar", "x", Option.None, true).is_err()
+    assert xpath_attr(doc.clone(), "div/p", "y", Option.None, true).is_err()
+}
+
+priv fn jcanon(code: str) -> str {
+    match json_decode_raw(code, false) {
+        .Ok(v) => json_compact(v),
+        .Err(_) => "PARSE_ERROR",
+    }
+}
+
+priv fn jval_is(code: str, key: str, want: str) {
+    match json_decode_raw(code, false) {
+        .Ok(v) => match v {
+            Json.Object { keys, values } => {
+                let mut_found: bool = false
+                for i in 0..keys.len() {
+                    if keys[i] == key {
+                        mut_found = true
+                        assert json_compact(values[i].clone()) == want
+                    }
+                }
+                assert mut_found
+            },
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "test_js_to_json_vars_strings" {
+    let v1: Vec<(str, str)> = [
+        ("a", "null"), ("b", "\"null\""), ("c", "true"),
+        ("d", "\"true\""), ("e", "false"), ("f", "\"false\""),
+        ("g", "var"),
+    ]
+    let inp1: str = "{\n                    'null': a,\n                    'nullStr': b,\n                    'true': c,\n                    'trueStr': d,\n                    'false': e,\n                    'falseStr': f,\n                    'unresolvedVar': g,\n                }"
+    assert jcanon(js_to_json_vars(inp1, v1)) == "{\"null\":null,\"nullStr\":\"null\",\"true\":true,\"trueStr\":\"true\",\"false\":false,\"falseStr\":\"false\",\"unresolvedVar\":\"var\"}"
+    let v2: Vec<(str, str)> = [("a", "123"), ("b", "\"123\""), ("c", "1.23"), ("d", "\"1.23\"")]
+    let inp2: str = "{\n                    'int': a,\n                    'intStr': b,\n                    'float': c,\n                    'floatStr': d,\n                }"
+    assert jcanon(js_to_json_vars(inp2, v2)) == "{\"int\":123,\"intStr\":\"123\",\"float\":1.23,\"floatStr\":\"1.23\"}"
+    let v3: Vec<(str, str)> = [("a", "{}"), ("b", "\"{}\""), ("c", "[]"), ("d", "\"[]\"")]
+    let inp3: str = "{\n                    'object': a,\n                    'objectStr': b,\n                    'array': c,\n                    'arrayStr': d,\n                }"
+    assert jcanon(js_to_json_vars(inp3, v3)) == "{\"object\":{},\"objectStr\":\"{}\",\"array\":[],\"arrayStr\":\"[]\"}"
+}
+
+test "test_js_to_json_realworld" {
+    let inp: str = "{\n            'clip':{'provider':'pseudo'}\n        }"
+    assert js_to_json(inp) == "{\n            \"clip\":{\"provider\":\"pseudo\"}\n        }"
+    assert jcanon(js_to_json(inp)) != "PARSE_ERROR"
+    let inp2: str = "{\n            'playlist':[{'controls':{'all':null}}]\n        }"
+    assert js_to_json(inp2) == "{\n            \"playlist\":[{\"controls\":{\"all\":null}}]\n        }"
+    let inp3: str = "\"The CW\\'s \\'Crazy Ex-Girlfriend\\'\""
+    assert js_to_json(inp3) == "\"The CW's 'Crazy Ex-Girlfriend'\""
+    let inp4: str = "\"SAND Number: SAND 2013-7800P\\nPresenter: Tom Russo\\nHabanero Software Training - Xyce Software\\nXyce, Sandia\\u0027s\""
+    assert jcanon(js_to_json(inp4)) == jcanon(inp4)
+    let inp5: str = "{\n            0:{src:'skipped', type: 'application/dash+xml'},\n            1:{src:'skipped', type: 'application/vnd.apple.mpegURL'},\n        }"
+    assert js_to_json(inp5) == "{\n            \"0\":{\"src\":\"skipped\", \"type\": \"application/dash+xml\"},\n            \"1\":{\"src\":\"skipped\", \"type\": \"application/vnd.apple.mpegURL\"}\n        }"
+    assert js_to_json("{\"foo\":101}") == "{\"foo\":101}"
+    assert js_to_json("{\"duration\": \"00:01:07\"}") == "{\"duration\": \"00:01:07\"}"
+    assert js_to_json("{segments: [{\"offset\":-3.885780586188048e-16,\"duration\":39.75000000000001}]}") == "{\"segments\": [{\"offset\":-3.885780586188048e-16,\"duration\":39.75000000000001}]}"
+}
+
+test "test_js_to_json_edgecases" {
+    assert jcanon(js_to_json("{abc_def:'1\\'\\\\2\\\\\\'3\"4'}")) == "{\"abc_def\":\"1'\\\\2\\\\'3\\\"4\"}"
+    assert jcanon(js_to_json("{\"abc\": true}")) == "{\"abc\":true}"
+    let on3: str = js_to_json("{\n            \"x\": 1,\n            y: \"a\",\n            z: some.code\n        }")
+    jval_is(on3, "x", "1")
+    jval_is(on3, "y", "\"a\"")
+    let on4: str = js_to_json("{\n            a: !0,\n            b: !1,\n            c: !!0,\n            d: !!42.42,\n            e: !!![],\n            f: !\"abc\",\n            g: !\"\",\n            !42: 42\n        }")
+    assert jcanon(on4) == "{\"a\":0,\"b\":1,\"c\":0,\"d\":42.42,\"e\":[],\"f\":\"abc\",\"g\":\"\",\"42\":42}"
+    assert jcanon(js_to_json("[\"abc\", \"def\",]")) == "[\"abc\",\"def\"]"
+    assert jcanon(js_to_json("[/*comment\n*/\"abc\"/*comment\n*/,/*comment\n*/\"def\",/*comment\n*/]")) == "[\"abc\",\"def\"]"
+    assert jcanon(js_to_json("[//comment\n\"abc\" //comment\n,//comment\n\"def\",//comment\n]")) == "[\"abc\",\"def\"]"
+    assert jcanon(js_to_json("[1]//comment")) == "[1]"
+    let newlines: Vec<str> = ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}"]
+    for nl in newlines {
+        assert jcanon(js_to_json("[1,//comment${nl}2,\n3]")) == "[1,2,3]"
+    }
+    assert jcanon(js_to_json("{\"abc\": \"def\",}")) == "{\"abc\":\"def\"}"
+    assert jcanon(js_to_json("{/*comment\n*/\"abc\"/*comment\n*/:/*comment\n*/\"def\"/*comment\n*/,/*comment\n*/}")) == "{\"abc\":\"def\"}"
+    assert jcanon(js_to_json("{ 0: /* \" \n */ \",]\" , }")) == "{\"0\":\",]\"}"
+    assert jcanon(js_to_json("{ /*comment\n*/0/*comment\n*/: /* \" \n */ \",]\" , }")) == "{\"0\":\",]\"}"
+    assert jcanon(js_to_json("{ 0: // comment\n1 }")) == "{\"0\":1}"
+    assert jcanon(js_to_json("[\"<p>x<\\/p>\"]")) == "[\"<p>x</p>\"]"
+    assert jcanon(js_to_json("[\"\\xaa\"]")) == "[\"ª\"]"
+    assert jcanon(js_to_json("['a\\\nb']")) == "[\"ab\"]"
+    assert jcanon(js_to_json("/*comment\n*/[/*comment\n*/'a\\\nb'/*comment\n*/]/*comment\n*/")) == "[\"ab\"]"
+    assert jcanon(js_to_json("{0xff:0xff}")) == "{\"255\":255}"
+    assert jcanon(js_to_json("{/*comment\n*/0xff/*comment\n*/:/*comment\n*/0xff/*comment\n*/}")) == "{\"255\":255}"
+    assert jcanon(js_to_json("{077:077}")) == "{\"63\":63}"
+    assert jcanon(js_to_json("{/*comment\n*/077/*comment\n*/:/*comment\n*/077/*comment\n*/}")) == "{\"63\":63}"
+    assert jcanon(js_to_json("{42:42}")) == "{\"42\":42}"
+    assert jcanon(js_to_json("{/*comment\n*/42/*comment\n*/:/*comment\n*/42/*comment\n*/}")) == "{\"42\":42}"
+    assert js_to_json("{42:4.2e1}") == "{\"42\":4.2e1}"
+    assert jcanon(js_to_json("{ \"0x40\": \"0x40\" }")) == "{\"0x40\":\"0x40\"}"
+    assert jcanon(js_to_json("{ \"040\": \"040\" }")) == "{\"040\":\"040\"}"
+    assert jcanon(js_to_json("[1,//{},\n2]")) == "[1,2]"
+    assert jcanon(js_to_json("\"\\^\\$\\#\"")) == "\"^$#\""
+    assert jcanon(js_to_json("'\"\\\"\"'")) == "\"\\\"\\\"\\\"\""
+    assert jcanon(js_to_json("[new Date(\"spam\"), '(\"eggs\")']")) == "[\"spam\",\"(\\\"eggs\\\")\"]"
+    assert js_to_json("[0.077, 7.06, 29.064, 169.0072]") == "[0.077, 7.06, 29.064, 169.0072]"
+}
+
+test "test_js_to_json_malformed" {
+    assert js_to_json("42a1") == "42\"a1\""
+    assert js_to_json("42a-1") == "42\"a\"-1"
+    assert js_to_json("{a: `$${e(\"\")}`}") == "{\"a\": \"\\\"e\\\"(\\\"\\\")\"}"
+}
+
+test "test_js_to_json_template_literal" {
+    let v1: Vec<(str, str)> = [("name", "\"world\"")]
+    assert js_to_json_vars("`Hello $${name}`", v1) == "\"Hello world\""
+    let v2: Vec<(str, str)> = [("name", "\"X\"")]
+    assert js_to_json_vars("`$${name}$${name}`", v2) == "\"XX\""
+    let v3: Vec<(str, str)> = [("name", "5")]
+    assert js_to_json_vars("`$${name}$${name}`", v3) == "\"55\""
+    assert js_to_json_vars("`$${name}\"$${name}\"`", v3) == "\"5\\\"5\\\"\""
+    let v4: Vec<(str, str)> = []
+    assert js_to_json_vars("`$${name}`", v4) == "\"name\""
+}
+
+test "test_js_to_json_common_constructors" {
+    assert jcanon(js_to_json("new Map([[\"a\", 5]])")) == "{\"a\":5}"
+    assert jcanon(js_to_json("Array(5, 10)")) == "[5,10]"
+    assert jcanon(js_to_json("new Array(15,5)")) == "[15,5]"
+    assert jcanon(js_to_json("new Map([Array(5, 10),new Array(15,5)])")) == "{\"5\":10,\"15\":5}"
+    assert jcanon(js_to_json("new Date(\"123\")")) == "\"123\""
+    assert jcanon(js_to_json("new Date('2023-10-19')")) == "\"2023-10-19\""
 }

@@ -1308,3 +1308,52 @@ pub fn LenientJsonDecoder.decode(decoder: LenientJsonDecoder, source: str) -> Js
         .Err(e) => fail DlpError.make(.Json, e.msg),
     }
 }
+
+pub fn strip_jsonp(code: str) -> str {
+    let s: str = code.clone()
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() && ((b[i] >= 'a' && b[i] <= 'z') || (b[i] >= 'A' && b[i] <= 'Z') || (b[i] >= '0' && b[i] <= '9') || b[i] == '_' || b[i] == '.' || b[i] == '$') { i += 1u64 }
+    let fname: str = s[0..i].clone()
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1u64 }
+    if i + 1u64 < b.len() && b[i] == '&' && b[i + 1u64] == '&' {
+        i += 2u64
+        while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1u64 }
+        let j: u64 = i
+        while j < b.len() && ((b[j] >= 'a' && b[j] <= 'z') || (b[j] >= 'A' && b[j] <= 'Z') || (b[j] >= '0' && b[j] <= '9') || b[j] == '_' || b[j] == '.' || b[j] == '$') { j += 1u64 }
+        let fname2: str = s[i..j].clone()
+        let ok2: bool = fname2 == fname || "window.${fname2}" == fname
+        if !ok2 {
+            return code.clone()
+        }
+        i = j
+        while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1u64 }
+    }
+    if i >= b.len() || b[i] != '(' {
+        return code.clone()
+    }
+    i += 1u64
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1u64 }
+    let start: u64 = i
+    let rp: u64 = match rfind_byte_p(s, ')') {
+        .Some(v) => v,
+        .None => return code.clone(),
+    }
+    if rp < start { return code.clone() }
+    let suffix: str = s[rp + 1u64..s.len()].trim().clone()
+    let suffix2: str = if suffix.starts_with(";") { suffix[1u64..suffix.len()].trim().clone() } else { suffix }
+    if !(suffix2.len() == 0u64 || suffix2.starts_with("//")) {
+        return code.clone()
+    }
+    s[start..rp].trim().clone()
+}
+
+priv fn rfind_byte_p(s: str, c: u8) -> Option<u64> {
+    let b: [u8] = s
+    let i: i64 = b.len().to_i64() - 1i64
+    while i >= 0i64 {
+        if b[i.to_u64()] == c { return Option.Some(i.to_u64()) }
+        i -= 1i64
+    }
+    Option.None
+}

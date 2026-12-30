@@ -564,11 +564,11 @@ pub fn attrib_merge(base: Vec<(str, str)>, extra: Vec<(str, str)>) -> Vec<(str, 
     out
 }
 
-priv fn ms_extract_common(ms: MsInfo, source: XmlNode) -> MsInfo {
+priv fn ms_extract_common(ms: MsInfo, source: EcXmlNode) -> MsInfo {
     let out: MsInfo = ms.clone()
     match xml_child(source.clone(), "SegmentTimeline") {
         .Some(timeline) => {
-            let s_e: Vec<XmlNode> = xml_children(timeline, "S")
+            let s_e: Vec<EcXmlNode> = xml_children(timeline, "S")
             if s_e.len() > 0u64 {
                 out.has_total_number = true
                 out.total_number = 0
@@ -624,7 +624,7 @@ priv fn ms_extract_common(ms: MsInfo, source: XmlNode) -> MsInfo {
     out
 }
 
-priv fn ms_extract_init(ms: MsInfo, source: XmlNode) -> MsInfo {
+priv fn ms_extract_init(ms: MsInfo, source: EcXmlNode) -> MsInfo {
     let out: MsInfo = ms.clone()
     match xml_child(source, "Initialization") {
         .Some(init) => {
@@ -638,7 +638,7 @@ priv fn ms_extract_init(ms: MsInfo, source: XmlNode) -> MsInfo {
     out
 }
 
-priv fn ms_extract_info(element: XmlNode, parent: MsInfo) -> MsInfo {
+priv fn ms_extract_info(element: EcXmlNode, parent: MsInfo) -> MsInfo {
     let ms: MsInfo = parent.clone()
     match xml_child(element.clone(), "SegmentList") {
         .Some(sl) => {
@@ -796,11 +796,11 @@ pub fn template_apply(tmpl: str, number: i64, bandwidth: Option<i64>, time: i64)
     out
 }
 
-pub fn is_drm_protected(el: XmlNode) -> bool {
+pub fn is_drm_protected(el: EcXmlNode) -> bool {
     xml_child(el, "ContentProtection").is_some()
 }
 
-pub fn InfoExtractor.parse_mpd_formats_and_subtitles_node(ie: InfoExtractor, mpd_doc: XmlNode, mpd_url: str, video_id: str, mpd_base_url: Option<str>, mpd_id: Option<str>) -> (Vec<Info>, Info) needs { std.sys.Stdio } fails { DlpError } {
+pub fn InfoExtractor.parse_mpd_formats_and_subtitles_node(ie: InfoExtractor, mpd_doc: EcXmlNode, mpd_url: str, video_id: str, mpd_base_url: Option<str>, mpd_id: Option<str>) -> (Vec<Info>, Info) needs { std.sys.Stdio } fails { DlpError } {
     let _ = video_id
     let mpd_duration: Option<f64> = match xml_attr(mpd_doc.clone(), "mediaPresentationDuration") {
         .Some(v) => parse_duration_local(v),
@@ -809,9 +809,9 @@ pub fn InfoExtractor.parse_mpd_formats_and_subtitles_node(ie: InfoExtractor, mpd
     let all_formats: Vec<Info> = []
     let all_subs: Info = Info.new()
     let stream_numbers: Map<str, i64> = Map.new<str, i64>()
-    let periods: Vec<XmlNode> = xml_children(mpd_doc.clone(), "Period")
+    let periods: Vec<EcXmlNode> = xml_children(mpd_doc.clone(), "Period")
     for period_idx in 0..periods.len() {
-        let period: XmlNode = periods[period_idx].clone()
+        let period: EcXmlNode = periods[period_idx].clone()
         let period_duration: Option<f64> = match xml_attr(period.clone(), "duration") {
             .Some(v) => parse_duration_local(v),
             .None => Option.None,
@@ -822,11 +822,11 @@ pub fn InfoExtractor.parse_mpd_formats_and_subtitles_node(ie: InfoExtractor, mpd
         let period_ms: MsInfo = ms_extract_info(period.clone(), MsInfo { start_number: 1, timescale: 1.0 })
         let period_formats: Vec<Info> = []
         let period_subs: Map<str, Vec<Info>> = Map.new<str, Vec<Info>>()
-        let adaptation_sets: Vec<XmlNode> = xml_children(period.clone(), "AdaptationSet")
+        let adaptation_sets: Vec<EcXmlNode> = xml_children(period.clone(), "AdaptationSet")
         for adaptation_set in adaptation_sets {
             let adaption_ms: MsInfo = ms_extract_info(adaptation_set.clone(), period_ms)
             let adaptation_attrs: Vec<(str, str)> = adaptation_set.attrs.clone()
-            let representations: Vec<XmlNode> = xml_children(adaptation_set.clone(), "Representation")
+            let representations: Vec<EcXmlNode> = xml_children(adaptation_set.clone(), "Representation")
             for representation in representations {
                 let rattrib: Vec<(str, str)> = attrib_merge(adaptation_attrs, representation.attrs.clone())
                 let mime_type: str = match attrib_get(rattrib.clone(), "mimeType") {
@@ -906,7 +906,7 @@ pub fn InfoExtractor.parse_mpd_formats_and_subtitles_node(ie: InfoExtractor, mpd
                 }
                 let representation_id: Option<str> = attrib_get(rattrib.clone(), "id")
                 let lang: Option<str> = attrib_get(rattrib.clone(), "lang")
-                let url_el: Option<XmlNode> = xml_child(representation.clone(), "BaseURL")
+                let url_el: Option<EcXmlNode> = xml_child(representation.clone(), "BaseURL")
                 let filesize: Option<i64> = match url_el {
                     .Some(ue) => match xml_attr(ue, "contentLength") {
                         .Some(v) => ec_parse_i64_opt(v),
@@ -1253,7 +1253,7 @@ pub fn ism_replace_time(pattern: str, time: i64) -> str {
     out
 }
 
-pub fn InfoExtractor.parse_ism_formats_and_subtitles_node(ie: InfoExtractor, ism_doc: XmlNode, ism_url: str, ism_id: Option<str>) -> (Vec<Info>, Info) needs { std.sys.Stdio } fails { DlpError } {
+pub fn InfoExtractor.parse_ism_formats_and_subtitles_node(ie: InfoExtractor, ism_doc: EcXmlNode, ism_url: str, ism_id: Option<str>) -> (Vec<Info>, Info) needs { std.sys.Stdio } fails { DlpError } {
     let formats: Vec<Info> = []
     let subtitles: Info = Info.new()
     match xml_attr(ism_doc.clone(), "IsLive") {
@@ -1273,7 +1273,7 @@ pub fn InfoExtractor.parse_ism_formats_and_subtitles_node(ie: InfoExtractor, ism
         .None => 10000000i64,
     }
     let has_protection: bool = xml_child(ism_doc.clone(), "Protection").is_some()
-    let streams: Vec<XmlNode> = xml_children(ism_doc.clone(), "StreamIndex")
+    let streams: Vec<EcXmlNode> = xml_children(ism_doc.clone(), "StreamIndex")
     for stream in streams {
         let stream_type: str = match xml_attr(stream.clone(), "Type") { .Some(v) => v.clone(), .None => continue }
         if stream_type != "video" && stream_type != "audio" && stream_type != "text" {
@@ -1290,7 +1290,7 @@ pub fn InfoExtractor.parse_ism_formats_and_subtitles_node(ie: InfoExtractor, ism
         if stream_language.len() != 3u64 {
             stream_language = iso639_short2long(stream_language.clone()) ?? "und"
         }
-        let tracks: Vec<XmlNode> = xml_children(stream.clone(), "QualityLevel")
+        let tracks: Vec<EcXmlNode> = xml_children(stream.clone(), "QualityLevel")
         for track in tracks {
             let fourcc: Option<str> = xml_attr(track.clone(), "FourCC")
             if fourcc is .None {
@@ -1335,9 +1335,9 @@ pub fn InfoExtractor.parse_ism_formats_and_subtitles_node(ie: InfoExtractor, ism
             let track_url_pattern: str = urljoin_local(ism_url, track_url_pattern)
             let fragments: Vec<Info> = []
             let ctx_time: i64 = 0i64
-            let stream_fragments: Vec<XmlNode> = xml_children(stream, "c")
+            let stream_fragments: Vec<EcXmlNode> = xml_children(stream, "c")
             for idx in 0..stream_fragments.len() {
-                let frag: XmlNode = stream_fragments[idx].clone()
+                let frag: EcXmlNode = stream_fragments[idx].clone()
                 match xml_attr(frag.clone(), "t") {
                     .Some(v) => {
                         let tv: i64 = ec_parse_i64_opt(v) ?? 0i64
@@ -1496,7 +1496,7 @@ pub fn InfoExtractor.extract_ism_formats_and_subtitles(ie: InfoExtractor, ism_ur
 // F4M
 // ---------------------------------------------------------------------------
 
-pub fn InfoExtractor.parse_f4m_formats_node(ie: InfoExtractor, manifest: XmlNode, manifest_url: str, video_id: str, f4m_id: Option<str>) -> Vec<Info> {
+pub fn InfoExtractor.parse_f4m_formats_node(ie: InfoExtractor, manifest: EcXmlNode, manifest_url: str, video_id: str, f4m_id: Option<str>) -> Vec<Info> {
     let _ = ie
     let _ = video_id
     let formats: Vec<Info> = []
@@ -1515,7 +1515,7 @@ pub fn InfoExtractor.parse_f4m_formats_node(ie: InfoExtractor, manifest: XmlNode
         },
         .None => {},
     }
-    let media_nodes: Vec<XmlNode> = xml_children(manifest.clone(), "media")
+    let media_nodes: Vec<EcXmlNode> = xml_children(manifest.clone(), "media")
     if media_nodes.len() == 0u64 {
         media_nodes = xml_children(manifest.clone(), "media")
     }
@@ -1526,7 +1526,7 @@ pub fn InfoExtractor.parse_f4m_formats_node(ie: InfoExtractor, manifest: XmlNode
         .Some(bu) => .Some(bu.text.clone()),
         .None => Option.None,
     }
-    let bootstrap_info: Option<XmlNode> = xml_child(manifest.clone(), "bootstrapInfo")
+    let bootstrap_info: Option<EcXmlNode> = xml_child(manifest.clone(), "bootstrapInfo")
     let vcodec: Option<str> = .None
     match xml_child(manifest.clone(), "mimeType") {
         .Some(mt) => {
@@ -1537,7 +1537,7 @@ pub fn InfoExtractor.parse_f4m_formats_node(ie: InfoExtractor, manifest: XmlNode
         .None => {},
     }
     for i in 0..media_nodes.len() {
-        let media_el: XmlNode = media_nodes[i].clone()
+        let media_el: EcXmlNode = media_nodes[i].clone()
         let tbr: Option<i64> = match xml_attr(media_el.clone(), "bitrate") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None }
         let width: Option<i64> = match xml_attr(media_el.clone(), "width") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None }
         let height: Option<i64> = match xml_attr(media_el.clone(), "height") { .Some(v) => ec_parse_i64_opt(v), .None => Option.None }
@@ -1616,10 +1616,10 @@ pub fn InfoExtractor.extract_f4m_formats(ie: InfoExtractor, f4m_url: str, video_
 // XSPF
 // ---------------------------------------------------------------------------
 
-pub fn InfoExtractor.parse_xspf_full(ie: InfoExtractor, xspf_doc: XmlNode, xspf_id: str, xspf_url: Option<str>, xspf_base_url: Option<str>) -> Vec<Info> {
+pub fn InfoExtractor.parse_xspf_full(ie: InfoExtractor, xspf_doc: EcXmlNode, xspf_id: str, xspf_url: Option<str>, xspf_base_url: Option<str>) -> Vec<Info> {
     let _ = ie
     let entries: Vec<Info> = []
-    let tracks: Vec<XmlNode> = []
+    let tracks: Vec<EcXmlNode> = []
     match xml_child(xspf_doc.clone(), "trackList") {
         .Some(tl) => tracks = xml_children(tl, "track"),
         .None => {},
@@ -1710,19 +1710,19 @@ pub fn InfoExtractor.extract_xspf_playlist(ie: InfoExtractor, xspf_url: str, pla
 // SMIL
 // ---------------------------------------------------------------------------
 
-pub fn InfoExtractor.parse_smil_formats_node(ie: InfoExtractor, smil_doc: XmlNode, smil_url: str, video_id: str) -> Vec<Info> {
+pub fn InfoExtractor.parse_smil_formats_node(ie: InfoExtractor, smil_doc: EcXmlNode, smil_url: str, video_id: str) -> Vec<Info> {
     let _ = ie
     let _ = video_id
     let formats: Vec<Info> = []
-    let body_opt: Option<XmlNode> = xml_child(smil_doc.clone(), "body")
+    let body_opt: Option<EcXmlNode> = xml_child(smil_doc.clone(), "body")
     if body_opt is .None {
         body_opt = .Some(smil_doc.clone())
     }
-    let body: XmlNode = match body_opt {
+    let body: EcXmlNode = match body_opt {
         .Some(b) => b,
         .None => return formats,
     }
-    let nodes: Vec<XmlNode> = []
+    let nodes: Vec<EcXmlNode> = []
     for c in body.children.clone() {
         if c.tag == "video" || c.tag == "audio" {
             nodes.push(c.clone())

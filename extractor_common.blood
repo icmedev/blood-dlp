@@ -963,11 +963,11 @@ pub fn url_or_none_local(url: Option<str>) -> Option<str> {
 // XML parser (minimal DOM, local names)
 // ---------------------------------------------------------------------------
 
-pub struct XmlNode {
+pub struct EcXmlNode {
     pub tag: str,
     pub attrs: Vec<(str, str)>,
     pub text: str,
-    pub children: Vec<XmlNode>,
+    pub children: Vec<EcXmlNode>,
 }
 
 priv struct EcXmlParser {
@@ -982,7 +982,7 @@ pub fn local_name(name: str) -> str {
     }
 }
 
-pub fn xml_attr(node: XmlNode, name: str) -> Option<str> {
+pub fn xml_attr(node: EcXmlNode, name: str) -> Option<str> {
     for a in node.attrs {
         if a.0 == name {
             return .Some(a.1.clone())
@@ -991,7 +991,7 @@ pub fn xml_attr(node: XmlNode, name: str) -> Option<str> {
     Option.None
 }
 
-pub fn xml_child(node: XmlNode, name: str) -> Option<XmlNode> {
+pub fn xml_child(node: EcXmlNode, name: str) -> Option<EcXmlNode> {
     for c in node.children {
         if c.tag == name {
             return .Some(c.clone())
@@ -1000,8 +1000,8 @@ pub fn xml_child(node: XmlNode, name: str) -> Option<XmlNode> {
     Option.None
 }
 
-pub fn xml_children(node: XmlNode, name: str) -> Vec<XmlNode> {
-    let out: Vec<XmlNode> = []
+pub fn xml_children(node: EcXmlNode, name: str) -> Vec<EcXmlNode> {
+    let out: Vec<EcXmlNode> = []
     for c in node.children {
         if c.tag == name {
             out.push(c.clone())
@@ -1010,7 +1010,7 @@ pub fn xml_children(node: XmlNode, name: str) -> Vec<XmlNode> {
     out
 }
 
-pub fn xml_text(node: XmlNode) -> str {
+pub fn xml_text(node: EcXmlNode) -> str {
     node.text.trim()
 }
 
@@ -1060,7 +1060,7 @@ priv fn xml_skip_to(mut p: EcXmlParser, end: str) {
     }
 }
 
-priv fn xml_parse_element(mut p: EcXmlParser, depth: u64) -> XmlNode fails { DlpError } {
+priv fn xml_parse_element(mut p: EcXmlParser, depth: u64) -> EcXmlNode fails { DlpError } {
     if depth > 100u64 {
         fail DlpError.make(.Extractor, "XML nesting too deep")
     }
@@ -1144,10 +1144,10 @@ priv fn xml_parse_element(mut p: EcXmlParser, depth: u64) -> XmlNode fails { Dlp
         attrs.push((aname.clone(), aval.clone()))
     }
     if self_closing {
-        return XmlNode { tag: tag.clone(), attrs: attrs.clone(), text: "", children: [] }
+        return EcXmlNode { tag: tag.clone(), attrs: attrs.clone(), text: "", children: [] }
     }
     let text_out: str = ""
-    let children: Vec<XmlNode> = []
+    let children: Vec<EcXmlNode> = []
     let closed: bool = false
     while p.i < p.b.len() && !closed {
         if p.b[p.i] == 60u8 {
@@ -1166,7 +1166,7 @@ priv fn xml_parse_element(mut p: EcXmlParser, depth: u64) -> XmlNode fails { Dlp
                 xml_skip_to(mut p, ">")
                 continue
             }
-            let child: XmlNode = xml_parse_element(mut p, depth + 1)?
+            let child: EcXmlNode = xml_parse_element(mut p, depth + 1)?
             children.push(child.clone())
         } else {
             let ts: u64 = p.i
@@ -1179,10 +1179,10 @@ priv fn xml_parse_element(mut p: EcXmlParser, depth: u64) -> XmlNode fails { Dlp
             }
         }
     }
-    XmlNode { tag: tag.clone(), attrs: attrs.clone(), text: text_out.clone(), children: children.clone() }
+    EcXmlNode { tag: tag.clone(), attrs: attrs.clone(), text: text_out.clone(), children: children.clone() }
 }
 
-pub fn parse_xml_doc(text: str) -> Option<XmlNode> {
+pub fn parse_xml_doc(text: str) -> Option<EcXmlNode> {
     let p: EcXmlParser = EcXmlParser { b: std.bytes.of_str(text), i: 0 }
     // skip prolog
     let guard: u64 = 0
@@ -1207,7 +1207,7 @@ pub fn parse_xml_doc(text: str) -> Option<XmlNode> {
                 xml_skip_to(mut p, ">")
                 continue
             }
-            let r: Result<XmlNode, DlpError> = try { xml_parse_element(mut p, 0)? }
+            let r: Result<EcXmlNode, DlpError> = try { xml_parse_element(mut p, 0)? }
             match r {
                 .Ok(n) => return .Some(n),
                 .Err(_) => return Option.None,
@@ -1218,7 +1218,7 @@ pub fn parse_xml_doc(text: str) -> Option<XmlNode> {
     Option.None
 }
 
-pub fn xml_to_json(node: XmlNode) -> Json {
+pub fn xml_to_json(node: EcXmlNode) -> Json {
     let attrs_info: Info = Info.new()
     for a in node.attrs {
         attrs_info.set(a.0.clone(), Json.str(a.1.clone()))

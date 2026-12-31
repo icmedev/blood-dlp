@@ -1,0 +1,179 @@
+namespace bdlp
+
+// Offline tests for the Microsoft embed extractors (fixture: fixtures/extractors/microsoftlearn_playlist/).
+
+priv const LEARN_PLAYLIST_URL: str = "https://learn.microsoft.com/en-us/shows/bash-for-beginners"
+priv const BUILD_SESSION_URL: str = "https://build.microsoft.com/en-US/sessions/b49feb31-afcd-4217-a538-d3ca1d171198?source=sessions"
+priv const MEDIUS_URL: str = "https://medius.microsoft.com/Embed/video-nc/9640d86c-f513-4889-959e-5dace86e7d2b"
+priv const LEARN_SESSION_URL: str = "https://learn.microsoft.com/en-us/events/build-2022/ts01-rapidly-code-test-ship-from-secure-cloud-developer-environments"
+
+test "microsoftembed: URL matching" {
+    assert microsoftbuild_suitable(BUILD_SESSION_URL)
+    assert microsoftbuild_suitable("https://build.microsoft.com/en-US/sessions")
+    assert microsoftmedius_suitable(MEDIUS_URL)
+    assert microsoftmedius_suitable("https://medius.microsoft.com/Embed/Video?id=0dc69bda-079b-4070-a7db-a8da1a06a9c7")
+    assert microsoftmedius_suitable("https://medius.microsoft.com/Embed/VideoDetails/78493569-9b3b-4a85-a409-ee76e789e25c")
+    assert microsoftlearn_playlist_suitable(LEARN_PLAYLIST_URL)
+    assert microsoftlearn_playlist_suitable("https://learn.microsoft.com/en-us/events/build-2022")
+    assert microsoftlearn_session_suitable(LEARN_SESSION_URL)
+    assert !microsoftbuild_suitable("https://example.com/en-US/sessions")
+    assert !microsoftbuild_suitable("https://build.microsoft.com/en-US/sessions/not-a-uuid")
+    assert !microsoftmedius_suitable("https://example.com/Embed/video-nc/9640d86c-f513-4889-959e-5dace86e7d2b")
+    assert !microsoftlearn_playlist_suitable("https://learn.microsoft.com/en-us/shows/bash-for-beginners/lesson-1")
+    assert !microsoftlearn_session_suitable("https://learn.microsoft.com/en-us/shows/bash-for-beginners")
+    assert !microsoftlearn_session_suitable("https://learn.microsoft.com/en-us/events/build-2022")
+}
+
+test "microsoftembed: learn playlist paths against captured fixture" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/microsoftlearn_playlist/req-03.json")?
+        let page: Json = parse_json_local(text, true, true)?
+        let paths: Vec<str> = microsoftlearn_playlist_paths(page)
+        assert paths.len() == 20u64
+        assert paths[0] == "/shows/bash-for-beginners/how-to-view-file-contents-in-the-terminal-with-bash-9-of-20-bash-for-beginners/"
+        assert jget_i64(parse_json_local(std.sys.Fs.read_text("fixtures/extractors/microsoftlearn_playlist/req-03.json")?, true, true)?, "count") == .Some(20i64)
+    }
+}
+
+test "microsoftembed: learn playlist extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/microsoftlearn_playlist") } {
+        let info: Info = microsoftlearn_playlist_extract(LEARN_PLAYLIST_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("bash-for-beginners")
+        assert info.get_str("title") == .Some("Bash for Beginners")
+        match info.get_str("description") {
+            .Some(d) => assert d.starts_with("Bash is considered a universal language") && d.contains("won't cover"),
+            .None => assert false,
+        }
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 20u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("_type") == .Some("url")
+                assert e0.get_str("url") == .Some("https://learn.microsoft.com/en-us/shows/bash-for-beginners/how-to-view-file-contents-in-the-terminal-with-bash-9-of-20-bash-for-beginners/")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "microsoftembed: build session and playlist parsing with synthetic API JSON" {
+    let raw: str = "[{\"sessionId\": \"b49feb31-afcd-4217-a538-d3ca1d171198\", \"onDemand\": \"https://medius.microsoft.com/Embed/video-nc/aee55fb5-fcf9-4b38-b764-a3527cb57554\", \"title\": \"Microsoft Build opening keynote\", \"description\": \"Keynote description\", \"startDateTime\": \"2024-05-21T16:00:00Z\"}, {\"sessionId\": \"11111111-2222-3333-4444-555555555555\", \"onDemand\": \"https://medius.microsoft.com/Embed/video-nc/66666666-7777-8888-9999-aaaaaaaaaaaa\", \"title\": \"Other session\"}]"
+    let data: Json = parse_json_local(raw, true, true)?
+    let single: Info = microsoftbuild_parse("b49feb31-afcd-4217-a538-d3ca1d171198", data.clone())?
+    assert single.get_str("_type") == .Some("url_transparent")
+    assert single.get_str("url") == .Some("https://medius.microsoft.com/Embed/video-nc/aee55fb5-fcf9-4b38-b764-a3527cb57554")
+    assert single.get_str("ie_key") == .Some("MicrosoftMedius")
+    assert single.get_str("id") == .Some("b49feb31-afcd-4217-a538-d3ca1d171198")
+    assert single.get_str("title") == .Some("Microsoft Build opening keynote")
+    assert single.get_str("description") == .Some("Keynote description")
+    assert single.get_i64("timestamp") == .Some(1716307200i64)
+    let pl: Info = microsoftbuild_parse("sessions", data.clone())?
+    assert pl.get_str("_type") == .Some("playlist")
+    assert pl.get_str("id") == .Some("sessions")
+    match pl.get("entries") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert e0.get_str("_type") == .Some("url_transparent")
+            assert e0.get_str("ie_key") == .Some("MicrosoftMedius")
+        },
+        _ => assert false,
+    }
+    let failed: bool = try {
+        let _ = microsoftbuild_parse("missing-session", data)?
+        false
+    } catch { DlpError { .. } => true }
+    assert failed
+}
+
+test "microsoftembed: medius subtitle and page parsing with synthetic HTML" {
+    let html: str = "<html><head><meta property=\"og:title\" content=\"Medius &amp; Title\" /><meta property=\"og:description\" content=\"Line&#39;s desc\" /><meta property=\"og:image\" content=\"https://medius.example/thumb.jpg\" /></head><body><script>const captionsConfiguration = {\"languageList\": [{\"src\": \"https://medius.example/sub_eng.vtt\", \"srclang\": \"eng\", \"kind\": \"captions\"}, {\"src\": \"https://medius.example/sub_fra.vtt\", \"srclang\": \"fra\", \"kind\": \"subtitles\"}]};</script></body></html>"
+    let info: Info = microsoft_medius_extract_from_html("9640d86c-f513-4889-959e-5dace86e7d2b", html, [])?
+    assert info.get_str("id") == .Some("9640d86c-f513-4889-959e-5dace86e7d2b")
+    assert info.get_str("title") == .Some("Medius & Title")
+    assert info.get_str("description") == .Some("Line's desc")
+    assert info.get_str("thumbnail") == .Some("https://medius.example/thumb.jpg")
+    match info.get("subtitles") {
+        .Some(Json.Object { .. }) => {
+            let subs: Info = Info.from_json(info.get("subtitles").clone().unwrap_or(Json.Null)) ?? Info.new()
+            match subs.get("eng") {
+                .Some(Json.List { items }) => {
+                    assert items.len() == 1u64
+                    let s0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                    assert s0.get_str("url") == .Some("https://medius.example/sub_eng.vtt")
+                    assert s0.get_str("name") == .Some("captions")
+                    assert s0.get("tag").is_none()
+                },
+                _ => assert false,
+            }
+            match subs.get("fra") {
+                .Some(Json.List { items }) => assert items.len() == 1u64,
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let fallback_html: str = "<html><script>var file = { file: 'https://medius.example/video_eng.vtt?token=abc' };</script></html>"
+    let subs2: Info = microsoft_medius_extract_subtitle(fallback_html, "id")?
+    match subs2.get("eng") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 1u64
+            let s0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert s0.get_str("url") == .Some("https://medius.example/video_eng.vtt?token=abc")
+        },
+        _ => assert false,
+    }
+}
+
+test "microsoftembed: ISM language preference" {
+    let f1: Info = Info.new()
+    f1.set("format_id", Json.str("video-1000"))
+    f1.set("language", Json.str("eng"))
+    let f2: Info = Info.new()
+    f2.set("format_id", Json.str("audio-English-128"))
+    f2.set("language", Json.str("fra"))
+    let f3: Info = Info.new()
+    f3.set("format_id", Json.str("audio-128"))
+    f3.set("language", Json.str("fra"))
+    let out: Vec<Info> = microsoft_medius_apply_ism_language([f1, f2, f3])
+    assert out.len() == 3u64
+    assert out[0].get("language_preference").is_none()
+    assert out[1].get("language_preference").is_none()
+    assert out[2].get_i64("language_preference") == .Some(-10i64)
+}
+
+test "microsoftembed: learn session parse with synthetic HTML" {
+    let html: str = "<html><head><meta property=\"og:title\" content=\"Rapidly code, test and ship\" /><meta property=\"og:description\" content=\"Cloud dev session\" /><meta name=\"startDate\" content=\"2022-05-24T16:10:00Z\" /><meta name=\"externalVideoUrl\" content=\"https://medius.microsoft.com/Embed/video-nc/9640d86c-f513-4889-959e-5dace86e7d2b\" /></head></html>"
+    let info: Info = microsoftlearn_session_parse_from_html("ts01-rapidly-code-test-ship-from-secure-cloud-developer-environments", html)?
+    assert info.get_str("_type") == .Some("url_transparent")
+    assert info.get_str("url") == .Some("https://medius.microsoft.com/Embed/video-nc/9640d86c-f513-4889-959e-5dace86e7d2b")
+    assert info.get_str("ie_key") == .Some("MicrosoftMedius")
+    assert info.get_str("title") == .Some("Rapidly code, test and ship")
+    assert info.get_str("description") == .Some("Cloud dev session")
+    assert info.get_i64("timestamp") == .Some(1653408600i64)
+    let failed: bool = try {
+        let _ = microsoftlearn_session_parse_from_html("x", "<html></html>")?
+        false
+    } catch { DlpError { .. } => true }
+    assert failed
+}
+
+test "microsoftembed: registry dispatch" {
+    match suitable_extractor(LEARN_PLAYLIST_URL) {
+        .Some(d) => assert d.ie_key == "MicrosoftLearnPlaylist",
+        .None => assert false,
+    }
+    match suitable_extractor(BUILD_SESSION_URL) {
+        .Some(d) => assert d.ie_key == "MicrosoftBuild",
+        .None => assert false,
+    }
+    match suitable_extractor(MEDIUS_URL) {
+        .Some(d) => assert d.ie_key == "MicrosoftMedius",
+        .None => assert false,
+    }
+    match suitable_extractor(LEARN_SESSION_URL) {
+        .Some(d) => assert d.ie_key == "MicrosoftLearnSession",
+        .None => assert false,
+    }
+}

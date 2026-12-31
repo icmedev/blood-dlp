@@ -1,0 +1,102 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Scrolller" name="Scrolller" suitable="scrolller_suitable" extract="scrolller_extract" valid_url="https?://(?:www\\.)?scrolller\\.com/(?P<id>[\\w-]+)"
+//
+// Port of yt_dlp/extractor/scrolller.py (ScrolllerIE).
+// Upstream test: https://scrolller.com/a-helping-hand-1k9pxikxkw
+// GraphQL POST against https://api.scrolller.com/api/v2/graphql.
+
+pub const SCROLLLER_IE_KEY: str = "Scrolller"
+pub const SCROLLLER_IE_NAME: str = "Scrolller"
+pub const SCROLLLER_VALID_URL: str = "https?://(?:www\\.)?scrolller\\.com/(?P<id>[\\w-]+)"
+
+pub fn scrolller_suitable(url: str) -> bool {
+    re_is_match(SCROLLLER_VALID_URL, url)
+}
+
+// `json.dumps({'query': '''{ getSubredditPost(url:"/%s"){ ... } }''' % video_id})`.
+pub fn scrolller_query(video_id: str) -> str {
+    let query: str = "{\n                getSubredditPost(url:\"/$video_id\"){\n                    id\n                    title\n                    isNsfw\n                    mediaSources{\n                        url\n                        width\n                        height\n                    }\n                }\n            }"
+    "{\"query\": ${ec_json_escape(query)}}"
+}
+
+pub fn scrolller_extract_from_json(url: str, video_id: str, video_data: Json) -> Info fails { DlpError } {
+    let _ = url
+    let sources: Vec<Json> = match j_obj_get(video_data.clone(), "mediaSources") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    let formats: Vec<Json> = []
+    let thumbnails: Vec<Json> = []
+    for source in sources {
+        if j_as_object(source.clone()) is .None {
+            continue
+        }
+        let src_url: str = ec_jget_str(source.clone(), "url") ?? ""
+        if src_url.len() == 0u64 {
+            continue
+        }
+        let ext: str = std.text.ascii_lower_str(determine_ext_local(src_url.clone()))
+        let width: Option<i64> = match j_obj_get(source.clone(), "width") {
+            .Some(v) => json_int_or_none(v),
+            .None => Option.None,
+        }
+        let height: Option<i64> = match j_obj_get(source.clone(), "height") {
+            .Some(v) => json_int_or_none(v),
+            .None => Option.None,
+        }
+        if ext == "jpg" || ext == "png" {
+            let th: Info = Info.new()
+            th.set("url", Json.str(src_url.clone()))
+            info_set_opt_int(mut th, "width", width)
+            info_set_opt_int(mut th, "height", height)
+            thumbnails.push(th.to_json())
+        } else {
+            let f: Info = Info.new()
+            f.set("url", Json.str(src_url.clone()))
+            info_set_opt_int(mut f, "width", width)
+            info_set_opt_int(mut f, "height", height)
+            formats.push(f.to_json())
+        }
+    }
+    if formats.len() == 0u64 {
+        let ie: InfoExtractor = InfoExtractor.new(SCROLLLER_IE_KEY, SCROLLLER_IE_NAME)
+        ie.raise_no_formats(Info.new(), "There is no video.")?
+    }
+    let title: Option<str> = ec_jget_str(video_data.clone(), "title")
+    let is_nsfw: bool = match ec_jget_bool(video_data.clone(), "isNsfw") {
+        .Some(b) => b,
+        .None => false,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_opt_str(mut info, "title", title)
+    info.set("thumbnails", Json.list(thumbnails))
+    info.set("formats", Json.list(formats))
+    info_set_int(mut info, "age_limit", if is_nsfw { 18i64 } else { 0i64 })
+    info
+}
+
+pub fn scrolller_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    let video_id: str = re_text_named(SCROLLLER_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let body: str = scrolller_query(video_id.clone())
+    let req: HttpRequest = HttpRequest.post("https://api.scrolller.com/api/v2/graphql").with_header("Content-Type", "application/json").with_text_body(body)
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}")
+    }
+    let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+    let root: Json = parse_json_local(text, true, true)?
+    let data: Json = match j_obj_get(root.clone(), "data") {
+        .Some(d) => d,
+        .None => fail DlpError.make(.Extractor, "Unable to extract data"),
+    }
+    let video_data: Json = match j_obj_get(data.clone(), "getSubredditPost") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract getSubredditPost"),
+    }
+    scrolller_extract_from_json(url, video_id, video_data)?
+}

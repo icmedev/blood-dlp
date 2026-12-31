@@ -1,0 +1,165 @@
+namespace bdlp
+
+// Offline tests for the Scrolller extractor.
+// The upstream API host no longer resolves, so the HTTP path runs against a local
+// canned-response layer with the GraphQL payload shape from the upstream tests.
+
+priv const SCROLLLER_TEST_URL: str = "https://scrolller.com/a-helping-hand-1k9pxikxkw"
+
+priv const SCROLLLER_TEST_JSON: str = "{\"data\":{\"getSubredditPost\":{\"id\":\"a-helping-hand-1k9pxikxkw\",\"title\":\"A helping hand\",\"isNsfw\":false,\"mediaSources\":[{\"url\":\"https://zepto.scrolller.com/a-helping-hand-3ty9q8x094-540x960.jpg\",\"width\":540,\"height\":960},{\"url\":\"https://cdn.scrolller.com/a-helping-hand.mp4\",\"width\":720,\"height\":1280}]}}}"
+
+priv const SCROLLLER_NSFW_JSON: str = "{\"data\":{\"getSubredditPost\":{\"id\":\"may-the-force-be-with-you-octokuro-yeytg1fs7a\",\"title\":\"May the force be with you (Octokuro)\",\"isNsfw\":true,\"mediaSources\":[{\"url\":\"https://thumbs2.redgifs.com/DarkStarchyNautilus-poster.jpg\",\"width\":300,\"height\":400},{\"url\":\"https://cdn.scrolller.com/octokuro.mp4\",\"width\":1080,\"height\":1920}]}}}"
+
+priv const SCROLLLER_NO_VIDEO_JSON: str = "{\"data\":{\"getSubredditPost\":{\"id\":\"only-image\",\"title\":\"Only image\",\"isNsfw\":false,\"mediaSources\":[{\"url\":\"https://zepto.scrolller.com/only-image.jpg\",\"width\":540,\"height\":960}]}}}"
+
+priv fn scrolller_test_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    if req.method != "POST" || !req.url.starts_with("https://api.scrolller.com/api/v2/graphql") {
+        fail DlpError.make(.Download, "unexpected request in Scrolller test: ${req.method} ${req.url}")
+    }
+    let body_text: str = match req.body {
+        .Some(b) => std.text.from_utf8_lossy(b.view_of()),
+        .None => "",
+    }
+    let parsed: Json = parse_json_local(body_text, true, true)?
+    let query: str = ec_jget_str(parsed.clone(), "query") ?? ""
+    let payload: str = if query.contains("octokuro-yeytg1fs7a") {
+        SCROLLLER_NSFW_JSON.clone()
+    } else if query.contains("only-image") {
+        SCROLLLER_NO_VIDEO_JSON.clone()
+    } else {
+        SCROLLLER_TEST_JSON.clone()
+    }
+    let body: Vec<u8> = std.bytes.of_str(payload)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer ScrolllerTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        scrolller_test_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = scrolller_test_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = scrolller_test_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by ScrolllerTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by ScrolllerTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by ScrolllerTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "scrolller: URL matching" {
+    assert scrolller_suitable(SCROLLLER_TEST_URL)
+    assert scrolller_suitable("https://www.scrolller.com/tigers-chasing-a-drone-c5d1f2so6j")
+    assert scrolller_suitable("https://scrolller.com/baby-rhino-smells-something-9chhugsv9p")
+    assert !scrolller_suitable("https://example.com/a-helping-hand-1k9pxikxkw")
+    assert !scrolller_suitable("https://scrolller.com/")
+}
+
+test "scrolller: GraphQL query body" {
+    let body: str = scrolller_query("a-helping-hand-1k9pxikxkw")
+    let parsed: Json = parse_json_local(body, true, true)?
+    let query: str = ec_jget_str(parsed.clone(), "query") ?? ""
+    assert query.contains("getSubredditPost(url:\"/a-helping-hand-1k9pxikxkw\")")
+    assert query.contains("mediaSources")
+}
+
+test "scrolller: extract_from_json builds formats and thumbnails" {
+    provide { std.sys.Host } {
+        let root: Json = parse_json_local(SCROLLLER_TEST_JSON.clone(), true, true)?
+        let data: Json = match j_obj_get(root.clone(), "data") { .Some(d) => d, .None => Json.Null }
+        let post: Json = match j_obj_get(data.clone(), "getSubredditPost") { .Some(p) => p, .None => Json.Null }
+        let info: Info = scrolller_extract_from_json(SCROLLLER_TEST_URL, "a-helping-hand-1k9pxikxkw", post)?
+        assert info.get_str("id") == .Some("a-helping-hand-1k9pxikxkw")
+        assert info.get_str("title") == .Some("A helping hand")
+        assert info.get_i64("age_limit") == .Some(0i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f.get_str("url") == .Some("https://cdn.scrolller.com/a-helping-hand.mp4")
+                assert f.get_i64("width") == .Some(720i64)
+                assert f.get_i64("height") == .Some(1280i64)
+            },
+            _ => assert false,
+        }
+        match info.get("thumbnails") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let th: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert th.get_str("url") == .Some("https://zepto.scrolller.com/a-helping-hand-3ty9q8x094-540x960.jpg")
+                assert th.get_i64("width") == .Some(540i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "scrolller: NSFW flag sets age limit 18" {
+    provide { std.sys.Host } {
+        let root: Json = parse_json_local(SCROLLLER_NSFW_JSON.clone(), true, true)?
+        let data: Json = match j_obj_get(root.clone(), "data") { .Some(d) => d, .None => Json.Null }
+        let post: Json = match j_obj_get(data.clone(), "getSubredditPost") { .Some(p) => p, .None => Json.Null }
+        let info: Info = scrolller_extract_from_json("https://scrolller.com/may-the-force-be-with-you-octokuro-yeytg1fs7a", "may-the-force-be-with-you-octokuro-yeytg1fs7a", post)?
+        assert info.get_i64("age_limit") == .Some(18i64)
+        assert info.get_str("title") == .Some("May the force be with you (Octokuro)")
+    }
+}
+
+test "scrolller: extract via canned HTTP layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), ScrolllerTestHttp } {
+        let info: Info = scrolller_extract(SCROLLLER_TEST_URL)?
+        assert info.get_str("id") == .Some("a-helping-hand-1k9pxikxkw")
+        assert info.get_str("title") == .Some("A helping hand")
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 1u64,
+            _ => assert false,
+        }
+        match suitable_extractor(SCROLLLER_TEST_URL) {
+            .Some(d) => assert d.ie_key == "Scrolller",
+            .None => assert false,
+        }
+    }
+}
+
+test "scrolller: image-only post raises no-formats error" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), ScrolllerTestHttp } {
+        let ok: bool = try {
+            let _ = scrolller_extract("https://scrolller.com/only-image")?
+            false
+        } catch {
+            DlpError { kind: .NoFormats, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "scrolller: rejects unsupported URL" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ok: bool = try {
+            let _ = scrolller_extract("https://example.com/a-helping-hand")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}

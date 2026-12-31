@@ -1,0 +1,66 @@
+namespace bdlp
+
+// Offline tests for the AMCNetworks extractor (fixture: fixtures/extractors/amcnetworks/).
+
+priv const AMC_URL: str = "https://www.amc.com/shows/dark-winds/videos/dark-winds-a-look-at-season-3--1072027"
+
+priv fn amc_fixture_html() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/amcnetworks/req-01.html")?
+}
+
+test "amcnetworks: URL matching" {
+    assert amcnetworks_suitable("https://www.amc.com/shows/dark-winds/videos/dark-winds-a-look-at-season-3--1072027")
+    assert amcnetworks_suitable("http://www.bbcamerica.com/shows/the-hunt/full-episodes/season-1/episode-01-the-hardest-challenge")
+    assert amcnetworks_suitable("http://www.amc.com/shows/preacher/full-episodes/season-01/episode-00/pilot")
+    assert amcnetworks_suitable("http://www.wetv.com/shows/million-dollar-matchmaker/season-01/episode-06-the-dumped-dj-and-shallow-hal")
+    assert amcnetworks_suitable("http://www.ifc.com/movies/chaos")
+    assert amcnetworks_suitable("http://www.bbcamerica.com/shows/doctor-who/full-episodes/the-power-of-the-daleks/episode-01-episode-1-color-version")
+    assert amcnetworks_suitable("https://www.sundancetv.com/shows/riviera/full-episodes/season-1/episode-01-episode-1")
+    assert !amcnetworks_suitable("https://www.amc.com/")
+    assert !amcnetworks_suitable("https://www.amc.com/shows/dark-winds")
+    assert !amcnetworks_suitable("https://example.com/shows/dark-winds/videos/foo")
+}
+
+test "amcnetworks: initialData parsed from captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = amc_fixture_html()?
+        let data: Json = amcnetworks_initial_data_from_html(html)?
+        let inner: Json = j_obj_get(data.clone(), "initialData") ?? Json.Null
+        let props: Json = j_obj_get(inner, "properties") ?? Json.Null
+        assert ec_jget_str(props, "videoId") == .Some("6369261343112")
+        let config: Json = j_obj_get(data.clone(), "config") ?? Json.Null
+        let bc: Json = j_obj_get(config, "brightcove") ?? Json.Null
+        assert ec_jget_str(bc.clone(), "accountId") == .Some("6240731308001")
+        assert ec_jget_str(bc, "playerId") == .Some("5aEeiMRq4")
+    }
+}
+
+test "amcnetworks: extract via fixture replay layer (resolves Brightcove player)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/amcnetworks") } {
+        let info: Info = amcnetworks_extract(AMC_URL)?
+        assert info.get_str("id") == .Some("6369261343112")
+        assert info.get_str("title") == .Some("Dark Winds: A Look at Season 3")
+        assert info.get_str("uploader_id") == .Some("6240731308001")
+        assert info.get_i64("timestamp") == .Some(1740414792i64)
+        assert info.get_str("webpage_url") == .Some("https://players.brightcove.net/6240731308001/5aEeiMRq4_default/index.html?videoId=6369261343112")
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 176.4 && d < 176.5,
+            .None => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 20u64,
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, .. }) => assert keys.contains("en"),
+            _ => assert false,
+        }
+    }
+}
+
+test "amcnetworks: registry dispatch" {
+    match suitable_extractor(AMC_URL) {
+        .Some(d) => assert d.ie_key == "AMCNetworks",
+        .None => assert false,
+    }
+}

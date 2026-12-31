@@ -1,0 +1,173 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="On24" name="on24" suitable="on24_suitable" extract="on24_extract" valid_url="https?://event\\.on24\\.com/(?:wcc/r/(?P<id>\\d{7})/(?P<key>[0-9A-F]{32})|eventRegistration/console/(?:EventConsoleApollo\\.jsp|apollox/mainEvent/?)\\?(?:[^#]*&)?eventid=(?P<id2>\\d{7})&(?:[^#]+&)?key=(?P<key2>[0-9A-F]{32})|eventRegistration/EventLobbyServlet/?\\?(?:[^#]*&)?eventid=(?P<id3>\\d{7})&(?:[^#]+&)?key=(?P<key3>[0-9A-F]{32}))"
+//
+// Port of yt_dlp/extractor/on24.py (On24IE).
+// Upstream test: https://event.on24.com/eventRegistration/console/EventConsoleApollo.jsp?uimode=nextgeneration&eventid=2197467&sessionid=1&key=5DF57BE53237F36A43B478DD36277A84&contenttype=A&eventuserid=305999&playerwidth=1000&playerheight=650&caller=previewLobby&text_language_id=en&format=fhaudio&newConsole=false
+
+pub const ON24_IE_KEY: str = "On24"
+pub const ON24_IE_NAME: str = "on24"
+pub const ON24_ID_RE: str = "(?P<id>\\d{7})"
+pub const ON24_KEY_RE: str = "(?P<key>[0-9A-F]{32})"
+pub const ON24_URL_BASE_RE: str = "https?://event\\.on24\\.com"
+pub const ON24_URL_QUERY_RE: str = "(?:[^#]*&)?eventid=(?P<id>\\d{7})&(?:[^#]+&)?key=(?P<key>[0-9A-F]{32})"
+pub const ON24_VALID_URL_1: str = "https?://event\\.on24\\.com/wcc/r/(?P<id>\\d{7})/(?P<key>[0-9A-F]{32})"
+pub const ON24_VALID_URL_2: str = "https?://event\\.on24\\.com/eventRegistration/console/(?:EventConsoleApollo\\.jsp|apollox/mainEvent/?)\\?(?:[^#]*&)?eventid=(?P<id>\\d{7})&(?:[^#]+&)?key=(?P<key>[0-9A-F]{32})"
+pub const ON24_VALID_URL_3: str = "https?://event\\.on24\\.com/eventRegistration/EventLobbyServlet/?\\?(?:[^#]*&)?eventid=(?P<id>\\d{7})&(?:[^#]+&)?key=(?P<key>[0-9A-F]{32})"
+pub const ON24_VALID_URL: str = "https?://event\\.on24\\.com/(?:wcc/r/(?P<id>\\d{7})/(?P<key>[0-9A-F]{32})|eventRegistration/console/(?:EventConsoleApollo\\.jsp|apollox/mainEvent/?)\\?(?:[^#]*&)?eventid=(?P<id2>\\d{7})&(?:[^#]+&)?key=(?P<key2>[0-9A-F]{32})|eventRegistration/EventLobbyServlet/?\\?(?:[^#]*&)?eventid=(?P<id3>\\d{7})&(?:[^#]+&)?key=(?P<key3>[0-9A-F]{32}))"
+
+pub fn on24_suitable(url: str) -> bool {
+    re_is_match(ON24_VALID_URL_1, url.clone()) || re_is_match(ON24_VALID_URL_2, url.clone()) || re_is_match(ON24_VALID_URL_3, url)
+}
+
+priv fn on24_match_id(url: str) -> Option<str> {
+    match re_text_named(ON24_VALID_URL_1, url.clone(), "id") {
+        .Some(v) => return .Some(v),
+        .None => {},
+    }
+    match re_text_named(ON24_VALID_URL_2, url.clone(), "id") {
+        .Some(v) => return .Some(v),
+        .None => {},
+    }
+    re_text_named(ON24_VALID_URL_3, url.clone(), "id")
+}
+
+priv fn on24_match_key(url: str) -> Option<str> {
+    match re_text_named(ON24_VALID_URL_1, url.clone(), "key") {
+        .Some(v) => return .Some(v),
+        .None => {},
+    }
+    match re_text_named(ON24_VALID_URL_2, url.clone(), "key") {
+        .Some(v) => return .Some(v),
+        .None => {},
+    }
+    re_text_named(ON24_VALID_URL_3, url.clone(), "key")
+}
+
+// Python `int_or_none(v, scale=1000)` floors on division for negative values too.
+priv fn on24_scale_ms(v: i64) -> i64 {
+    if v >= 0i64 {
+        v / 1000i64
+    } else {
+        (v - 999i64) / 1000i64
+    }
+}
+
+priv fn on24_strip_or_none(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => {
+            let t: str = s.trim().clone()
+            if t.len() == 0u64 {
+                Option.None
+            } else {
+                .Some(t)
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn on24_extract_from_json(url: str, event_id: str, event_key: str, event_data: Json) -> Info fails { DlpError } {
+    let _ = url
+    let presentation: Option<Json> = j_obj_get(event_data.clone(), "presentationLogInfo")
+    let presentation_id: Option<str> = match presentation {
+        .Some(p) => match j_obj_get(p.clone(), "eventid") {
+            .Some(v) => match j_as_str(v.clone()) {
+                .Some(s) => .Some(s),
+                .None => match j_as_i64(v) {
+                    .Some(i) => .Some(std.text.show(i)),
+                    .None => Option.None,
+                },
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let final_id: str = match presentation_id {
+        .Some(s) => if s.len() > 0u64 { s } else { event_id.clone() },
+        .None => event_id.clone(),
+    }
+    let language: Option<str> = ec_jget_str(event_data.clone(), "localelanguagecode")
+    let formats: Vec<Json> = []
+    let media_list: Vec<Json> = match ec_jget_list(event_data.clone(), "mediaUrlInfo") {
+        .Some(l) => l,
+        .None => [],
+    }
+    for media in media_list {
+        if j_as_object(media.clone()) is .None {
+            continue
+        }
+        let raw_url: str = ec_jget_str(media.clone(), "url") ?? ""
+        let media_url: str = urljoin_local("https://event.on24.com/media/news/corporatevideo/events/", raw_url)
+        if media_url.len() == 0u64 {
+            continue
+        }
+        let media_type: str = ec_jget_str(media.clone(), "code") ?? ""
+        if media_type == "fhvideo1" {
+            let f: Info = Info.new()
+            f.set("format_id", Json.str("video"))
+            f.set("url", Json.str(media_url.clone()))
+            match language.clone() {
+                .Some(l) => f.set("language", Json.str(l)),
+                .None => {},
+            }
+            f.set("ext", Json.str("mp4"))
+            f.set("vcodec", Json.str("avc1.640020"))
+            f.set("acodec", Json.str("mp4a.40.2"))
+            formats.push(f.to_json())
+        } else if media_type == "audio" {
+            let f: Info = Info.new()
+            f.set("format_id", Json.str("audio"))
+            f.set("url", Json.str(media_url.clone()))
+            match language.clone() {
+                .Some(l) => f.set("language", Json.str(l)),
+                .None => {},
+            }
+            f.set("ext", Json.str("wav"))
+            f.set("vcodec", Json.str("none"))
+            f.set("acodec", Json.str("wav"))
+            formats.push(f.to_json())
+        }
+    }
+    let title: Option<str> = on24_strip_or_none(ec_jget_str(event_data.clone(), "description"))
+    let timestamp: Option<i64> = match j_obj_get(event_data.clone(), "session") {
+        .Some(session) => match jget_i64(session, "startdate") {
+            .Some(ms) => .Some(on24_scale_ms(ms)),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let view_count: Option<i64> = jget_i64(event_data.clone(), "registrantcount")
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", final_id.clone())
+    info_set_opt_str(mut info, "title", title)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info_set_str(mut info, "webpage_url", "https://event.on24.com/wcc/r/$final_id/$event_key")
+    info_set_opt_int(mut info, "view_count", view_count)
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn on24_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    let event_id: str = match on24_match_id(url.clone()) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url"),
+    }
+    let event_key: str = match on24_match_key(url.clone()) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url"),
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ON24_IE_KEY, ON24_IE_NAME)
+    let query: Vec<(str, Option<str>)> = [
+        ("eventId", .Some(event_id.clone())),
+        ("displayProfile", .Some("player".clone())),
+        ("key", .Some(event_key.clone())),
+        ("contentType", .Some("A".clone())),
+    ]
+    let headers: Vec<(str, str)> = []
+    let event_data: Json = match ie.download_json_full("https://event.on24.com/apic/utilApp/EventConsoleCachedServlet", event_id.clone(), "JSON metadata", Option.None, true, headers, query)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download JSON metadata"),
+    }
+    on24_extract_from_json(url, event_id, event_key, event_data)?
+}

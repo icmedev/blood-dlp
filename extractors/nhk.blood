@@ -1,0 +1,87 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="NhkForSchoolSubject" name="NhkForSchoolSubject" suitable="nhk_for_school_subject_suitable" extract="nhk_for_school_subject_extract" valid_url="https?://www\\.nhk\\.or\\.jp/school/(?P<id>rika|syakai|kokugo|sansuu|seikatsu|doutoku|ongaku|taiiku|zukou|gijutsu|katei|sougou|eigo|tokkatsu|tokushi|sonota)/?(?:[\\?#].*)?$"
+// @bdlp-extractor ie_key="NhkRadioNewsPage" name="NhkRadioNewsPage" suitable="nhk_radio_news_page_suitable" extract="nhk_radio_news_page_extract" valid_url="https?://www\\.nhk\\.or\\.jp/radionews/?(?:$|[?#])"
+//
+// Port of yt_dlp/extractor/nhk.py (NhkForSchoolSubjectIE, NhkRadioNewsPageIE).
+// Upstream tests: https://www.nhk.or.jp/school/sougou/ and https://www.nhk.or.jp/radionews/
+// NhkForSchoolSubject lists the program pages linked from a subject portal page;
+// NhkRadioNewsPage returns a `url` result pointing at the NhkRadiru extractor.
+
+pub const NHK_FOR_SCHOOL_SUBJECT_IE_KEY: str = "NhkForSchoolSubject"
+pub const NHK_FOR_SCHOOL_SUBJECT_IE_NAME: str = "NhkForSchoolSubject"
+pub const NHK_FOR_SCHOOL_SUBJECT_VALID_URL: str = "https?://www\\.nhk\\.or\\.jp/school/(?P<id>rika|syakai|kokugo|sansuu|seikatsu|doutoku|ongaku|taiiku|zukou|gijutsu|katei|sougou|eigo|tokkatsu|tokushi|sonota)/?(?:[\\?#].*)?$"
+pub const NHK_RADIO_NEWS_PAGE_IE_KEY: str = "NhkRadioNewsPage"
+pub const NHK_RADIO_NEWS_PAGE_IE_NAME: str = "NhkRadioNewsPage"
+pub const NHK_RADIO_NEWS_PAGE_VALID_URL: str = "https?://www\\.nhk\\.or\\.jp/radionews/?(?:$|[?#])"
+pub const NHK_RADIO_NEWS_URL: str = "https://www.nhk.or.jp/radio/ondemand/detail.html?p=18439M2W42_01"
+
+pub fn nhk_for_school_subject_suitable(url: str) -> bool {
+    re_is_match(NHK_FOR_SCHOOL_SUBJECT_VALID_URL, url)
+}
+
+pub fn nhk_radio_news_page_suitable(url: str) -> bool {
+    re_is_match(NHK_RADIO_NEWS_PAGE_VALID_URL, url)
+}
+
+// `urljoin_local` normalizes the path with `remove_dot_segments_local`, which drops a
+// trailing slash; the program links end with one, so restore it after joining.
+priv fn nhk_subject_join_url(base: str, href: str) -> str {
+    let joined: str = urljoin_local(base, href.clone())
+    if href.ends_with("/") && !joined.ends_with("/") {
+        return "$joined/"
+    }
+    joined
+}
+
+// Pure extraction from the subject portal page; `nhk_for_school_subject_extract` fetches it.
+pub fn nhk_for_school_subject_extract_from_html(url: str, subject_id: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(NHK_FOR_SCHOOL_SUBJECT_IE_KEY, NHK_FOR_SCHOOL_SUBJECT_IE_NAME)
+    let title: Option<str> = ie.html_search_regex("(?s)<span\\s+class=\"subjectName\">\\s*<img\\s*[^<]+>\\s*([^<]+?)</span>", webpage.clone(), "title", Option.None, false)?
+    let pattern: str = "href=\"((?:https?://www\\.nhk\\.or\\.jp)?/school/${subject_id}/[^/]+/)\""
+    let urls: Vec<str> = []
+    for m in re_find_all_group1(pattern, webpage) {
+        urls.push(nhk_subject_join_url(url.clone(), m))
+    }
+    let entries: Vec<Json> = []
+    for entry_url in ordered_set_local(urls) {
+        let e: Info = Info.new()
+        e.set("_type", Json.str("url"))
+        e.set("url", Json.str(entry_url))
+        entries.push(e.to_json())
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", subject_id)
+    match title {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    info_set_str(mut info, "webpage_url", url)
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn nhk_for_school_subject_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !nhk_for_school_subject_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let subject_id: str = re_text_named(NHK_FOR_SCHOOL_SUBJECT_VALID_URL, url.clone(), "id") ?? ""
+    if subject_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(NHK_FOR_SCHOOL_SUBJECT_IE_KEY, NHK_FOR_SCHOOL_SUBJECT_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), subject_id.clone(), "webpage")?
+    nhk_for_school_subject_extract_from_html(url, subject_id, webpage)?
+}
+
+pub fn nhk_radio_news_page_extract(url: str) -> Info fails { DlpError } {
+    if !nhk_radio_news_page_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let out: Info = Info.new()
+    out.set("_type", Json.str("url"))
+    out.set("url", Json.str(NHK_RADIO_NEWS_URL))
+    out.set("ie_key", Json.str("NhkRadiru"))
+    out
+}

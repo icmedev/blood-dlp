@@ -1,0 +1,214 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="ORFFM4Story" name="orf:fm4:story" suitable="orf_fm4_story_suitable" extract="orf_fm4_story_extract" valid_url="https?://fm4\\.orf\\.at/stories/(?P<id>\\d+)"
+// @bdlp-extractor ie_key="ORFIPTV" name="orf:iptv" suitable="orf_iptv_suitable" extract="orf_iptv_extract" valid_url="https?://iptv\\.orf\\.at/(?:#/)?stories/(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/orf.py (ORFFM4StoryIE, ORFIPTVIE).
+// Upstream tests: http://fm4.orf.at/stories/2865738/ (fm4), http://iptv.orf.at/stories/2275236/ (iptv).
+// Story pages embed data-video(id)="<id>"; per-video metadata comes from bits.orf.at and the
+// load balancer JSONP rendition map (rtmp, f4m, m3u8).
+
+pub const ORF_FM4_STORY_IE_KEY: str = "ORFFM4Story"
+pub const ORF_FM4_STORY_IE_NAME: str = "orf:fm4:story"
+pub const ORF_FM4_STORY_VALID_URL: str = "https?://fm4\\.orf\\.at/stories/(?P<id>\\d+)"
+pub const ORF_IPTV_IE_KEY: str = "ORFIPTV"
+pub const ORF_IPTV_IE_NAME: str = "orf:iptv"
+pub const ORF_IPTV_VALID_URL: str = "https?://iptv\\.orf\\.at/(?:#/)?stories/(?P<id>\\d+)"
+
+pub fn orf_fm4_story_suitable(url: str) -> bool {
+    re_is_match(ORF_FM4_STORY_VALID_URL, url)
+}
+
+pub fn orf_iptv_suitable(url: str) -> bool {
+    re_is_match(ORF_IPTV_VALID_URL, url)
+}
+
+pub fn orf_story_data_url(video_id: str) -> str {
+    "http://bits.orf.at/filehandler/static-api/json/current/data.json?file=$video_id"
+}
+
+// orderedSet(re.findall(r'data-video(?:id)?="(\d+)"', webpage))
+pub fn orf_story_video_ids(webpage: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in re_find_all_group1("data-video(?:id)?=\"(\\d+)\"", webpage) {
+        if !out.contains(raw.clone()) {
+            out.push(raw.clone())
+        }
+    }
+    out
+}
+
+priv fn orf_story_f64(v: Json) -> Option<f64> {
+    match v {
+        Json.Num { text, .. } => ec_parse_f64_opt(text),
+        Json.Str { v } => ec_parse_f64_opt(v),
+        _ => Option.None,
+    }
+}
+
+pub fn orf_story_title(ie: InfoExtractor, webpage: str, suffix: str, idx: u64) -> Option<str> fails { DlpError } {
+    let raw: Option<str> = ie.og_search_title(webpage, Option.None, true)?
+    let base: str = match remove_end(raw, suffix) {
+        .Some(t) => t,
+        .None => "",
+    }
+    if idx >= 1u64 {
+        .Some("$base (${std.text.show(idx + 1u64)})")
+    } else {
+        .Some(base)
+    }
+}
+
+pub fn orf_story_source(data: Json, source_key: str, video_id: str) -> Json fails { DlpError } {
+    let sources: Json = match j_obj_get(data, "sources") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract sources for $video_id"),
+    }
+    match j_obj_get(sources, source_key.clone()) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract $source_key source for $video_id"),
+    }
+}
+
+pub fn orf_story_formats(ie: InfoExtractor, video: Json, rendition: Json, video_id: str) -> Vec<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let abr: Option<i64> = jget_i64(video.clone(), "audioBitrate")
+    let vbr: Option<i64> = jget_i64(video.clone(), "bitrate")
+    let fps: Option<i64> = jget_i64(video.clone(), "videoFps")
+    let width: Option<i64> = jget_i64(video.clone(), "videoWidth")
+    let height: Option<i64> = jget_i64(video.clone(), "videoHeight")
+    let redirect: Info = match j_obj_get(rendition, "redirect") {
+        .Some(v) => match j_as_object(v) {
+            .Some(o) => o,
+            .None => fail DlpError.make(.Extractor, "Unable to extract rendition redirect map"),
+        },
+        .None => fail DlpError.make(.Extractor, "Unable to extract rendition redirect map"),
+    }
+    let formats: Vec<Info> = []
+    for entry in redirect.entries() {
+        let format_id: str = entry.0.clone()
+        let format_url: str = match j_as_str(entry.1.clone()) {
+            .Some(u) => u,
+            .None => continue,
+        }
+        if format_id == "rtmp" {
+            let ff: Info = Info.new()
+            info_set_opt_int(mut ff, "abr", abr)
+            info_set_opt_int(mut ff, "vbr", vbr)
+            info_set_opt_int(mut ff, "fps", fps)
+            info_set_opt_int(mut ff, "width", width)
+            info_set_opt_int(mut ff, "height", height)
+            ff.set("url", Json.str(format_url))
+            ff.set("format_id", Json.str(format_id))
+            formats.push(ff)
+        } else if determine_ext_local(format_url.clone()) == "f4m" {
+            let fmts: Vec<Info> = ie.extract_f4m_formats_opts(format_url, video_id.clone(), .Some(format_id), true)?
+            for f in fmts {
+                formats.push(f.clone())
+            }
+        } else if determine_ext_local(format_url.clone()) == "m3u8" {
+            let no_headers: Vec<(str, str)> = []
+            let no_query: Vec<(str, Option<str>)> = []
+            let fmts: Vec<Info> = ie.extract_m3u8_formats_opts(format_url, video_id.clone(), .Some("mp4"), "m3u8_native", .Some(format_id), false, true, no_headers, no_query)?
+            for f in fmts {
+                formats.push(f.clone())
+            }
+        }
+    }
+    formats
+}
+
+pub fn orf_story_build_entry(ie: InfoExtractor, video_id: str, webpage: str, data: Json, video: Json, rendition: Json, suffix: str, idx: u64) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let duration_raw: Json = match j_obj_get(data, "duration") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract duration for $video_id"),
+    }
+    let duration: Option<f64> = match orf_story_f64(duration_raw) {
+        .Some(ms) => .Some(ms / 1000.0),
+        .None => Option.None,
+    }
+    let thumbnail: Option<str> = ec_jget_str(video.clone(), "preview")
+    let formats: Vec<Info> = orf_story_formats(ie, video, rendition, video_id.clone())?
+    let entry: Info = Info.new()
+    info_set_str(mut entry, "id", video_id)
+    let title_opt: Option<str> = orf_story_title(ie, webpage.clone(), suffix, idx)?
+    info_set_opt_str(mut entry, "title", title_opt)
+    let desc_opt: Option<str> = ie.og_search_description(webpage.clone(), Option.None, true)?
+    info_set_opt_str(mut entry, "description", desc_opt)
+    info_set_opt_f64(mut entry, "duration", duration)
+    info_set_opt_str(mut entry, "thumbnail", thumbnail)
+    let date_raw: Option<str> = ie.html_search_meta("dc.date", webpage, Option.None, true)?
+    let upload_date: Option<str> = match date_raw {
+        .Some(d) => unified_strdate(d),
+        .None => Option.None,
+    }
+    info_set_opt_str(mut entry, "upload_date", upload_date)
+    let fmt_json: Vec<Json> = []
+    for f in formats {
+        fmt_json.push(f.to_json())
+    }
+    entry.set("formats", Json.list(fmt_json))
+    entry
+}
+
+priv fn orf_story_fetch_data(ie: InfoExtractor, video_id: str) -> Json needs { HttpClient } fails { DlpError } {
+    let data_list: Json = ie.download_json(orf_story_data_url(video_id.clone()), video_id.clone(), "JSON metadata", Option.None)?
+    match j_as_list(data_list) {
+        .Some(items) => if items.len() > 0u64 {
+            items[0].clone()
+        } else {
+            fail DlpError.make(.Extractor, "Unable to extract video metadata for $video_id")
+        },
+        .None => fail DlpError.make(.Extractor, "Unable to extract video metadata for $video_id"),
+    }
+}
+
+priv fn orf_story_fetch_rendition(ie: InfoExtractor, video: Json, video_id: str) -> Json needs { HttpClient } fails { DlpError } {
+    let load_balancer_url: str = ec_jget_str(video, "loadBalancerUrl") ?? ""
+    if load_balancer_url.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract loadBalancerUrl for $video_id")
+    }
+    ie.download_json(load_balancer_url, video_id.clone(), "JSON metadata", .Some("strip_jsonp"))?
+}
+
+pub fn orf_fm4_story_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let story_id: str = re_text_named(ORF_FM4_STORY_VALID_URL, url.clone(), "id") ?? ""
+    if story_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ORF_FM4_STORY_IE_KEY, ORF_FM4_STORY_IE_NAME)
+    let webpage: str = ie.download_webpage(url, story_id.clone(), "webpage")?
+    let entries: Vec<Json> = []
+    let ids: Vec<str> = orf_story_video_ids(webpage.clone())
+    let idx: u64 = 0
+    for video_id in ids {
+        let data: Json = orf_story_fetch_data(ie, video_id.clone())?
+        let video: Json = orf_story_source(data.clone(), "q8c", video_id.clone())?
+        let rendition: Json = orf_story_fetch_rendition(ie, video.clone(), video_id.clone())?
+        let entry: Info = orf_story_build_entry(ie, video_id, webpage.clone(), data, video, rendition, " - fm4.ORF.at", idx)?
+        entries.push(entry.to_json())
+        idx += 1u64
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn orf_iptv_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let story_id: str = re_text_named(ORF_IPTV_VALID_URL, url.clone(), "id") ?? ""
+    if story_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ORF_IPTV_IE_KEY, ORF_IPTV_IE_NAME)
+    let page_url: str = "http://iptv.orf.at/stories/$story_id"
+    let webpage: str = ie.download_webpage(page_url, story_id.clone(), "webpage")?
+    let ids: Vec<str> = orf_story_video_ids(webpage.clone())
+    if ids.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract video id")
+    }
+    let video_id: str = ids[0].clone()
+    let data: Json = orf_story_fetch_data(ie, video_id.clone())?
+    let video: Json = orf_story_source(data.clone(), "default", video_id.clone())?
+    let rendition: Json = orf_story_fetch_rendition(ie, video.clone(), video_id.clone())?
+    orf_story_build_entry(ie, video_id, webpage, data, video, rendition, " - iptv.ORF.at", 0u64)?
+}

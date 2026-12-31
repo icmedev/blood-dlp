@@ -1,0 +1,160 @@
+namespace bdlp
+
+// Offline tests for the NineNow extractor.
+// The extractor returns a url_transparent result for BrightcoveNew (not ported in this
+// tree), so the HTTP path is exercised with a local canned-response layer instead of a
+// fixture replay directory.
+
+priv const NINENOW_TEST_URL: str = "https://www.9now.com.au/today/season-2025/clip-cm8hw9h5z00080hquqa5hszq7"
+priv const NINENOW_EPISODE_URL: str = "https://www.9now.com.au/lego-masters/season-3/episode-3"
+
+priv const NINENOW_FLIGHT_HTML: str = r#"<html><body><script>self.__next_f.push([1,"17:[\"$\",\"$L17\",null,{\"payload\":{\"tvSeries\":{\"name\":\"TODAY\"},\"season\":{\"seasonNumber\":2025},\"clip\":{\"type\":\"clip\",\"name\":\"Would Karl Stefanovic be able to land a plane?\",\"description\":\"The Today host's skills are put to the test.\",\"availability\":\"2025-03-20T21:59:43.615Z\",\"tags\":[{\"name\":\"flights\"},{\"name\":\"technology\"},{\"name\":\"Karl Stefanovic\"}],\"image\":{\"sizes\":{\"w320\":\"https://imageresizer.static9.net.au/abc=/320x0/https%3A%2F%2Fexample.com%2Fplane.jpg\",\"w1920\":\"https://imageresizer.static9.net.au/def=/1920x0/https%3A%2F%2Fexample.com%2Fplane.jpg\"}},\"video\":{\"id\":542493,\"drm\":false,\"referenceId\":\"cm8hw9h5z00080hquqa5hszq7\",\"brightcoveId\":\"6370295582112\",\"duration\":197376}}},\"isSSOFlagEnabled\":false}]"])</script></body></html>"#
+
+priv const NINENOW_REFERENCE_HTML: str = r#"<html><body><script>self.__next_f.push([1,"17:[\"$\",\"$L17\",null,{\"payload\":{\"episode\":{\"type\":\"episode\",\"name\":\"Episode 3\",\"description\":\"Episode description\",\"video\":{\"id\":555001,\"drm\":false,\"referenceId\":\"cm8ref0001\",\"duration\":3574085}}}}]"])</script></body></html>"#
+
+priv const NINENOW_DRM_HTML: str = r#"<html><body><script>self.__next_f.push([1,"17:[\"$\",\"$L17\",null,{\"payload\":{\"episode\":{\"type\":\"episode\",\"name\":\"DRM episode\",\"video\":{\"id\":1,\"drm\":true,\"brightcoveId\":\"6308830406112\"}}}}]"])</script></body></html>"#
+
+priv fn ninenow_test_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body_text: str = if req.url == NINENOW_TEST_URL {
+        NINENOW_FLIGHT_HTML.clone()
+    } else if req.url == NINENOW_EPISODE_URL {
+        NINENOW_DRM_HTML.clone()
+    } else if req.url == "https://www.9now.com.au/afl-footy-show/2016/episode-19" {
+        NINENOW_REFERENCE_HTML.clone()
+    } else {
+        fail DlpError.make(.Download, "unexpected request in NineNow test: ${req.url}")
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer NineNowTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        ninenow_test_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = ninenow_test_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = ninenow_test_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by NineNowTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by NineNowTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by NineNowTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "ninenow: URL matching" {
+    assert ninenow_suitable(NINENOW_TEST_URL)
+    assert ninenow_suitable("https://www.9now.com.au/afl-footy-show/2016/episode-19")
+    assert ninenow_suitable("https://www.9now.com.au/andrew-marrs-history-of-the-world/season-1/episode-1")
+    assert ninenow_suitable("https://9now.com.au/lego-masters/season-3/episode-3")
+    assert !ninenow_suitable("https://www.9now.com.au/today/season-2025")
+    assert !ninenow_suitable("https://example.com/today/season-2025/clip-cm8hw9h5z00080hquqa5hszq7")
+}
+
+test "ninenow: brightcove URL builder" {
+    assert ninenow_brightcove_url("6370295582112") == "http://players.brightcove.net/4460760524001/default_default/index.html?videoId=6370295582112"
+}
+
+test "ninenow: extract_from_html with flight data payload" {
+    provide { std.sys.Host } {
+        let info: Info = ninenow_extract_from_html(NINENOW_TEST_URL, NINENOW_FLIGHT_HTML.clone())?
+        assert info.get_str("_type") == .Some("url_transparent")
+        assert info.get_str("ie_key") == .Some("BrightcoveNew")
+        assert info.get_str("url") == .Some("http://players.brightcove.net/4460760524001/default_default/index.html?videoId=6370295582112")
+        assert info.get_str("id") == .Some("542493")
+        assert info.get_str("title") == .Some("Would Karl Stefanovic be able to land a plane?")
+        assert info.get_str("description") == .Some("The Today host's skills are put to the test.")
+        assert info.get_f64("duration") == .Some(197.376)
+        assert info.get_str("series") == .Some("TODAY")
+        assert info.get_i64("season_number") == .Some(2025i64)
+        assert info.get_i64("release_timestamp") == .Some(1742507983i64)
+        match info.get("tags") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                assert j_as_str(items[0].clone()) == .Some("flights")
+                assert j_as_str(items[2].clone()) == .Some("Karl Stefanovic")
+            },
+            _ => assert false,
+        }
+        match info.get("thumbnails") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let t0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                let t1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert t0.get_str("id") == .Some("w320")
+                assert t0.get_i64("width") == .Some(320i64)
+                assert t1.get_str("id") == .Some("w1920")
+                assert t1.get_i64("width") == .Some(1920i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "ninenow: referenceId fallback and episode type" {
+    provide { std.sys.Host } {
+        let info: Info = ninenow_extract_from_html("https://www.9now.com.au/afl-footy-show/2016/episode-19", NINENOW_REFERENCE_HTML.clone())?
+        assert info.get_str("_type") == .Some("url_transparent")
+        assert info.get_str("ie_key") == .Some("BrightcoveNew")
+        assert info.get_str("url") == .Some("http://players.brightcove.net/4460760524001/default_default/index.html?videoId=ref:cm8ref0001")
+        assert info.get_str("id") == .Some("555001")
+        assert info.get_str("title") == .Some("Episode 3")
+        assert info.get_f64("duration") == .Some(3574.085)
+    }
+}
+
+test "ninenow: DRM protected video raises extractor error" {
+    provide { std.sys.Host } {
+        let ok: bool = try {
+            let _ = ninenow_extract_from_html(NINENOW_EPISODE_URL, NINENOW_DRM_HTML.clone())?
+            false
+        } catch {
+            DlpError { kind: .Extractor, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "ninenow: extract with canned HTTP response" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), NineNowTestHttp } {
+        let info: Info = ninenow_extract(NINENOW_TEST_URL)?
+        assert info.get_str("_type") == .Some("url_transparent")
+        assert info.get_str("ie_key") == .Some("BrightcoveNew")
+        assert info.get_str("url") == .Some("http://players.brightcove.net/4460760524001/default_default/index.html?videoId=6370295582112")
+        match suitable_extractor(NINENOW_TEST_URL) {
+            .Some(d) => assert d.ie_key == "NineNow",
+            .None => assert false,
+        }
+    }
+}
+
+test "ninenow: rejects unsupported URL" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ok: bool = try {
+            let _ = ninenow_extract("https://example.com/today/season-2025/clip-abc")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}

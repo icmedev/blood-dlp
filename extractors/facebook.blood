@@ -1,0 +1,99 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="FacebookPluginsVideo" name="FacebookPluginsVideo" suitable="facebook_plugins_video_suitable" extract="facebook_plugins_video_extract" valid_url="https?://(?:[\\w-]+\\.)?facebook\\.com/plugins/video\\.php\\?.*?\\bhref=(?P<id>https.+)"
+// @bdlp-extractor ie_key="FacebookRedirectURL" name="FacebookRedirectURL" suitable="facebook_redirect_url_suitable" extract="facebook_redirect_url_extract" valid_url="https?://(?:[\\w-]+\\.)?facebook\\.com/flx/warn[/?]"
+// @bdlp-extractor ie_key="FacebookReel" name="facebook:reel" suitable="facebook_reel_suitable" extract="facebook_reel_extract" valid_url="https?://(?:[\\w-]+\\.)?facebook\\.com/reel/(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/facebook.py (FacebookPluginsVideoIE, FacebookRedirectURLIE, FacebookReelIE).
+// These extractors return URL results: the plugin and reel URLs point at the Facebook
+// video page handled by FacebookIE, and the redirect URL points at the `u` query value.
+// Upstream tests:
+//   https://www.facebook.com/plugins/video.php?href=https%3A%2F%2Fwww.facebook.com%2Fgov.sg%2Fvideos%2F10154383743583686%2F&show_text=0&width=560
+//   https://www.facebook.com/flx/warn/?h=TAQHsoToz&u=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DpO8h3EaFRdo&s=1
+//   https://www.facebook.com/reel/1195289147628387
+
+pub const FACEBOOK_PLUGINS_VIDEO_IE_KEY: str = "FacebookPluginsVideo"
+pub const FACEBOOK_PLUGINS_VIDEO_IE_NAME: str = "FacebookPluginsVideo"
+pub const FACEBOOK_PLUGINS_VIDEO_VALID_URL: str = "https?://(?:[\\w-]+\\.)?facebook\\.com/plugins/video\\.php\\?.*?\\bhref=(?P<id>https.+)"
+pub const FACEBOOK_REDIRECT_URL_IE_KEY: str = "FacebookRedirectURL"
+pub const FACEBOOK_REDIRECT_URL_IE_NAME: str = "FacebookRedirectURL"
+pub const FACEBOOK_REDIRECT_URL_VALID_URL: str = "https?://(?:[\\w-]+\\.)?facebook\\.com/flx/warn[/?]"
+pub const FACEBOOK_REEL_IE_KEY: str = "FacebookReel"
+pub const FACEBOOK_REEL_IE_NAME: str = "facebook:reel"
+pub const FACEBOOK_REEL_VALID_URL: str = "https?://(?:[\\w-]+\\.)?facebook\\.com/reel/(?P<id>\\d+)"
+
+pub fn facebook_plugins_video_suitable(url: str) -> bool {
+    re_is_match(FACEBOOK_PLUGINS_VIDEO_VALID_URL, url)
+}
+
+pub fn facebook_redirect_url_suitable(url: str) -> bool {
+    re_is_match(FACEBOOK_REDIRECT_URL_VALID_URL, url)
+}
+
+pub fn facebook_reel_suitable(url: str) -> bool {
+    re_is_match(FACEBOOK_REEL_VALID_URL, url)
+}
+
+// Returns a URL result for the decoded `href` target, handled by FacebookIE.
+pub fn facebook_plugins_video_extract(url: str) -> Info fails { DlpError } {
+    if !facebook_plugins_video_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let raw_href: str = re_text_named(FACEBOOK_PLUGINS_VIDEO_VALID_URL, url.clone(), "id") ?? ""
+    if raw_href.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let target: str = url_percent_decode(raw_href.clone(), false)
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url"))
+    info.set("url", Json.str(target))
+    info.set("ie_key", Json.str("Facebook"))
+    info
+}
+
+// Reads the last `u` query value of a facebook.com/flx/warn redirect and returns it as a URL result.
+pub fn facebook_redirect_url_extract(url: str) -> Info fails { DlpError } {
+    if !facebook_redirect_url_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let parts: UrlParts = parse_url(url.clone())
+    let query: Vec<(str, Vec<str>)> = parse_qs_raw(parts.query.clone(), false)
+    let values: Vec<str> = []
+    for pair in query {
+        if pair.0 == "u" {
+            for v in pair.1 {
+                values.push(v.clone())
+            }
+        }
+    }
+    if values.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Invalid facebook redirect URL")
+    }
+    let candidate: str = values[values.len() - 1u64].clone()
+    let redirect_url: Option<str> = url_or_none_local(.Some(candidate))
+    let target: str = match redirect_url {
+        .Some(u) => u,
+        .None => fail DlpError.make(.Extractor, "Invalid facebook redirect URL"),
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url"))
+    info.set("url", Json.str(target))
+    info
+}
+
+// Returns a URL result for the mobile watch page of the reel, handled by FacebookIE.
+pub fn facebook_reel_extract(url: str) -> Info fails { DlpError } {
+    if !facebook_reel_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(FACEBOOK_REEL_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url"))
+    info.set("url", Json.str("https://m.facebook.com/watch/?v=${video_id}&_rdr"))
+    info.set("ie_key", Json.str("Facebook"))
+    info.set("id", Json.str(video_id))
+    info
+}

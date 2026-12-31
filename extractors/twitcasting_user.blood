@@ -1,0 +1,82 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="TwitCastingUser" name="TwitCastingUser" suitable="twitcasting_user_suitable" extract="twitcasting_user_extract" valid_url="https?://(?:[^/?#]+\\.)?twitcasting\\.tv/(?P<id>[^/?#]+)/(?:show|archive)/?(?:[#?]|$)"
+//
+// Port of yt_dlp/extractor/twitcasting.py (TwitCastingUserIE).
+// Upstream test: https://twitcasting.tv/natsuiromatsuri/archive/
+// Walks the /show history pages with filter=watchable and yields movie URL entries.
+
+pub const TWITCASTING_USER_IE_KEY: str = "TwitCastingUser"
+pub const TWITCASTING_USER_IE_NAME: str = "TwitCastingUser"
+pub const TWITCASTING_USER_VALID_URL: str = "https?://(?:[^/?#]+\\.)?twitcasting\\.tv/(?P<id>[^/?#]+)/(?:show|archive)/?(?:[#?]|$)"
+pub const TWITCASTING_USER_MOVIE_RE: str = "(?s)<a\\s+class=\"tw-movie-thumbnail2\"\\s+href=\"(?P<url>/[^/\"]+/movie/\\d+)\""
+
+pub fn twitcasting_user_suitable(url: str) -> bool {
+    re_is_match(TWITCASTING_USER_VALID_URL, url)
+}
+
+priv fn twitcasting_user_re_escape(s: str) -> str {
+    let special: str = "()[]{}?*+-|^$\\.&~# \t\n\r"
+    let out: str = ""
+    for i in 0..s.len() {
+        let ch: str = s[i..i + 1].clone()
+        if special.contains(ch.clone()) {
+            out.push("\\")
+        }
+        out.push(ch)
+    }
+    out
+}
+
+// Parses one history page: returns the movie URLs in page order and the next page path.
+pub fn twitcasting_user_parse_page(html_text: str, uploader_id: str, page_num: u64) -> (Vec<str>, Option<str>) {
+    let base_url: str = "https://twitcasting.tv/$uploader_id/show"
+    let movie_urls: Vec<str> = []
+    for path in re_find_all_group1(TWITCASTING_USER_MOVIE_RE, html_text.clone()) {
+        movie_urls.push(urljoin_local(base_url.clone(), path.clone()))
+    }
+    let escaped: str = twitcasting_user_re_escape(uploader_id.clone())
+    let page_s: str = std.text.show(page_num)
+    let next_re: str = "<a href=\"(/$escaped/show/$page_s-\\d+)[?\"]"
+    let next_path: Option<str> = re_text_idx(next_re, html_text.clone(), 1u64)
+    (movie_urls, next_path)
+}
+
+pub fn twitcasting_user_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !twitcasting_user_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let uploader_id: str = re_text_named(TWITCASTING_USER_VALID_URL, url.clone(), "id") ?? ""
+    if uploader_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(TWITCASTING_USER_IE_KEY, TWITCASTING_USER_IE_NAME)
+    let base_url: str = "https://twitcasting.tv/$uploader_id/show"
+    let entries: Vec<Json> = []
+    let next_url: str = base_url.clone()
+    let page_num: u64 = 1u64
+    let done: bool = false
+    while !done && page_num <= 5000u64 {
+        let page_url: str = update_url_query(next_url.clone(), [("filter", "watchable")])
+        let page_s: str = std.text.show(page_num)
+        let html_text: str = ie.download_webpage(page_url.clone(), uploader_id.clone(), "Downloading page $page_s")?
+        let (movie_urls, next_path) = twitcasting_user_parse_page(html_text, uploader_id.clone(), page_num)
+        for movie_url in movie_urls {
+            let e: Info = Info.new()
+            e.set("_type", Json.str("url"))
+            e.set("url", Json.str(movie_url.clone()))
+            entries.push(e.to_json())
+        }
+        match next_path {
+            .Some(p) => next_url = urljoin_local(base_url.clone(), p),
+            .None => done = true,
+        }
+        page_num += 1u64
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", uploader_id.clone())
+    info_set_str(mut info, "title", "$uploader_id - Live History")
+    info.set("entries", Json.list(entries))
+    info
+}

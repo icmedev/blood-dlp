@@ -1,0 +1,60 @@
+namespace bdlp
+
+// Offline tests for the Screencast extractor (fixture: fixtures/extractors/screencast/).
+
+priv const SCREENCAST_TEST_URL: str = "http://www.screencast.com/t/3ZEjQXlT"
+
+priv fn screencast_fixture_html() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/screencast/req-03.html")?
+}
+
+test "screencast: URL matching" {
+    assert screencast_suitable("http://www.screencast.com/t/3ZEjQXlT")
+    assert screencast_suitable("http://www.screencast.com/t/V2uXehPJa1ZI")
+    assert screencast_suitable("https://screencast.com/t/aAB3iowa")
+    assert !screencast_suitable("https://screencast.com/user/abc")
+    assert !screencast_suitable("https://example.com/t/3ZEjQXlT")
+}
+
+test "screencast: extract_from_html against captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = screencast_fixture_html()?
+        let info: Info = screencast_extract_from_html(SCREENCAST_TEST_URL, html)?
+        assert info.get_str("id") == .Some("3ZEjQXlT")
+        assert info.get_str("title") == .Some("Color Measurement with Ocean Optics Spectrometers")
+        assert info.get_str("thumbnail") == .Some("https://app.screencast.com/qpYDGgjdOfG6X/thumbnail")
+        match info.get_str("url") {
+            .Some(u) => assert u.starts_with("https://cdn.screencast.com/uploads/g000302SxVaVbT7nAEcRAg6QWJ9Im/Color%20Measurement%20%28Web%29-desktop.m4v?sv=") && u.contains("&sig="),
+            .None => assert false,
+        }
+        match info.get_str("description") {
+            .Some(d) => assert d.starts_with("In this video, we build on what you've learned in the Reflection Basics Tutorial."),
+            .None => assert false,
+        }
+    }
+}
+
+test "screencast: extract via fixture replay layer (follows redirect chain)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/screencast") } {
+        let info: Info = screencast_extract(SCREENCAST_TEST_URL)?
+        assert info.get_str("id") == .Some("3ZEjQXlT")
+        assert info.get_str("title") == .Some("Color Measurement with Ocean Optics Spectrometers")
+        match suitable_extractor(SCREENCAST_TEST_URL) {
+            .Some(d) => assert d.ie_key == "Screencast",
+            .None => assert false,
+        }
+    }
+}
+
+test "screencast: rejects unsupported URL" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ok: bool = try {
+            let _ = screencast_extract("https://example.com/t/3ZEjQXlT")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}

@@ -1,0 +1,126 @@
+namespace bdlp
+
+// Offline tests for the DRTV extractors (fixtures: fixtures/extractors/drtv_season/ and
+// fixtures/extractors/drtv_series/).
+
+priv const DRTV_SEASON_URL: str = "https://www.dr.dk/drtv/saeson/frank-and-kastaniegaarden_9008"
+priv const DRTV_SERIES_URL: str = "https://www.dr.dk/drtv/serie/frank-and-kastaniegaarden_6954"
+
+test "drtv: URL matching" {
+    assert drtv_season_suitable(DRTV_SEASON_URL)
+    assert drtv_season_suitable("https://dr-massive.com/drtv/saeson/frank-and-kastaniegaarden_9008")
+    assert drtv_season_suitable("https://www.dr.dk/drtv/saeson/frank-and-kastaniegaarden_8761")
+    assert !drtv_season_suitable(DRTV_SERIES_URL)
+    assert !drtv_season_suitable("https://example.com/drtv/saeson/x_1")
+
+    assert drtv_series_suitable(DRTV_SERIES_URL)
+    assert drtv_series_suitable("https://dr-massive.com/drtv/serie/frank-and-kastaniegaarden_6954")
+    assert !drtv_series_suitable(DRTV_SEASON_URL)
+    assert !drtv_series_suitable("https://example.com/drtv/serie/x_1")
+}
+
+test "drtv: API URL builders match captured endpoints" {
+    assert drtv_season_api_url("frank-and-kastaniegaarden", "9008") == "https://production-cdn.dr-massive.com/api/page?device=web_browser&item_detail_expand=all&lang=da&max_list_prefetch=3&path=/saeson/frank-and-kastaniegaarden_9008"
+    assert drtv_series_api_url("frank-and-kastaniegaarden", "6954") == "https://production-cdn.dr-massive.com/api/page?device=web_browser&item_detail_expand=all&lang=da&max_list_prefetch=3&path=/serie/frank-and-kastaniegaarden_6954"
+}
+
+test "drtv: season extract_from_json against captured fixture" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/drtv_season/req-01.json")?
+        let data: Json = parse_json_local(text, true, true)?
+        let info: Info = drtv_season_extract_from_json(DRTV_SEASON_URL, data)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("9008")
+        assert info.get_str("display_id") == .Some("frank-and-kastaniegaarden")
+        assert info.get_str("title") == .Some("Frank & Kastaniegaarden")
+        assert info.get_str("alt_title") == .Some("Season 2008")
+        assert info.get_str("series") == .Some("Frank & Kastaniegaarden")
+        assert info.get_i64("season_number") == .Some(2008i64)
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 8u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("_type") == .Some("url")
+                assert e0.get_str("ie_key") == .Some("DRTV")
+                assert e0.get_str("url") == .Some("https://www.dr.dk/drtv/episode/frank-and-kastaniegaarden_53167")
+                assert e0.get_str("title") == .Some("Frank & Kastaniegaarden")
+                assert e0.get_str("episode") == .Some("Frank & Kastaniegaarden")
+                assert e0.get_str("series") == .Some("Frank & Kastaniegaarden")
+                assert e0.get_i64("episode_number") == .Some(1i64)
+                assert e0.get_i64("season_number") == .Some(2008i64)
+                match e0.get_str("description") {
+                    .Some(d) => assert d.len() > 20u64,
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "drtv: series extract_from_json against captured fixture" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/drtv_series/req-01.json")?
+        let data: Json = parse_json_local(text, true, true)?
+        let info: Info = drtv_series_extract_from_json(DRTV_SERIES_URL, data)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("6954")
+        assert info.get_str("display_id") == .Some("frank-and-kastaniegaarden")
+        assert info.get_str("title") == .Some("Frank & Kastaniegaarden")
+        assert info.get_str("alt_title") == .Some("")
+        assert info.get_str("series") == .Some("Frank & Kastaniegaarden")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 19u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("_type") == .Some("url")
+                assert e0.get_str("ie_key") == .Some("DRTVSeason")
+                assert e0.get_str("url") == .Some("https://www.dr.dk/drtv/saeson/frank-and-kastaniegaarden_9008")
+                assert e0.get_str("title") == .Some("Frank & Kastaniegaarden")
+                assert e0.get_str("alt_title") == .Some("Season 2008")
+                assert e0.get_str("series") == .Some("Frank & Kastaniegaarden")
+                assert e0.get_i64("season_number") == .Some(2026i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "drtv: season extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/drtv_season") } {
+        let info: Info = drtv_season_extract(DRTV_SEASON_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("9008")
+        match info.get("entries") {
+            .Some(Json.List { items }) => assert items.len() == 8u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "drtv: series extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/drtv_series") } {
+        let info: Info = drtv_series_extract(DRTV_SERIES_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("6954")
+        match info.get("entries") {
+            .Some(Json.List { items }) => assert items.len() == 19u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "drtv: registry dispatch" {
+    match suitable_extractor(DRTV_SEASON_URL) {
+        .Some(d) => assert d.ie_key == "DRTVSeason",
+        .None => assert false,
+    }
+    match suitable_extractor(DRTV_SERIES_URL) {
+        .Some(d) => assert d.ie_key == "DRTVSeries",
+        .None => assert false,
+    }
+    match suitable_extractor("https://example.com/drtv/saeson/x_1") {
+        .Some(d) => assert d.ie_key == "Generic",
+        .None => assert false,
+    }
+}

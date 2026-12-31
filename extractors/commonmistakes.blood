@@ -1,0 +1,65 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Blob" name="Blob" suitable="blob_suitable" extract="blob_extract" valid_url="blob:"
+// @bdlp-extractor ie_key="CommonMistakes" name="CommonMistakes" suitable="commonmistakes_suitable" extract="commonmistakes_extract" valid_url="(?:url|URL|yt-dlp)$"
+// @bdlp-extractor ie_key="UnicodeBOM" name="UnicodeBOM" suitable="unicodebom_suitable" extract="unicodebom_extract" valid_url="(?P<bom>\\u{FEFF})(?P<id>.*)$"
+//
+// Port of yt_dlp/extractor/commonmistakes.py (BlobIE, CommonMistakesIE, UnicodeBOMIE).
+// These are guard extractors: they do not fetch pages. Blob and CommonMistakes explain
+// the mistake in the URL, UnicodeBOM strips a leading byte order mark and redirects.
+
+pub const BLOB_IE_KEY: str = "Blob"
+pub const BLOB_IE_NAME: str = "Blob"
+pub const BLOB_VALID_URL: str = "blob:"
+
+pub const COMMONMISTAKES_IE_KEY: str = "CommonMistakes"
+pub const COMMONMISTAKES_IE_NAME: str = "CommonMistakes"
+pub const COMMONMISTAKES_VALID_URL: str = "(?:url|URL|yt-dlp)$"
+
+pub const UNICODEBOM_IE_KEY: str = "UnicodeBOM"
+pub const UNICODEBOM_IE_NAME: str = "UnicodeBOM"
+pub const UNICODEBOM_VALID_URL: str = "(?P<bom>\\u{FEFF})(?P<id>.*)$"
+
+pub fn blob_suitable(url: str) -> bool {
+    re_is_match(BLOB_VALID_URL, url)
+}
+
+pub fn commonmistakes_suitable(url: str) -> bool {
+    re_is_match(COMMONMISTAKES_VALID_URL, url)
+}
+
+pub fn unicodebom_suitable(url: str) -> bool {
+    re_is_match(UNICODEBOM_VALID_URL, url)
+}
+
+pub fn blob_extract(url: str) -> Info fails { DlpError } {
+    if !blob_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    fail DlpError.make(.Extractor, "You've asked yt-dlp to download a blob URL. A blob URL exists only locally in your browser. It is not possible for yt-dlp to access it.")
+}
+
+pub fn commonmistakes_extract(url: str) -> Info fails { DlpError } {
+    if !commonmistakes_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    fail DlpError.make(.Extractor, "You've asked yt-dlp to download the URL \"$url\". That doesn't make any sense. Simply remove the parameter in your command or configuration. Add -v to the command line to see what arguments and configuration yt-dlp has")
+}
+
+/// Strips the leading byte order mark and returns the wrapped URL, or None when absent.
+pub fn unicodebom_strip(url: str) -> Option<str> {
+    re_text_named(UNICODEBOM_VALID_URL, url, "id")
+}
+
+pub fn unicodebom_extract(url: str) -> Info needs { std.sys.Stdio } fails { DlpError } {
+    if !unicodebom_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let real_url: str = unicodebom_strip(url.clone()) ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(UNICODEBOM_IE_KEY, UNICODEBOM_IE_NAME)
+    ie.report_warning("Your URL starts with a Byte Order Mark (BOM). Removing the BOM and looking for \"$real_url\" ...")
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url"))
+    info.set("url", Json.str(real_url))
+    info
+}

@@ -1,0 +1,125 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Vbox7" name="Vbox7" suitable="vbox7_suitable" extract="vbox7_extract" valid_url="(?x)https?://(?:[^/]+\\.)?vbox7\\.com/(?:play:|(?:emb/external\\.php|player/ext\\.swf)\\?.*?\\bvid=)(?P<id>[\\da-fA-F]+)"
+//
+// Port of yt_dlp/extractor/vbox7.py (Vbox7IE).
+// Upstream test: http://vbox7.com/play:0946fff23c
+// Player options JSON provides the stream base name and http resolutions; the play page
+// adds JSON-LD metadata.
+
+pub const VBOX7_IE_KEY: str = "Vbox7"
+pub const VBOX7_IE_NAME: str = "Vbox7"
+pub const VBOX7_VALID_URL: str = "(?x)https?://(?:[^/]+\\.)?vbox7\\.com/(?:play:|(?:emb/external\\.php|player/ext\\.swf)\\?.*?\\bvid=)(?P<id>[\\da-fA-F]+)"
+
+pub fn vbox7_suitable(url: str) -> bool {
+    re_is_match(VBOX7_VALID_URL, url)
+}
+
+// Python `s.rsplit(sep, 1)[0]`.
+pub fn vbox7_rsplit_before(s: str, sep: str) -> str {
+    match rfind_opt(s.clone(), sep) {
+        .Some(i) => sslice(s, 0, i),
+        .None => s,
+    }
+}
+
+// `url_basename(src_url).rsplit('.', 1)[0].rsplit('_', 1)[0]`.
+pub fn vbox7_src_base_name(src_url: str) -> str {
+    let base: str = url_basename(src_url)
+    let no_ext: str = vbox7_rsplit_before(base, ".")
+    vbox7_rsplit_before(no_ext, "_")
+}
+
+pub fn vbox7_fmt_base(src_url: str) -> str {
+    let base: str = base_url_local(src_url.clone())
+    let name: str = vbox7_src_base_name(src_url.clone())
+    "$base$name"
+}
+
+pub fn vbox7_http_formats(fmt_base: str, data: Json) -> Vec<Info> {
+    let formats: Vec<Info> = []
+    let resolutions: Vec<Json> = match j_obj_get(data.clone(), "resolutions") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    for item in resolutions {
+        match json_int_or_none(item) {
+            .Some(res) => {
+                if res == 0i64 {
+                    continue
+                }
+                let f: Info = Info.new()
+                f.set("url", Json.str("${fmt_base}_${std.text.show(res)}.mp4"))
+                f.set("format_id", Json.str("http-${std.text.show(res)}"))
+                info_set_int(mut f, "height", res)
+                formats.push(f)
+            },
+            .None => {},
+        }
+    }
+    formats
+}
+
+pub fn vbox7_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let video_id: str = re_text_named(VBOX7_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(VBOX7_IE_KEY, VBOX7_IE_NAME)
+    let query: Vec<(str, Option<str>)> = [("vid", .Some(video_id.clone()))]
+    let no_headers: Vec<(str, str)> = []
+    let json: Json = match ie.download_json_full("https://www.vbox7.com/aj/player/item/options", video_id.clone(), "JSON metadata", Option.None, true, no_headers, query)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download JSON metadata"),
+    }
+    let data: Json = match j_obj_get(json.clone(), "options") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract options"),
+    }
+    let src_url: str = ec_jget_str(data.clone(), "src") ?? ""
+    if src_url.len() == 0u64 || src_url == "blank" {
+        fail DlpError.make(.Extractor, "Video is unavailable")
+    }
+    if vbox7_src_base_name(src_url.clone()) == "vn" {
+        ie.raise_geo_restricted("This video is not available from your location due to geo restriction")?
+    }
+    let fmt_base: str = vbox7_fmt_base(src_url.clone())
+    let no_query: Vec<(str, Option<str>)> = []
+    let hls_formats: Vec<Info> = ie.extract_m3u8_formats_opts("${fmt_base}.m3u8", video_id.clone(), Option.None, "m3u8_native", .Some("hls"), false, false, no_headers, no_query)?
+    let formats: Vec<Json> = []
+    for f in hls_formats {
+        formats.push(f.to_json())
+    }
+    for f in vbox7_http_formats(fmt_base.clone(), data.clone()) {
+        formats.push(f.to_json())
+    }
+    let page_url: str = "https://www.vbox7.com/play:${video_id}"
+    let webpage_opt: Option<str> = ie.download_webpage_opts(page_url, video_id.clone(), "webpage", Option.None, false)?
+    let webpage: str = match webpage_opt {
+        .Some(w) => w,
+        .None => "",
+    }
+    let json_ld: Json = ie.search_json_ld(webpage.clone(), video_id.clone())
+    let result: Info = match j_as_object(json_ld.clone()) {
+        .Some(obj) => obj.clone(),
+        .None => Info.new(),
+    }
+    info_set_str(mut result, "id", video_id.clone())
+    result.set("formats", Json.list(formats))
+    match ec_jget_str(data.clone(), "title") {
+        .Some(t) => info_set_str(mut result, "title", t),
+        .None => {},
+    }
+    match ec_jget_str(data.clone(), "uploader") {
+        .Some(u) => info_set_str(mut result, "uploader", u),
+        .None => {},
+    }
+    match j_obj_get(data.clone(), "duration") {
+        .Some(v) => match json_int_or_none(v) {
+            .Some(d) => info_set_int(mut result, "duration", d),
+            .None => {},
+        },
+        .None => {},
+    }
+    result
+}

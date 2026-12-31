@@ -1,0 +1,185 @@
+namespace bdlp
+
+// Offline tests for the Rumble extractors (fixture: fixtures/extractors/rumble_embed/).
+
+priv const RUMBLE_EMBED_URL: str = "https://rumble.com/embed/v5pv5f"
+
+test "rumble: URL matching" {
+    assert rumble_embed_suitable(RUMBLE_EMBED_URL)
+    assert rumble_embed_suitable("https://rumble.com/embed/ufe9n.v5pv5f")
+    assert rumble_embed_suitable("https://www.rumble.com/embed/vslb7v")
+    assert !rumble_embed_suitable("https://rumble.com/vdmum1-moose-the-dog-helps-girls-dig-a-snow-fort.html")
+    assert !rumble_embed_suitable("https://example.com/embed/v5pv5f")
+
+    assert rumble_suitable("https://rumble.com/vdmum1-moose-the-dog-helps-girls-dig-a-snow-fort.html")
+    assert rumble_suitable("http://www.rumble.com/vDMUM1?key=value")
+    assert !rumble_suitable("https://rumble.com/videos?page=2")
+    assert !rumble_suitable("https://rumble.com/embed/v5pv5f")
+    assert !rumble_suitable("https://rumble.com/c/WMAR")
+    assert !rumble_suitable("https://example.com/v123")
+
+    assert rumble_channel_suitable("https://rumble.com/c/Styxhexenhammer666")
+    assert rumble_channel_suitable("https://rumble.com/user/goldenpoodleharleyeuna")
+    assert rumble_channel_suitable("http://www.rumble.com/c/WMAR")
+    assert !rumble_channel_suitable("https://rumble.com/vdmum1-moose.html")
+    assert !rumble_channel_suitable("https://rumble.com/embed/v5pv5f")
+    assert !rumble_channel_suitable("https://example.com/c/WMAR")
+}
+
+test "rumble: embed API URL and live status" {
+    assert rumble_embed_api_url("v5pv5f") == "https://rumble.com/embedJS/u3/?request=video&ver=2&v=v5pv5f"
+    let cases: Vec<(str, str)> = [
+        ("{\"live\": 0, \"livestream_has_dvr\": null}", "not_live"),
+        ("{\"live\": 0, \"livestream_has_dvr\": true}", "was_live"),
+        ("{\"live\": 1, \"livestream_has_dvr\": false}", "was_live"),
+        ("{\"live\": 1, \"livestream_has_dvr\": true}", "is_upcoming"),
+        ("{\"live\": 2}", "is_live"),
+    ]
+    for c in cases {
+        let v: Json = parse_json_local(c.0.clone(), true, true)?
+        match rumble_embed_live_status(v) {
+            .Some(s) => assert s == c.1,
+            .None => assert false,
+        }
+    }
+    let unknown: Json = parse_json_local("{}", true, true)?
+    assert rumble_embed_live_status(unknown).is_none()
+}
+
+test "rumble: embed parser against captured fixture" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/rumble_embed") } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/rumble_embed/req-01.json")?
+        let video: Json = parse_json_local(text, true, true)?
+        let info: Info = rumble_embed_parse_json("v5pv5f", video)?
+        assert info.get_str("id") == .Some("v5pv5f")
+        assert info.get_str("title") == .Some("WMAR 2 News Latest Headlines | October 20, 6pm")
+        assert info.get_str("channel") == .Some("WMAR")
+        assert info.get_str("channel_url") == .Some("https://rumble.com/c/WMAR")
+        assert info.get_str("uploader") == .Some("WMAR")
+        assert info.get_str("live_status") == .Some("not_live")
+        assert info.get_i64("timestamp") == .Some(1571611968i64)
+        assert info.get_i64("duration") == .Some(234i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 4u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("mp4-360p")
+                assert f0.get_str("url") == .Some("https://hugh.cdn.rumble.cloud/video/s8/2/5/M/z/1/5Mz1a.baa.1.mp4")
+                assert f0.get_i64("width") == .Some(640i64)
+                assert f0.get_i64("height") == .Some(360i64)
+                assert f0.get_i64("tbr") == .Some(631i64)
+                assert f0.get_i64("filesize") == .Some(18488017i64)
+                assert f0.get_str("format_note") == .None
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f1.get_str("format_id") == .Some("mp4-480p")
+                let f2: Info = Info.from_json(items[2].clone()) ?? Info.new()
+                assert f2.get_str("format_id") == .Some("mp4-720p")
+                let f3: Info = Info.from_json(items[3].clone()) ?? Info.new()
+                assert f3.get_str("format_id") == .Some("webm-480p")
+                assert f3.get_str("vcodec") == .None
+                assert f3.get_str("acodec") == .None
+                match f3.get_f64("fps") {
+                    .Some(fp) => assert fp > 29.9 && fp < 30.0,
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        match info.get("thumbnails") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let t0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert t0.get_str("url") == .Some("https://hugh.cdn.rumble.cloud/video/s8/1/5/M/z/1/5Mz1a.qR4e-small-WMAR-2-News-Latest-Headline.jpg")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "rumble: embed extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/rumble_embed") } {
+        let info: Info = rumble_embed_extract(RUMBLE_EMBED_URL)?
+        assert info.get_str("id") == .Some("v5pv5f")
+        assert info.get_str("title") == .Some("WMAR 2 News Latest Headlines | October 20, 6pm")
+        assert info.get_i64("timestamp") == .Some(1571611968i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 4u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "rumble: video page parser resolves embed URL and metadata" {
+    let html: str = "<html><head><script>window.__cfg = {\"embedUrl\": \"https://rumble.com/embed/vdmum1\"};</script></head><body><div class=\"media-description\"><p>Moose the dog is more than happy to help.</p></div><span data-js=\"rumbles_up_votes\"> 1.2K</span><span data-js=\"rumbles_down_votes\"> 34</span><script type=\"application/ld+json\">{\"userInteractionCount\": 12345}</script><p>Streamed on: <time datetime=\"2021-02-07T03:09:38+00:00\">Feb 7, 2021</time></p></body></html>"
+    let info: Info = rumble_extract_from_html("https://rumble.com/vdmum1-moose-the-dog-helps-girls-dig-a-snow-fort.html", html)?
+    assert info.get_str("_type") == .Some("url_transparent")
+    assert info.get_str("ie_key") == .Some("RumbleEmbed")
+    assert info.get_str("url") == .Some("https://rumble.com/embed/vdmum1")
+    assert info.get_i64("view_count") == .Some(12345i64)
+    assert info.get_i64("like_count") == .Some(1200i64)
+    assert info.get_i64("dislike_count") == .Some(34i64)
+    assert info.get_i64("release_timestamp") == .Some(1612667378i64)
+    assert info.get_str("description") == .Some("Moose the dog is more than happy to help.")
+}
+
+test "rumble: video page parser JS embed fallback" {
+    let html: str = "<script>var x = 1; Rumble(\"play\", {\"video\":\"vabc123\"});</script>"
+    let info: Info = rumble_extract_from_html("https://rumble.com/vabc123-video.html", html)?
+    assert info.get_str("url") == .Some("https://rumble.com/embed/vabc123")
+    assert info.get_str("ie_key") == .Some("RumbleEmbed")
+}
+
+test "rumble: video page without embed URL fails unsupported" {
+    let ok: bool = try {
+        let _ = rumble_extract_from_html("https://rumble.com/vabc.html", "<html><body>nothing</body></html>")?
+        false
+    } catch {
+        DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+        DlpError { .. } => false,
+    }
+    assert ok
+}
+
+test "rumble: channel page parser collects video links" {
+    let html: str = "<div class=\"videostream\"><a class=\"videostream__link link\" href=\"/vabc123-first-video.html\">First</a><a class=\"videostream__link link\" href=\"/vdef456-second-video.html\">Second</a></div>"
+    let urls: Vec<str> = rumble_channel_video_urls(html)
+    assert urls.len() == 2u64
+    assert urls[0] == "https://rumble.com/vabc123-first-video.html"
+    assert urls[1] == "https://rumble.com/vdef456-second-video.html"
+    let pl: Info = rumble_channel_playlist("goldenpoodleharleyeuna", urls)
+    assert pl.get_str("_type") == .Some("playlist")
+    assert pl.get_str("id") == .Some("goldenpoodleharleyeuna")
+    match pl.get("entries") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert e0.get_str("_type") == .Some("url")
+            assert e0.get_str("url") == .Some("https://rumble.com/vabc123-first-video.html")
+            assert e0.get_str("ie_key") == .Some("Rumble")
+        },
+        _ => assert false,
+    }
+}
+
+test "rumble: registry dispatch" {
+    match suitable_extractor(RUMBLE_EMBED_URL) {
+        .Some(d) => assert d.ie_key == "RumbleEmbed",
+        .None => assert false,
+    }
+    match suitable_extractor("https://rumble.com/vdmum1-moose-the-dog-helps-girls-dig-a-snow-fort.html") {
+        .Some(d) => assert d.ie_key == "Rumble",
+        .None => assert false,
+    }
+    match suitable_extractor("https://rumble.com/user/goldenpoodleharleyeuna") {
+        .Some(d) => assert d.ie_key == "RumbleChannel",
+        .None => assert false,
+    }
+    match suitable_extractor("https://rumble.com/c/WMAR") {
+        .Some(d) => assert d.ie_key == "RumbleChannel",
+        .None => assert false,
+    }
+    match suitable_extractor("https://rumble.com/videos?page=2") {
+        .Some(d) => assert d.ie_key != "Rumble",
+        .None => assert false,
+    }
+}

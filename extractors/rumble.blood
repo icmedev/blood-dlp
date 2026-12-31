@@ -1,0 +1,492 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="RumbleEmbed" name="RumbleEmbed" suitable="rumble_embed_suitable" extract="rumble_embed_extract" valid_url="https?://(?:www\\.)?rumble\\.com/embed/(?:[0-9a-z]+\\.)?(?P<id>[0-9a-z]+)"
+// @bdlp-extractor ie_key="Rumble" name="Rumble" suitable="rumble_suitable" extract="rumble_extract" valid_url="https?://(?:www\\.)?rumble\\.com/(?P<id>v[\\w.-]+)[^/]*$"
+// @bdlp-extractor ie_key="RumbleChannel" name="RumbleChannel" suitable="rumble_channel_suitable" extract="rumble_channel_extract" valid_url="(?P<url>https?://(?:www\\.)?rumble\\.com/(?:c|user)/(?P<id>[^&?#$/]+))"
+//
+// Port of yt_dlp/extractor/rumble.py (RumbleEmbedIE, RumbleIE, RumbleChannelIE).
+// Upstream tests: https://rumble.com/embed/v5pv5f,
+// https://rumble.com/vdmum1-moose-the-dog-helps-girls-dig-a-snow-fort.html,
+// https://rumble.com/user/goldenpoodleharleyeuna
+// RumbleEmbed reads the player JSON from https://rumble.com/embedJS/u3/; Rumble resolves
+// a video page to an embed URL and returns a url_transparent result; RumbleChannel
+// paginates channel pages until a 404.
+
+pub const RUMBLE_EMBED_IE_KEY: str = "RumbleEmbed"
+pub const RUMBLE_EMBED_IE_NAME: str = "RumbleEmbed"
+pub const RUMBLE_EMBED_VALID_URL: str = "https?://(?:www\\.)?rumble\\.com/embed/(?:[0-9a-z]+\\.)?(?P<id>[0-9a-z]+)"
+pub const RUMBLE_IE_KEY: str = "Rumble"
+pub const RUMBLE_IE_NAME: str = "Rumble"
+pub const RUMBLE_VALID_URL: str = "https?://(?:www\\.)?rumble\\.com/(?P<id>v[\\w.-]+)[^/]*$"
+pub const RUMBLE_CHANNEL_IE_KEY: str = "RumbleChannel"
+pub const RUMBLE_CHANNEL_IE_NAME: str = "RumbleChannel"
+pub const RUMBLE_CHANNEL_VALID_URL: str = "(?P<url>https?://(?:www\\.)?rumble\\.com/(?:c|user)/(?P<id>[^&?#$/]+))"
+pub const RUMBLE_EMBED_API: str = "https://rumble.com/embedJS/u3/"
+pub const RUMBLE_EMBED_PAGE_RE: str = "(?:<(?:script|iframe)[^>]+\\bsrc=|[\"']embedUrl[\"']\\s*:\\s*)[\"'](?P<url>https?://(?:www\\.)?rumble\\.com/embed/(?:[0-9a-z]+\\.)?(?P<id>[0-9a-z]+))"
+pub const RUMBLE_JS_EMBED_RE: str = "<script>[^<]*\\bRumble\\(\\s*\"play\"\\s*,\\s*\\{[^\\}]*['\"]?video['\"]?\\s*:\\s*['\"](?P<id>[0-9a-z]+)['\"]"
+
+pub fn rumble_embed_suitable(url: str) -> bool {
+    re_is_match(RUMBLE_EMBED_VALID_URL, url)
+}
+
+pub fn rumble_suitable(url: str) -> bool {
+    if re_is_match("https?://(?:www\\.)?rumble\\.com/videos", url.clone()) {
+        return false
+    }
+    re_is_match(RUMBLE_VALID_URL, url)
+}
+
+pub fn rumble_channel_suitable(url: str) -> bool {
+    re_is_match(RUMBLE_CHANNEL_VALID_URL, url)
+}
+
+pub fn rumble_embed_api_url(video_id: str) -> str {
+    update_url_query(RUMBLE_EMBED_API.clone(), [("request", "video"), ("ver", "2"), ("v", video_id.clone())])
+}
+
+pub fn rumble_embed_live_status(video: Json) -> Option<str> {
+    let live_num: Option<i64> = jget_i64(video.clone(), "live")
+    let dvr_present: bool = match j_obj_get(video.clone(), "livestream_has_dvr") {
+        .Some(Json.Null) => false,
+        .Some(_) => true,
+        .None => false,
+    }
+    let dvr_truthy: bool = match j_obj_get(video, "livestream_has_dvr") {
+        .Some(v) => ec_json_truthy(v),
+        .None => false,
+    }
+    match live_num {
+        .Some(0i64) => if dvr_present { .Some("was_live") } else { .Some("not_live") },
+        .Some(1i64) => if dvr_truthy { .Some("is_upcoming") } else { .Some("was_live") },
+        .Some(2i64) => .Some("is_live"),
+        _ => Option.None,
+    }
+}
+
+priv fn rumble_meta_i64(meta: Json, key: str) -> Option<i64> {
+    match j_obj_get(meta, key) {
+        .Some(v) => json_int_or_none(v),
+        .None => Option.None,
+    }
+}
+
+priv fn rumble_thumb_entry(t: Json) -> Option<Json> {
+    let raw: Option<str> = ec_jget_str(t.clone(), "i")
+    let u: str = match raw {
+        .Some(v) => url_or_none_local(Option.Some(v)) ?? "",
+        .None => "",
+    }
+    if u.len() == 0u64 {
+        return Option.None
+    }
+    let th: Info = Info.new()
+    th.set("url", Json.str(u.clone()))
+    match jget_i64(t.clone(), "w") {
+        .Some(w) => th.set("width", Json.int(w)),
+        .None => {},
+    }
+    match jget_i64(t, "h") {
+        .Some(h) => th.set("height", Json.int(h)),
+        .None => {},
+    }
+    Option.Some(th.to_json())
+}
+
+// Pure extraction from the embedJS JSON; `rumble_embed_extract` fetches it.
+pub fn rumble_embed_parse_json(video_id: str, video: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(RUMBLE_EMBED_IE_KEY, RUMBLE_EMBED_IE_NAME)
+    match j_obj_get(video.clone(), "sys") {
+        .Some(sys) => match ec_jget_str(sys, "msg") {
+            .Some(msg) => if msg.len() > 0u64 { ie.report_warning(msg) },
+            .None => {},
+        },
+        .None => {},
+    }
+    let live_num: Option<i64> = jget_i64(video.clone(), "live")
+    let live_status_var: Option<str> = rumble_embed_live_status(video.clone())
+    let video_fps: Option<f64> = jget_f64(video.clone(), "fps")
+    let formats: Vec<Json> = []
+    match j_obj_get(video.clone(), "ua") {
+        .Some(Json.Object { keys: ua_keys, values: ua_values }) => {
+            for idx in 0..ua_keys.len() {
+                let format_type: str = ua_keys[idx].clone()
+                let format_info: Json = ua_values[idx].clone()
+                let height_keys: Vec<Option<str>> = []
+                let infos: Vec<Json> = []
+                match format_info {
+                    Json.Object { keys: hk, values: hv } => {
+                        for j in 0..hk.len() {
+                            height_keys.push(.Some(hk[j].clone()))
+                            infos.push(hv[j].clone())
+                        }
+                    },
+                    Json.List { items } => {
+                        for item in items {
+                            height_keys.push(Option.None)
+                            infos.push(item.clone())
+                        }
+                    },
+                    _ => {},
+                }
+                for j in 0..infos.len() {
+                    let height_key: Option<str> = height_keys[j].clone()
+                    let video_info: Json = infos[j].clone()
+                    let meta: Json = match j_obj_get(video_info.clone(), "meta") {
+                        .Some(m) => match m {
+                            Json.Object { .. } => m,
+                            _ => Json.Null,
+                        },
+                        .None => Json.Null,
+                    }
+                    let f_url: str = ec_jget_str(video_info.clone(), "url") ?? ""
+                    if f_url.len() == 0u64 {
+                        continue
+                    }
+                    if format_type == "tar" {
+                        continue
+                    }
+                    let meta_h_raw: Option<i64> = rumble_meta_i64(meta.clone(), "h")
+                    let meta_h_ok: bool = match meta_h_raw {
+                        .Some(h) => h != 0i64,
+                        .None => false,
+                    }
+                    let height_num: Option<i64> = if meta_h_ok {
+                        meta_h_raw
+                    } else {
+                        match height_key.clone() {
+                            .Some(hk) => ec_parse_i64_opt(hk),
+                            .None => Option.None,
+                        }
+                    }
+                    if format_type == "hls" {
+                        let meta_live: bool = match ec_jget_bool(meta.clone(), "live") {
+                            .Some(b) => b,
+                            .None => false,
+                        }
+                        if meta_live && live_num == Option.Some(1i64) {
+                            live_status_var = .Some("post_live")
+                        }
+                        let is_live_now: bool = match live_status_var.clone() {
+                            .Some(s) => s == "is_live",
+                            .None => false,
+                        }
+                        let no_headers: Vec<(str, str)> = []
+                        let no_query: Vec<(str, Option<str>)> = []
+                        let hls_formats: Vec<Info> = ie.extract_m3u8_formats_opts(f_url.clone(), video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), is_live_now, false, no_headers, no_query)?
+                        for hf in hls_formats {
+                            formats.push(hf.to_json())
+                        }
+                        continue
+                    }
+                    let is_timeline: bool = format_type == "timeline"
+                    let is_audio: bool = format_type == "audio"
+                    let height_part: str = match height_num {
+                        .Some(h) => "${h}p",
+                        .None => "",
+                    }
+                    let format_id: str = join_nonempty_strs([format_type.clone(), height_part], "-")
+                    let f: Info = Info.new()
+                    f.set("url", Json.str(f_url.clone()))
+                    f.set("format_id", Json.str(format_id.clone()))
+                    if is_timeline {
+                        f.set("acodec", Json.str("none"))
+                        f.set("format_note", Json.str("Timeline"))
+                    } else {
+                        f.set("acodec", Json.Null)
+                        f.set("format_note", Json.Null)
+                    }
+                    if is_audio {
+                        f.set("vcodec", Json.str("none"))
+                    } else {
+                        f.set("vcodec", Json.Null)
+                    }
+                    if is_timeline || is_audio {
+                        f.set("fps", Json.Null)
+                    } else {
+                        match video_fps {
+                            .Some(fp) => f.set("fps", jf64(fp)),
+                            .None => f.set("fps", Json.Null),
+                        }
+                    }
+                    match rumble_meta_i64(meta.clone(), "bitrate") {
+                        .Some(v) => f.set("tbr", Json.int(v)),
+                        .None => {},
+                    }
+                    match rumble_meta_i64(meta.clone(), "size") {
+                        .Some(v) => f.set("filesize", Json.int(v)),
+                        .None => {},
+                    }
+                    match rumble_meta_i64(meta.clone(), "w") {
+                        .Some(v) => f.set("width", Json.int(v)),
+                        .None => {},
+                    }
+                    match height_num {
+                        .Some(v) => f.set("height", Json.int(v)),
+                        .None => {},
+                    }
+                    formats.push(f.to_json())
+                }
+            }
+        },
+        _ => {},
+    }
+    let subtitles: Info = Info.new()
+    match j_obj_get(video.clone(), "cc") {
+        .Some(Json.Object { keys: cc_keys, values: cc_values }) => {
+            for i in 0..cc_keys.len() {
+                let lang: str = cc_keys[i].clone()
+                let sub_info: Json = cc_values[i].clone()
+                let path: str = ec_jget_str(sub_info.clone(), "path") ?? ""
+                if path.len() == 0u64 {
+                    continue
+                }
+                let sub: Info = Info.new()
+                sub.set("url", Json.str(path.clone()))
+                sub.set("name", Json.str(ec_jget_str(sub_info, "language") ?? ""))
+                sub.set("ext", Json.str(determine_ext_local(path)))
+                let items: Vec<Json> = [sub.to_json()]
+                subtitles.set(lang.clone(), Json.list(items))
+            }
+        },
+        _ => {},
+    }
+    let thumbnails: Vec<Json> = []
+    match j_obj_get(video.clone(), "t") {
+        .Some(Json.List { items }) => {
+            for t in items {
+                match rumble_thumb_entry(t.clone()) {
+                    .Some(th) => thumbnails.push(th),
+                    .None => {},
+                }
+            }
+        },
+        .Some(Json.Object { values, .. }) => {
+            for t in values {
+                match rumble_thumb_entry(t.clone()) {
+                    .Some(th) => thumbnails.push(th),
+                    .None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    if thumbnails.len() == 0u64 {
+        match ec_jget_str(video.clone(), "i") {
+            .Some(i_url) => if i_url.len() > 0u64 {
+                let th: Info = Info.new()
+                th.set("url", Json.str(i_url.clone()))
+                thumbnails.push(th.to_json())
+            },
+            .None => {},
+        }
+    }
+    let author: Json = match j_obj_get(video.clone(), "author") {
+        .Some(a) => match a {
+            Json.Object { .. } => a,
+            _ => Json.Null,
+        },
+        .None => Json.Null,
+    }
+    let author_name: Option<str> = ec_jget_str(author.clone(), "name")
+    let author_url: Option<str> = ec_jget_str(author, "url")
+    let duration: Option<i64> = match live_status_var.clone() {
+        .Some(ls) => if ls == "is_live" || ls == "post_live" {
+            Option.None
+        } else {
+            json_int_or_none(j_obj_get(video.clone(), "duration") ?? Json.Null)
+        },
+        .None => json_int_or_none(j_obj_get(video.clone(), "duration") ?? Json.Null),
+    }
+    let title: str = unescape_html(ec_jget_str(video.clone(), "title") ?? "")
+    let timestamp: Option<i64> = match ec_jget_str(video.clone(), "pubDate") {
+        .Some(pd) => parse_iso8601_local(pd),
+        .None => Option.None,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_str(mut info, "title", title)
+    info.set("formats", Json.list(formats))
+    info.set("subtitles", subtitles.to_json())
+    info.set("thumbnails", Json.list(thumbnails))
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    match author_name {
+        .Some(n) => {
+            info_set_str(mut info, "channel", n.clone())
+            info_set_str(mut info, "uploader", n)
+        },
+        .None => {},
+    }
+    match author_url {
+        .Some(u) => info_set_str(mut info, "channel_url", u),
+        .None => {},
+    }
+    info_set_opt_int(mut info, "duration", duration)
+    info_set_opt_str(mut info, "live_status", live_status_var.clone())
+    info
+}
+
+pub fn rumble_embed_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !rumble_embed_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(RUMBLE_EMBED_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(RUMBLE_EMBED_IE_KEY, RUMBLE_EMBED_IE_NAME)
+    let api_url: str = rumble_embed_api_url(video_id.clone())
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let video_opt: Option<Json> = ie.download_json_full(api_url, video_id.clone(), "JSON metadata", Option.None, true, no_headers, no_query)?
+    let video: Json = match video_opt {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download JSON metadata"),
+    }
+    rumble_embed_parse_json(video_id, video)?
+}
+
+pub fn rumble_find_embed_url(webpage: str) -> Option<str> {
+    match re_text_named(RUMBLE_EMBED_PAGE_RE, webpage.clone(), "url") {
+        .Some(raw) => {
+            let decoded: str = unescape_html(raw)
+            if rumble_embed_suitable(decoded.clone()) {
+                return Option.Some(decoded)
+            }
+        },
+        .None => {},
+    }
+    match re_text_named(RUMBLE_JS_EMBED_RE, webpage, "id") {
+        .Some(id) => Option.Some("https://rumble.com/embed/$id"),
+        .None => Option.None,
+    }
+}
+
+// Pure extraction from a video page: returns the embed URL result plus page metadata.
+pub fn rumble_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let embed_url: Option<str> = rumble_find_embed_url(webpage.clone())
+    let eu: str = match embed_url {
+        .Some(u) => u,
+        .None => fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url"),
+    }
+    let ie: InfoExtractor = InfoExtractor.new(RUMBLE_IE_KEY, RUMBLE_IE_NAME)
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url_transparent"))
+    info.set("ie_key", Json.str(RUMBLE_EMBED_IE_KEY))
+    info.set("url", Json.str(eu.clone()))
+    match ie.search_regex("(?:Livestream begins|Streamed on):\\s+<time datetime=\"([^\"]+)", webpage.clone(), "release date", Option.None, false)? {
+        .Some(rd) => match parse_iso8601_local(rd) {
+            .Some(ts) => info_set_int(mut info, "release_timestamp", ts),
+            .None => {},
+        },
+        .None => {},
+    }
+    match ie.search_regex("\"userInteractionCount\"\\s*:\\s*(\\d+)", webpage.clone(), "view count", Option.None, false)? {
+        .Some(vc) => match ec_parse_i64_opt(vc) {
+            .Some(n) => info_set_int(mut info, "view_count", n),
+            .None => {},
+        },
+        .None => {},
+    }
+    match ie.search_regex("<span data-js=\"rumbles_up_votes\">\\s*([\\d,.KM]+)", webpage.clone(), "like count", Option.None, false)? {
+        .Some(lc) => match parse_count(Option.Some(lc)) {
+            .Some(n) => info_set_int(mut info, "like_count", n.to_i64()),
+            .None => {},
+        },
+        .None => {},
+    }
+    match ie.search_regex("<span data-js=\"rumbles_down_votes\">\\s*([\\d,.KM]+)", webpage.clone(), "dislike count", Option.None, false)? {
+        .Some(dc) => match parse_count(Option.Some(dc)) {
+            .Some(n) => info_set_int(mut info, "dislike_count", n.to_i64()),
+            .None => {},
+        },
+        .None => {},
+    }
+    match get_element_by_class("media-description", webpage.clone()) {
+        .Some(d) => {
+            let cleaned: str = clean_html_local(d)
+            info_set_str(mut info, "description", cleaned)
+        },
+        .None => {},
+    }
+    info
+}
+
+pub fn rumble_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !rumble_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let page_id: str = re_text_named(RUMBLE_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(RUMBLE_IE_KEY, RUMBLE_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), page_id, "webpage")?
+    rumble_extract_from_html(url, webpage)?
+}
+
+pub fn rumble_channel_video_urls(webpage: str) -> Vec<str> {
+    let urls: Vec<str> = []
+    let elements: Vec<str> = get_elements_html_by_class("videostream__link", webpage)
+    for el in elements {
+        let attrs: Vec<(str, Option<str>)> = extract_attributes(el)
+        for a in attrs {
+            if a.0 == "href" {
+                match a.1 {
+                    .Some(href) => {
+                        if href.len() > 0u64 {
+                            let full: str = urljoin_local("https://rumble.com", href)
+                            urls.push(full)
+                        }
+                    },
+                    .None => {},
+                }
+                break
+            }
+        }
+    }
+    urls
+}
+
+pub fn rumble_channel_playlist(playlist_id: str, video_urls: Vec<str>) -> Info {
+    let entries: Vec<Json> = []
+    for vu in video_urls {
+        let e: Info = Info.new()
+        e.set("_type", Json.str("url"))
+        e.set("url", Json.str(vu.clone()))
+        e.set("ie_key", Json.str(RUMBLE_IE_KEY))
+        entries.push(e.to_json())
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", playlist_id)
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn rumble_channel_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !rumble_channel_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let base_url: str = re_text_named(RUMBLE_CHANNEL_VALID_URL, url.clone(), "url") ?? ""
+    let playlist_id: str = re_text_named(RUMBLE_CHANNEL_VALID_URL, url.clone(), "id") ?? ""
+    if base_url.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_urls: Vec<str> = []
+    let page: u64 = 1u64
+    while page <= 1000u64 {
+        let page_url: str = "${base_url}?page=${page}"
+        let req: HttpRequest = HttpRequest.get(page_url.clone()).with_allow_error_status(true)
+        let resp: HttpResponse = HttpClient.fetch(req)?
+        if resp.status == 404u16 {
+            break
+        }
+        if resp.status < 200u16 || resp.status > 299u16 {
+            fail DlpError.make(.Download, "HTTP Error ${resp.status}: $page_url")
+        }
+        let webpage: str = std.text.from_utf8_lossy(resp.body.view_of())
+        let page_urls: Vec<str> = rumble_channel_video_urls(webpage)
+        for vu in page_urls {
+            video_urls.push(vu.clone())
+        }
+        page += 1u64
+    }
+    rumble_channel_playlist(playlist_id, video_urls)
+}

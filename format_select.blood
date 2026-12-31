@@ -249,7 +249,7 @@ priv fn fs_json_text(j: Json) -> Option<str> {
 
 priv fn fs_get_str(info: Info, key: str) -> Option<str> {
     match info.get(key) {
-        .Some(Json.Str { v }) => .Some(v.clone()),
+        .Some(Json.Str { v }) => .Some(v),
         _ => Option.None,
     }
 }
@@ -634,7 +634,7 @@ priv fn fs_rstrip_slash(s: str) -> str {
 
 priv fn fs_is_known_ext(e: str) -> bool {
     let exts: Vec<str> = ["3g2", "3gp", "f4v", "mk3d", "divx", "mpg", "ogv", "m4v", "wmv", "avi", "flv", "mkv", "mov", "mp4", "webm", "aac", "ape", "asf", "f4a", "f4b", "m4b", "m4r", "oga", "ogx", "spx", "vorbis", "wma", "weba", "aiff", "alac", "flac", "m4a", "mka", "mp3", "ogg", "opus", "wav", "f4f", "f4m", "m3u8", "smil", "mpd"]
-    exts.contains(e.clone())
+    exts.contains(e)
 }
 
 priv fn fs_sanitize_url(url: str) -> str {
@@ -704,7 +704,7 @@ priv fn fs_determine_protocol(info: Info) -> str {
         .Some(Json.Num { text, .. }) => return text,
         _ => (),
     }
-    let url: str = fs_sanitize_url(fs_get_str_or(info.clone(), "url", ""))
+    let url: str = fs_sanitize_url(fs_get_str_or(info, "url", ""))
     if url.starts_with("rtmp") {
         return "rtmp"
     }
@@ -731,8 +731,8 @@ priv fn fs_hevc_prefix(vcodec: str) -> bool {
 }
 
 priv fn fs_format_resolution(fmt: Info, move default_val: Option<str>) -> Option<str> {
-    let v_none: bool = fs_codec_is_none(fmt.clone(), "vcodec")
-    let a_none: bool = fs_codec_is_none(fmt.clone(), "acodec")
+    let v_none: bool = fs_codec_is_none(fmt, "vcodec")
+    let a_none: bool = fs_codec_is_none(fmt, "acodec")
     if v_none && !a_none {
         return .Some("audio only")
     }
@@ -743,8 +743,8 @@ priv fn fs_format_resolution(fmt: Info, move default_val: Option<str>) -> Option
         .Some(Json.Num { text, .. }) => return .Some(text),
         _ => (),
     }
-    let w: Option<i64> = fs_get_dim(fmt.clone(), "width")
-    let h: Option<i64> = fs_get_dim(fmt.clone(), "height")
+    let w: Option<i64> = fs_get_dim(fmt, "width")
+    let h: Option<i64> = fs_get_dim(fmt, "height")
     let has_w: bool = match w { .Some(x) => x != 0i64, .None => false }
     let has_h: bool = match h { .Some(x) => x != 0i64, .None => false }
     if has_w && has_h {
@@ -804,14 +804,14 @@ priv fn fs_format_id_clean(id: str) -> str {
 
 priv fn fs_is_common_ext(id: str) -> bool {
     let exts: Vec<str> = ["aiff", "alac", "flac", "m4a", "mka", "mp3", "ogg", "opus", "wav", "avi", "flv", "mkv", "mov", "mp4", "webm", "3gp", "mhtml"]
-    exts.contains(id.clone())
+    exts.contains(id)
 }
 
 // ---------- format_note ----------
 
 pub fn format_note(fdict: Info) -> str {
     let res: str = ""
-    let ext: str = fs_get_str_or(fdict.clone(), "ext", "")
+    let ext: str = fs_get_str_or(fdict, "ext", "")
     if ext == "f4f" || ext == "f4m" {
         res.push("(unsupported)")
     }
@@ -864,7 +864,7 @@ pub fn format_note(fdict: Info) -> str {
             }
         },
     }
-    let vcodec_opt: Option<str> = fs_get_str(fdict.clone(), "vcodec")
+    let vcodec_opt: Option<str> = fs_get_str(fdict, "vcodec")
     let has_vcodec: bool = false
     match vcodec_opt {
         .Some(vc) => {
@@ -872,14 +872,14 @@ pub fn format_note(fdict: Info) -> str {
                 has_vcodec = true
                 if res.len() > 0 { res.push(", ") }
                 res.push(vc.clone())
-                if !fs_is_none_value(fdict.clone(), "vbr") {
+                if !fs_is_none_value(fdict, "vbr") {
                     res.push("@")
                 }
             }
         },
         .None => (),
     }
-    if !has_vcodec && !fs_is_none_value(fdict.clone(), "vbr") && !fs_is_none_value(fdict.clone(), "abr") {
+    if !has_vcodec && !fs_is_none_value(fdict, "vbr") && !fs_is_none_value(fdict, "abr") {
         res.push("video@")
     }
     match fdict.get("vbr") {
@@ -986,7 +986,7 @@ pub fn format_note(fdict: Info) -> str {
             }
         },
     }
-    if !fs_is_none_value(fdict.clone(), "filesize") {
+    if !fs_is_none_value(fdict, "filesize") {
         match fdict.get("filesize") {
             .Some(j) => {
                 if res.len() > 0 { res.push(", ") }
@@ -994,7 +994,7 @@ pub fn format_note(fdict: Info) -> str {
             },
             .None => (),
         }
-    } else if !fs_is_none_value(fdict.clone(), "filesize_approx") {
+    } else if !fs_is_none_value(fdict, "filesize_approx") {
         match fdict.get("filesize_approx") {
             .Some(j) => {
                 if res.len() > 0 { res.push(", ") }
@@ -1907,9 +1907,9 @@ priv fn fs_calc_from_value(spec: FieldSpec, raw: RawVal, use_free: bool) -> Pref
 
 priv fn fs_calc_pref(fmt: Info, spec: FieldSpec, use_free: bool) -> PrefItem {
     let raw: RawVal = if spec.kind == FK_MULTIPLE {
-        fs_calc_multiple(fmt, spec.clone())
+        fs_calc_multiple(fmt, spec)
     } else {
-        fs_raw(fmt, spec.actual.clone())
+        fs_raw(fmt, spec.actual)
     }
     fs_calc_from_value(spec, raw, use_free)
 }
@@ -1941,7 +1941,7 @@ priv fn fs_cmp_pref_item(a: PrefItem, b: PrefItem) -> i64 {
 priv fn fs_cmp_prefs(a: Vec<PrefItem>, b: Vec<PrefItem>) -> i64 {
     let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
     for i in 0..n {
-        let c: i64 = fs_cmp_pref_item(a[i].clone(), b[i].clone())
+        let c: i64 = fs_cmp_pref_item(a[i], b[i])
         if c != 0i64 {
             return c
         }
@@ -1958,7 +1958,7 @@ priv fn fs_fill_sorting_fields(mut fmt: Info) {
         _ => false,
     }
     if proto_need {
-        let p: str = fs_determine_protocol(fmt.clone())
+        let p: str = fs_determine_protocol(fmt)
         fmt.set("protocol", Json.str(p))
     }
     // ext
@@ -1969,13 +1969,13 @@ priv fn fs_fill_sorting_fields(mut fmt: Info) {
         _ => false,
     }
     if ext_missing && fmt.contains("url") {
-        let url: str = fs_get_str_or(fmt.clone(), "url", "")
+        let url: str = fs_get_str_or(fmt, "url", "")
         let det: str = fs_ascii_lower(fs_determine_ext(url, "unknown_video"))
         fmt.set("ext", Json.str(det))
     }
-    let ext: str = fs_get_str_or(fmt.clone(), "ext", "unknown_video")
-    let vcodec_opt: Option<str> = fs_get_str(fmt.clone(), "vcodec")
-    let acodec_opt: Option<str> = fs_get_str(fmt.clone(), "acodec")
+    let ext: str = fs_get_str_or(fmt, "ext", "unknown_video")
+    let vcodec_opt: Option<str> = fs_get_str(fmt, "vcodec")
+    let acodec_opt: Option<str> = fs_get_str(fmt, "acodec")
     let v_none: bool = match vcodec_opt { .Some(v) => v == "none", .None => false }
     let a_none: bool = match acodec_opt { .Some(v) => v == "none", .None => false }
     if v_none {
@@ -1986,8 +1986,8 @@ priv fn fs_fill_sorting_fields(mut fmt: Info) {
         fmt.set("video_ext", Json.str(ext.clone()))
         fmt.set("audio_ext", Json.str("none"))
     }
-    if fs_is_none_value(fmt.clone(), "preference") && ext == "flv" {
-        let vc: str = fs_get_str_or(fmt.clone(), "vcodec", "")
+    if fs_is_none_value(fmt, "preference") && ext == "flv" {
+        let vc: str = fs_get_str_or(fmt, "vcodec", "")
         if fs_hevc_prefix(vc) {
             fmt.set("preference", Json.int(-100))
         }
@@ -2000,8 +2000,8 @@ priv fn fs_fill_sorting_fields(mut fmt: Info) {
     }
     let vbr_truthy: bool = match fmt.get("vbr") { .Some(j) => fs_json_truthy(j), .None => false }
     if !vbr_truthy && !v_none {
-        let t: Option<f64> = fs_get_num_exact(fmt.clone(), "tbr")
-        let a: Option<f64> = fs_get_num_exact(fmt.clone(), "abr")
+        let t: Option<f64> = fs_get_num_exact(fmt, "tbr")
+        let a: Option<f64> = fs_get_num_exact(fmt, "abr")
         let computed: Option<f64> = match (t, a) {
             (.Some(tv), .Some(av)) => {
                 let d: f64 = tv - av
@@ -2013,8 +2013,8 @@ priv fn fs_fill_sorting_fields(mut fmt: Info) {
     }
     let abr_truthy: bool = match fmt.get("abr") { .Some(j) => fs_json_truthy(j), .None => false }
     if !abr_truthy && !a_none {
-        let t: Option<f64> = fs_get_num_exact(fmt.clone(), "tbr")
-        let v: Option<f64> = fs_get_num_exact(fmt.clone(), "vbr")
+        let t: Option<f64> = fs_get_num_exact(fmt, "tbr")
+        let v: Option<f64> = fs_get_num_exact(fmt, "vbr")
         let computed: Option<f64> = match (t, v) {
             (.Some(tv), .Some(vv)) => {
                 let d: f64 = tv - vv
@@ -2026,8 +2026,8 @@ priv fn fs_fill_sorting_fields(mut fmt: Info) {
     }
     let tbr_truthy: bool = match fmt.get("tbr") { .Some(j) => fs_json_truthy(j), .None => false }
     if !tbr_truthy {
-        let v: Option<f64> = fs_get_num_exact(fmt.clone(), "vbr")
-        let a: Option<f64> = fs_get_num_exact(fmt.clone(), "abr")
+        let v: Option<f64> = fs_get_num_exact(fmt, "vbr")
+        let a: Option<f64> = fs_get_num_exact(fmt, "abr")
         let computed: Option<f64> = match (v, a) {
             (.Some(vv), .Some(av)) => {
                 let s: f64 = vv + av
@@ -2104,7 +2104,7 @@ priv fn fs_sort_vec(formats: Vec<Info>, extractor_fields: Vec<str>, opts: Format
     for i in 0..fs_out.len() {
         let key: Vec<PrefItem> = []
         for j in 0..cfg.items.len() {
-            key.push(fs_calc_pref(fs_out[i].clone(), cfg.items[j].clone(), opts.prefer_free_formats))
+            key.push(fs_calc_pref(fs_out[i], cfg.items[j], opts.prefer_free_formats))
         }
         keys.push(key)
     }
@@ -2235,7 +2235,7 @@ priv fn fs_postprocess_formats(formats: Vec<Info>) -> Vec<Info> {
     let out: Vec<Info> = []
     for i in 0..formats.len() {
         let fmt: Info = formats[i].clone()
-        let fid_opt: Option<str> = fs_get_str_nonempty(fmt.clone(), "format_id")
+        let fid_opt: Option<str> = fs_get_str_nonempty(fmt, "format_id")
         match fid_opt {
             .Some(raw) => fmt.set("format_id", Json.str(fs_format_id_clean(raw))),
             .None => fmt.set("format_id", Json.str("${i}")),
@@ -2244,19 +2244,29 @@ priv fn fs_postprocess_formats(formats: Vec<Info>) -> Vec<Info> {
     }
     // group by format_id; make ids unique and avoid collision with common exts
     let ids: Vec<str> = []
+    let groups: Vec<Vec<u64>> = []
+    let group_index: Map<str, u64> = Map.new<str, u64>()
     for i in 0..out.len() {
-        let id: str = fs_get_str_or(out[i].clone(), "format_id", "")
-        if !ids.contains(id.clone()) {
-            ids.push(id)
+        let id: str = fs_get_str_or(out[i], "format_id", "")
+        let found: Option<u64> = match group_index.lookup(id) {
+            .Some(gi) => .Some(gi),
+            .None => Option.None,
+        }
+        match found {
+            .Some(gi) => groups[gi].push(i),
+            .None => {
+                let gi: u64 = groups.len()
+                group_index.insert(id.clone(), gi)
+                ids.push(id)
+                let g: Vec<u64> = []
+                g.push(i)
+                groups.push(g)
+            },
         }
     }
-    for id in ids {
-        let group: Vec<u64> = []
-        for i in 0..out.len() {
-            if fs_get_str_or(out[i].clone(), "format_id", "") == id {
-                group.push(i)
-            }
-        }
+    for gi_id in 0..ids.len() {
+        let id: str = ids[gi_id].clone()
+        let group: Vec<u64> = groups[gi_id].clone()
         let ambiguous: bool = group.len() > 1u64
         for gi in 0..group.len() {
             let fi: u64 = group[gi]
@@ -2264,16 +2274,16 @@ priv fn fs_postprocess_formats(formats: Vec<Info>) -> Vec<Info> {
             if ambiguous {
                 fmt.set("format_id", Json.str("${id}-${gi}"))
             }
-            let fid: str = fs_get_str_or(fmt.clone(), "format_id", "")
-            let ext: str = fs_get_str_or(fmt.clone(), "ext", "")
-            if fid != ext && fs_is_common_ext(fid.clone()) {
+            let fid: str = fs_get_str_or(fmt, "format_id", "")
+            let ext: str = fs_get_str_or(fmt, "ext", "")
+            if fid != ext && fs_is_common_ext(fid) {
                 fmt.set("format_id", Json.str("f$fid"))
             }
-            if fs_is_none_value(fmt.clone(), "format") {
-                let fid2: str = fs_get_str_or(fmt.clone(), "format_id", "")
-                let res: str = fs_format_resolution(fmt.clone(), .Some("unknown")) ?? "unknown"
+            if fs_is_none_value(fmt, "format") {
+                let fid2: str = fs_get_str_or(fmt, "format_id", "")
+                let res: str = fs_format_resolution(fmt, .Some("unknown")) ?? "unknown"
                 let fstr: str = "${fid2} - $res"
-                match fs_get_str_nonempty(fmt.clone(), "format_note") {
+                match fs_get_str_nonempty(fmt, "format_note") {
                     .Some(n) => fstr.push(" ($n)"),
                     .None => (),
                 }
@@ -2529,9 +2539,8 @@ priv fn fs_make_ctx(move formats: Vec<Info>) -> Ctx {
     let all_v_none: bool = true
     let all_a_none: bool = true
     for i in 0..formats.len() {
-        let f: Info = formats[i].clone()
-        let v_none: bool = fs_codec_is_none(f.clone(), "vcodec")
-        let a_none: bool = fs_codec_is_none(f.clone(), "acodec")
+        let v_none: bool = fs_codec_is_none(formats[i], "vcodec")
+        let a_none: bool = fs_codec_is_none(formats[i], "acodec")
         if !v_none && !a_none {
             has_merged = true
         }
@@ -2549,10 +2558,9 @@ priv fn fs_make_ctx(move formats: Vec<Info>) -> Ctx {
 priv fn fs_apply_filters(ctx: Ctx, filters: Vec<FilterSpec>) -> Ctx {
     let cur: Vec<Info> = ctx.formats.clone()
     for fi in 0..filters.len() {
-        let filt: FilterSpec = filters[fi].clone()
         let next: Vec<Info> = []
         for i in 0..cur.len() {
-            if fs_filter_matches(filt, cur[i]) {
+            if fs_filter_matches(filters[fi], cur[i]) {
                 next.push(cur[i].clone())
             }
         }
@@ -2571,28 +2579,26 @@ priv fn fs_check_formats_list(formats: Vec<Info>, opts: FormatSelectOptions) -> 
     }
     let out: Vec<Info> = []
     for i in 0..formats.len() {
-        let f: Info = formats[i].clone()
-        let has_drm: bool = match f.get("has_drm") {
+        let has_drm: bool = match formats[i].get("has_drm") {
             .Some(j) => fs_json_truthy(j),
             .None => false,
         }
-        let needs_testing: bool = match f.get("__needs_testing") {
+        let needs_testing: bool = match formats[i].get("__needs_testing") {
             .Some(j) => fs_json_truthy(j),
             .None => false,
         }
         if has_drm || needs_testing {
             // yt-dlp would run a download test here; honor a recorded result when present.
-            let working: Option<bool> = match f.get("__working") {
+            let working: Option<bool> = match formats[i].get("__working") {
                 .Some(Json.Bool { v }) => .Some(v),
                 _ => .None,
             }
             match working {
-                .Some(true) => out.push(f),
                 .Some(false) => (),
-                .None => out.push(f),
+                _ => out.push(formats[i].clone()),
             }
         } else {
-            out.push(f)
+            out.push(formats[i].clone())
         }
     }
     out
@@ -3051,9 +3057,8 @@ priv fn fs_atom_best_worst(spec: str, ctx: Ctx, opts: FormatSelectOptions) -> Op
             let format_fallback: bool = typ_first.len() == 0 && !modified
             let matches: Vec<Info> = []
             for i in 0..ctx.formats.len() {
-                let f: Info = ctx.formats[i].clone()
-                let v_none: bool = fs_codec_is_none(f.clone(), "vcodec")
-                let a_none: bool = fs_codec_is_none(f.clone(), "acodec")
+                let v_none: bool = fs_codec_is_none(ctx.formats[i], "vcodec")
+                let a_none: bool = fs_codec_is_none(ctx.formats[i], "acodec")
                 let mut_ok: bool = true
                 if typ_first.len() > 0 && modified {
                     if typ_first == "v" {
@@ -3074,7 +3079,7 @@ priv fn fs_atom_best_worst(spec: str, ctx: Ctx, opts: FormatSelectOptions) -> Op
                 }
                 let ok: bool = mut_ok && (!v_none || !a_none)
                 if ok {
-                    matches.push(f)
+                    matches.push(ctx.formats[i].clone())
                 }
             }
             let final_matches: Vec<Info> = matches.clone()
@@ -3082,9 +3087,8 @@ priv fn fs_atom_best_worst(spec: str, ctx: Ctx, opts: FormatSelectOptions) -> Op
                 if format_fallback && ctx.incomplete {
                     final_matches = []
                     for i in 0..ctx.formats.len() {
-                        let f: Info = ctx.formats[i].clone()
-                        if !fs_codec_is_none(f.clone(), "vcodec") || !fs_codec_is_none(f.clone(), "acodec") {
-                            final_matches.push(f)
+                        if !fs_codec_is_none(ctx.formats[i], "vcodec") || !fs_codec_is_none(ctx.formats[i], "acodec") {
+                            final_matches.push(ctx.formats[i].clone())
                         }
                     }
                 }
@@ -3118,10 +3122,9 @@ priv fn fs_atom_ext_or_id(spec: str, ctx: Ctx, opts: FormatSelectOptions) -> Vec
     }
     let matches: Vec<Info> = []
     for i in 0..ctx.formats.len() {
-        let f: Info = ctx.formats[i].clone()
-        let ext: str = fs_get_str_or(f.clone(), "ext", "")
-        let a_none: bool = fs_codec_is_none(f.clone(), "acodec")
-        let v_none: bool = fs_codec_is_none(f.clone(), "vcodec")
+        let ext: str = fs_get_str_or(ctx.formats[i], "ext", "")
+        let a_none: bool = fs_codec_is_none(ctx.formats[i], "acodec")
+        let v_none: bool = fs_codec_is_none(ctx.formats[i], "vcodec")
         let ok: bool = if kind == 1u8 {
             ext == spec && !a_none
         } else if kind == 2u8 {
@@ -3129,20 +3132,19 @@ priv fn fs_atom_ext_or_id(spec: str, ctx: Ctx, opts: FormatSelectOptions) -> Vec
         } else if kind == 3u8 {
             ext == spec && a_none && v_none
         } else {
-            fs_get_str_or(f.clone(), "format_id", "") == spec
+            fs_get_str_or(ctx.formats[i], "format_id", "") == spec
         }
         if ok {
-            matches.push(f)
+            matches.push(ctx.formats[i].clone())
         }
     }
     let final_matches: Vec<Info> = matches.clone()
     if matches.len() == 0 && kind == 2u8 && !ctx.has_merged {
         final_matches = []
         for i in 0..ctx.formats.len() {
-            let f: Info = ctx.formats[i].clone()
-            let ext: str = fs_get_str_or(f.clone(), "ext", "")
-            if ext == spec && !fs_codec_is_none(f.clone(), "vcodec") {
-                final_matches.push(f)
+            let ext: str = fs_get_str_or(ctx.formats[i], "ext", "")
+            if ext == spec && !fs_codec_is_none(ctx.formats[i], "vcodec") {
+                final_matches.push(ctx.formats[i].clone())
             }
         }
     }
@@ -3194,9 +3196,8 @@ priv fn fs_eval_node(ast: Ast, idx: u64, ctx: Ctx, opts: FormatSelectOptions) ->
     if spec == "mergeall" {
         let cands: Vec<Info> = []
         for i in 0..ctx2.formats.len() {
-            let f: Info = ctx2.formats[i].clone()
-            if !fs_codec_is_none(f.clone(), "vcodec") || !fs_codec_is_none(f.clone(), "acodec") {
-                cands.push(f)
+            if !fs_codec_is_none(ctx2.formats[i], "vcodec") || !fs_codec_is_none(ctx2.formats[i], "acodec") {
+                cands.push(ctx2.formats[i].clone())
             }
         }
         let formats: Vec<Info> = fs_check_formats_list(cands, opts.clone())
@@ -3227,19 +3228,18 @@ priv fn fs_eval_root(ast: Ast, ctx: Ctx, opts: FormatSelectOptions) -> Vec<Info>
 
 pub fn select_formats(info: Info, opts: FormatSelectOptions) -> Vec<Info> fails { DlpError } {
     let out_info: Info = info.clone()
-    let view: FormatsView = fs_get_formats(out_info.clone())
-    let raw_formats: Vec<Info> = view.formats.clone()
+    let view: FormatsView = fs_get_formats(out_info)
     let has_key: bool = view.has_key
+    let raw_formats: Vec<Info> = view.formats
     // is_wellformed
     let formats: Vec<Info> = []
     for i in 0..raw_formats.len() {
-        let f: Info = raw_formats[i].clone()
-        let url_ok: bool = match f.get("url") {
+        let url_ok: bool = match raw_formats[i].get("url") {
             .Some(Json.Str { v }) => v.len() > 0,
             _ => false,
         }
         if url_ok {
-            formats.push(f)
+            formats.push(raw_formats[i].clone())
         }
     }
     if formats.len() == 0 {
@@ -3292,9 +3292,8 @@ pub fn select_formats(info: Info, opts: FormatSelectOptions) -> Vec<Info> fails 
     // DRM filter
     let usable: Vec<Info> = []
     for i in 0..processed.len() {
-        let f: Info = processed[i].clone()
         if !opts.allow_unplayable_formats {
-            let drm: bool = match f.get("has_drm") {
+            let drm: bool = match processed[i].get("has_drm") {
                 .Some(Json.Bool { v }) => v,
                 .Some(Json.Str { v }) => v != "maybe" && v.len() > 0,
                 .Some(Json.Num { text, .. }) => (fs_parse_f64_opt(text) ?? 0.0) != 0.0,
@@ -3304,7 +3303,7 @@ pub fn select_formats(info: Info, opts: FormatSelectOptions) -> Vec<Info> fails 
                 continue
             }
         }
-        usable.push(f)
+        usable.push(processed[i].clone())
     }
     if usable.len() == 0 {
         fail DlpError.make(.Extractor, "No video formats found!")

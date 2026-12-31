@@ -1,0 +1,263 @@
+namespace bdlp
+
+// Offline tests for the Mixch extractors.
+// Movie uses the captured fixture under fixtures/extractors/mixch_movie. The live title gets a
+// timestamp suffix appended by yt-dlp's core for live streams, which blood-dlp does not add,
+// and archive endpoints require a login, so those paths run against a local canned-response
+// layer built from captured API payloads.
+
+priv const MIXCH_LIVE_URL: str = "https://mixch.tv/u/10856457/live"
+priv const MIXCH_MOVIE_URL: str = "https://mixch.tv/m/Ve8KNkJ5"
+priv const MIXCH_ARCHIVE_URL: str = "https://mixch.tv/archive/421"
+priv const MIXCH_ARCHIVE_LOGIN_URL: str = "https://mixch.tv/archive/401"
+
+priv const MIXCH_ARCHIVE_JSON: str = "{\"archive\":{\"title\":\"96NEKO SHOW TIME\",\"thumbnailURL\":\"https://cdn.example.com/thumb.jpg\",\"archiveURL\":\"https://cdn.example.com/archive/421/index.m3u8\"}}"
+priv const MIXCH_ARCHIVE_M3U8: str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n720p/index.m3u8\n"
+priv const MIXCH_ARCHIVE_MEDIA_M3U8: str = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+priv const MIXCH_ARCHIVE_LOGIN_JSON: str = "{\"message\":\"login required\"}"
+priv const MIXCH_LIVE_JSON: str = "{\"liveInfo\":{\"title\":\"タイトル変えるの忘れてた🐴\",\"comments\":262,\"visitor\":397,\"created\":1798713173,\"hls\":\"https://tcplay.mixch.tv/trtc_1400594978/23179420.m3u8\"},\"broadcasterInfo\":{\"name\":\"🥕🐴馬たん＃運営さん大好き🐴🥕\"}}"
+
+priv fn mixch_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    if req.url.contains("api-web/users/10856457/live") {
+        let body: Vec<u8> = std.bytes.of_str(MIXCH_LIVE_JSON.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    if req.url.contains("api-web/archive/421") {
+        let body: Vec<u8> = std.bytes.of_str(MIXCH_ARCHIVE_JSON.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    if req.url.contains("api-web/archive/401") {
+        let body: Vec<u8> = std.bytes.of_str(MIXCH_ARCHIVE_LOGIN_JSON.clone())
+        return HttpResponse { status: 401u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    if req.url.contains("cdn.example.com/archive/421/index.m3u8") {
+        let body: Vec<u8> = std.bytes.of_str(MIXCH_ARCHIVE_M3U8.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    if req.url.contains("cdn.example.com/archive/421/720p/index.m3u8") {
+        let body: Vec<u8> = std.bytes.of_str(MIXCH_ARCHIVE_MEDIA_M3U8.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    fail DlpError.make(.Download, "unexpected request in Mixch test: ${req.url}")
+}
+
+layer MixchTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        mixch_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = mixch_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = mixch_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by MixchTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by MixchTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by MixchTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "mixch: URL matching" {
+    assert mixch_suitable("https://mixch.tv/u/16943797/live")
+    assert mixch_suitable("https://mixch.tv/u/16137876/live")
+    assert !mixch_suitable("https://mixch.tv/archive/421")
+    assert !mixch_suitable("https://mixch.tv/m/Ve8KNkJ5")
+    assert !mixch_suitable("https://example.com/u/16943797/live")
+
+    assert mixch_archive_suitable("https://mixch.tv/archive/421")
+    assert mixch_archive_suitable("https://mixch.tv/archive/1213")
+    assert !mixch_archive_suitable("https://mixch.tv/u/16943797/live")
+    assert !mixch_archive_suitable("https://example.com/archive/421")
+
+    assert mixch_movie_suitable("https://mixch.tv/m/Ve8KNkJ5")
+    assert mixch_movie_suitable("https://mixch.tv/m/61DzpIKE")
+    assert !mixch_movie_suitable("https://mixch.tv/u/16943797/live")
+    assert !mixch_movie_suitable("https://example.com/m/Ve8KNkJ5")
+}
+
+test "mixch: live extract_from_json with captured payload shape" {
+    provide { std.sys.Host } {
+        let data: Json = parse_json_local(MIXCH_LIVE_JSON.clone(), true, true)?
+        let info: Info = mixch_extract_from_json(MIXCH_LIVE_URL, "10856457", data)?
+        assert info.get_str("id") == .Some("10856457")
+        assert info.get_str("uploader_id") == .Some("10856457")
+        assert info.get_str("title") == .Some("タイトル変えるの忘れてた🐴")
+        assert info.get_str("uploader") == .Some("🥕🐴馬たん＃運営さん大好き🐴🥕")
+        assert info.get_i64("comment_count") == .Some(262i64)
+        assert info.get_i64("view_count") == .Some(397i64)
+        assert info.get_i64("timestamp") == .Some(1798713173i64)
+        assert info.get_bool("is_live") == .Some(true)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f.get_str("format_id") == .Some("hls")
+                assert f.get_str("ext") == .Some("mp4")
+                assert f.get_str("protocol") == .Some("m3u8")
+                assert f.get_str("url") == .Some("https://tcplay.mixch.tv/trtc_1400594978/23179420.m3u8")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "mixch: offline live response raises extractor error" {
+    provide { std.sys.Host } {
+        let raw: str = "{\"liveInfo\":null,\"broadcasterInfo\":{\"name\":\"Offline Channel\"}}"
+        let data: Json = parse_json_local(raw, true, true)?
+        let ok: bool = try {
+            let _ = mixch_extract_from_json(MIXCH_LIVE_URL, "16137876", data)?
+            false
+        } catch {
+            DlpError { kind: .Extractor, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "mixch: extract live via canned HTTP layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), MixchTestHttp } {
+        let info: Info = mixch_extract(MIXCH_LIVE_URL)?
+        assert info.get_str("id") == .Some("10856457")
+        assert info.get_str("uploader_id") == .Some("10856457")
+        assert info.get_str("title") == .Some("タイトル変えるの忘れてた🐴")
+        assert info.get_str("uploader") == .Some("🥕🐴馬たん＃運営さん大好き🐴🥕")
+        assert info.get_i64("view_count") == .Some(397i64)
+        assert info.get_i64("timestamp") == .Some(1798713173i64)
+        assert info.get_bool("is_live") == .Some(true)
+    }
+}
+
+test "mixch: movie extract_from_json against captured fixture" {
+    provide { std.sys.Host } {
+        let raw: str = std.sys.Fs.read_text("fixtures/extractors/mixch_movie/req-01.json")?
+        let data: Json = parse_json_local(raw, true, true)?
+        let info: Info = mixch_movie_extract_from_json(MIXCH_MOVIE_URL, "Ve8KNkJ5", data)?
+        assert info.get_str("id") == .Some("Ve8KNkJ5")
+        match info.get_str("title") {
+            .Some(t) => assert t.contains("#TGCCAMPUS") && t.contains("ミス東大2024"),
+            .None => assert false,
+        }
+        assert info.get_str("uploader") == .Some("ミス東大No.5 松藤百香🍑💫")
+        assert info.get_str("uploader_id") == .Some("12299174")
+        assert info.get_str("uploader_url") == .Some("https://mixch.tv/u/12299174")
+        assert info.get_i64("channel_follower_count") == .Some(3100i64)
+        assert info.get_i64("view_count") == .Some(18934i64)
+        assert info.get_i64("like_count") == .Some(156i64)
+        assert info.get_i64("comment_count") == .Some(95i64)
+        assert info.get_i64("timestamp") == .Some(1724070828i64)
+        assert info.get_str("live_status") == .Some("not_live")
+        // The API payload spells the field `thumbnailUrl`; upstream looks for `thumbnailURL`,
+        // so no thumbnail is emitted for movies.
+        assert info.get_str("thumbnail") == Option.None
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f.get_str("format_id") == .Some("mp4")
+                assert f.get_str("ext") == .Some("mp4")
+                assert f.get_str("url") == .Some("https://d2jtsb989t238a.cloudfront.net/m/0b9senouou67eitgkcaf4jhnrv8mpsacoqdnrxn2ia6telydo9l0jkvkss0zw133k9ksray12ubri0td9kk6y00uzqh1hfvnap7o5r6n69u82qy3qune4bevs0gaklig/y6w9kxbk16ox3xl42hv4yes2imsud2xc_movie_mps")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "mixch: extract movie via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/mixch_movie") } {
+        let info: Info = mixch_movie_extract(MIXCH_MOVIE_URL)?
+        assert info.get_str("id") == .Some("Ve8KNkJ5")
+        assert info.get_str("uploader") == .Some("ミス東大No.5 松藤百香🍑💫")
+        assert info.get_str("uploader_id") == .Some("12299174")
+        assert info.get_i64("view_count") == .Some(18934i64)
+        assert info.get_i64("timestamp") == .Some(1724070828i64)
+    }
+}
+
+test "mixch: archive metadata parser" {
+    provide { std.sys.Host } {
+        let data: Json = parse_json_local(MIXCH_ARCHIVE_JSON.clone(), true, true)?
+        let archive: Json = j_obj_get(data, "archive") ?? Json.Null
+        let info: Info = mixch_archive_metadata_from_json("421", archive)?
+        assert info.get_str("id") == .Some("421")
+        assert info.get_str("title") == .Some("96NEKO SHOW TIME")
+        assert info.get_str("thumbnail") == .Some("https://cdn.example.com/thumb.jpg")
+    }
+}
+
+test "mixch: archive extract parses m3u8 via canned HTTP" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), MixchTestHttp } {
+        let info: Info = mixch_archive_extract(MIXCH_ARCHIVE_URL)?
+        assert info.get_str("id") == .Some("421")
+        assert info.get_str("title") == .Some("96NEKO SHOW TIME")
+        assert info.get_str("thumbnail") == .Some("https://cdn.example.com/thumb.jpg")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                match f.get_str("url") {
+                    .Some(u) => assert u == "https://cdn.example.com/archive/421/720p/index.m3u8",
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "mixch: archive login required on HTTP 401" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), MixchTestHttp } {
+        let ok: bool = try {
+            let _ = mixch_archive_extract(MIXCH_ARCHIVE_LOGIN_URL)?
+            false
+        } catch {
+            DlpError { kind: .Login, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "mixch: rejects unsupported URLs" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ok: bool = try {
+            let _ = mixch_extract("https://example.com/u/1")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "mixch: registry dispatch" {
+    match suitable_extractor(MIXCH_LIVE_URL) {
+        .Some(d) => assert d.ie_key == "Mixch",
+        .None => assert false,
+    }
+    match suitable_extractor(MIXCH_ARCHIVE_URL) {
+        .Some(d) => assert d.ie_key == "MixchArchive",
+        .None => assert false,
+    }
+    match suitable_extractor(MIXCH_MOVIE_URL) {
+        .Some(d) => assert d.ie_key == "MixchMovie",
+        .None => assert false,
+    }
+}

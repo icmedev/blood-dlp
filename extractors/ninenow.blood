@@ -1,0 +1,219 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="NineNow" name="9now.com.au" suitable="ninenow_suitable" extract="ninenow_extract" valid_url="https?://(?:www\\.)?9now\\.com\\.au/(?:[^/?#]+/){2}(?P<id>(?P<type>clip|episode)-[^/?#]+)"
+//
+// Port of yt_dlp/extractor/ninenow.py (NineNowIE).
+// Upstream test: https://www.9now.com.au/today/season-2025/clip-cm8hw9h5z00080hquqa5hszq7
+// Reads the Next.js app-router flight data payload and returns a url_transparent result
+// for BrightcoveNew (`http://players.brightcove.net/4460760524001/default_default/index.html?videoId=<id>`).
+
+pub const NINENOW_IE_KEY: str = "NineNow"
+pub const NINENOW_IE_NAME: str = "9now.com.au"
+pub const NINENOW_VALID_URL: str = "https?://(?:www\\.)?9now\\.com\\.au/(?:[^/?#]+/){2}(?P<id>(?P<type>clip|episode)-[^/?#]+)"
+pub const NINENOW_BRIGHTCOVE_URL_TEMPLATE: str = "http://players.brightcove.net/4460760524001/default_default/index.html?videoId="
+
+pub fn ninenow_suitable(url: str) -> bool {
+    re_is_match(NINENOW_VALID_URL, url)
+}
+
+// `get_first(nextjs_data, ('payload', {dict}))`: iterate the flight-data entries and return
+// the first `payload` object.
+pub fn ninenow_find_payload(nextjs_data: Json) -> Json {
+    match j_as_object(nextjs_data) {
+        .Some(obj) => {
+            for e in obj.entries() {
+                match j_obj_get(e.1.clone(), "payload") {
+                    .Some(p) => if j_as_object(p.clone()) is .Some(_) {
+                        return p
+                    },
+                    .None => {},
+                }
+            }
+            Json.Null
+        },
+        .None => Json.Null,
+    }
+}
+
+pub fn ninenow_json_int_or_none(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { .. } => j_as_i64(v),
+        Json.Str { v: s } => ec_parse_i64_opt(s),
+        _ => Option.None,
+    }
+}
+
+pub fn ninenow_float_or_none(v: Json) -> Option<f64> {
+    match v {
+        Json.Num { text, .. } => ec_parse_f64_opt(text),
+        Json.Str { v } => ec_parse_f64_opt(v),
+        _ => Option.None,
+    }
+}
+
+pub fn ninenow_brightcove_url(brightcove_id: str) -> str {
+    "${NINENOW_BRIGHTCOVE_URL_TEMPLATE}${brightcove_id}"
+}
+
+// Pure extraction from a captured page; `ninenow_extract` fetches it.
+pub fn ninenow_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(NINENOW_IE_KEY, NINENOW_IE_NAME)
+    let display_id: str = re_text_named(NINENOW_VALID_URL, url.clone(), "id") ?? ""
+    let video_type: str = re_text_named(NINENOW_VALID_URL, url.clone(), "type") ?? ""
+    if display_id.len() == 0u64 || video_type.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let next_data: Json = ie.search_nextjs_v13_data(webpage.clone(), display_id.clone())?
+    let common_data: Json = ninenow_find_payload(next_data)
+    let section: Json = match j_obj_get(common_data.clone(), video_type.clone()) {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let video: Json = match j_obj_get(section.clone(), "video") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    match ec_jget_bool(video.clone(), "drm") {
+        .Some(true) => fail DlpError.make(.Extractor, "This video is DRM protected"),
+        _ => {},
+    }
+    let brightcove_id: str = match ec_jget_str(video.clone(), "brightcoveId") {
+        .Some(v) => v,
+        .None => match ec_jget_str(video.clone(), "referenceId") {
+            .Some(r) => if r.len() > 0u64 { "ref:$r" } else { "" },
+            .None => "",
+        },
+    }
+    if brightcove_id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract brightcove ID")
+    }
+    let id_field: str = match j_obj_get(video.clone(), "id") {
+        .Some(Json.Num { text, is_int }) => if is_int { text } else { brightcove_id.clone() },
+        _ => brightcove_id.clone(),
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url_transparent"))
+    info.set("ie_key", Json.str("BrightcoveNew"))
+    info.set("url", Json.str(ninenow_brightcove_url(brightcove_id.clone())))
+    info_set_str(mut info, "id", id_field)
+    match ec_jget_str(section.clone(), "name") {
+        .Some(v) => info_set_str(mut info, "title", v),
+        .None => {},
+    }
+    match ec_jget_str(section.clone(), "description") {
+        .Some(v) => info_set_str(mut info, "description", v),
+        .None => {},
+    }
+    match j_obj_get(video.clone(), "duration") {
+        .Some(v) => match ninenow_float_or_none(v) {
+            .Some(ms) => info_set_f64(mut info, "duration", ms / 1000.0),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(section.clone(), "tags") {
+        .Some(Json.List { items }) => {
+            if items.len() > 0u64 {
+                let names: Vec<Json> = []
+                for item in items {
+                    match ec_jget_str(item.clone(), "name") {
+                        .Some(n) => if n.len() > 0u64 { names.push(Json.str(n)) },
+                        .None => {},
+                    }
+                }
+                if names.len() > 0u64 {
+                    info.set("tags", Json.list(names))
+                }
+            }
+        },
+        _ => {},
+    }
+    match j_obj_get(common_data.clone(), "tvSeries") {
+        .Some(ts) => match ec_jget_str(ts, "name") {
+            .Some(n) => info_set_str(mut info, "series", n),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(common_data.clone(), "season") {
+        .Some(s) => match j_obj_get(s, "seasonNumber") {
+            .Some(v) => match ninenow_json_int_or_none(v) {
+                .Some(n) => info_set_int(mut info, "season_number", n),
+                .None => {},
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(common_data.clone(), "episode") {
+        .Some(ep) => {
+            match j_obj_get(ep.clone(), "episodeNumber") {
+                .Some(v) => match ninenow_json_int_or_none(v) {
+                    .Some(n) => info_set_int(mut info, "episode_number", n),
+                    .None => {},
+                },
+                .None => {},
+            }
+            match ec_jget_str(ep.clone(), "airDate") {
+                .Some(d) => match parse_iso8601_local(d) {
+                    .Some(ts) => info_set_int(mut info, "timestamp", ts),
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match ec_jget_str(section.clone(), "availability") {
+        .Some(av) => match parse_iso8601_local(av) {
+            .Some(ts) => info_set_int(mut info, "release_timestamp", ts),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(section.clone(), "image") {
+        .Some(img) => match j_obj_get(img, "sizes") {
+            .Some(sizes) => match j_as_object(sizes) {
+                .Some(obj) => {
+                    let thumbs: Vec<Json> = []
+                    for e in obj.entries() {
+                        let raw_url: str = match j_as_str(e.1.clone()) {
+                            .Some(s) => s,
+                            .None => continue,
+                        }
+                        let thumb_url: str = match url_or_none_local(.Some(raw_url)) {
+                            .Some(u) => u,
+                            .None => continue,
+                        }
+                        let th: Info = Info.new()
+                        th.set("id", Json.str(e.0.clone()))
+                        th.set("url", Json.str(thumb_url.clone()))
+                        let res: Info = parse_resolution_local(thumb_url)
+                        match res.get_i64("width") {
+                            .Some(w) => info_set_int(mut th, "width", w),
+                            .None => {},
+                        }
+                        thumbs.push(th.to_json())
+                    }
+                    if thumbs.len() > 0u64 {
+                        info.set("thumbnails", Json.list(thumbs))
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    info
+}
+
+pub fn ninenow_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !ninenow_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(NINENOW_IE_KEY, NINENOW_IE_NAME)
+    let display_id: str = re_text_named(NINENOW_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), display_id, "webpage")?
+    ninenow_extract_from_html(url, webpage)?
+}

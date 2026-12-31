@@ -1,0 +1,151 @@
+namespace bdlp
+
+// Offline tests for the WeVidi extractor.
+// wevidi.net now redirects every watch URL to YouTube, so the HTTP path runs against a
+// local canned-response layer with the player properties shape from the upstream code.
+
+priv const WEVIDI_TEST_URL: str = "https://wevidi.net/watch/2th7UO5F4KV"
+
+priv const WEVIDI_PAGE_HTML: str = "<html><head><meta property=\"og:image\" content=\"https://cdn.example.com/thumb.jpg\"></head><body><div class=\"video_title\">YouTube Alternative: WeVidi - customizable channels &amp; more</div><div class=\"descr_long\"><p>Line one</p></div><div class=\"username\">eclecRC</div><script>WVPlayer({\"srcVID\":\"aa\",\"srcUID\":\"bb\",\"srcNAME\":\"cc.mp4\",\"duration\":932.098,\"resolutions\":[1,2,3,4,5,6]});</script></body></html>"
+
+priv const WEVIDI_PAGE_PIPES_HTML: str = "<html><head><meta property=\"og:image\" content=\"https://cdn.example.com/thumb.jpg\"></head><body><div class=\"video_title\">Pipes</div><div class=\"descr_long\">desc</div><div class=\"username\">user</div><script>WVPlayer({\"srcVID\":\"aa\",\"srcUID\":\"bb\",\"srcNAME\":\"cc.mp4\",\"duration\":36.1999,\"resolutions\":[3,4]||</script><script>var z = {};</script></body></html>"
+
+priv fn wevidi_test_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body_text: str = if req.url == WEVIDI_TEST_URL {
+        WEVIDI_PAGE_HTML.clone()
+    } else if req.url == "https://wevidi.net/watch/ievRuuQHbPS" {
+        WEVIDI_PAGE_PIPES_HTML.clone()
+    } else {
+        fail DlpError.make(.Download, "unexpected request in WeVidi test: ${req.url}")
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer WeVidiTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        wevidi_test_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = wevidi_test_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = wevidi_test_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by WeVidiTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by WeVidiTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by WeVidiTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "wevidi: URL matching" {
+    assert wevidi_suitable(WEVIDI_TEST_URL)
+    assert wevidi_suitable("https://www.wevidi.net/watch/ievRuuQHbPS")
+    assert wevidi_suitable("https://wevidi.net/watch/4m1c4yJR_yc")
+    assert !wevidi_suitable("https://wevidi.net/watch/short")
+    assert !wevidi_suitable("https://example.com/watch/2th7UO5F4KV")
+}
+
+test "wevidi: resolution format ids and heights" {
+    assert wevidi_format_id(1i64) == "0"
+    assert wevidi_format_id(2i64) == "0"
+    assert wevidi_format_id(3i64) == "1"
+    assert wevidi_format_id(4i64) == "1"
+    assert wevidi_format_id(5i64) == "2"
+    assert wevidi_format_id(6i64) == "2"
+    assert wevidi_resolution_height(1i64) == .Some(144i64)
+    assert wevidi_resolution_height(5i64) == .Some(720i64)
+    assert wevidi_resolution_height(6i64) == .Some(1080i64)
+    assert wevidi_resolution_height(9i64) == Option.None
+}
+
+test "wevidi: extract_from_html against canned page" {
+    provide { std.sys.Host } {
+        let info: Info = wevidi_extract_from_html(WEVIDI_TEST_URL, WEVIDI_PAGE_HTML.clone())?
+        assert info.get_str("id") == .Some("2th7UO5F4KV")
+        assert info.get_str("title") == .Some("YouTube Alternative: WeVidi - customizable channels & more")
+        assert info.get_str("description") == .Some("Line one")
+        assert info.get_str("uploader") == .Some("eclecRC")
+        assert info.get_str("thumbnail") == .Some("https://cdn.example.com/thumb.jpg")
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 932.0 && d < 932.2,
+            .None => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 6u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("0")
+                assert f0.get_i64("height") == .Some(144i64)
+                assert f0.get_str("url") == .Some("https://www.wevidi.net/videoplayback/aa/bb/cc.mp4/0")
+                assert f0.get_str("ext") == .Some("mp4")
+                assert f0.get_str("vcodec") == .Some("avc1.42E01E")
+                assert f0.get_str("acodec") == .Some("mp4a.40.2")
+                let f5: Info = Info.from_json(items[5].clone()) ?? Info.new()
+                assert f5.get_str("format_id") == .Some("2")
+                assert f5.get_i64("height") == .Some(1080i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "wevidi: player props with pipe-encoded braces" {
+    provide { std.sys.Host } {
+        let props_opt: Option<Json> = wevidi_player_props(WEVIDI_PAGE_PIPES_HTML.clone())
+        match props_opt {
+            .Some(props) => {
+                assert ec_jget_str(props.clone(), "srcVID") == .Some("aa")
+                let fmts: Vec<Info> = wevidi_extract_formats(props)
+                assert fmts.len() == 2u64
+                assert fmts[0].get_str("format_id") == .Some("1")
+                assert fmts[1].get_str("format_id") == .Some("1")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "wevidi: extract via canned HTTP layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), WeVidiTestHttp } {
+        let info: Info = wevidi_extract(WEVIDI_TEST_URL)?
+        assert info.get_str("id") == .Some("2th7UO5F4KV")
+        assert info.get_str("title") == .Some("YouTube Alternative: WeVidi - customizable channels & more")
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 6u64,
+            _ => assert false,
+        }
+        match suitable_extractor(WEVIDI_TEST_URL) {
+            .Some(d) => assert d.ie_key == "WeVidi",
+            .None => assert false,
+        }
+    }
+}
+
+test "wevidi: rejects unsupported URL" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ok: bool = try {
+            let _ = wevidi_extract("https://example.com/watch/2th7UO5F4KV")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}

@@ -1,0 +1,114 @@
+namespace bdlp
+
+// Offline tests for the Facebook redirect extractors
+// (fixture: fixtures/extractors/facebook_redirect/).
+
+priv const FB_PLUGINS_URL: str = "https://www.facebook.com/plugins/video.php?href=https%3A%2F%2Fwww.facebook.com%2Fgov.sg%2Fvideos%2F10154383743583686%2F&show_text=0&width=560"
+priv const FB_REDIRECT_URL: str = "https://www.facebook.com/flx/warn/?h=TAQHsoToz&u=https%3A%2F%2Fvocaroo.com%2F1de8yA3LNe77&s=1"
+priv const FB_REEL_URL: str = "https://www.facebook.com/reel/1195289147628387"
+
+test "facebook: URL matching" {
+    assert facebook_plugins_video_suitable(FB_PLUGINS_URL)
+    assert facebook_plugins_video_suitable("https://www.facebook.com/plugins/video.php?href=https://www.facebook.com/gov.sg/videos/10154383743583686/&show_text=0&width=560")
+    assert !facebook_plugins_video_suitable("https://www.facebook.com/plugins/video.php?width=560")
+    assert !facebook_plugins_video_suitable("https://example.com/plugins/video.php?href=https://www.facebook.com/x/videos/1/")
+
+    assert facebook_redirect_url_suitable(FB_REDIRECT_URL)
+    assert facebook_redirect_url_suitable("https://m.facebook.com/flx/warn?u=https%3A%2F%2Fexample.com%2Fvideo")
+    assert facebook_redirect_url_suitable("https://www.facebook.com/flx/warn/")
+    assert !facebook_redirect_url_suitable("https://www.facebook.com/flx/warning/")
+    assert !facebook_redirect_url_suitable("https://example.com/flx/warn/")
+
+    assert facebook_reel_suitable(FB_REEL_URL)
+    assert facebook_reel_suitable("https://m.facebook.com/reel/1388064706077874")
+    assert !facebook_reel_suitable("https://www.facebook.com/reel/abc")
+    assert !facebook_reel_suitable("https://www.facebook.com/watch/?v=1195289147628387")
+}
+
+test "facebook: plugins video returns a url result for the decoded href" {
+    let info: Info = facebook_plugins_video_extract(FB_PLUGINS_URL)?
+    assert info.get_str("_type") == .Some("url")
+    assert info.get_str("url") == .Some("https://www.facebook.com/gov.sg/videos/10154383743583686/&show_text=0&width=560")
+    assert info.get_str("ie_key") == .Some("Facebook")
+}
+
+test "facebook: redirect URL parses the u query value" {
+    let info: Info = facebook_redirect_url_extract(FB_REDIRECT_URL)?
+    assert info.get_str("_type") == .Some("url")
+    assert info.get_str("url") == .Some("https://vocaroo.com/1de8yA3LNe77")
+    assert info.get_str("ie_key") == .None
+
+    let info2: Info = facebook_redirect_url_extract("https://www.facebook.com/flx/warn/?u=https%3A%2F%2Fexample.com%2Fa&u=https%3A%2F%2Fexample.com%2Fb&s=1")?
+    assert info2.get_str("url") == .Some("https://example.com/b")
+
+    let info3: Info = facebook_redirect_url_extract("https://www.facebook.com/flx/warn?u=https%3A%2F%2Fexample.com%2Fvideo")?
+    assert info3.get_str("url") == .Some("https://example.com/video")
+}
+
+test "facebook: redirect URL rejects a missing or invalid u value" {
+    let missing: bool = try {
+        let _ = facebook_redirect_url_extract("https://www.facebook.com/flx/warn/?h=abc")?
+        false
+    } catch {
+        DlpError { kind: .Extractor, msg: _ } => true,
+        DlpError { .. } => false,
+    }
+    assert missing
+    let invalid: bool = try {
+        let _ = facebook_redirect_url_extract("https://www.facebook.com/flx/warn/?u=javascript%3Aalert(1)")?
+        false
+    } catch {
+        DlpError { kind: .Extractor, msg: _ } => true,
+        DlpError { .. } => false,
+    }
+    assert invalid
+}
+
+test "facebook: reel returns a url result for the mobile watch page" {
+    let info: Info = facebook_reel_extract(FB_REEL_URL)?
+    assert info.get_str("_type") == .Some("url")
+    assert info.get_str("url") == .Some("https://m.facebook.com/watch/?v=1195289147628387&_rdr")
+    assert info.get_str("ie_key") == .Some("Facebook")
+    assert info.get_str("id") == .Some("1195289147628387")
+}
+
+test "facebook: redirect parser against captured fixture" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/facebook_redirect/manifest.json")?
+        let manifest: Json = parse_json_local(text, true, true)?
+        let fixture_url: str = ec_jget_str(manifest.clone(), "url") ?? ""
+        assert facebook_redirect_url_suitable(fixture_url.clone())
+        let info: Info = facebook_redirect_url_extract(fixture_url)?
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("url") == .Some("https://vocaroo.com/1de8yA3LNe77")
+    }
+}
+
+test "facebook: redirect URL resolves through the fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/facebook_redirect") } {
+        let info: Info = facebook_redirect_url_extract(FB_REDIRECT_URL)?
+        assert info.get_str("url") == .Some("https://vocaroo.com/1de8yA3LNe77")
+        let target: Info = vocaroo_extract(info.get_str("url") ?? "")?
+        assert target.get_str("id") == .Some("1de8yA3LNe77")
+        assert target.get_str("ext") == .Some("mp3")
+    }
+}
+
+test "facebook: registry dispatch" {
+    match suitable_extractor(FB_PLUGINS_URL) {
+        .Some(d) => assert d.ie_key == "FacebookPluginsVideo",
+        .None => assert false,
+    }
+    match suitable_extractor(FB_REDIRECT_URL) {
+        .Some(d) => assert d.ie_key == "FacebookRedirectURL",
+        .None => assert false,
+    }
+    match suitable_extractor(FB_REEL_URL) {
+        .Some(d) => assert d.ie_key == "FacebookReel",
+        .None => assert false,
+    }
+    match suitable_extractor("https://www.facebook.com/gov.sg/videos/10154383743583686/") {
+        .Some(d) => assert d.ie_key != "FacebookPluginsVideo" && d.ie_key != "FacebookRedirectURL" && d.ie_key != "FacebookReel",
+        .None => assert true,
+    }
+}

@@ -1,0 +1,225 @@
+namespace bdlp
+
+// Offline tests for the Kuwo playlist extractors (pure HTML/JSON parsing and a canned
+// HTTP layer; kuwo.cn returned HTTP 500 during fixture capture so no fixture replay dir).
+
+priv const KUWO_ALBUM_URL: str = "http://www.kuwo.cn/album/502294/"
+priv const KUWO_CATEGORY_URL: str = "http://yinyue.kuwo.cn/yy/cinfo_86375.htm"
+priv const KUWO_CHART_URL: str = "http://yinyue.kuwo.cn/billboard_香港中文龙虎榜.htm"
+priv const KUWO_SINGER_URL: str = "http://www.kuwo.cn/mingxing/bruno+mars/"
+
+priv fn kuwo_album_html() -> str {
+    "<div class=\"comm\" id=\"albumHead\"> <h1 title=\"Made Series 《M》\">Made Series 《M》</h1></div><div id=\"intro\">Made Series 《M》简介：专辑介绍 &amp; 更多</div><p class=\"listen\"><a href=\"http://www.kuwo.cn/yinyue/1001/\">a</a></p><p class=\"listen\"><a href=\"http://www.kuwo.cn/yinyue/1002/\">b</a></p>"
+}
+
+priv fn kuwo_category_html() -> str {
+    "<h1 title=\"八十年代精选\">八十年代精选</h1><div id=\"intro\">八十年代精选简介：这些都是属于八十年代的回忆！</div><script>var jsonm = {\"musiclist\": [{\"musicrid\": \"863751\"}, {\"musicrid\": 863752}]};</script>"
+}
+
+priv fn kuwo_chart_html() -> str {
+    "<html><body><a class=\"song\" href=\"http://www.kuwo.cn/yinyue/7001\">a</a><a href=\"http://www.kuwo.cn/yinyue/7002?from=x\">b</a></body></html>"
+}
+
+priv fn kuwo_singer_html() -> str {
+    "<html><body><h1>Bruno Mars</h1><div data-artistid=\"98765\" data-page=\"2\"></div></body></html>"
+}
+
+priv fn kuwo_singer_page0_html() -> str {
+    "<div class=\"name\"><a href=\"/yinyue/2001\">a</a></div><div class=\"name\"><a href=\"/yinyue/2002\">b</a></div>"
+}
+
+priv fn kuwo_singer_page1_html() -> str {
+    "<div class=\"name\"><a href=\"/yinyue/2003\">c</a></div>"
+}
+
+priv fn kuwo_stub_body(url: str) -> str {
+    if url.starts_with("http://www.kuwo.cn/album/") {
+        return kuwo_album_html()
+    }
+    if url.starts_with("http://yinyue.kuwo.cn/yy/cinfo_") {
+        return kuwo_category_html()
+    }
+    if url.starts_with("http://yinyue.kuwo.cn/billboard_") {
+        return kuwo_chart_html()
+    }
+    if url.starts_with("http://www.kuwo.cn/mingxing/") {
+        return kuwo_singer_html()
+    }
+    if url.starts_with("http://www.kuwo.cn/artist/contentMusicsAjax") {
+        if url.contains("pn=0") {
+            return kuwo_singer_page0_html()
+        }
+        return kuwo_singer_page1_html()
+    }
+    ""
+}
+
+priv fn kuwo_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body: Vec<u8> = std.bytes.of_str(kuwo_stub_body(req.url.clone()))
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer KuwoTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        kuwo_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = kuwo_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = kuwo_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by KuwoTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by KuwoTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by KuwoTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "kuwo: URL matching" {
+    assert kuwo_album_suitable(KUWO_ALBUM_URL)
+    assert kuwo_album_suitable("https://kuwo.cn/album/123/")
+    assert !kuwo_album_suitable("http://www.kuwo.cn/yinyue/635632/")
+    assert !kuwo_album_suitable("https://example.com/album/1/")
+
+    assert kuwo_category_suitable(KUWO_CATEGORY_URL)
+    assert !kuwo_category_suitable("http://yinyue.kuwo.cn/billboard_香港中文龙虎榜.htm")
+    assert !kuwo_category_suitable("https://example.com/yy/cinfo_86375.htm")
+
+    assert kuwo_chart_suitable(KUWO_CHART_URL)
+    assert kuwo_chart_suitable("http://yinyue.kuwo.cn/billboard_top.htm")
+    assert !kuwo_chart_suitable(KUWO_CATEGORY_URL)
+
+    assert kuwo_singer_suitable(KUWO_SINGER_URL)
+    assert kuwo_singer_suitable("http://www.kuwo.cn/mingxing/Ali/music.htm")
+    assert !kuwo_singer_suitable("https://example.com/mingxing/bruno+mars/")
+}
+
+test "kuwo: album parser" {
+    let info: Info = kuwo_album_extract_from_html(KUWO_ALBUM_URL, kuwo_album_html())?
+    assert info.get_str("_type") == .Some("playlist")
+    assert info.get_str("id") == .Some("502294")
+    assert info.get_str("title") == .Some("Made Series 《M》")
+    assert info.get_str("description") == .Some("专辑介绍 & 更多")
+    match info.get("entries") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert e0.get_str("_type") == .Some("url")
+            assert e0.get_str("ie_key") == .Some("Kuwo")
+            assert e0.get_str("url") == .Some("http://www.kuwo.cn/yinyue/1001/")
+        },
+        _ => assert false,
+    }
+}
+
+test "kuwo: category parser" {
+    let info: Info = kuwo_category_extract_from_html(KUWO_CATEGORY_URL, kuwo_category_html())?
+    assert info.get_str("_type") == .Some("playlist")
+    assert info.get_str("id") == .Some("86375")
+    assert info.get_str("title") == .Some("八十年代精选")
+    assert info.get_str("description") == .Some("这些都是属于八十年代的回忆！")
+    match info.get("entries") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert e0.get_str("url") == .Some("http://www.kuwo.cn/yinyue/863751/")
+            let e1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+            assert e1.get_str("url") == .Some("http://www.kuwo.cn/yinyue/863752/")
+        },
+        _ => assert false,
+    }
+    let no_desc_html: str = "<h1 title=\"八十年代精选\">八十年代精选</h1><div id=\"intro\">八十年代精选简介：暂无</div><script>var jsonm = {\"musiclist\": []};</script>"
+    let no_desc: Info = kuwo_category_extract_from_html(KUWO_CATEGORY_URL, no_desc_html)?
+    assert no_desc.get_str("description") == .None
+}
+
+test "kuwo: chart parser" {
+    let info: Info = kuwo_chart_extract_from_html(KUWO_CHART_URL, kuwo_chart_html())?
+    assert info.get_str("_type") == .Some("playlist")
+    assert info.get_str("id") == .Some("香港中文龙虎榜")
+    assert info.get_str("title") == .None
+    match info.get("entries") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert e0.get_str("url") == .Some("http://www.kuwo.cn/yinyue/7001")
+            let e1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+            assert e1.get_str("url") == .Some("http://www.kuwo.cn/yinyue/7002")
+        },
+        _ => assert false,
+    }
+}
+
+test "kuwo: singer page helpers" {
+    let header: Info = kuwo_singer_page_info(kuwo_singer_html())?
+    assert header.get_str("title") == .Some("Bruno Mars")
+    assert header.get_str("artist_id") == .Some("98765")
+    assert header.get_i64("page_count") == .Some(2i64)
+    let q: Vec<(str, Option<str>)> = kuwo_singer_page_query("98765", 3u64)
+    assert q.len() == 3u64
+    assert q[0].0 == "artistId"
+    assert q[1].1 == .Some("3")
+    assert q[2].1 == .Some("15")
+    let entries: Vec<Json> = kuwo_singer_parse_page(KUWO_SINGER_URL, kuwo_singer_page0_html())
+    assert entries.len() == 2u64
+    let e0: Info = Info.from_json(entries[0].clone()) ?? Info.new()
+    assert e0.get_str("url") == .Some("http://www.kuwo.cn/yinyue/2001")
+    assert e0.get_str("ie_key") == .Some("Kuwo")
+}
+
+test "kuwo: extract via canned HTTP responses" {
+    provide { http.Client.Stub(.empty()), KuwoTestHttp } {
+        let album: Info = kuwo_album_extract(KUWO_ALBUM_URL)?
+        assert album.get_str("id") == .Some("502294")
+        assert album.get_str("title") == .Some("Made Series 《M》")
+        let category: Info = kuwo_category_extract(KUWO_CATEGORY_URL)?
+        assert category.get_str("id") == .Some("86375")
+        let chart: Info = kuwo_chart_extract(KUWO_CHART_URL)?
+        assert chart.get_str("id") == .Some("香港中文龙虎榜")
+        let singer: Info = kuwo_singer_extract(KUWO_SINGER_URL)?
+        assert singer.get_str("id") == .Some("bruno+mars")
+        assert singer.get_str("title") == .Some("Bruno Mars")
+        match singer.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                let e2: Info = Info.from_json(items[2].clone()) ?? Info.new()
+                assert e2.get_str("url") == .Some("http://www.kuwo.cn/yinyue/2003")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "kuwo: registry dispatch" {
+    match suitable_extractor(KUWO_ALBUM_URL) {
+        .Some(d) => assert d.ie_key == "KuwoAlbum",
+        .None => assert false,
+    }
+    match suitable_extractor(KUWO_CATEGORY_URL) {
+        .Some(d) => assert d.ie_key == "KuwoCategory",
+        .None => assert false,
+    }
+    match suitable_extractor(KUWO_CHART_URL) {
+        .Some(d) => assert d.ie_key == "KuwoChart",
+        .None => assert false,
+    }
+    match suitable_extractor(KUWO_SINGER_URL) {
+        .Some(d) => assert d.ie_key == "KuwoSinger",
+        .None => assert false,
+    }
+}

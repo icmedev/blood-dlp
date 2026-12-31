@@ -1,0 +1,30 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="TwitterCard" name="twitter:card" suitable="twitter_card_suitable" extract="twitter_card_extract" valid_url="https?://(?:(?:www|m(?:obile)?)\\.)?(?:(?:twitter|x)\\.com|twitter3e4tixl4xyajtrzo62zg5vztmjuricljdp2c5kshju4avyoid\\.onion)/i/(?:cards/tfw/v1|videos(?:/tweet)?)/(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/twitter.py (TwitterCardIE).
+// Upstream test: https://twitter.com/i/cards/tfw/v1/623160978427936768
+// Card and legacy video URLs redirect to the tweet status; the extractor returns a url
+// result pointing at TwitterIE with the status id.
+
+pub const TWITTER_CARD_IE_KEY: str = "TwitterCard"
+pub const TWITTER_CARD_IE_NAME: str = "twitter:card"
+pub const TWITTER_BASE_REGEX: str = "https?://(?:(?:www|m(?:obile)?)\\.)?(?:(?:twitter|x)\\.com|twitter3e4tixl4xyajtrzo62zg5vztmjuricljdp2c5kshju4avyoid\\.onion)/"
+pub const TWITTER_CARD_VALID_URL: str = "https?://(?:(?:www|m(?:obile)?)\\.)?(?:(?:twitter|x)\\.com|twitter3e4tixl4xyajtrzo62zg5vztmjuricljdp2c5kshju4avyoid\\.onion)/i/(?:cards/tfw/v1|videos(?:/tweet)?)/(?P<id>\\d+)"
+
+pub fn twitter_card_suitable(url: str) -> bool {
+    re_is_match(TWITTER_CARD_VALID_URL, url)
+}
+
+pub fn twitter_card_extract(url: str) -> Info fails { DlpError } {
+    let status_id: str = re_text_named(TWITTER_CARD_VALID_URL, url.clone(), "id") ?? ""
+    if status_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url"))
+    info.set("url", Json.str("https://twitter.com/statuses/$status_id"))
+    info.set("ie_key", Json.str("Twitter"))
+    info_set_str(mut info, "id", status_id)
+    info
+}

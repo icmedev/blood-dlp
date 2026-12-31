@@ -1,0 +1,151 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="AmericasTestKitchenSeason" name="AmericasTestKitchenSeason" suitable="americastestkitchen_season_suitable" extract="americastestkitchen_season_extract" valid_url="https?://(?:www\\.)?(?P<domain>americastestkitchen|cookscountry|cooksillustrated)\\.com(?:/(?P<path>cookscountry|cooksillustrated))?(?:/episodes(?:/browse)?/season[-_](?P<season>\\d+))?/?(?:[?#]|$)"
+//
+// Port of yt_dlp/extractor/americastestkitchen.py (AmericasTestKitchenSeasonIE).
+// Upstream test: https://www.americastestkitchen.com/episodes/season-1
+// Season and show pages list episode links that resolve through AmericasTestKitchenIE.
+
+pub const AMERICASTESTKITCHEN_SEASON_IE_KEY: str = "AmericasTestKitchenSeason"
+pub const AMERICASTESTKITCHEN_SEASON_IE_NAME: str = "AmericasTestKitchenSeason"
+pub const AMERICASTESTKITCHEN_SEASON_VALID_URL: str = "https?://(?:www\\.)?(?P<domain>americastestkitchen|cookscountry|cooksillustrated)\\.com(?:/(?P<path>cookscountry|cooksillustrated))?(?:/episodes(?:/browse)?/season[-_](?P<season>\\d+))?/?(?:[?#]|$)"
+pub const AMERICASTESTKITCHEN_SEASON_EPISODE_RE: str = "<a [^>]*\\bhref=\"(?P<path>/(?:cookscountry/|cooksillustrated/)?episode/(?P<id>\\d+)-[^\"]+)\"[^>]*>\\s*<h3[^>]*>(?P<title>[^<]+)</h3>"
+
+pub fn americastestkitchen_season_suitable(url: str) -> bool {
+    re_is_match(AMERICASTESTKITCHEN_SEASON_VALID_URL, url)
+}
+
+priv fn atk_season_show_info(key: str) -> (str, str) {
+    if key == "cookscountry" {
+        ("/cookscountry", "Cook's Country")
+    } else if key == "cooksillustrated" {
+        ("/cooksillustrated", "Cook's Illustrated")
+    } else {
+        ("", "America's Test Kitchen")
+    }
+}
+
+priv fn atk_season_url_result(episode_url: str, episode_id: str, episode_title: str, season_number: i64) -> Json {
+    let e: Info = Info.new()
+    e.set("_type", Json.str("url"))
+    e.set("url", Json.str(episode_url))
+    e.set("ie_key", Json.str("AmericasTestKitchen"))
+    e.set("id", Json.str(episode_id))
+    e.set("title", Json.str(episode_title))
+    e.set("season_number", Json.int(season_number))
+    e.to_json()
+}
+
+pub fn americastestkitchen_season_entries_from_html(season_number: i64, webpage: str) -> Vec<Json> {
+    let out: Vec<Json> = []
+    let seen: Vec<str> = []
+    match re_compile_opt(AMERICASTESTKITCHEN_SEASON_EPISODE_RE) {
+        .Some(m) => {
+            let idx_path: Option<u64> = m.capture_index("path")
+            let idx_id: Option<u64> = m.capture_index("id")
+            let idx_title: Option<u64> = m.capture_index("title")
+            let all: Vec<regex.Captures> = m.captures_all(webpage.clone())
+            for caps in all {
+                let path: str = match idx_path {
+                    .Some(i) => caps.text(webpage.clone(), i) ?? "",
+                    .None => "",
+                }
+                let ep_id: str = match idx_id {
+                    .Some(i) => caps.text(webpage.clone(), i) ?? "",
+                    .None => "",
+                }
+                let ep_title: str = match idx_title {
+                    .Some(i) => caps.text(webpage.clone(), i) ?? "",
+                    .None => "",
+                }
+                if path.len() == 0u64 {
+                    continue
+                }
+                if seen.contains(path.clone()) {
+                    continue
+                }
+                seen.push(path.clone())
+                let full_url: str = urljoin_local("https://www.americastestkitchen.com", path)
+                out.push(atk_season_url_result(full_url, ep_id, clean_html_local(ep_title), season_number))
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn atk_season_fetch_entries(show_path: str, season_number: i64) -> Option<Vec<Json>> needs { HttpClient } fails { DlpError } {
+    let season_url: str = "https://www.americastestkitchen.com${show_path}/episodes/season-${season_number}"
+    let fetched: Result<HttpResponse, DlpError> = try { HttpClient.fetch(HttpRequest.get(season_url.clone()))? }
+    let resp: HttpResponse = match fetched {
+        .Ok(r) => r,
+        .Err(_) => return Option.None,
+    }
+    if resp.status == 404u16 {
+        return Option.None
+    }
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: $season_url")
+    }
+    let webpage: str = std.text.from_utf8_lossy(resp.body.view_of())
+    .Some(americastestkitchen_season_entries_from_html(season_number, webpage))
+}
+
+pub fn americastestkitchen_season_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !americastestkitchen_season_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let domain: str = re_text_named(AMERICASTESTKITCHEN_SEASON_VALID_URL, url.clone(), "domain") ?? ""
+    let url_path: str = re_text_named(AMERICASTESTKITCHEN_SEASON_VALID_URL, url.clone(), "path") ?? ""
+    let season_raw: str = re_text_named(AMERICASTESTKITCHEN_SEASON_VALID_URL, url.clone(), "season") ?? ""
+    if domain.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let key: str = if url_path.len() > 0u64 { url_path.clone() } else { domain.clone() }
+    let show: (str, str) = atk_season_show_info(key)
+    let show_path: str = show.0.clone()
+    let show_title: str = show.1.clone()
+    let season: Option<i64> = ec_parse_i64_opt(season_raw)
+    let entries: Vec<Json> = []
+    let playlist_id: str = ""
+    let playlist_title: str = ""
+    let is_season: bool = match season {
+        .Some(s) => s != 0i64,
+        .None => false,
+    }
+    if is_season {
+        let s: i64 = season ?? 0i64
+        playlist_id = "season_${s}"
+        playlist_title = "Season ${s}"
+        match atk_season_fetch_entries(show_path.clone(), s)? {
+            .Some(list) => {
+                for e in list {
+                    entries.push(e.clone())
+                }
+            },
+            .None => fail DlpError.make(.Download, "HTTP Error 404: season $s not found"),
+        }
+    } else {
+        playlist_id = key.clone()
+        playlist_title = show_title.clone()
+        let n: i64 = 1i64
+        let stop: bool = false
+        while !stop {
+            match atk_season_fetch_entries(show_path.clone(), n)? {
+                .Some(list) => {
+                    for e in list {
+                        entries.push(e.clone())
+                    }
+                },
+                .None => stop = true,
+            }
+            n += 1i64
+        }
+    }
+    let pl: Info = Info.new()
+    pl.set("_type", Json.str("playlist"))
+    pl.set("id", Json.str(playlist_id))
+    pl.set("title", Json.str(playlist_title))
+    pl.set("entries", Json.list(entries))
+    pl
+}

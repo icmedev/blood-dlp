@@ -1,0 +1,310 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="CTVNews" name="CTVNews" suitable="ctvnews_suitable" extract="ctvnews_extract" valid_url="https?://(?:[^.]+\\.)?ctvnews\\.ca/(?:video/c\\d{5,}|video(?:-gallery)?/?\\?clipId=\\d{5,}|video/?\\?(?:playlist|bin)Id=\\d\\.\\d{5,}|[^?#]*?\\d\\.\\d{5,}/?(?:$|[?#])|[^?#]+\\?binId=\\d\\.\\d{5,})"
+//
+// Port of yt_dlp/extractor/ctvnews.py (CTVNewsIE).
+// Upstream test: https://barrie.ctvnews.ca/video/c3030933-here_s-what_s-making-news-for-nov--15?binId=1272429
+// Clip ids resolve through the 9c9media platform API (NineCNineMediaIE is not registered in this
+// package, so its metadata and manifest handling is kept here as a local helper).
+
+pub const CTVNEWS_IE_KEY: str = "CTVNews"
+pub const CTVNEWS_IE_NAME: str = "CTVNews"
+pub const CTVNEWS_VALID_URL: str = "https?://(?:[^.]+\\.)?ctvnews\\.ca/(?:video/c\\d{5,}|video(?:-gallery)?/?\\?clipId=\\d{5,}|video/?\\?(?:playlist|bin)Id=\\d\\.\\d{5,}|[^?#]*?\\d\\.\\d{5,}/?(?:$|[?#])|[^?#]+\\?binId=\\d\\.\\d{5,})"
+pub const CTVNEWS_VIDEO_ID_RE: str = "\\d{5,}"
+pub const CTVNEWS_ID_PATTERNS: [str; 5] = [
+    "https?://(?:[^.]+\\.)?ctvnews\\.ca/video/c(?P<id>\\d{5,})",
+    "https?://(?:[^.]+\\.)?ctvnews\\.ca/video(?:-gallery)?/?\\?clipId=(?P<id>\\d{5,})",
+    "https?://(?:[^.]+\\.)?ctvnews\\.ca/video/?\\?(?:playlist|bin)Id=(?P<id>\\d\\.\\d{5,})",
+    "https?://(?:[^.]+\\.)?ctvnews\\.ca/[^?#]*?(?P<id>\\d\\.\\d{5,})/?(?:$|[?#])",
+    "https?://(?:[^.]+\\.)?ctvnews\\.ca/[^?#]+\\?binId=(?P<id>\\d\\.\\d{5,})",
+]
+pub const NINECNINEMEDIA_IE_KEY: str = "9c9media"
+pub const NINECNINEMEDIA_IE_NAME: str = "9c9media"
+
+pub fn ctvnews_suitable(url: str) -> bool {
+    re_is_match(CTVNEWS_VALID_URL, url)
+}
+
+pub fn ctvnews_match_id(url: str) -> Option<str> {
+    let parts: UrlParts = parse_url(url.clone())
+    if re_is_match("^\\d{5,}$", parts.fragment.clone()) {
+        return Option.Some(parts.fragment.clone())
+    }
+    for pat in CTVNEWS_ID_PATTERNS {
+        match re_text_named(pat.clone(), url.clone(), "id") {
+            .Some(v) => return Option.Some(v),
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+priv fn ctvnews_url_result(clip_id: str) -> Json {
+    let e: Info = Info.new()
+    e.set("_type", Json.str("url"))
+    e.set("url", Json.str("9c9media:ctvnews_web:${clip_id}"))
+    e.set("ie_key", Json.str("9c9media"))
+    e.set("id", Json.str(clip_id))
+    e.to_json()
+}
+
+priv fn nine_jint(v: Option<Json>) -> Option<i64> {
+    match v {
+        .Some(Json.Num { text, is_int }) => {
+            if is_int {
+                ec_parse_i64_opt(text.clone())
+            } else {
+                match ec_parse_f64_opt(text.clone()) {
+                    .Some(f) => Option.Some(f.to_i64()),
+                    .None => ec_parse_i64_opt(text.clone()),
+                }
+            }
+        },
+        .Some(Json.Str { v }) => ec_parse_i64_opt(v.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn nine_jstr_or_none(v: Option<Json>) -> Option<str> {
+    match v {
+        .Some(Json.Str { v }) => Option.Some(v.clone()),
+        .Some(Json.Num { text, .. }) => Option.Some(text.clone()),
+        .Some(_) => Option.None,
+        .None => Option.None,
+    }
+}
+
+priv fn nine_jf64(v: Option<Json>) -> Option<f64> {
+    match v {
+        .Some(Json.Num { text, is_int }) => {
+            if is_int {
+                match ec_parse_i64_opt(text.clone()) {
+                    .Some(i) => Option.Some(i.to_f64()),
+                    .None => ec_parse_f64_opt(text.clone()),
+                }
+            } else {
+                ec_parse_f64_opt(text.clone())
+            }
+        },
+        .Some(Json.Str { v }) => ec_parse_f64_opt(v.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn nine_names_list(content: Json, key: str) -> Vec<Json> {
+    let out: Vec<Json> = []
+    let items: Vec<Json> = match j_obj_get(content, key) {
+        .Some(Json.List { items }) => items.clone(),
+        _ => [],
+    }
+    for item in items {
+        match ec_jget_str(item.clone(), "Name") {
+            .Some(n) => if n.len() > 0u64 {
+                out.push(Json.str(n))
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+// Local port of NineCNineMediaIE._real_extract (yt_dlp/extractor/ninecninemedia.py).
+pub fn ninecninemedia_extract(destination_code: str, content_id: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(NINECNINEMEDIA_IE_KEY, NINECNINEMEDIA_IE_NAME)
+    let api_base_url: str = "http://capi.9c9media.com/destinations/${destination_code}/platforms/desktop/contents/${content_id}/"
+    let q1: Vec<(str, Option<str>)> = [("$$include", Option.Some("[Media.Name,Season,ContentPackages.Duration,ContentPackages.Id]"))].to_vec()
+    let content_opt: Option<Json> = ie.download_json_full(api_base_url.clone(), content_id.clone(), "JSON metadata", Option.None, true, [], q1)?
+    let content: Json = content_opt ?? Json.Null
+    let title: str = ec_jget_str(content.clone(), "Name") ?? ""
+    let packages: Vec<Json> = match j_obj_get(content.clone(), "ContentPackages") {
+        .Some(Json.List { items }) => items.clone(),
+        _ => [],
+    }
+    if packages.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract content package")
+    }
+    let package_id: str = nine_jstr_or_none(j_obj_get(packages[0].clone(), "Id")) ?? ""
+    let content_package_url: str = "${api_base_url}contentpackages/${package_id}/"
+    let q2: Vec<(str, Option<str>)> = [("$$include", Option.Some("[HasClosedCaptions]"))].to_vec()
+    let pkg_opt: Option<Json> = ie.download_json_full(content_package_url.clone(), content_id.clone(), "JSON metadata", Option.None, true, [], q2)?
+    let content_package: Json = pkg_opt ?? Json.Null
+    let security_type: Option<Json> = match j_obj_get(content_package.clone(), "Constraints") {
+        .Some(c) => match j_obj_get(c, "Security") {
+            .Some(s) => j_obj_get(s, "Type"),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    match security_type {
+        .Some(st) => {
+            if !j_is_null(st.clone()) && !(j_as_str(st.clone()) is .Some("")) {
+                fail DlpError.make(.Extractor, "This video is DRM protected")
+            }
+        },
+        .None => {},
+    }
+    let manifest_base_url: str = "${content_package_url}manifest."
+    let formats: Vec<Json> = []
+    let m3u8_fmts: Vec<Info> = ie.extract_m3u8_formats_opts("${manifest_base_url}m3u8", content_id.clone(), Option.Some("mp4"), "m3u8_native", Option.Some("hls"), false, false, [], [])?
+    for f in m3u8_fmts {
+        formats.push(f.to_json())
+    }
+    let f4m_fmts: Vec<Info> = ie.extract_f4m_formats_opts("${manifest_base_url}f4m", content_id.clone(), Option.Some("hds"), false)?
+    for f in f4m_fmts {
+        formats.push(f.to_json())
+    }
+    let mpd_fmts: Vec<Info> = ie.extract_mpd_formats_opts("${manifest_base_url}mpd", content_id.clone(), Option.Some("dash"), false, [], [])?
+    for f in mpd_fmts {
+        formats.push(f.to_json())
+    }
+    let thumbnails: Vec<Json> = []
+    let images: Vec<Json> = match j_obj_get(content.clone(), "Images") {
+        .Some(Json.List { items }) => items.clone(),
+        _ => [],
+    }
+    for image in images {
+        match ec_jget_str(image.clone(), "Url") {
+            .Some(img_url) => {
+                if img_url.len() > 0u64 {
+                    let t: Info = Info.new()
+                    t.set("url", Json.str(img_url))
+                    info_set_opt_int(mut t, "width", nine_jint(j_obj_get(image.clone(), "Width")))
+                    info_set_opt_int(mut t, "height", nine_jint(j_obj_get(image.clone(), "Height")))
+                    thumbnails.push(t.to_json())
+                }
+            },
+            .None => {},
+        }
+    }
+    let tags: Vec<Json> = nine_names_list(content.clone(), "Tags")
+    let categories: Vec<Json> = nine_names_list(content.clone(), "Genres")
+    let season: Json = match j_obj_get(content.clone(), "Season") {
+        .Some(s) => if j_is_null(s.clone()) { Info.new().to_json() } else { s },
+        .None => Info.new().to_json(),
+    }
+    let description: Option<str> = match ec_jget_str(content.clone(), "Desc") {
+        .Some(d) => if d.len() > 0u64 { Option.Some(d) } else { ec_jget_str(content.clone(), "ShortDesc") },
+        .None => ec_jget_str(content.clone(), "ShortDesc"),
+    }
+    let timestamp: Option<i64> = match ec_jget_str(content.clone(), "BroadcastDateTime") {
+        .Some(dt) => parse_iso8601_local(dt),
+        .None => Option.None,
+    }
+    let series: Option<str> = match j_obj_get(content.clone(), "Media") {
+        .Some(m) => ec_jget_str(m, "Name"),
+        .None => Option.None,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", content_id.clone())
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info_set_opt_int(mut info, "episode_number", nine_jint(j_obj_get(content.clone(), "Episode")))
+    info_set_opt_str(mut info, "season", nine_jstr_or_none(j_obj_get(season.clone(), "Name")))
+    info_set_opt_int(mut info, "season_number", nine_jint(j_obj_get(season.clone(), "Number")))
+    info_set_opt_str(mut info, "season_id", nine_jstr_or_none(j_obj_get(season.clone(), "Id")))
+    info_set_opt_str(mut info, "series", series)
+    info.set("tags", Json.list(tags))
+    info.set("categories", Json.list(categories))
+    info_set_opt_f64(mut info, "duration", nine_jf64(j_obj_get(content_package.clone(), "Duration")))
+    info.set("formats", Json.list(formats))
+    info.set("thumbnails", Json.list(thumbnails))
+    let has_captions: bool = match ec_jget_bool(content_package.clone(), "HasClosedCaptions") {
+        .Some(b) => b,
+        .None => false,
+    }
+    if has_captions {
+        let subs: Info = Info.new()
+        let vtt: Info = Info.new()
+        vtt.set("url", Json.str("${manifest_base_url}vtt"))
+        vtt.set("ext", Json.str("vtt"))
+        let srt: Info = Info.new()
+        srt.set("url", Json.str("${manifest_base_url}srt"))
+        srt.set("ext", Json.str("srt"))
+        subs.set("en", Json.list([vtt.to_json(), srt.to_json()]))
+        info.set("subtitles", subs.to_json())
+    }
+    info
+}
+
+pub fn ctvnews_clip_ids_from_html(webpage: str) -> Vec<str> {
+    let raw_ids: Vec<str> = re_find_all_group1("clip\\.id\\s*=\\s*(\\d+);", webpage.clone())
+    let clip_ids: Vec<str> = ordered_set_local(raw_ids)
+    if clip_ids.len() > 0u64 {
+        return clip_ids
+    }
+    if webpage.contains("getAuthStates(\"") {
+        match re_text_idx("getAuthStates\\(\"([\\d+,]+)\"", webpage.clone(), 1u64) {
+            .Some(ids_str) => {
+                for part in ids_str.split(",") {
+                    if part.len() > 0u64 {
+                        clip_ids.push(part.clone())
+                    }
+                }
+            },
+            .None => {},
+        }
+        return clip_ids
+    }
+    let tags: Vec<str> = scan_tags(webpage.clone(), "jasper-player-container")
+    for tag in tags {
+        if clip_ids.len() > 0u64 {
+            continue
+        }
+        let attrs: Vec<(str, str)> = html_attr_parse(tag.clone())
+        match attrs_get(attrs, "axis-ids") {
+            .Some(raw) => {
+                let parsed: Result<Json, DlpError> = try { parse_json_local(raw.clone(), true, true)? }
+                match parsed {
+                    .Ok(Json.List { items }) => {
+                        for item in items {
+                            match nine_jstr_or_none(j_obj_get(item.clone(), "axisId")) {
+                                .Some(aid) => clip_ids.push(aid),
+                                .None => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    clip_ids
+}
+
+pub fn ctvnews_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !ctvnews_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let page_id_opt: Option<str> = ctvnews_match_id(url.clone())
+    let page_id: str = match page_id_opt {
+        .Some(v) => v,
+        .None => fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url"),
+    }
+    if re_is_match(CTVNEWS_VIDEO_ID_RE, page_id.clone()) {
+        let info: Info = ninecninemedia_extract("ctvnews_web", page_id.clone())?
+        info_set_str(mut info, "webpage_url", "9c9media:ctvnews_web:${page_id}")
+        return info
+    }
+    let ie: InfoExtractor = InfoExtractor.new(CTVNEWS_IE_KEY, CTVNEWS_IE_NAME)
+    let query: Vec<(str, Option<str>)> = [("ot", Option.Some("example.AjaxPageLayout.ot")), ("maxItemsPerPage", Option.Some("1000000"))].to_vec()
+    let ajax_url: str = "https://www.ctvnews.ca/${page_id}"
+    let webpage: str = ie.download_webpage_full(ajax_url, page_id.clone(), "webpage", Option.None, true, [], query)? ?? ""
+    let clip_ids: Vec<str> = ctvnews_clip_ids_from_html(webpage.clone())
+    if clip_ids.len() == 0u64 {
+        let webpage2: str = ie.download_webpage(url.clone(), page_id.clone(), "webpage")?
+        for cid in ctvnews_clip_ids_from_html(webpage2) {
+            clip_ids.push(cid.clone())
+        }
+    }
+    let entries: Vec<Json> = []
+    for cid in clip_ids {
+        entries.push(ctvnews_url_result(cid.clone()))
+    }
+    let pl: Info = Info.new()
+    pl.set("_type", Json.str("playlist"))
+    pl.set("id", Json.str(page_id))
+    pl.set("entries", Json.list(entries))
+    pl
+}

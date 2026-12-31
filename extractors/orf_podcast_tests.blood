@@ -1,0 +1,71 @@
+namespace bdlp
+
+// Offline tests for the ORFPodcast extractor (no live fixture: the upstream episode expired).
+
+priv const ORF_PODCAST_URL: str = "https://sound.orf.at/podcast/oe3/fruehstueck-bei-mir/nicolas-stockhammer-15102023"
+
+priv const ORF_PODCAST_JSON: str = "{\"payload\": {\"enclosures\": [{\"url\": \"https://example.com/episode.mp3\", \"type\": \"audio/mpeg\"}], \"title\": \"Nicolas Stockhammer (15.10.2023)\", \"description\": \"<p>Gast: <b>Nicolas Stockhammer</b></p>\", \"duration\": 3396000, \"podcast\": {\"title\": \"Frühstück bei mir\"}}}"
+
+priv const ORF_PODCAST_M4A_JSON: str = "{\"payload\": {\"enclosures\": [{\"url\": \"https://example.com/episode.m4a\", \"type\": \"audio/mp4\"}], \"title\": \"Episode\"}}"
+
+test "orf podcast: URL matching" {
+    assert orf_podcast_suitable(ORF_PODCAST_URL)
+    assert orf_podcast_suitable("https://sound.orf.at/podcast/fm4/diving-bell/episode-1")
+    assert orf_podcast_suitable("http://sound.orf.at/podcast/wie/wien-heute/2026-12-31")
+    assert !orf_podcast_suitable("https://sound.orf.at/podcast/xyz/show/id")
+    assert !orf_podcast_suitable("https://sound.orf.at/podcast/oe3/show")
+    assert !orf_podcast_suitable("https://example.com/podcast/oe3/show/id")
+}
+
+test "orf podcast: API URL builder" {
+    assert orf_podcast_api_url("oe3", "fruehstueck-bei-mir", "nicolas-stockhammer-15102023") == "https://audioapi.orf.at/radiothek/api/2.0/podcast/oe3/fruehstueck-bei-mir/nicolas-stockhammer-15102023"
+    assert orf_podcast_api_url("fm4", "diving-bell", "episode-1") == "https://audioapi.orf.at/radiothek/api/2.0/podcast/fm4/diving-bell/episode-1"
+}
+
+test "orf podcast: extract_from_json parses payload" {
+    let data: Json = parse_json_local(ORF_PODCAST_JSON, true, true)?
+    let info: Info = orf_podcast_extract_from_json(ORF_PODCAST_URL, "nicolas-stockhammer-15102023", data)
+    assert info.get_str("id") == .Some("nicolas-stockhammer-15102023")
+    assert info.get_str("ext") == .Some("mp3")
+    assert info.get_str("vcodec") == .Some("none")
+    assert info.get_str("url") == .Some("https://example.com/episode.mp3")
+    assert info.get_str("title") == .Some("Nicolas Stockhammer (15.10.2023)")
+    assert info.get_str("description") == .Some("Gast: Nicolas Stockhammer")
+    assert info.get_str("series") == .Some("Frühstück bei mir")
+    match info.get_f64("duration") {
+        .Some(d) => assert d > 3395.9 && d < 3396.1,
+        .None => assert false,
+    }
+    let data2: Json = parse_json_local(ORF_PODCAST_M4A_JSON, true, true)?
+    let info2: Info = orf_podcast_extract_from_json(ORF_PODCAST_URL, "episode-1", data2)
+    assert info2.get_str("ext") == .Some("m4a")
+    assert info2.get_str("url") == .Some("https://example.com/episode.m4a")
+    assert info2.get_str("vcodec") == .Some("none")
+    assert info2.get_str("series") == Option.None
+}
+
+test "orf podcast: missing payload keeps base fields" {
+    let data: Json = parse_json_local("{\"error\": \"not found\"}", true, true)?
+    let info: Info = orf_podcast_extract_from_json(ORF_PODCAST_URL, "show-id", data)
+    assert info.get_str("id") == .Some("show-id")
+    assert info.get_str("ext") == .Some("mp3")
+    assert info.get_str("vcodec") == .Some("none")
+    assert info.get_str("url") == Option.None
+}
+
+test "orf podcast: rejects unsupported URL" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ok: bool = try {
+            let _ = orf_podcast_extract("https://example.com/podcast/oe3/show/id")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+        match suitable_extractor(ORF_PODCAST_URL) {
+            .Some(d) => assert d.ie_key == "ORFPodcast",
+            .None => assert false,
+        }
+    }
+}

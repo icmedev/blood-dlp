@@ -1,0 +1,75 @@
+namespace bdlp
+
+// Offline tests for the AmericasTestKitchenSeason extractor
+// (fixture: fixtures/extractors/americastestkitchen_season/).
+
+priv const ATK_SEASON_URL: str = "https://www.americastestkitchen.com/episodes/season-1"
+
+priv fn atk_season_fixture_html() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/americastestkitchen_season/req-01.html")?
+}
+
+test "americastestkitchen_season: URL matching" {
+    assert americastestkitchen_season_suitable("https://www.americastestkitchen.com/episodes/season-1")
+    assert americastestkitchen_season_suitable("https://www.americastestkitchen.com/episodes/season-26")
+    assert americastestkitchen_season_suitable("https://www.americastestkitchen.com/cookscountry/episodes/season-12")
+    assert americastestkitchen_season_suitable("https://www.americastestkitchen.com/episodes/browse/season_1")
+    assert americastestkitchen_season_suitable("https://www.cookscountry.com/episodes/browse/season_12")
+    assert americastestkitchen_season_suitable("https://www.americastestkitchen.com/")
+    assert americastestkitchen_season_suitable("https://www.americastestkitchen.com/cookscountry")
+    assert americastestkitchen_season_suitable("https://www.americastestkitchen.com/cookscountry/")
+    assert americastestkitchen_season_suitable("https://www.cookscountry.com")
+    assert americastestkitchen_season_suitable("https://www.americastestkitchen.com/cooksillustrated/")
+    assert americastestkitchen_season_suitable("https://www.cooksillustrated.com")
+    assert !americastestkitchen_season_suitable("https://www.americastestkitchen.com/episode/582-weeknight-japanese-suppers")
+    assert !americastestkitchen_season_suitable("https://www.americastestkitchen.com/videos/3420-pan-seared-salmon")
+    assert !americastestkitchen_season_suitable("https://www.americastestkitchen.com/cookscountry/episode/564-when-only-chocolate-will-do")
+    assert !americastestkitchen_season_suitable("https://example.com/episodes/season-1")
+}
+
+test "americastestkitchen_season: entries parsed from captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = atk_season_fixture_html()?
+        let entries: Vec<Json> = americastestkitchen_season_entries_from_html(1i64, html)
+        assert entries.len() == 13u64
+        let e0: Info = Info.from_json(entries[0].clone()) ?? Info.new()
+        assert e0.get_str("_type") == .Some("url")
+        assert e0.get_str("id") == .Some("106")
+        assert e0.get_str("ie_key") == .Some("AmericasTestKitchen")
+        assert e0.get_str("title") == .Some("Crisps, Cobblers, and Gratins")
+        assert e0.get_str("url") == .Some("https://www.americastestkitchen.com/episode/106-crisps-cobblers-and-gratins")
+        assert e0.get_i64("season_number") == .Some(1i64)
+        let e12: Info = Info.from_json(entries[12].clone()) ?? Info.new()
+        assert e12.get_str("id") == .Some("110")
+        assert e12.get_str("title") == .Some("Tomato Sauces for Pasta")
+    }
+}
+
+test "americastestkitchen_season: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/americastestkitchen_season") } {
+        let info: Info = americastestkitchen_season_extract(ATK_SEASON_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("season_1")
+        assert info.get_str("title") == .Some("Season 1")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 13u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("id") == .Some("106")
+                assert e0.get_str("ie_key") == .Some("AmericasTestKitchen")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "americastestkitchen_season: registry dispatch" {
+    match suitable_extractor(ATK_SEASON_URL) {
+        .Some(d) => assert d.ie_key == "AmericasTestKitchenSeason",
+        .None => assert false,
+    }
+    match suitable_extractor("https://www.americastestkitchen.com/episode/582-weeknight-japanese-suppers") {
+        .Some(d) => assert d.ie_key == "AmericasTestKitchen",
+        .None => assert false,
+    }
+}

@@ -1,0 +1,62 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="RTNews" name="RTNews" suitable="rtnews_suitable" extract="rtnews_extract" valid_url="https?://(?:www\\.)?rt\\.com/[^/]+/(?:[^/]+/)?(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/rtnews.py (RTNewsIE).
+// Upstream test: https://www.rt.com/shows/in-question/535980-plot-to-assassinate-julian-assange/
+// rt.com redirects to rt-english.com; current article pages host video on mf.b37mrtl.ru, so the
+// upstream cdnv.rt.com pattern yields no entries on the captured page.
+
+pub const RTNEWS_IE_KEY: str = "RTNews"
+pub const RTNEWS_IE_NAME: str = "RTNews"
+pub const RTNEWS_VALID_URL: str = "https?://(?:www\\.)?rt\\.com/[^/]+/(?:[^/]+/)?(?P<id>\\d+)"
+
+pub fn rtnews_suitable(url: str) -> bool {
+    re_is_match(RTNEWS_VALID_URL, url)
+}
+
+pub fn rtnews_entries(webpage: str) -> Vec<Json> {
+    let entries: Vec<Json> = []
+    let seen: Vec<str> = []
+    for v_url in re_find_all_group0("https://cdnv\\.rt\\.com/.*[a-f0-9]+\\.mp4", webpage.clone()) {
+        if seen.contains(v_url.clone()) {
+            continue
+        }
+        seen.push(v_url.clone())
+        let v_id: str = re_first_group("([a-f0-9]+)\\.mp4", v_url.clone()) ?? ""
+        if v_id.len() > 0u64 {
+            let e: Info = Info.new()
+            e.set("id", Json.str(v_id.clone()))
+            e.set("title", Json.str(v_id))
+            e.set("url", Json.str(v_url))
+            entries.push(e.to_json())
+        }
+    }
+    entries
+}
+
+pub fn rtnews_extract_from_html(url: str, playlist_id: str, webpage: str) -> Info fails { DlpError } {
+    let _ = url
+    let ie: InfoExtractor = InfoExtractor.new(RTNEWS_IE_KEY, RTNEWS_IE_NAME)
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", playlist_id)
+    info.set("entries", Json.list(rtnews_entries(webpage.clone())))
+    info_set_opt_str(mut info, "title", ie.og_search_title(webpage.clone(), Option.None, true)?)
+    info_set_opt_str(mut info, "description", ie.og_search_description(webpage.clone(), Option.None, false)?)
+    info_set_opt_str(mut info, "thumbnail", ie.og_search_thumbnail(webpage.clone(), Option.None, false)?)
+    info
+}
+
+pub fn rtnews_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !rtnews_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let playlist_id: str = re_text_named(RTNEWS_VALID_URL, url.clone(), "id") ?? ""
+    if playlist_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(RTNEWS_IE_KEY, RTNEWS_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), playlist_id.clone(), "webpage")?
+    rtnews_extract_from_html(url, playlist_id, webpage)?
+}

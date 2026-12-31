@@ -1,0 +1,85 @@
+namespace bdlp
+
+// Offline tests for the NHK extractors (fixture: fixtures/extractors/nhk_for_school_subject/).
+
+priv const NHK_SUBJECT_URL: str = "https://www.nhk.or.jp/school/sougou/"
+priv const NHK_RADIONEWS_URL: str = "https://www.nhk.or.jp/radionews/"
+
+test "nhk: URL matching" {
+    assert nhk_for_school_subject_suitable(NHK_SUBJECT_URL)
+    assert nhk_for_school_subject_suitable("https://www.nhk.or.jp/school/rika/")
+    assert nhk_for_school_subject_suitable("https://www.nhk.or.jp/school/kokugo?foo=1")
+    assert !nhk_for_school_subject_suitable("https://www.nhk.or.jp/school/sougou/q/")
+    assert !nhk_for_school_subject_suitable("https://www.nhk.or.jp/school/unknown/")
+    assert !nhk_for_school_subject_suitable("https://example.com/school/sougou/")
+
+    assert nhk_radio_news_page_suitable(NHK_RADIONEWS_URL)
+    assert nhk_radio_news_page_suitable("https://www.nhk.or.jp/radionews")
+    assert nhk_radio_news_page_suitable("https://www.nhk.or.jp/radionews/?foo=1")
+    assert !nhk_radio_news_page_suitable("https://www.nhk.or.jp/radionews/extra/")
+    assert !nhk_radio_news_page_suitable("https://example.com/radionews/")
+}
+
+test "nhk: subject page parser" {
+    let html: str = "<html><body><span class=\"subjectName\">\n<img src=\"a.png\">総合的な学習の時間</span><a href=\"/school/sougou/q/\">Q</a><a href=\"https://www.nhk.or.jp/school/sougou/q/\">Q dup</a><a href=\"/school/sougou/drama/\">D</a><a href=\"/school/rika/x/\">other</a></body></html>"
+    let info: Info = nhk_for_school_subject_extract_from_html(NHK_SUBJECT_URL, "sougou", html)?
+    assert info.get_str("_type") == .Some("playlist")
+    assert info.get_str("id") == .Some("sougou")
+    assert info.get_str("title") == .Some("総合的な学習の時間")
+    assert info.get_str("webpage_url") == .Some(NHK_SUBJECT_URL)
+    match info.get("entries") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert e0.get_str("_type") == .Some("url")
+            assert e0.get_str("url") == .Some("https://www.nhk.or.jp/school/sougou/q/")
+            let e1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+            assert e1.get_str("_type") == .Some("url")
+            assert e1.get_str("url") == .Some("https://www.nhk.or.jp/school/sougou/drama/")
+        },
+        _ => assert false,
+    }
+}
+
+test "nhk: subject page parser without subject title" {
+    let html: str = "<html><body><a href=\"/school/rika/1/\">one</a></body></html>"
+    let info: Info = nhk_for_school_subject_extract_from_html("https://www.nhk.or.jp/school/rika/", "rika", html)?
+    assert info.get_str("title") == .None
+    match info.get("entries") {
+        .Some(Json.List { items }) => assert items.len() == 1u64,
+        _ => assert false,
+    }
+}
+
+test "nhk: subject extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/nhk_for_school_subject") } {
+        let info: Info = nhk_for_school_subject_extract(NHK_SUBJECT_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("sougou")
+        assert info.get_str("title") == .None
+        match info.get("entries") {
+            .Some(Json.List { items }) => assert items.len() == 0u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "nhk: radio news page returns NhkRadiru url result" {
+    let info: Info = nhk_radio_news_page_extract(NHK_RADIONEWS_URL)?
+    assert info.get_str("_type") == .Some("url")
+    assert info.get_str("url") == .Some("https://www.nhk.or.jp/radio/ondemand/detail.html?p=18439M2W42_01")
+    assert info.get_str("ie_key") == .Some("NhkRadiru")
+    let failed: bool = try { let _ = nhk_radio_news_page_extract("https://example.com/radionews/")?; false } catch { DlpError { .. } => true }
+    assert failed
+}
+
+test "nhk: registry dispatch" {
+    match suitable_extractor(NHK_SUBJECT_URL) {
+        .Some(d) => assert d.ie_key == "NhkForSchoolSubject",
+        .None => assert false,
+    }
+    match suitable_extractor(NHK_RADIONEWS_URL) {
+        .Some(d) => assert d.ie_key == "NhkRadioNewsPage",
+        .None => assert false,
+    }
+}

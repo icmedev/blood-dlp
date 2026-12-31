@@ -1,0 +1,158 @@
+namespace bdlp
+
+// Offline tests for the TelecaribePlay extractor.
+// The site host no longer resolves, so the HTTP path runs against a local canned-response
+// layer built from the upstream extraction flow (page -> features JSON -> player page).
+
+priv const TELECARIBE_PLAYLIST_URL: str = "https://www.play.telecaribe.co/breicok"
+priv const TELECARIBE_LIVE_URL: str = "https://www.play.telecaribe.co/live"
+
+priv const TELECARIBE_PAGE_HTML: str = "<html><head><meta property=\"og:title\" content=\"Breicok | Telecaribe VOD\"><link href=\"https://www.play.telecaribe.co/props.json\" id=\"features_page123\" rel=\"preload\"></head><body><script>window.firstPageId = \"page123\";</script></body></html>"
+priv const TELECARIBE_LIVE_PAGE_HTML: str = "<html><head><meta property=\"og:title\" content=\"Señal en vivo | Telecaribe VOD\"><link href=\"https://www.play.telecaribe.co/props-live.json\" id=\"features_live9\" rel=\"preload\"></head><body><script>window.firstPageId = \"live9\";</script></body></html>"
+priv const TELECARIBE_PROPS_JSON: str = "{\"props\":{\"render\":{\"compProps\":[{\"url\":\"https://www.play.telecaribe.co/player-old.html\"},{\"url\":\"https://www.play.telecaribe.co/player.html\"}]}}}"
+priv const TELECARIBE_PROPS_LIVE_JSON: str = "{\"props\":{\"render\":{\"compProps\":[{\"url\":\"https://www.play.telecaribe.co/live-player.html\"}]}}}"
+priv const TELECARIBE_PLAYER_HTML: str = "<html><body><a href=\"https://cdn.example.com/videos/uno.mp4\">1</a><a href=\"https://cdn.example.com/videos/dos.mp4\">2</a><a href=\"https://cdn.example.com/videos/uno.mp4\">1</a></body></html>"
+priv const TELECARIBE_LIVE_PLAYER_HTML: str = "<html><body><script>const source = \"https://cdn.example.com/live/index.m3u8\";</script></body></html>"
+priv const TELECARIBE_LIVE_M3U8: str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n720p/index.m3u8\n"
+priv const TELECARIBE_LIVE_MEDIA_M3U8: str = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+
+priv fn telecaribe_test_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body_text: str = if req.url == TELECARIBE_PLAYLIST_URL {
+        TELECARIBE_PAGE_HTML.clone()
+    } else if req.url == TELECARIBE_LIVE_URL {
+        TELECARIBE_LIVE_PAGE_HTML.clone()
+    } else if req.url.ends_with("/props.json") {
+        TELECARIBE_PROPS_JSON.clone()
+    } else if req.url.ends_with("/props-live.json") {
+        TELECARIBE_PROPS_LIVE_JSON.clone()
+    } else if req.url.ends_with("/player.html") || req.url.ends_with("/player-old.html") {
+        TELECARIBE_PLAYER_HTML.clone()
+    } else if req.url.ends_with("/live-player.html") {
+        TELECARIBE_LIVE_PLAYER_HTML.clone()
+    } else if req.url == "https://cdn.example.com/live/index.m3u8" {
+        TELECARIBE_LIVE_M3U8.clone()
+    } else if req.url == "https://cdn.example.com/live/720p/index.m3u8" {
+        TELECARIBE_LIVE_MEDIA_M3U8.clone()
+    } else {
+        fail DlpError.make(.Download, "unexpected request in Telecaribe test: ${req.url}")
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer TelecaribeTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        telecaribe_test_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = telecaribe_test_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = telecaribe_test_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by TelecaribeTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by TelecaribeTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by TelecaribeTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "telecaribe: URL matching" {
+    assert telecaribe_suitable(TELECARIBE_PLAYLIST_URL)
+    assert telecaribe_suitable("https://play.telecaribe.co/ciudad-futura")
+    assert telecaribe_suitable("https://www.play.telecaribe.co/si-fue-gol-de-yepes")
+    assert telecaribe_suitable(TELECARIBE_LIVE_URL)
+    assert !telecaribe_suitable("https://example.com/breicok")
+    assert !telecaribe_suitable("https://www.telecaribe.co/breicok")
+}
+
+test "telecaribe: clean title strips Telecaribe VOD suffix" {
+    assert telecaribe_clean_title(.Some("Breicok | Telecaribe VOD")) == .Some("Breicok")
+    assert telecaribe_clean_title(.Some("Señal en vivo")) == .Some("Señal en vivo")
+    assert telecaribe_clean_title(.Some(" | Telecaribe VOD ")) == Option.None
+    assert telecaribe_clean_title(Option.None) == Option.None
+}
+
+test "telecaribe: playlist extraction from player HTML" {
+    let info: Info = telecaribe_playlist_from_player("breicok", .Some("Breicok"), TELECARIBE_PLAYER_HTML.clone())
+    assert info.get_str("_type") == .Some("playlist")
+    assert info.get_str("id") == .Some("breicok")
+    assert info.get_str("title") == .Some("Breicok")
+    match info.get("entries") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            let e1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+            assert e0.get_str("_type") == .Some("url")
+            assert e0.get_str("url") == .Some("https://cdn.example.com/videos/uno.mp4")
+            assert e1.get_str("url") == .Some("https://cdn.example.com/videos/dos.mp4")
+        },
+        _ => assert false,
+    }
+}
+
+test "telecaribe: live source extraction from player HTML" {
+    assert telecaribe_livestream_url(TELECARIBE_LIVE_PLAYER_HTML.clone()) == .Some("https://cdn.example.com/live/index.m3u8")
+    assert telecaribe_livestream_url(TELECARIBE_PLAYER_HTML.clone()) == Option.None
+}
+
+test "telecaribe: playlist extract via canned HTTP layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TelecaribeTestHttp } {
+        let info: Info = telecaribe_extract(TELECARIBE_PLAYLIST_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("breicok")
+        assert info.get_str("title") == .Some("Breicok")
+        match info.get("entries") {
+            .Some(Json.List { items }) => assert items.len() == 2u64,
+            _ => assert false,
+        }
+        match suitable_extractor(TELECARIBE_PLAYLIST_URL) {
+            .Some(d) => assert d.ie_key == "TelecaribePlay",
+            .None => assert false,
+        }
+    }
+}
+
+test "telecaribe: live extract via canned HTTP layer (m3u8)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TelecaribeTestHttp } {
+        let info: Info = telecaribe_extract(TELECARIBE_LIVE_URL)?
+        assert info.get_str("id") == .Some("live")
+        assert info.get_str("title") == .Some("Señal en vivo")
+        assert info.get_bool("is_live") == .Some(true)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() >= 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "telecaribe: rejects unsupported URL" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ok: bool = try {
+            let _ = telecaribe_extract("https://example.com/breicok")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}

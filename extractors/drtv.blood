@@ -1,0 +1,169 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="DRTVSeason" name="drtv:season" suitable="drtv_season_suitable" extract="drtv_season_extract" valid_url="https?://(?:www\\.)?(?:dr\\.dk|dr-massive\\.com)/drtv/saeson/(?P<display_id>[\\w-]+)_(?P<id>\\d+)"
+// @bdlp-extractor ie_key="DRTVSeries" name="drtv:series" suitable="drtv_series_suitable" extract="drtv_series_extract" valid_url="https?://(?:www\\.)?(?:dr\\.dk|dr-massive\\.com)/drtv/serie/(?P<display_id>[\\w-]+)_(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/drtv.py (DRTVSeasonIE, DRTVSeriesIE).
+// Upstream tests: https://www.dr.dk/drtv/saeson/frank-and-kastaniegaarden_9008
+//                 https://www.dr.dk/drtv/serie/frank-and-kastaniegaarden_6954
+// Both request the DR page API and return playlists of `url` entries pointing at the
+// episode (DRTV) and season (DRTVSeason) extractors.
+
+pub const DRTVSEASON_IE_KEY: str = "DRTVSeason"
+pub const DRTVSEASON_IE_NAME: str = "drtv:season"
+pub const DRTVSEASON_VALID_URL: str = "https?://(?:www\\.)?(?:dr\\.dk|dr-massive\\.com)/drtv/saeson/(?P<display_id>[\\w-]+)_(?P<id>\\d+)"
+pub const DRTVSERIES_IE_KEY: str = "DRTVSeries"
+pub const DRTVSERIES_IE_NAME: str = "drtv:series"
+pub const DRTVSERIES_VALID_URL: str = "https?://(?:www\\.)?(?:dr\\.dk|dr-massive\\.com)/drtv/serie/(?P<display_id>[\\w-]+)_(?P<id>\\d+)"
+pub const DRTV_SERIES_API: str = "https://production-cdn.dr-massive.com/api/page?device=web_browser&item_detail_expand=all&lang=da&max_list_prefetch=3&path="
+
+pub fn drtv_season_suitable(url: str) -> bool {
+    re_is_match(DRTVSEASON_VALID_URL, url)
+}
+
+pub fn drtv_series_suitable(url: str) -> bool {
+    re_is_match(DRTVSERIES_VALID_URL, url)
+}
+
+pub fn drtv_season_api_url(display_id: str, season_id: str) -> str {
+    "${DRTV_SERIES_API}/saeson/${display_id}_${season_id}"
+}
+
+pub fn drtv_series_api_url(display_id: str, series_id: str) -> str {
+    "${DRTV_SERIES_API}/serie/${display_id}_${series_id}"
+}
+
+priv fn drtv_list_items(obj: Json, key: str) -> Vec<Json> {
+    match j_obj_get(obj, key) {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+}
+
+priv fn drtv_page_item(data: Json) -> Json {
+    let entries: Vec<Json> = drtv_list_items(data, "entries")
+    if entries.len() == 0u64 {
+        return Json.Null
+    }
+    match j_obj_get(entries[0].clone(), "item") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+}
+
+// Pure extraction from the DR page API payload; `drtv_season_extract` fetches it.
+pub fn drtv_season_extract_from_json(url: str, data: Json) -> Info fails { DlpError } {
+    let display_id: str = re_text_named(DRTVSEASON_VALID_URL, url.clone(), "display_id") ?? ""
+    let season_id: str = re_text_named(DRTVSEASON_VALID_URL, url.clone(), "id") ?? ""
+    if season_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let item: Json = drtv_page_item(data)
+    let item_title: Option<str> = ec_jget_str(item.clone(), "title")
+    let item_alt_title: Option<str> = ec_jget_str(item.clone(), "contextualTitle")
+    let item_season_number: Option<i64> = jget_i64(item.clone(), "seasonNumber")
+    let episodes: Vec<Json> = match j_obj_get(item, "episodes") {
+        .Some(eps) => drtv_list_items(eps, "items"),
+        .None => [],
+    }
+    let entries: Vec<Json> = []
+    for episode in episodes {
+        let path: str = ec_jget_str(episode.clone(), "path") ?? ""
+        let e: Info = Info.new()
+        e.set("_type", Json.str("url"))
+        e.set("url", Json.str("https://www.dr.dk/drtv$path"))
+        e.set("ie_key", Json.str("DRTV"))
+        info_set_opt_str(mut e, "title", ec_jget_str(episode.clone(), "title"))
+        info_set_opt_str(mut e, "alt_title", ec_jget_str(episode.clone(), "contextualTitle"))
+        info_set_opt_str(mut e, "episode", ec_jget_str(episode.clone(), "episodeName"))
+        info_set_opt_str(mut e, "description", ec_jget_str(episode.clone(), "shortDescription"))
+        info_set_opt_str(mut e, "series", item_title.clone())
+        info_set_opt_int(mut e, "season_number", item_season_number)
+        info_set_opt_int(mut e, "episode_number", jget_i64(episode, "episodeNumber"))
+        entries.push(e.to_json())
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", season_id)
+    info_set_str(mut info, "display_id", display_id)
+    info_set_opt_str(mut info, "title", item_title.clone())
+    info_set_opt_str(mut info, "alt_title", item_alt_title)
+    info_set_opt_str(mut info, "series", item_title)
+    info_set_opt_int(mut info, "season_number", item_season_number)
+    info_set_str(mut info, "webpage_url", url)
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn drtv_season_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !drtv_season_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(DRTVSEASON_VALID_URL, url.clone(), "display_id") ?? ""
+    let season_id: str = re_text_named(DRTVSEASON_VALID_URL, url.clone(), "id") ?? ""
+    if season_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(DRTVSEASON_IE_KEY, DRTVSEASON_IE_NAME)
+    let api_url: str = drtv_season_api_url(display_id.clone(), season_id)
+    let data: Json = ie.download_json(api_url, display_id, "series page", Option.None)?
+    drtv_season_extract_from_json(url, data)?
+}
+
+// Pure extraction from the DR page API payload; `drtv_series_extract` fetches it.
+pub fn drtv_series_extract_from_json(url: str, data: Json) -> Info fails { DlpError } {
+    let display_id: str = re_text_named(DRTVSERIES_VALID_URL, url.clone(), "display_id") ?? ""
+    let series_id: str = re_text_named(DRTVSERIES_VALID_URL, url.clone(), "id") ?? ""
+    if series_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let item: Json = drtv_page_item(data)
+    let item_title: Option<str> = ec_jget_str(item.clone(), "title")
+    let item_alt_title: Option<str> = ec_jget_str(item.clone(), "contextualTitle")
+    let item_season_number: Option<i64> = jget_i64(item.clone(), "seasonNumber")
+    let seasons: Vec<Json> = match j_obj_get(item, "show") {
+        .Some(show) => match j_obj_get(show, "seasons") {
+            .Some(v) => drtv_list_items(v, "items"),
+            .None => [],
+        },
+        .None => [],
+    }
+    let entries: Vec<Json> = []
+    for season in seasons {
+        let path: str = ec_jget_str(season.clone(), "path") ?? ""
+        let e: Info = Info.new()
+        e.set("_type", Json.str("url"))
+        e.set("url", Json.str("https://www.dr.dk/drtv$path"))
+        e.set("ie_key", Json.str("DRTVSeason"))
+        info_set_opt_str(mut e, "title", ec_jget_str(season.clone(), "title"))
+        info_set_opt_str(mut e, "alt_title", ec_jget_str(season.clone(), "contextualTitle"))
+        info_set_opt_str(mut e, "series", item_title.clone())
+        info_set_opt_int(mut e, "season_number", item_season_number)
+        entries.push(e.to_json())
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", series_id)
+    info_set_str(mut info, "display_id", display_id)
+    info_set_opt_str(mut info, "title", item_title.clone())
+    info_set_opt_str(mut info, "alt_title", item_alt_title)
+    info_set_opt_str(mut info, "series", item_title)
+    info_set_str(mut info, "webpage_url", url)
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn drtv_series_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !drtv_series_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(DRTVSERIES_VALID_URL, url.clone(), "display_id") ?? ""
+    let series_id: str = re_text_named(DRTVSERIES_VALID_URL, url.clone(), "id") ?? ""
+    if series_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(DRTVSERIES_IE_KEY, DRTVSERIES_IE_NAME)
+    let api_url: str = drtv_series_api_url(display_id.clone(), series_id)
+    let data: Json = ie.download_json(api_url, display_id, "series page", Option.None)?
+    drtv_series_extract_from_json(url, data)?
+}

@@ -1,0 +1,298 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="WyborczaVideo" name="wyborcza:video" suitable="wyborcza_video_suitable" extract="wyborcza_video_extract" valid_url="(?:wyborcza:video:|https?://wyborcza\\.pl/(?:api-)?video/)(?P<id>\\d+)"
+// @bdlp-extractor ie_key="WyborczaPodcast" name="WyborczaPodcast" suitable="wyborcza_podcast_suitable" extract="wyborcza_podcast_extract" valid_url="https?://(?:www\\.)?(?:wyborcza\\.pl/podcast(?:/0,172673\\.html)?|wysokieobcasy\\.pl/wysokie-obcasy/0,176631\\.html)(?:\\?(?:[^&#]+?&)*podcast=(?P<id>\\d+))?"
+// @bdlp-extractor ie_key="TokFMPodcast" name="tokfm:podcast" suitable="tokfm_podcast_suitable" extract="tokfm_podcast_extract" valid_url="(?:https?://audycje\\.tokfm\\.pl/podcast/|tokfm:podcast:)(?P<id>\\d+),?"
+// @bdlp-extractor ie_key="TokFMAudition" name="tokfm:audition" suitable="tokfm_audition_suitable" extract="tokfm_audition_extract" valid_url="(?:https?://audycje\\.tokfm\\.pl/audycja/|tokfm:audition:)(?P<id>\\d+),?"
+//
+// Port of yt_dlp/extractor/agora.py (WyborczaVideoIE, WyborczaPodcastIE, TokFMPodcastIE, TokFMAuditionIE).
+// Upstream tests: https://wyborcza.pl/video/26207634, https://wyborcza.pl/podcast/0,172673.html?podcast=100720,
+// https://audycje.tokfm.pl/podcast/91275,... and https://audycje.tokfm.pl/audycja/218,Analizy.
+// Fixtures use a free TOK FM podcast (premium episodes have no link_ssl) and a smaller audition (395).
+
+pub const WYBORCZA_VIDEO_IE_KEY: str = "WyborczaVideo"
+pub const WYBORCZA_VIDEO_IE_NAME: str = "wyborcza:video"
+pub const WYBORCZA_VIDEO_VALID_URL: str = "(?:wyborcza:video:|https?://wyborcza\\.pl/(?:api-)?video/)(?P<id>\\d+)"
+pub const WYBORCZA_PODCAST_IE_KEY: str = "WyborczaPodcast"
+pub const WYBORCZA_PODCAST_IE_NAME: str = "WyborczaPodcast"
+pub const WYBORCZA_PODCAST_VALID_URL: str = "https?://(?:www\\.)?(?:wyborcza\\.pl/podcast(?:/0,172673\\.html)?|wysokieobcasy\\.pl/wysokie-obcasy/0,176631\\.html)(?:\\?(?:[^&#]+?&)*podcast=(?P<id>\\d+))?"
+pub const TOKFM_PODCAST_IE_KEY: str = "TokFMPodcast"
+pub const TOKFM_PODCAST_IE_NAME: str = "tokfm:podcast"
+pub const TOKFM_PODCAST_VALID_URL: str = "(?:https?://audycje\\.tokfm\\.pl/podcast/|tokfm:podcast:)(?P<id>\\d+),?"
+pub const TOKFM_AUDITION_IE_KEY: str = "TokFMAudition"
+pub const TOKFM_AUDITION_IE_NAME: str = "tokfm:audition"
+pub const TOKFM_AUDITION_VALID_URL: str = "(?:https?://audycje\\.tokfm\\.pl/audycja/|tokfm:audition:)(?P<id>\\d+),?"
+pub const TOKFM_PODCAST_DEVICE_ID: str = "00000000-0000-4000-8000-000000000000"
+pub const TOKFM_AUDITION_USER_AGENT: str = "Mozilla/5.0 (Linux; Android 9; Redmi 3S Build/PQ3A.190801.002; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/87.0.4280.101 Mobile Safari/537.36"
+pub const TOKFM_AUDITION_PAGE_SIZE: u64 = 30u64
+
+pub fn wyborcza_video_suitable(url: str) -> bool {
+    re_is_match(WYBORCZA_VIDEO_VALID_URL, url)
+}
+
+pub fn wyborcza_podcast_suitable(url: str) -> bool {
+    re_is_match(WYBORCZA_PODCAST_VALID_URL, url)
+}
+
+pub fn tokfm_podcast_suitable(url: str) -> bool {
+    re_is_match(TOKFM_PODCAST_VALID_URL, url)
+}
+
+pub fn tokfm_audition_suitable(url: str) -> bool {
+    re_is_match(TOKFM_AUDITION_VALID_URL, url)
+}
+
+// ---------- WyborczaVideo ----------
+
+priv fn wyborcza_video_base_url(meta: Json) -> str {
+    let redirector: str = ec_jget_str(meta.clone(), "redirector") ?? ""
+    let base_path: str = ec_jget_str(meta.clone(), "basePath") ?? ""
+    "${redirector.replace("http://", "https://")}$base_path"
+}
+
+// Progressive formats (`standard`, `high`) from the api-video JSON.
+pub fn wyborcza_video_formats(meta: Json) -> Vec<Json> {
+    let formats: Vec<Json> = []
+    let base_url: str = wyborcza_video_base_url(meta.clone())
+    let files: Json = match j_obj_get(meta.clone(), "files") { .Some(v) => v, .None => Json.Null }
+    for quality in ["standard", "high"] {
+        let file: str = ec_jget_str(files.clone(), quality.clone()) ?? ""
+        if file.len() == 0u64 {
+            continue
+        }
+        let f: Info = Info.new()
+        f.set("url", Json.str("$base_url$file"))
+        match re_first_group("p(\\d+)[a-z]+\\.mp4$", file.clone()) {
+            .Some(h) => match ec_parse_i64_opt(h) {
+                .Some(hv) => f.set("height", Json.int(hv)),
+                .None => {},
+            },
+            .None => {},
+        }
+        f.set("format_id", Json.str(quality.clone()))
+        formats.push(f.to_json())
+    }
+    formats
+}
+
+pub fn wyborcza_video_mpd_url(meta: Json) -> Option<str> {
+    let files: Json = match j_obj_get(meta.clone(), "files") { .Some(v) => v, .None => return Option.None }
+    let dash: str = ec_jget_str(files, "dash") ?? ""
+    if dash.len() == 0u64 {
+        return Option.None
+    }
+    .Some("${wyborcza_video_base_url(meta.clone())}$dash")
+}
+
+pub fn wyborcza_video_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !wyborcza_video_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(WYBORCZA_VIDEO_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(WYBORCZA_VIDEO_IE_KEY, WYBORCZA_VIDEO_IE_NAME)
+    let meta: Json = ie.download_json("https://wyborcza.pl/api-video/$video_id", video_id.clone(), "JSON metadata", Option.None)?
+    let formats: Vec<Json> = wyborcza_video_formats(meta.clone())
+    match wyborcza_video_mpd_url(meta.clone()) {
+        .Some(mpd_url) => {
+            let dash_formats: Vec<Info> = ie.extract_mpd_formats(mpd_url, video_id.clone())?
+            for f in dash_formats {
+                formats.push(f.to_json())
+            }
+        },
+        .None => {},
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info.set("formats", Json.list(formats))
+    info_set_opt_str(mut info, "title", ec_jget_str(meta.clone(), "title"))
+    info_set_opt_str(mut info, "description", ec_jget_str(meta.clone(), "lead"))
+    info_set_opt_str(mut info, "uploader", ec_jget_str(meta.clone(), "signature"))
+    info_set_opt_str(mut info, "thumbnail", ec_jget_str(meta.clone(), "imageUrl"))
+    match jget_i64(meta.clone(), "duration") {
+        .Some(d) => info_set_int(mut info, "duration", d),
+        .None => match jget_f64(meta.clone(), "duration") {
+            .Some(d) => info_set_f64(mut info, "duration", d),
+            .None => {},
+        },
+    }
+    info
+}
+
+// ---------- WyborczaPodcast ----------
+
+pub fn wyborcza_podcast_api_url(podcast_id: str, wysokie_obcasy: bool) -> str {
+    let qtype: str = if wysokie_obcasy { "wo" } else { "None" }
+    "https://wyborcza.pl/api/podcast?guid=$podcast_id&type=$qtype"
+}
+
+pub fn wyborcza_podcast_upload_date(published_date: Option<str>) -> Option<str> {
+    let text: str = match published_date {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let pattern: str = "^(\\d\\d?) (\\w+) (\\d{4})$"
+    let day: str = re_text_idx(pattern, text.clone(), 1u64) ?? ""
+    let month_name: str = re_text_idx(pattern, text.clone(), 2u64) ?? ""
+    let year: str = re_text_idx(pattern, text.clone(), 3u64) ?? ""
+    if day.len() == 0u64 || month_name.len() == 0u64 || year.len() == 0u64 {
+        return Option.None
+    }
+    let month_num: u64 = match month_by_name_lang(.Some(month_name), "pl") {
+        .Some(m) => m,
+        .None => return Option.None,
+    }
+    let day2: str = if day.len() == 1u64 { "0$day" } else { day.clone() }
+    let month2: str = if month_num < 10u64 { "0${std.text.show(month_num)}" } else { std.text.show(month_num) }
+    .Some("$year$month2$day2")
+}
+
+pub fn wyborcza_podcast_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !wyborcza_podcast_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let podcast_id: str = re_text_named(WYBORCZA_PODCAST_VALID_URL, url.clone(), "id") ?? ""
+    if podcast_id.len() == 0u64 {
+        let target_id: str = if url.contains("wysokieobcasy.pl/") { "395" } else { "334" }
+        let info: Info = Info.new()
+        info.set("_type", Json.str("url_transparent"))
+        info.set("url", Json.str("https://audycje.tokfm.pl/audycja/$target_id"))
+        info.set("ie_key", Json.str(TOKFM_AUDITION_IE_KEY))
+        info_set_str(mut info, "id", target_id)
+        return info
+    }
+    let ie: InfoExtractor = InfoExtractor.new(WYBORCZA_PODCAST_IE_KEY, WYBORCZA_PODCAST_IE_NAME)
+    let api_url: str = wyborcza_podcast_api_url(podcast_id.clone(), url.contains("wysokieobcasy.pl/"))
+    let meta: Json = ie.download_json(api_url, podcast_id.clone(), "JSON metadata", Option.None)?
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", podcast_id)
+    info_set_str(mut info, "url", ec_jget_str(meta.clone(), "url") ?? "")
+    info_set_opt_str(mut info, "title", ec_jget_str(meta.clone(), "title"))
+    info_set_opt_str(mut info, "description", ec_jget_str(meta.clone(), "description"))
+    info_set_opt_str(mut info, "thumbnail", ec_jget_str(meta.clone(), "imageUrl"))
+    info_set_opt_f64(mut info, "duration", parse_duration_local(ec_jget_str(meta.clone(), "duration") ?? ""))
+    info_set_opt_str(mut info, "uploader", ec_jget_str(meta.clone(), "author"))
+    info_set_opt_str(mut info, "upload_date", wyborcza_podcast_upload_date(ec_jget_str(meta.clone(), "publishedDate")))
+    info
+}
+
+// ---------- TokFMPodcast ----------
+
+pub fn tokfm_podcast_song_url(media_id: str) -> str {
+    "https://api.podcast.radioagora.pl/api4/getSongUrl?podcast_id=$media_id&device_id=$TOKFM_PODCAST_DEVICE_ID&ppre=false&audio=mp3"
+}
+
+pub fn tokfm_podcast_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !tokfm_podcast_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let media_id: str = re_text_named(TOKFM_PODCAST_VALID_URL, url.clone(), "id") ?? ""
+    if media_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(TOKFM_PODCAST_IE_KEY, TOKFM_PODCAST_IE_NAME)
+    let metadata_resp: Json = ie.download_json("https://audycje.tokfm.pl/getp/3$media_id", media_id.clone(), "JSON metadata", Option.None)?
+    let metadata_list: Vec<Json> = j_as_list(metadata_resp.clone()) ?? []
+    if metadata_list.len() == 0u64 {
+        fail DlpError.make(.Extractor, "No such podcast")
+    }
+    let metadata: Json = metadata_list[0].clone()
+    let song: Json = ie.download_json(tokfm_podcast_song_url(media_id.clone()), media_id.clone(), "JSON metadata", Option.None)?
+    let mp3_url: str = match ec_jget_str(song, "link_ssl") {
+        .Some(u) => if u.len() > 0u64 { u } else { fail DlpError.make(.Extractor, "Unable to extract podcast mp3 URL") },
+        .None => fail DlpError.make(.Extractor, "Unable to extract podcast mp3 URL"),
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", media_id)
+    info_set_str(mut info, "url", mp3_url)
+    info_set_str(mut info, "vcodec", "none")
+    info_set_str(mut info, "ext", "mp3")
+    info_set_opt_str(mut info, "title", ec_jget_str(metadata.clone(), "podcast_name"))
+    info_set_opt_str(mut info, "series", ec_jget_str(metadata.clone(), "series_name"))
+    info_set_opt_str(mut info, "episode", ec_jget_str(metadata.clone(), "podcast_name"))
+    info
+}
+
+// ---------- TokFMAudition ----------
+
+pub fn tokfm_audition_entry(podcast: Json, series_name: Option<str>) -> Json {
+    let e: Info = Info.new()
+    e.set("_type", Json.str("url_transparent"))
+    e.set("url", Json.str(ec_jget_str(podcast.clone(), "podcast_sharing_url") ?? ""))
+    e.set("ie_key", Json.str(TOKFM_PODCAST_IE_KEY))
+    match ec_jget_str(podcast.clone(), "podcast_name") {
+        .Some(name) => {
+            e.set("title", Json.str(name.clone()))
+            e.set("episode", Json.str(name))
+        },
+        .None => {},
+    }
+    match ec_jget_str(podcast.clone(), "podcast_description") {
+        .Some(description) => e.set("description", Json.str(description)),
+        .None => {},
+    }
+    match ec_jget_str(podcast.clone(), "podcast_timestamp") {
+        .Some(ts) => match ec_parse_i64_opt(ts) {
+            .Some(v) => e.set("timestamp", Json.int(v)),
+            .None => {},
+        },
+        .None => {},
+    }
+    match series_name {
+        .Some(s) => e.set("series", Json.str(s)),
+        .None => {},
+    }
+    e.to_json()
+}
+
+pub fn tokfm_audition_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !tokfm_audition_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let audition_id: str = re_text_named(TOKFM_AUDITION_VALID_URL, url.clone(), "id") ?? ""
+    if audition_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(TOKFM_AUDITION_IE_KEY, TOKFM_AUDITION_IE_NAME)
+    let headers: Vec<(str, str)> = [("User-Agent", TOKFM_AUDITION_USER_AGENT)]
+    let no_query: Vec<(str, Option<str>)> = []
+    let series_url: str = "https://api.podcast.radioagora.pl/api4/getSeries?series_id=$audition_id"
+    let series_resp: Json = match ie.download_json_full(series_url, audition_id.clone(), "JSON metadata", Option.None, true, headers.clone(), no_query.clone())? {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let series_list: Vec<Json> = j_as_list(series_resp.clone()) ?? []
+    if series_list.len() == 0u64 {
+        fail DlpError.make(.Extractor, "No such audition")
+    }
+    let data: Json = series_list[0].clone()
+    let series_name: Option<str> = ec_jget_str(data.clone(), "series_name")
+    let entries: Vec<Json> = []
+    let page: u64 = 0u64
+    let done: bool = false
+    while !done {
+        let podcasts_url: str = "https://api.podcast.radioagora.pl/api4/getPodcasts?series_id=$audition_id&limit=$TOKFM_AUDITION_PAGE_SIZE&offset=$page&with_guests=true&with_leaders_for_mobile=true"
+        let page_resp: Json = match ie.download_json_full(podcasts_url, audition_id.clone(), "JSON metadata", Option.None, true, headers.clone(), no_query.clone())? {
+            .Some(v) => v,
+            .None => Json.Null,
+        }
+        let podcasts: Vec<Json> = j_as_list(page_resp.clone()) ?? []
+        for podcast in podcasts.clone() {
+            entries.push(tokfm_audition_entry(podcast, series_name.clone()))
+        }
+        if podcasts.len() < TOKFM_AUDITION_PAGE_SIZE {
+            done = true
+        } else {
+            page = page + 1u64
+        }
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", audition_id)
+    info_set_opt_str(mut info, "title", series_name.clone())
+    info_set_opt_str(mut info, "series", series_name)
+    info.set("entries", Json.list(entries))
+    info
+}

@@ -1,0 +1,68 @@
+namespace bdlp
+
+// Offline tests for the TwitCastingUser extractor (fixture: fixtures/extractors/twitcasting_user/, flat playlist).
+
+priv const TWITCASTING_USER_URL: str = "https://twitcasting.tv/natsuiromatsuri/archive/"
+
+test "twitcasting_user: URL matching" {
+    assert twitcasting_user_suitable(TWITCASTING_USER_URL)
+    assert twitcasting_user_suitable("https://twitcasting.tv/noriyukicas/show")
+    assert twitcasting_user_suitable("https://twitcasting.tv/natsuiromatsuri/archive")
+    assert twitcasting_user_suitable("https://www.twitcasting.tv/foo/show?hl=en")
+    assert twitcasting_user_suitable("https://twitcasting.tv/foo/archive#top")
+    assert !twitcasting_user_suitable("https://twitcasting.tv/natsuiromatsuri/movie/844350384")
+    assert !twitcasting_user_suitable("https://twitcasting.tv/natsuiromatsuri")
+    assert !twitcasting_user_suitable("https://twitcasting.tv/natsuiromatsuri/showcase")
+    assert !twitcasting_user_suitable("https://example.com/natsuiromatsuri/archive/")
+}
+
+test "twitcasting_user: page parser extracts movie URLs and next page link" {
+    provide { std.sys.Host } {
+        let html_text: str = std.sys.Fs.read_text("fixtures/extractors/twitcasting_user/req-02.html")?
+        let (urls, next_path) = twitcasting_user_parse_page(html_text, "natsuiromatsuri", 1u64)
+        assert urls.len() == 24u64
+        assert urls[0] == "https://twitcasting.tv/natsuiromatsuri/movie/844350384"
+        assert urls[23] == "https://twitcasting.tv/natsuiromatsuri/movie/695864158"
+        assert next_path is .None
+    }
+    let synthetic: str = "<div><a class=\"tw-movie-thumbnail2\" href=\"/foo/movie/123\">x</a><a href=\"/foo/show/1-999?filter=watchable\">next</a></div>"
+    let (urls2, next2) = twitcasting_user_parse_page(synthetic, "foo", 1u64)
+    assert urls2.len() == 1u64
+    assert urls2[0] == "https://twitcasting.tv/foo/movie/123"
+    assert next2 == .Some("/foo/show/1-999")
+    let (urls3, next3) = twitcasting_user_parse_page(synthetic, "foo", 2u64)
+    assert urls3.len() == 1u64
+    assert next3 is .None
+    let (urls4, next4) = twitcasting_user_parse_page("<a href=\"/bar/show/1-1\">", "c:unused", 1u64)
+    assert urls4.len() == 0u64
+    assert next4 is .None
+}
+
+test "twitcasting_user: extract via fixture replay layer (flat playlist)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/twitcasting_user") } {
+        let info: Info = twitcasting_user_extract(TWITCASTING_USER_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("natsuiromatsuri")
+        assert info.get_str("title") == .Some("natsuiromatsuri - Live History")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 24u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("_type") == .Some("url")
+                assert e0.get_str("url") == .Some("https://twitcasting.tv/natsuiromatsuri/movie/844350384")
+                let e1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert e1.get_str("url") == .Some("https://twitcasting.tv/natsuiromatsuri/movie/843486046")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "twitcasting_user: registry dispatch" {
+    match suitable_extractor(TWITCASTING_USER_URL) {
+        .Some(d) => assert d.ie_key == "TwitCastingUser",
+        .None => assert false,
+    }
+    assert registry_suitable("TwitCastingUser", "https://twitcasting.tv/noriyukicas/show")
+    assert !registry_suitable("TwitCastingUser", "https://twitcasting.tv/natsuiromatsuri/movie/844350384")
+}

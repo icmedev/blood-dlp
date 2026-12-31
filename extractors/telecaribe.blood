@@ -1,0 +1,135 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="TelecaribePlay" name="TelecaribePlay" suitable="telecaribe_suitable" extract="telecaribe_extract" valid_url="https?://(?:www\\.)?play\\.telecaribe\\.co/(?P<id>[\\w-]+)"
+//
+// Port of yt_dlp/extractor/telecaribe.py (TelecaribePlayIE).
+// Upstream test: https://www.play.telecaribe.co/breicok
+// Resolves the player page through the site's `features_<page_id>` JSON props; either an
+// mp4 playlist or a live m3u8 source.
+
+pub const TELECARIBE_IE_KEY: str = "TelecaribePlay"
+pub const TELECARIBE_IE_NAME: str = "TelecaribePlay"
+pub const TELECARIBE_VALID_URL: str = "https?://(?:www\\.)?play\\.telecaribe\\.co/(?P<id>[\\w-]+)"
+
+pub fn telecaribe_suitable(url: str) -> bool {
+    re_is_match(TELECARIBE_VALID_URL, url)
+}
+
+pub fn telecaribe_clean_title(title: Option<str>) -> Option<str> {
+    match title {
+        .Some(t) => {
+            let cleaned: str = re_replace_all("\\s*\\|\\s*Telecaribe\\s*VOD", t, "").trim().clone()
+            if cleaned.len() == 0u64 {
+                Option.None
+            } else {
+                .Some(cleaned)
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn telecaribe_playlist_from_player(display_id: str, title: Option<str>, player: str) -> Info {
+    let matches: Vec<str> = re_find_all_group1("<a[^>]+href\\s*=\\s*\"([^\"]+\\.mp4)", player)
+    let unique: Vec<str> = ordered_set_local(matches)
+    let entries: Vec<Json> = []
+    for u in unique {
+        let e: Info = Info.new()
+        e.set("_type", Json.str("url"))
+        e.set("url", Json.str(u.clone()))
+        entries.push(e.to_json())
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", display_id.clone())
+    match title {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn telecaribe_livestream_url(player: str) -> Option<str> {
+    let ie: InfoExtractor = InfoExtractor.new(TELECARIBE_IE_KEY, TELECARIBE_IE_NAME)
+    let r: Result<Option<str>, DlpError> = try { ie.search_regex("(?:let|const|var)\\s+source\\s*=\\s*[\"']([^\"']+)", player, "m3u8 url", Option.None, false)? }
+    match r {
+        .Ok(v) => v,
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn telecaribe_page_id(ie: InfoExtractor, webpage: str) -> Option<str> fails { DlpError } {
+    match ie.search_regex("window\\.firstPageId\\s*=\\s*[\"']([^\"']+)", webpage.clone(), "page_id", Option.None, false)? {
+        .Some(v) => return .Some(v),
+        .None => {},
+    }
+    ie.search_regex("<div[^>]+id\\s*=\\s*\"pageBackground_([^\"]+)", webpage.clone(), "page_id", Option.None, false)?
+}
+
+priv fn telecaribe_download_player_webpage(ie: InfoExtractor, webpage: str, display_id: str) -> str needs { HttpClient } fails { DlpError } {
+    let page_id: str = match telecaribe_page_id(ie, webpage.clone())? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract page_id"),
+    }
+    let props_url: str = match ie.search_regex("<link[^>]+href\\s*=\\s*\"([^\"]+)\"[^>]+id\\s*=\\s*\"features_${page_id}\"", webpage.clone(), "json_props_url", Option.None, true)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract json_props_url"),
+    }
+    let props_json: Json = ie.download_json(props_url, display_id.clone(), "JSON metadata", Option.None)?
+    let props: Json = match j_obj_get(props_json.clone(), "props") {
+        .Some(p) => p,
+        .None => Json.Null,
+    }
+    let render: Json = match j_obj_get(props.clone(), "render") {
+        .Some(r) => r,
+        .None => Json.Null,
+    }
+    let comp_props: Vec<Json> = match j_obj_get(render.clone(), "compProps") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    let urls: Vec<str> = []
+    for item in comp_props {
+        match ec_jget_str(item.clone(), "url") {
+            .Some(u) => urls.push(u),
+            .None => {},
+        }
+    }
+    if urls.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract player URL")
+    }
+    let player_url: str = urls[urls.len() - 1u64].clone()
+    ie.download_webpage(player_url, display_id, "player webpage")?
+}
+
+pub fn telecaribe_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let display_id: str = re_text_named(TELECARIBE_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(TELECARIBE_IE_KEY, TELECARIBE_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id.clone(), "webpage")?
+    let player: str = telecaribe_download_player_webpage(ie, webpage.clone(), display_id.clone())?
+    let livestream_url: Option<str> = telecaribe_livestream_url(player.clone())
+    let title: Option<str> = telecaribe_clean_title(ie.og_search_title(webpage.clone(), Option.None, true)?)
+    match livestream_url {
+        .None => telecaribe_playlist_from_player(display_id, title, player),
+        .Some(live_url) => {
+            let no_headers: Vec<(str, str)> = []
+            let no_query: Vec<(str, Option<str>)> = []
+            let pair: (Vec<Info>, Info) = ie.extract_m3u8_formats_and_subtitles_opts(live_url, display_id.clone(), .Some("mp4"), "m3u8_native", Option.None, true, true, no_headers, no_query)?
+            let formats: Vec<Json> = []
+            for f in pair.0 {
+                formats.push(f.to_json())
+            }
+            let info: Info = Info.new()
+            info_set_str(mut info, "id", display_id.clone())
+            info_set_opt_str(mut info, "title", title)
+            info.set("formats", Json.list(formats))
+            info.set("subtitles", pair.1.to_json())
+            info_set_bool(mut info, "is_live", true)
+            info
+        },
+    }
+}

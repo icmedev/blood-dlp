@@ -1,0 +1,577 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="IchinanaLive" name="17live" suitable="ichinanalive_suitable" extract="ichinanalive_extract" valid_url="https?://(?:www\\.)?17\\.live/(?:[^/]+/)*(?:live|profile/r)/(?P<id>\\d+)"
+// @bdlp-extractor ie_key="IchinanaLiveClip" name="17live:clip" suitable="ichinanalive_clip_suitable" extract="ichinanalive_clip_extract" valid_url="https?://(?:www\\.)?17\\.live/(?:[^/]+/)*profile/r/(?P<uploader_id>\\d+)/clip/(?P<id>[^/]+)"
+// @bdlp-extractor ie_key="IchinanaLiveVOD" name="17live:vod" suitable="ichinanalive_vod_suitable" extract="ichinanalive_vod_extract" valid_url="https?://(?:www\\.)?17\\.live/ja/vod/[^/?#]+/(?P<id>[^/?#]+)"
+//
+// Port of yt_dlp/extractor/ichinanalive.py (IchinanaLiveIE, IchinanaLiveClipIE, IchinanaLiveVODIE).
+// Upstream tests:
+//   https://17.live/live/3773096
+//   https://17.live/profile/r/1789280/clip/1bHQSK8KUieruFXaCH4A4upCzlN
+//   https://17.live/ja/vod/27323042/2cf84520-e65e-4b22-891e-1d3a00b0f068
+// Live streams read the 17app JSON API (enter probe + live info); clips read api-dsa.17app.co;
+// VODs read wap-api.17app.co and expand the HLS master playlist.
+
+pub const ICHINANALIVE_IE_KEY: str = "IchinanaLive"
+pub const ICHINANALIVE_IE_NAME: str = "17live"
+pub const ICHINANALIVE_VALID_URL: str = "https?://(?:www\\.)?17\\.live/(?:[^/]+/)*(?:live|profile/r)/(?P<id>\\d+)"
+pub const ICHINANALIVE_CLIP_IE_KEY: str = "IchinanaLiveClip"
+pub const ICHINANALIVE_CLIP_IE_NAME: str = "17live:clip"
+pub const ICHINANALIVE_CLIP_VALID_URL: str = "https?://(?:www\\.)?17\\.live/(?:[^/]+/)*profile/r/(?P<uploader_id>\\d+)/clip/(?P<id>[^/]+)"
+pub const ICHINANALIVE_VOD_IE_KEY: str = "IchinanaLiveVOD"
+pub const ICHINANALIVE_VOD_IE_NAME: str = "17live:vod"
+pub const ICHINANALIVE_VOD_VALID_URL: str = "https?://(?:www\\.)?17\\.live/ja/vod/[^/?#]+/(?P<id>[^/?#]+)"
+
+pub fn ichinanalive_clip_suitable(url: str) -> bool {
+    re_is_match(ICHINANALIVE_CLIP_VALID_URL, url)
+}
+
+pub fn ichinanalive_suitable(url: str) -> bool {
+    if ichinanalive_clip_suitable(url.clone()) {
+        return false
+    }
+    re_is_match(ICHINANALIVE_VALID_URL, url)
+}
+
+pub fn ichinanalive_vod_suitable(url: str) -> bool {
+    re_is_match(ICHINANALIVE_VOD_VALID_URL, url)
+}
+
+priv fn ichi_json_scalar_str(v: Json) -> Option<str> {
+    match v {
+        Json.Str { v } => .Some(v.clone()),
+        Json.Num { text, .. } => .Some(text.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn ichi_json_int(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { .. } => j_as_i64(v),
+        Json.Str { v } => ec_parse_i64_opt(v.trim()),
+        _ => Option.None,
+    }
+}
+
+priv fn ichi_jget_int(data: Json, key: str) -> Option<i64> {
+    match j_obj_get(data, key) {
+        .Some(v) => ichi_json_int(v),
+        .None => Option.None,
+    }
+}
+
+priv fn ichi_jget_scalar_str(data: Json, key: str) -> Option<str> {
+    match j_obj_get(data, key) {
+        .Some(v) => ichi_json_scalar_str(v),
+        .None => Option.None,
+    }
+}
+
+priv fn ichi_user_field(view_data: Json, key: str) -> Option<str> {
+    match j_obj_get(view_data, "userInfo") {
+        .Some(ui) => ec_jget_str(ui, key),
+        .None => Option.None,
+    }
+}
+
+priv fn ichi_user_first_str(view_data: Json, key1: str, key2: str) -> Option<str> {
+    match j_obj_get(view_data, "userInfo") {
+        .Some(ui) => match ec_jget_str(ui.clone(), key1) {
+            .Some(v) => .Some(v),
+            .None => ec_jget_str(ui, key2),
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn ichi_user_room_id_str(view_data: Json) -> Option<str> {
+    match j_obj_get(view_data, "userInfo") {
+        .Some(ui) => match j_obj_get(ui, "roomID") {
+            .Some(v) => match ichi_json_int(v) {
+                .Some(n) => .Some(std.text.show(n)),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn ichi_make_format(format_id: str, fmt_url: str, quality: i64, ext: str, vcodec: str, acodec: str, referer: str, protocol: Option<str>) -> Info {
+    let f: Info = Info.new()
+    f.set("format_id", Json.str(format_id))
+    f.set("url", Json.str(fmt_url))
+    f.set("quality", Json.int(quality))
+    let headers: Info = Info.new()
+    headers.set("Referer", Json.str(referer))
+    f.set("http_headers", headers.to_json())
+    f.set("ext", Json.str(ext))
+    match protocol {
+        .Some(p) => f.set("protocol", Json.str(p)),
+        .None => {},
+    }
+    f.set("vcodec", Json.str(vcodec))
+    f.set("acodec", Json.str(acodec))
+    f
+}
+
+priv fn ichi_all_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ichi_digit_at(s: str, i: u64) -> Option<u64> {
+    if i >= s.len() {
+        return Option.None
+    }
+    let b: u8 = s.byte(i)
+    if b < 48u8 || b > 57u8 {
+        return Option.None
+    }
+    .Some((b - 48u8).to_u64())
+}
+
+priv fn ichi_pad2(n: u64) -> str {
+    if n < 10u64 {
+        "0${std.text.show(n)}"
+    } else {
+        std.text.show(n)
+    }
+}
+
+// Python strptime("%Y%m%d%H%M%S") accepts single-digit month/day/hour, which matters for
+// epoch-like numeric strings such as "1588286538" (year 1588, month 2, day 8).
+priv fn ichi_py_strptime_compact(s: str) -> Option<str> {
+    if s.len() < 8u64 || !ichi_all_digits(s.clone()) {
+        return Option.None
+    }
+    let year: u64 = 0u64
+    for i in 0..4u64 {
+        year = year * 10u64 + (ichi_digit_at(s.clone(), i) ?? 0u64)
+    }
+    let pos: u64 = 4u64
+    let m1: u64 = ichi_digit_at(s.clone(), pos)?
+    let month: u64 = 0u64
+    if m1 == 1u64 {
+        match ichi_digit_at(s.clone(), pos + 1u64) {
+            .Some(m2) => if m2 <= 2u64 {
+                month = 10u64 + m2
+                pos = pos + 2u64
+            } else {
+                month = m1
+                pos = pos + 1u64
+            },
+            .None => {
+                month = m1
+                pos = pos + 1u64
+            },
+        }
+    } else if m1 == 0u64 {
+        match ichi_digit_at(s.clone(), pos + 1u64) {
+            .Some(m2) => if m2 >= 1u64 && m2 <= 9u64 {
+                month = m2
+                pos = pos + 2u64
+            } else {
+                return Option.None
+            },
+            .None => return Option.None,
+        }
+    } else {
+        month = m1
+        pos = pos + 1u64
+    }
+    let d1: u64 = ichi_digit_at(s.clone(), pos)?
+    let day: u64 = 0u64
+    if d1 == 3u64 {
+        match ichi_digit_at(s.clone(), pos + 1u64) {
+            .Some(d2) => if d2 <= 1u64 {
+                day = 30u64 + d2
+                pos = pos + 2u64
+            } else {
+                day = d1
+                pos = pos + 1u64
+            },
+            .None => {
+                day = d1
+                pos = pos + 1u64
+            },
+        }
+    } else if d1 == 1u64 || d1 == 2u64 {
+        match ichi_digit_at(s.clone(), pos + 1u64) {
+            .Some(d2) => {
+                day = 10u64 * d1 + d2
+                pos = pos + 2u64
+            },
+            .None => {
+                day = d1
+                pos = pos + 1u64
+            },
+        }
+    } else if d1 == 0u64 {
+        match ichi_digit_at(s.clone(), pos + 1u64) {
+            .Some(d2) => if d2 >= 1u64 && d2 <= 9u64 {
+                day = d2
+                pos = pos + 2u64
+            } else {
+                return Option.None
+            },
+            .None => return Option.None,
+        }
+    } else {
+        day = d1
+        pos = pos + 1u64
+    }
+    let h1: u64 = ichi_digit_at(s.clone(), pos)?
+    let hour: u64 = 0u64
+    if h1 == 2u64 {
+        match ichi_digit_at(s.clone(), pos + 1u64) {
+            .Some(h2) => if h2 <= 3u64 {
+                hour = 20u64 + h2
+                pos = pos + 2u64
+            } else {
+                hour = h1
+                pos = pos + 1u64
+            },
+            .None => {
+                hour = h1
+                pos = pos + 1u64
+            },
+        }
+    } else if h1 == 0u64 || h1 == 1u64 {
+        match ichi_digit_at(s.clone(), pos + 1u64) {
+            .Some(h2) => {
+                hour = 10u64 * h1 + h2
+                pos = pos + 2u64
+            },
+            .None => {
+                hour = h1
+                pos = pos + 1u64
+            },
+        }
+    } else {
+        hour = h1
+        pos = pos + 1u64
+    }
+    let mi1: u64 = ichi_digit_at(s.clone(), pos)?
+    let minute: u64 = 0u64
+    if mi1 <= 5u64 {
+        match ichi_digit_at(s.clone(), pos + 1u64) {
+            .Some(mi2) => {
+                minute = 10u64 * mi1 + mi2
+                pos = pos + 2u64
+            },
+            .None => {
+                minute = mi1
+                pos = pos + 1u64
+            },
+        }
+    } else {
+        minute = mi1
+        pos = pos + 1u64
+    }
+    let s1: u64 = ichi_digit_at(s.clone(), pos)?
+    let second: u64 = 0u64
+    if s1 == 6u64 {
+        match ichi_digit_at(s.clone(), pos + 1u64) {
+            .Some(s2) => if s2 <= 1u64 {
+                second = 60u64 + s2
+                pos = pos + 2u64
+            } else {
+                second = s1
+                pos = pos + 1u64
+            },
+            .None => {
+                second = s1
+                pos = pos + 1u64
+            },
+        }
+    } else if s1 <= 5u64 {
+        match ichi_digit_at(s.clone(), pos + 1u64) {
+            .Some(s2) => {
+                second = 10u64 * s1 + s2
+                pos = pos + 2u64
+            },
+            .None => {
+                second = s1
+                pos = pos + 1u64
+            },
+        }
+    } else {
+        second = s1
+        pos = pos + 1u64
+    }
+    if pos != s.len() {
+        return Option.None
+    }
+    if month < 1u64 || month > 12u64 || day < 1u64 || day > 31u64 || hour > 23u64 || minute > 59u64 || second > 59u64 {
+        return Option.None
+    }
+    Option.Some("${std.text.show(year)}${ichi_pad2(month)}${ichi_pad2(day)}")
+}
+
+priv fn ichi_upload_date(s: str) -> Option<str> {
+    match ichi_py_strptime_compact(s.clone()) {
+        .Some(v) => .Some(v),
+        .None => unified_strdate(s),
+    }
+}
+
+// Pure extraction from the clips API JSON; `ichinanalive_clip_extract` fetches it.
+pub fn ichinanalive_clip_parse(uploader_id: str, video_id: str, view_data: Json) -> Info {
+    let canonical: str = "https://17.live/profile/r/$uploader_id/clip/$video_id"
+    let uploader: Option<str> = ichi_user_first_str(view_data.clone(), "displayName", "name")
+    let formats: Vec<Info> = []
+    let video_url: str = ec_jget_str(view_data.clone(), "videoURL") ?? ""
+    if video_url.len() > 0u64 {
+        formats.push(ichi_make_format("video", video_url, -1i64, "mp4", "h264", "aac", canonical.clone(), .Some("https")))
+    }
+    let transcode_url: str = ec_jget_str(view_data.clone(), "transcodeURL") ?? ""
+    if transcode_url.len() > 0u64 {
+        formats.push(ichi_make_format("transcode", transcode_url, -1i64, "mp4", "h264", "aac", canonical.clone(), .Some("https")))
+    }
+    let src_url: str = ec_jget_str(view_data.clone(), "srcVideoURL") ?? ""
+    if src_url.len() > 0u64 {
+        formats.push(ichi_make_format("srcVideo", src_url, 1i64, "mp4", "h264", "aac", canonical.clone(), .Some("https")))
+    }
+    let fmts_json: Vec<Json> = []
+    for f in formats {
+        fmts_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    let title: str = match uploader.clone() {
+        .Some(u) => if u.len() > 0u64 { u } else { video_id.clone() },
+        .None => video_id.clone(),
+    }
+    info_set_str(mut info, "title", title)
+    info.set("formats", Json.list(fmts_json))
+    info_set_opt_str(mut info, "uploader", uploader)
+    info_set_str(mut info, "uploader_id", uploader_id)
+    info_set_opt_int(mut info, "like_count", ichi_jget_int(view_data.clone(), "likeCount"))
+    info_set_opt_int(mut info, "view_count", ichi_jget_int(view_data.clone(), "viewCount"))
+    info_set_opt_str(mut info, "thumbnail", ec_jget_str(view_data.clone(), "imageURL"))
+    info_set_opt_int(mut info, "duration", ichi_jget_int(view_data.clone(), "duration"))
+    info_set_opt_str(mut info, "description", ec_jget_str(view_data.clone(), "caption"))
+    let created: Option<str> = ichi_jget_scalar_str(view_data.clone(), "createdAt")
+    let upload_date: Option<str> = match created {
+        .Some(s) => ichi_upload_date(s),
+        .None => Option.None,
+    }
+    info_set_opt_str(mut info, "upload_date", upload_date)
+    info
+}
+
+pub fn ichinanalive_clip_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !ichinanalive_clip_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let uploader_id: str = re_text_named(ICHINANALIVE_CLIP_VALID_URL, url.clone(), "uploader_id") ?? ""
+    let video_id: str = re_text_named(ICHINANALIVE_CLIP_VALID_URL, url.clone(), "id") ?? ""
+    if uploader_id.len() == 0u64 || video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ICHINANALIVE_CLIP_IE_KEY, ICHINANALIVE_CLIP_IE_NAME)
+    let canonical: str = "https://17.live/profile/r/$uploader_id/clip/$video_id"
+    let headers: Vec<(str, str)> = [("Referer".clone(), canonical)]
+    let query: Vec<(str, Option<str>)> = []
+    let api_url: str = "https://api-dsa.17app.co/api/v1/clips/$video_id"
+    let view_opt: Option<Json> = ie.download_json_full(api_url, video_id.clone(), "JSON metadata", Option.None, true, headers, query)?
+    let view_data: Json = match view_opt {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download JSON metadata"),
+    }
+    ichinanalive_clip_parse(uploader_id, video_id, view_data)
+}
+
+// Pure metadata extraction from the VOD API JSON; formats are added by the extractor.
+pub fn ichinanalive_vod_parse_meta(video_id: str, json_data: Json) -> Info {
+    let info: Info = Info.new()
+    let vod_id: str = ec_jget_str(json_data.clone(), "vodID") ?? video_id.clone()
+    info_set_str(mut info, "id", vod_id)
+    match ec_jget_str(json_data.clone(), "title") {
+        .Some(v) => info_set_str(mut info, "title", v),
+        .None => {},
+    }
+    match ichi_user_field(json_data.clone(), "displayName") {
+        .Some(v) => info_set_str(mut info, "uploader", v),
+        .None => {},
+    }
+    match ichi_user_room_id_str(json_data.clone()) {
+        .Some(v) => info_set_str(mut info, "uploader_id", v),
+        .None => {},
+    }
+    match ichi_user_field(json_data.clone(), "name") {
+        .Some(v) => info_set_str(mut info, "channel", v),
+        .None => {},
+    }
+    match ichi_user_field(json_data.clone(), "userID") {
+        .Some(v) => info_set_str(mut info, "channel_id", v),
+        .None => {},
+    }
+    match ichi_jget_int(json_data.clone(), "likeCount") {
+        .Some(v) => info_set_int(mut info, "like_count", v),
+        .None => {},
+    }
+    match ichi_jget_int(json_data.clone(), "viewCount") {
+        .Some(v) => info_set_int(mut info, "view_count", v),
+        .None => {},
+    }
+    match ec_jget_str(json_data.clone(), "imageURL") {
+        .Some(v) => match url_or_none_local(.Some(v)) {
+            .Some(u) => info_set_str(mut info, "thumbnail", u),
+            .None => {},
+        },
+        .None => {},
+    }
+    match ichi_jget_int(json_data.clone(), "duration") {
+        .Some(v) => info_set_int(mut info, "duration", v),
+        .None => {},
+    }
+    match ec_jget_str(json_data.clone(), "description") {
+        .Some(v) => info_set_str(mut info, "description", v),
+        .None => {},
+    }
+    match ichi_jget_int(json_data.clone(), "createdAt") {
+        .Some(v) => info_set_int(mut info, "timestamp", v),
+        .None => {},
+    }
+    info
+}
+
+pub fn ichinanalive_vod_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !ichinanalive_vod_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(ICHINANALIVE_VOD_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ICHINANALIVE_VOD_IE_KEY, ICHINANALIVE_VOD_IE_NAME)
+    let api_url: str = "https://wap-api.17app.co/api/v1/vods/$video_id"
+    let json_data: Json = ie.download_json(api_url, video_id.clone(), "JSON metadata", Option.None)?
+    let info: Info = ichinanalive_vod_parse_meta(video_id.clone(), json_data.clone())
+    let vod_url: str = ec_jget_str(json_data.clone(), "vodURL") ?? ""
+    if vod_url.len() > 0u64 {
+        let no_headers: Vec<(str, str)> = []
+        let no_query: Vec<(str, Option<str>)> = []
+        let formats: Vec<Info> = ie.extract_m3u8_formats_opts(vod_url.clone(), video_id.clone(), .Some("mp4"), "m3u8_native", .None, false, true, no_headers, no_query)?
+        let fmts_json: Vec<Json> = []
+        for f in formats {
+            fmts_json.push(f.to_json())
+        }
+        info.set("formats", Json.list(fmts_json))
+    }
+    info
+}
+
+// Pure extraction from the live API JSON; `ichinanalive_extract` fetches it.
+pub fn ichinanalive_parse_live(video_id: str, view_data: Json) -> Info fails { DlpError } {
+    let canonical: str = "https://17.live/live/$video_id"
+    let uploader: Option<str> = ichi_user_first_str(view_data.clone(), "displayName", "openID")
+    let rtmp_urls: Vec<Json> = ec_jget_list(view_data.clone(), "rtmpUrls") ?? []
+    if rtmp_urls.len() == 0u64 {
+        fail DlpError.make(.Extractor, "unable to extract live URL information")
+    }
+    let formats: Vec<Info> = []
+    match j_as_object(rtmp_urls[0].clone()) {
+        .Some(obj) => {
+            for e in obj.entries() {
+                let name: str = e.0.clone()
+                let value: Json = e.1.clone()
+                match j_as_str(value) {
+                    .Some(v) => if v.starts_with("http") {
+                        let quality: i64 = -1i64
+                        if name.contains("web") {
+                            quality = quality - 1i64
+                        }
+                        if name.contains("High") {
+                            quality = quality + 4i64
+                        }
+                        if name.contains("Low") {
+                            quality = quality - 2i64
+                        }
+                        formats.push(ichi_make_format(name, v, quality, "flv", "h264", "aac", canonical.clone(), Option.None))
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    let fmts_json: Vec<Json> = []
+    for f in formats {
+        fmts_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    let title: str = match uploader.clone() {
+        .Some(u) => if u.len() > 0u64 { u } else { video_id.clone() },
+        .None => video_id.clone(),
+    }
+    info_set_str(mut info, "title", title)
+    info.set("formats", Json.list(fmts_json))
+    info_set_bool(mut info, "is_live", true)
+    info_set_opt_str(mut info, "uploader", uploader)
+    info_set_str(mut info, "uploader_id", video_id.clone())
+    info_set_opt_int(mut info, "like_count", ichi_jget_int(view_data.clone(), "receivedLikeCount"))
+    info_set_opt_int(mut info, "view_count", ichi_jget_int(view_data.clone(), "viewerCount"))
+    info_set_opt_str(mut info, "thumbnail", ec_jget_str(view_data.clone(), "coverPhoto"))
+    info_set_opt_str(mut info, "description", ec_jget_str(view_data.clone(), "caption"))
+    info_set_opt_int(mut info, "timestamp", ichi_jget_int(view_data.clone(), "beginTime"))
+    info
+}
+
+pub fn ichinanalive_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !ichinanalive_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(ICHINANALIVE_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let canonical: str = "https://17.live/live/$video_id"
+    let body: Vec<u8> = Vec.filled(1u64, 0u8)
+    let enter_req: HttpRequest = HttpRequest.post("https://api-dsa.17app.co/api/v1/lives/$video_id/enter")
+        .with_header("Referer", canonical.clone())
+        .with_body(body)
+        .with_allow_error_status(true)
+    let enter_resp: Option<HttpResponse> = try { .Some(HttpClient.fetch(enter_req)?) } catch { DlpError { .. } => Option.None }
+    match enter_resp {
+        .Some(resp) => {
+            let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+            let parsed: Result<Json, DlpError> = try { parse_json_local(text, true, true)? }
+            match parsed {
+                .Ok(enter) => {
+                    match ec_jget_str(enter, "message") {
+                        .Some(m) => {
+                            if m == "ended" {
+                                fail DlpError.make(.Extractor, "This live has ended.")
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .Err(_) => {},
+            }
+        },
+        .None => {},
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ICHINANALIVE_IE_KEY, ICHINANALIVE_IE_NAME)
+    let headers: Vec<(str, str)> = [("Referer".clone(), canonical)]
+    let query: Vec<(str, Option<str>)> = []
+    let api_url: str = "https://api-dsa.17app.co/api/v1/lives/$video_id"
+    let view_opt: Option<Json> = ie.download_json_full(api_url, video_id.clone(), "JSON metadata", Option.None, true, headers, query)?
+    let view_data: Json = match view_opt {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download JSON metadata"),
+    }
+    ichinanalive_parse_live(video_id, view_data)?
+}

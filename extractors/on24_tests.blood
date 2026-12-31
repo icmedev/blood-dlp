@@ -1,0 +1,71 @@
+namespace bdlp
+
+// Offline tests for the On24 extractor (fixture: fixtures/extractors/on24/).
+
+priv const ON24_TEST_URL: str = "https://event.on24.com/eventRegistration/console/EventConsoleApollo.jsp?uimode=nextgeneration&eventid=2197467&sessionid=1&key=5DF57BE53237F36A43B478DD36277A84&contenttype=A&eventuserid=305999&playerwidth=1000&playerheight=650&caller=previewLobby&text_language_id=en&format=fhaudio&newConsole=false"
+
+priv fn on24_fixture_json() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/on24/req-01.json")?
+}
+
+test "on24: URL matching" {
+    assert on24_suitable(ON24_TEST_URL)
+    assert on24_suitable("https://event.on24.com/wcc/r/2639291/82829018E813065A122363877975752E?mode=login&email=johnsmith@gmail.com")
+    assert on24_suitable("https://event.on24.com/eventRegistration/EventLobbyServlet?target=reg20.jsp&eventid=3543176&key=BC0F6B968B67C34B50D461D40FDB3E18&groupId=3143628")
+    assert on24_suitable("https://event.on24.com/eventRegistration/console/apollox/mainEvent?&eventid=4843671&sessionid=1&key=4EAC9B5C564CC98FF29E619B06A2F743&mode=launch")
+    assert !on24_suitable("https://event.on24.com/eventRegistration/console/EventConsoleApollo.jsp?eventid=123&key=SHORT")
+    assert !on24_suitable("https://example.com/wcc/r/2639291/82829018E813065A122363877975752E")
+}
+
+test "on24: extract_from_json against captured fixture" {
+    provide { std.sys.Host } {
+        let text: str = on24_fixture_json()?
+        let data: Json = parse_json_local(text, true, true)?
+        let info: Info = on24_extract_from_json(ON24_TEST_URL, "2197467", "5DF57BE53237F36A43B478DD36277A84", data)?
+        assert info.get_str("id") == .Some("2197467")
+        assert info.get_str("title") == .Some("Pearson Test of English General/Pearson English International Certificate Teacher Training Guide")
+        assert info.get_i64("timestamp") == .Some(1582149600i64)
+        assert info.get_i64("view_count") == .Some(0i64)
+        assert info.get_str("webpage_url") == .Some("https://event.on24.com/wcc/r/2197467/5DF57BE53237F36A43B478DD36277A84")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f.get_str("format_id") == .Some("audio")
+                assert f.get_str("ext") == .Some("wav")
+                assert f.get_str("vcodec") == .Some("none")
+                assert f.get_str("acodec") == .Some("wav")
+                assert f.get_str("language") == .Some("en")
+                assert f.get_str("url") == .Some("https://event.on24.com/media/news/corporatevideo/events/21/97/46/7/rt/108789828.wav")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "on24: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/on24") } {
+        let info: Info = on24_extract(ON24_TEST_URL)?
+        assert info.get_str("id") == .Some("2197467")
+        assert info.get_str("title") == .Some("Pearson Test of English General/Pearson English International Certificate Teacher Training Guide")
+        assert info.get_i64("timestamp") == .Some(1582149600i64)
+        assert info.get_str("webpage_url") == .Some("https://event.on24.com/wcc/r/2197467/5DF57BE53237F36A43B478DD36277A84")
+        match suitable_extractor(ON24_TEST_URL) {
+            .Some(d) => assert d.ie_key == "On24",
+            .None => assert false,
+        }
+    }
+}
+
+test "on24: rejects unsupported URL" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ok: bool = try {
+            let _ = on24_extract("https://example.com/wcc/r/1/2")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}

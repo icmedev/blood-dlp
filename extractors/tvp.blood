@@ -1,0 +1,326 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="TVP" name="tvp" suitable="tvp_suitable" extract="tvp_extract" valid_url="https?://(?:[^/]+\\.)?(?:tvp(?:parlament)?\\.(?:pl|info)|tvpworld\\.com|swipeto\\.pl)/(?:[^/]+/)*(?P<id>\\d+)(?:[/?#]|$)"
+//
+// Port of yt_dlp/extractor/tvp.py (TVPIE).
+// Upstream test: https://jp2.tvp.pl/46925618/filmy
+// Handles the Vue client-rendered portal pages (window.__videoData / __newsData / __websiteData /
+// __directoryData), the classic server-rendered iframe embeds, and redirects into VOD pages.
+
+pub const TVP_IE_KEY: str = "TVP"
+pub const TVP_IE_NAME: str = "tvp"
+pub const TVP_VALID_URL: str = "https?://(?:[^/]+\\.)?(?:tvp(?:parlament)?\\.(?:pl|info)|tvpworld\\.com|swipeto\\.pl)/(?:[^/]+/)*(?P<id>\\d+)(?:[/?#]|$)"
+pub const TVP_VOD_SERIES_VALID_URL: str = "https?://vod\\.tvp\\.pl/[a-z\\d-]+,\\d+/[a-z\\d-]+-odcinki,(?P<id>\\d+)(?:\\?[^#]+)?(?:#.+)?$"
+pub const TVP_VOD_VIDEO_VALID_URL: str = "https?://vod\\.tvp\\.pl/(?P<category>[a-z\\d-]+,\\d+)/[a-z\\d-]+(?:-odcinki,\\d+/odcinek--?\\d+,S-?\\d+E-?\\d+)?,(?P<id>\\d+)/?(?:[?#]|$)"
+pub const TVP_VUE_DATA_RE: str = "window\\.__(?:video|news|website|directory)Data\\s*="
+pub const TVP_VUE_VIDEO_DATA_RE: str = "window\\.__(?:news|video)Data\\s*=\\s*(\\{(?:.|\\s)+?})\\s*;"
+pub const TVP_VUE_WEBSITE_DATA_RE: str = "window\\.__(?:website|directory)Data\\s*=\\s*(\\{(?:.|\\s)+?});"
+pub const TVP_IFRAME_EMBED_ID_RE: str = "<iframe[^>]+src=\"[^\"]*?embed\\.php\\?(?:[^&]+&)*ID=(\\d+)"
+pub const TVP_IFRAME_OBJECT_ID_RE: str = "<iframe[^>]+src=\"[^\"]*?object_id=(\\d+)"
+pub const TVP_OBJECT_ID_JS_RE: str = "object_id\\s*:\\s*'(\\d+)'"
+pub const TVP_DATA_VIDEO_ID_RE: str = "data-video-id=\"(\\d+)\""
+pub const TVP_ABC_INIT_RE: str = "<script>\\s*tvpabc\\.video\\.init\\(\\s*\\d+,\\s*(\\d+)\\s*\\)\\s*</script>"
+
+pub fn tvp_suitable(url: str) -> bool {
+    re_is_match(TVP_VALID_URL, url)
+}
+
+pub fn tvp_vod_series_suitable(url: str) -> bool {
+    re_is_match(TVP_VOD_SERIES_VALID_URL, url)
+}
+
+pub fn tvp_vod_video_suitable(url: str) -> bool {
+    re_is_match(TVP_VOD_VIDEO_VALID_URL, url)
+}
+
+priv fn tvp_str_or_none(v: Option<Json>) -> Option<str> {
+    match v {
+        .Some(Json.Str { v }) => .Some(v.clone()),
+        .Some(Json.Num { text, .. }) => .Some(text.clone()),
+        .Some(_) => Option.None,
+        .None => Option.None,
+    }
+}
+
+priv fn tvp_int_or_none(v: Option<Json>) -> Option<i64> {
+    match v {
+        .Some(Json.Num { text, is_int }) => {
+            if is_int {
+                ec_parse_i64_opt(text.clone())
+            } else {
+                match ec_parse_f64_opt(text.clone()) {
+                    .Some(f) => .Some(f.to_i64()),
+                    .None => ec_parse_i64_opt(text.clone()),
+                }
+            }
+        },
+        .Some(Json.Str { v }) => ec_parse_i64_opt(v.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn tvp_parse_js_json(text: str) -> Option<Json> {
+    let first: Result<Json, DlpError> = try { parse_json_local(text.clone(), true, true)? }
+    match first {
+        .Ok(v) => return .Some(v),
+        .Err(_) => {},
+    }
+    let second: Result<Json, DlpError> = try { parse_json_local(js_to_json_local(text.clone()), true, true)? }
+    match second {
+        .Ok(v) => .Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn tvp_parse_vue_website_data(webpage: str) -> Option<Json> {
+    match re_text_idx(TVP_VUE_WEBSITE_DATA_RE, webpage, 1u64) {
+        .Some(js) => tvp_parse_js_json(js),
+        .None => Option.None,
+    }
+}
+
+priv fn tvp_nonempty_value(v: Option<Json>) -> bool {
+    match v {
+        .Some(Json.Null) => false,
+        .Some(Json.Str { v }) => v.len() > 0u64,
+        .Some(Json.Bool { v }) => v,
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn tvp_extract_vue_video(video_data: Json, page_id: Option<str>) -> Info fails { DlpError } {
+    let data: Json = match video_data {
+        Json.Str { v } => match tvp_parse_js_json(v.clone()) {
+            .Some(parsed) => parsed,
+            .None => fail DlpError.make(.Extractor, "Unable to parse video data"),
+        },
+        other => other.clone(),
+    }
+    let thumbnails: Vec<Json> = []
+    let image: Json = match j_obj_get(data.clone(), "image") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    if tvp_nonempty_value(.Some(image.clone())) {
+        let image_items: Vec<Json> = match image.clone() {
+            Json.List { items } => items.clone(),
+            _ => [image.clone()].to_vec(),
+        }
+        for thumb in image_items {
+            match tvp_str_or_none(j_obj_get(thumb.clone(), "url")) {
+                .Some(u) => {
+                    let t: Info = Info.new()
+                    t.set("url", Json.str(u))
+                    thumbnails.push(t.to_json())
+                },
+                .None => {},
+            }
+        }
+    }
+    let kind: str = ec_jget_str(data.clone(), "type") ?? ""
+    let is_website: bool = kind == "website"
+    let raw_id: Option<Json> = j_obj_get(data.clone(), "_id")
+    let effective_id: Option<Json> = if tvp_nonempty_value(raw_id.clone()) {
+        raw_id
+    } else {
+        match page_id {
+            .Some(p) => .Some(Json.str(p)),
+            .None => Option.None,
+        }
+    }
+    let id_opt: Option<str> = tvp_str_or_none(effective_id.clone())
+    let url: str = if is_website {
+        ec_jget_str(data.clone(), "url") ?? ""
+    } else {
+        "tvp:${id_opt ?? ""}"
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url_transparent"))
+    info_set_opt_str(mut info, "id", id_opt.clone())
+    info_set_str(mut info, "url", url)
+    let iek: str = if is_website { "TVP" } else { "TVPEmbed" }
+    info_set_str(mut info, "ie_key", iek)
+    info_set_opt_str(mut info, "title", tvp_str_or_none(j_obj_get(data.clone(), "title")))
+    info_set_opt_str(mut info, "description", tvp_str_or_none(j_obj_get(data.clone(), "lead")))
+    info_set_opt_int(mut info, "timestamp", tvp_int_or_none(j_obj_get(data.clone(), "release_date_long")))
+    info_set_opt_int(mut info, "duration", tvp_int_or_none(j_obj_get(data.clone(), "duration")))
+    info.set("thumbnails", Json.list(thumbnails))
+    info
+}
+
+priv fn tvp_vue_entries_from_data(website_data: Json) -> Vec<Json> fails { DlpError } {
+    let entries: Vec<Json> = []
+    match j_obj_get(website_data.clone(), "latestVideo") {
+        .Some(lv) => {
+            if tvp_nonempty_value(.Some(lv.clone())) {
+                entries.push(tvp_extract_vue_video(lv.clone(), Option.None)?.to_json())
+            }
+        },
+        .None => {},
+    }
+    let videos: Vec<Json> = match j_obj_get(website_data.clone(), "videos") {
+        .Some(Json.List { items }) => items.clone(),
+        _ => [],
+    }
+    for video in videos {
+        entries.push(tvp_extract_vue_video(video.clone(), Option.None)?.to_json())
+    }
+    let items: Vec<Json> = match j_obj_get(website_data.clone(), "items") {
+        .Some(Json.List { items }) => items.clone(),
+        _ => [],
+    }
+    for item in items {
+        entries.push(tvp_extract_vue_video(item.clone(), Option.None)?.to_json())
+    }
+    entries
+}
+
+priv fn tvp_vue_has_entries(website_data: Json) -> bool {
+    let videos_len: u64 = match j_obj_get(website_data.clone(), "videos") {
+        .Some(Json.List { items }) => items.len(),
+        _ => 0u64,
+    }
+    let items_len: u64 = match j_obj_get(website_data.clone(), "items") {
+        .Some(Json.List { items }) => items.len(),
+        _ => 0u64,
+    }
+    videos_len > 0u64 || items_len > 0u64
+}
+
+priv fn tvp_vuejs_entries(url: str, website_data: Json, page_id: str) -> Vec<Json> needs { HttpClient } fails { DlpError } {
+    let entries: Vec<Json> = tvp_vue_entries_from_data(website_data.clone())?
+    let total: Option<i64> = tvp_int_or_none(j_obj_get(website_data.clone(), "items_total_count"))
+    let per_page: Option<i64> = tvp_int_or_none(j_obj_get(website_data.clone(), "items_per_page"))
+    let needs_pages: bool = match total {
+        .Some(t) => match per_page {
+            .Some(p) => t > p,
+            .None => false,
+        },
+        .None => false,
+    }
+    if needs_pages {
+        let ie: InfoExtractor = InfoExtractor.new(TVP_IE_KEY, TVP_IE_NAME)
+        let page: i64 = 2i64
+        let stop: bool = false
+        while !stop && page <= 1000i64 {
+            let query: Vec<(str, Option<str>)> = [("page", Option.Some(std.text.show(page)))].to_vec()
+            let page_webpage: str = ie.download_webpage_full(url.clone(), page_id.clone(), "Downloading page #${page}", Option.None, true, [], query)? ?? ""
+            match tvp_parse_vue_website_data(page_webpage) {
+                .Some(page_data) => {
+                    if !tvp_vue_has_entries(page_data.clone()) {
+                        stop = true
+                    } else {
+                        let more: Vec<Json> = tvp_vue_entries_from_data(page_data)?
+                        for e in more {
+                            entries.push(e.clone())
+                        }
+                    }
+                },
+                .None => stop = true,
+            }
+            page += 1i64
+        }
+    }
+    entries
+}
+
+pub fn tvp_extract_vue_page(url: str, webpage: str, page_id: str) -> Info needs { HttpClient } fails { DlpError } {
+    match re_text_idx(TVP_VUE_VIDEO_DATA_RE, webpage.clone(), 1u64) {
+        .Some(video_js) => {
+            match tvp_parse_js_json(video_js) {
+                .Some(video_data) => return tvp_extract_vue_video(video_data, Option.Some(page_id.clone()))?,
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match tvp_parse_vue_website_data(webpage) {
+        .Some(website_data) => {
+            let entries: Vec<Json> = tvp_vuejs_entries(url, website_data.clone(), page_id.clone())?
+            let pl: Info = Info.new()
+            pl.set("_type", Json.str("playlist"))
+            info_set_str(mut pl, "id", page_id)
+            info_set_opt_str(mut pl, "title", tvp_str_or_none(j_obj_get(website_data.clone(), "title")))
+            info_set_opt_str(mut pl, "description", tvp_str_or_none(j_obj_get(website_data.clone(), "lead")))
+            pl.set("entries", Json.list(entries))
+            pl
+        },
+        .None => fail DlpError.make(.Extractor, "Could not extract video/website data"),
+    }
+}
+
+pub fn tvp_classic_extract_from_html(webpage: str, page_id: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(TVP_IE_KEY, TVP_IE_NAME)
+    let patterns: Vec<str> = [
+        TVP_IFRAME_EMBED_ID_RE.clone(),
+        TVP_IFRAME_OBJECT_ID_RE.clone(),
+        TVP_OBJECT_ID_JS_RE.clone(),
+        TVP_DATA_VIDEO_ID_RE.clone(),
+        TVP_ABC_INIT_RE.clone(),
+    ]
+    let video_id: str = page_id.clone()
+    let found: bool = false
+    for pat in patterns {
+        if found {
+            continue
+        }
+        match re_text_idx(pat.clone(), webpage.clone(), 1u64) {
+            .Some(v) => {
+                video_id = v
+                found = true
+            },
+            .None => {},
+        }
+    }
+    let og_desc: Option<str> = ie.og_search_description(webpage.clone(), Option.None, false)?
+    let description: Option<str> = match og_desc {
+        .Some(d) => .Some(d),
+        .None => {
+            if webpage.contains("//s.tvp.pl/files/portal/v") {
+                ie.html_search_meta("description", webpage.clone(), Option.None, false)?
+            } else {
+                Option.None
+            }
+        },
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url_transparent"))
+    info_set_str(mut info, "url", "tvp:${video_id}")
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_str(mut info, "thumbnail", ie.og_search_thumbnail(webpage.clone(), Option.None, false)?)
+    info_set_str(mut info, "ie_key", "TVPEmbed")
+    info
+}
+
+priv fn tvp_url_result(url: str, ie_key: str, video_id: str) -> Info {
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url"))
+    info.set("url", Json.str(url))
+    info.set("ie_key", Json.str(ie_key))
+    info.set("id", Json.str(video_id))
+    info
+}
+
+pub fn tvp_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !tvp_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let page_id: str = re_text_named(TVP_VALID_URL, url.clone(), "id") ?? ""
+    if page_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(TVP_IE_KEY, TVP_IE_NAME)
+    let (webpage, resp) = ie.download_webpage_handle(url.clone(), page_id.clone(), "webpage")?
+    let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { url.clone() }
+    if tvp_vod_series_suitable(final_url.clone()) {
+        return tvp_url_result(final_url, "TVPVODSeries", page_id)
+    }
+    if tvp_vod_video_suitable(final_url.clone()) {
+        return tvp_url_result(final_url, "TVPVODVideo", page_id)
+    }
+    if re_is_match(TVP_VUE_DATA_RE, webpage.clone()) {
+        return tvp_extract_vue_page(url, webpage, page_id)?
+    }
+    tvp_classic_extract_from_html(webpage, page_id)?
+}

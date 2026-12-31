@@ -1,0 +1,82 @@
+namespace bdlp
+
+// Offline tests for the CommonMistakes guard extractors (Blob, CommonMistakes, UnicodeBOM).
+// Fixture: fixtures/extractors/unicodebom/ (BOM-prefixed Wikimedia URL, 1 API request).
+
+priv const BOM_URL: str = "\u{FEFF}https://commons.wikimedia.org/wiki/File:Die_Temperaturkurve_der_Erde_(ZDF,_Terra_X)_720p_HD_50FPS.webm"
+
+test "commonmistakes: URL matching" {
+    assert blob_suitable("blob:https://www.youtube.com/4eb3d090-a761-46e6-8083-c32016a36e3b")
+    assert !blob_suitable("https://www.youtube.com/watch?v=YE7VzlLtp-4")
+    assert commonmistakes_suitable("url")
+    assert commonmistakes_suitable("URL")
+    assert commonmistakes_suitable("yt-dlp")
+    assert !commonmistakes_suitable("https://example.com/watch")
+    assert unicodebom_suitable("\u{FEFF}http://www.youtube.com/watch?v=YE7VzlLtp-4")
+    assert !unicodebom_suitable("http://www.youtube.com/watch?v=YE7VzlLtp-4")
+}
+
+test "commonmistakes: unicodebom strips the leading BOM" {
+    assert unicodebom_strip("\u{FEFF}http://www.youtube.com/watch?v=YE7VzlLtp-4") == .Some("http://www.youtube.com/watch?v=YE7VzlLtp-4")
+    assert unicodebom_strip("http://www.youtube.com/watch?v=YE7VzlLtp-4") is .None
+}
+
+test "commonmistakes: blob extract explains the blob URL" {
+    let failed: bool = try {
+        let _ = blob_extract("blob:https://www.youtube.com/4eb3d090-a761-46e6-8083-c32016a36e3b")?
+        false
+    } catch { DlpError { .. } => true }
+    assert failed
+}
+
+test "commonmistakes: commonmistakes extract explains the mistake" {
+    let failed: bool = try {
+        let _ = commonmistakes_extract("url")?
+        false
+    } catch { DlpError { .. } => true }
+    assert failed
+}
+
+test "commonmistakes: unicodebom extract returns a url redirect" {
+    provide { std.sys.Host } {
+        let info: Info = unicodebom_extract("\u{FEFF}https://example.com/watch?v=1")?
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("url") == .Some("https://example.com/watch?v=1")
+    }
+}
+
+test "commonmistakes: unicodebom extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/unicodebom") } {
+        let info: Info = unicodebom_extract(BOM_URL)?
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("url") == .Some("https://commons.wikimedia.org/wiki/File:Die_Temperaturkurve_der_Erde_(ZDF,_Terra_X)_720p_HD_50FPS.webm")
+    }
+}
+
+test "commonmistakes: registry dispatch" {
+    match suitable_extractor("blob:https://www.youtube.com/4eb3d090-a761-46e6-8083-c32016a36e3b") {
+        .Some(d) => assert d.ie_key == "Blob",
+        .None => assert false,
+    }
+    match suitable_extractor("url") {
+        .Some(d) => assert d.ie_key == "CommonMistakes",
+        .None => assert false,
+    }
+    match suitable_extractor("yt-dlp") {
+        .Some(d) => assert d.ie_key == "CommonMistakes",
+        .None => assert false,
+    }
+    match suitable_extractor(BOM_URL) {
+        .Some(d) => assert d.ie_key == "UnicodeBOM",
+        .None => assert false,
+    }
+    match suitable_extractor("\u{FEFF}https://example.com/watch?v=1") {
+        .Some(d) => assert d.ie_key == "UnicodeBOM",
+        .None => assert false,
+    }
+    assert registry_suitable("UnicodeBOM", "\u{FEFF}http://www.youtube.com/watch?v=YE7VzlLtp-4")
+    match suitable_extractor("https://example.com/watch?v=1") {
+        .Some(d) => assert d.ie_key == "Generic",
+        .None => assert false,
+    }
+}

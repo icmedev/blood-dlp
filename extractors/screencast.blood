@@ -1,0 +1,145 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Screencast" name="Screencast" suitable="screencast_suitable" extract="screencast_extract" valid_url="https?://(?:www\\.)?screencast\\.com/t/(?P<id>[a-zA-Z0-9]+)"
+//
+// Port of yt_dlp/extractor/screencast.py (ScreencastIE).
+// Upstream test: http://www.screencast.com/t/3ZEjQXlT
+
+pub const SCREENCAST_IE_KEY: str = "Screencast"
+pub const SCREENCAST_IE_NAME: str = "Screencast"
+pub const SCREENCAST_VALID_URL: str = "https?://(?:www\\.)?screencast\\.com/t/(?P<id>[a-zA-Z0-9]+)"
+
+pub fn screencast_suitable(url: str) -> bool {
+    re_is_match(SCREENCAST_VALID_URL, url)
+}
+
+// `urllib.parse.quote(s)` with the default `safe='/'`.
+priv fn screencast_quote(s: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out: Vec<str> = []
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let keep: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 || b == 47u8
+        if keep {
+            out.push(sslice(s.clone(), i, i + 1u64))
+        } else {
+            let hi: u64 = (b / 16u8).to_u64()
+            let lo: u64 = (b % 16u8).to_u64()
+            out.push("%${hex[hi..hi + 1u64].clone()}${hex[lo..lo + 1u64].clone()}")
+        }
+    }
+    std.text.join(out, "")
+}
+
+// `urllib.parse.parse_qs(flash_vars_s)` lookup for the first `content` value.
+priv fn screencast_flash_content(flash_vars_s: str) -> Option<str> {
+    let pairs: Vec<(str, Vec<str>)> = parse_qs_raw(flash_vars_s, false)
+    for pair in pairs {
+        if pair.0 == "content" && pair.1.len() > 0u64 {
+            return .Some(pair.1[0].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn screencast_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(SCREENCAST_IE_KEY, SCREENCAST_IE_NAME)
+    let video_id: str = re_text_named(SCREENCAST_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_url_opt: Option<str> = ie.html_search_regex("<embed name=\"Video\".*?src=\"([^\"]+)\"", webpage.clone(), "QuickTime embed", Option.None, false)?
+    if video_url_opt is .None {
+        let flash_vars_direct: Option<str> = ie.html_search_regex("<param name=\"flashVars\" value=\"([^\"]+)\"", webpage.clone(), "flash vars", Option.None, false)?
+        let flash_vars_s: Option<str> = match flash_vars_direct {
+            .Some(fvs) => .Some(fvs),
+            .None => match ie.html_search_regex("<param name=\"initParams\" value=\"([^\"]+)\"", webpage.clone(), "flash vars", Option.None, false)? {
+                .Some(s) => .Some(s.replace(",", "&")),
+                .None => Option.None,
+            },
+        }
+        match flash_vars_s {
+            .Some(fvs) => match screencast_flash_content(fvs) {
+                .Some(content) => {
+                    let quoted: str = screencast_quote(content)
+                    video_url_opt = .Some(quoted.replace("http%3A", "http:"))
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    if video_url_opt is .None {
+        match ie.html_search_meta("og:video", webpage.clone(), Option.None, false)? {
+            .Some(video_meta) => {
+                match ie.search_regex("src=(.*?)(?:$|&)", video_meta, "meta tag video URL", Option.None, false)? {
+                    .Some(u) => video_url_opt = .Some(u),
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    if video_url_opt is .None {
+        match ie.html_search_regex("MediaContentUrl[\"']\\s*:\\s*[\"'](?P<url>[^\"']+)[\"']", webpage.clone(), "video url", Option.None, false)? {
+            .Some(u) => video_url_opt = .Some(u),
+            .None => {},
+        }
+    }
+    if video_url_opt is .None {
+        video_url_opt = ie.html_search_meta("og:video", webpage.clone(), Option.None, false)?
+    }
+    let video_url: str = match video_url_opt {
+        .Some(u) => u,
+        .None => fail DlpError.make(.Extractor, "Cannot find video"),
+    }
+    let title_opt: Option<str> = ie.og_search_title(webpage.clone(), Option.None, false)?
+    let title: str = match title_opt {
+        .Some(t) => t,
+        .None => {
+            let p1: Option<str> = ie.html_search_regex("<b>Title:</b> ([^<]+)</div>", webpage.clone(), "title", Option.None, false)?
+            match p1 {
+                .Some(t) => t,
+                .None => {
+                    let p2: Option<str> = ie.html_search_regex("class=\"tabSeperator\">></span><span class=\"tabText\">(.+?)<", webpage.clone(), "title", Option.None, false)?
+                    match p2 {
+                        .Some(t) => t,
+                        .None => match ie.html_search_regex("<title>([^<]+)</title>", webpage.clone(), "title", Option.None, true)? {
+                            .Some(t) => t,
+                            .None => fail DlpError.make(.Extractor, "Unable to extract title"),
+                        },
+                    }
+                },
+            }
+        },
+    }
+    let thumbnail: str = match ie.og_search_thumbnail(webpage.clone(), Option.None, true)? {
+        .Some(t) => t,
+        .None => fail DlpError.make(.Extractor, "Unable to extract OpenGraph image"),
+    }
+    let desc_opt: Option<str> = ie.og_search_description(webpage.clone(), Option.None, false)?
+    let description: str = match desc_opt {
+        .Some(d) => d,
+        .None => match ie.html_search_meta("description", webpage.clone(), Option.None, true)? {
+            .Some(d) => d,
+            .None => fail DlpError.make(.Extractor, "Unable to extract description"),
+        },
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_str(mut info, "url", video_url)
+    info_set_str(mut info, "title", title)
+    info_set_str(mut info, "description", description)
+    info_set_str(mut info, "thumbnail", thumbnail)
+    info
+}
+
+pub fn screencast_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !screencast_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(SCREENCAST_IE_KEY, SCREENCAST_IE_NAME)
+    let video_id: str = re_text_named(SCREENCAST_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), video_id, "webpage")?
+    screencast_extract_from_html(url, webpage)?
+}

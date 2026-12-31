@@ -1,0 +1,87 @@
+namespace bdlp
+
+// Offline tests for the CTVNews extractor (fixture: fixtures/extractors/ctvnews/).
+
+priv const CTV_URL: str = "https://barrie.ctvnews.ca/video/c3030933-here_s-what_s-making-news-for-nov--15?binId=1272429"
+
+test "ctvnews: URL matching" {
+    assert ctvnews_suitable("http://www.ctvnews.ca/video?clipId=901995")
+    assert ctvnews_suitable("https://barrie.ctvnews.ca/video/c3030933-here_s-what_s-making-news-for-nov--15?binId=1272429")
+    assert ctvnews_suitable("http://www.ctvnews.ca/video?playlistId=1.2966224")
+    assert ctvnews_suitable("http://www.ctvnews.ca/video?binId=1.2876780")
+    assert ctvnews_suitable("https://www.ctvnews.ca/it-s-been-23-years-since-toronto-called-in-the-army-after-a-major-snowstorm-1.5736957")
+    assert ctvnews_suitable("https://www.ctvnews.ca/business/respondents-to-bank-of-canada-questionnaire-largely-oppose-creating-a-digital-loonie-1.6665797")
+    assert ctvnews_suitable("https://stox.ctvnews.ca/video-gallery?clipId=582589")
+    assert ctvnews_suitable("https://ottawa.ctvnews.ca/features/regional-contact/regional-contact-archive?binId=1.1164587#3023759")
+    assert ctvnews_suitable("http://www.ctvnews.ca/1.810401")
+    assert ctvnews_suitable("http://www.ctvnews.ca/canadiens-send-p-k-subban-to-nashville-in-blockbuster-trade-1.2967231")
+    assert ctvnews_suitable("http://vancouverisland.ctvnews.ca/video?clipId=761241")
+    assert !ctvnews_suitable("https://www.ctvnews.ca/")
+    assert !ctvnews_suitable("https://www.ctvnews.ca/video")
+    assert !ctvnews_suitable("https://example.com/video?clipId=901995")
+}
+
+test "ctvnews: page id extraction" {
+    assert ctvnews_match_id("http://www.ctvnews.ca/video?clipId=901995") == .Some("901995")
+    assert ctvnews_match_id("https://barrie.ctvnews.ca/video/c3030933-here_s-what_s-making-news-for-nov--15?binId=1272429") == .Some("3030933")
+    assert ctvnews_match_id("http://www.ctvnews.ca/video?playlistId=1.2966224") == .Some("1.2966224")
+    assert ctvnews_match_id("http://www.ctvnews.ca/video?binId=1.2876780") == .Some("1.2876780")
+    assert ctvnews_match_id("https://www.ctvnews.ca/it-s-been-23-years-since-toronto-called-in-the-army-after-a-major-snowstorm-1.5736957") == .Some("1.5736957")
+    assert ctvnews_match_id("https://www.ctvnews.ca/business/respondents-to-bank-of-canada-questionnaire-largely-oppose-creating-a-digital-loonie-1.6665797") == .Some("1.6665797")
+    assert ctvnews_match_id("https://stox.ctvnews.ca/video-gallery?clipId=582589") == .Some("582589")
+    assert ctvnews_match_id("https://ottawa.ctvnews.ca/features/regional-contact/regional-contact-archive?binId=1.1164587#3023759") == .Some("3023759")
+    assert ctvnews_match_id("http://www.ctvnews.ca/1.810401") == .Some("1.810401")
+    assert ctvnews_match_id("http://www.ctvnews.ca/canadiens-send-p-k-subban-to-nashville-in-blockbuster-trade-1.2967231") == .Some("1.2967231")
+    assert ctvnews_match_id("http://vancouverisland.ctvnews.ca/video?clipId=761241") == .Some("761241")
+}
+
+test "ctvnews: clip id parsing from page HTML" {
+    let a: Vec<str> = ctvnews_clip_ids_from_html("<script>clip.id = 3030933; clip.id = 3030934; clip.id = 3030933;</script>")
+    assert a.len() == 2u64
+    assert a[0] == "3030933"
+    assert a[1] == "3030934"
+    let b: Vec<str> = ctvnews_clip_ids_from_html("<a onclick=\"getAuthStates(&quot;2695026,2695027&quot;)\">x</a><script>getAuthStates(\"2695026,2695027\");</script>")
+    assert b.len() == 2u64
+    assert b[0] == "2695026"
+    assert b[1] == "2695027"
+    let c: Vec<str> = ctvnews_clip_ids_from_html("<jasper-player-container axis-ids='[{\"axisId\": 3023759}, {\"axisId\": \"3023760\"}]'></jasper-player-container>")
+    assert c.len() == 2u64
+    assert c[0] == "3023759"
+    assert c[1] == "3023760"
+    let d: Vec<str> = ctvnews_clip_ids_from_html("<html><body>no clips</body></html>")
+    assert d.len() == 0u64
+}
+
+test "ctvnews: extract via fixture replay layer (resolves 9c9media clip)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/ctvnews") } {
+        let info: Info = ctvnews_extract(CTV_URL)?
+        assert info.get_str("id") == .Some("3030933")
+        assert info.get_str("title") == .Some("Here’s what’s making news for Nov. 15")
+        assert info.get_str("description") == .Some("Here are the top stories we’re working on for CTV News at 11 for Nov. 15")
+        assert info.get_str("series") == .Some("CTV News Barrie Story Archive")
+        assert info.get_str("season") == .Some("Season 0")
+        assert info.get_i64("season_number") == .Some(0i64)
+        assert info.get_str("season_id") == .Some("58104")
+        assert info.get_i64("timestamp") == .Some(1731722452i64)
+        assert info.get_str("webpage_url") == .Some("9c9media:ctvnews_web:3030933")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 23u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("hls-aac/96000-English")
+            },
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, .. }) => assert keys.contains("en"),
+            _ => assert false,
+        }
+    }
+}
+
+test "ctvnews: registry dispatch" {
+    match suitable_extractor(CTV_URL) {
+        .Some(d) => assert d.ie_key == "CTVNews",
+        .None => assert false,
+    }
+}

@@ -1,0 +1,426 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="AMCNetworks" name="AMCNetworks" suitable="amcnetworks_suitable" extract="amcnetworks_extract" valid_url="https?://(?:www\\.)?(?:amc|bbcamerica|ifc|(?:we|sundance)tv)\\.com/(?P<id>(?:movies|shows(?:/[^/?#]+)+)/[^/?#&]+)"
+//
+// Port of yt_dlp/extractor/amcnetworks.py (AMCNetworksIE).
+// Upstream test: https://www.amc.com/shows/dark-winds/videos/dark-winds-a-look-at-season-3--1072027
+// Reads the page's `window.initialData` blob and resolves the embedded Brightcove video through a
+// local BrightcoveNew player helper (BrightcoveNewIE is not registered in this package).
+
+pub const AMCNETWORKS_IE_KEY: str = "AMCNetworks"
+pub const AMCNETWORKS_IE_NAME: str = "AMCNetworks"
+pub const AMCNETWORKS_VALID_URL: str = "https?://(?:www\\.)?(?:amc|bbcamerica|ifc|(?:we|sundance)tv)\\.com/(?P<id>(?:movies|shows(?:/[^/?#]+)+)/[^/?#&]+)"
+pub const AMCNETWORKS_INITIAL_DATA_RE: str = "window\\.initialData\\s*=\\s*JSON\\.parse\\(String\\.raw`"
+pub const BRIGHTCOVE_NEW_VALID_URL: str = "https?://players\\.brightcove\\.net/(?P<account_id>\\d+)/(?P<player_id>[^/]+)_(?P<embed>[^/]+)/index\\.html\\?.*(?P<content_type>video|playlist)Id=(?P<video_id>\\d+|ref:[^&]+)"
+
+pub fn amcnetworks_suitable(url: str) -> bool {
+    re_is_match(AMCNETWORKS_VALID_URL, url)
+}
+
+priv fn amc_json_str(v: Option<Json>) -> Option<str> {
+    match v {
+        .Some(Json.Str { v }) => Option.Some(v.clone()),
+        .Some(Json.Num { text, .. }) => Option.Some(text.clone()),
+        .Some(_) => Option.None,
+        .None => Option.None,
+    }
+}
+
+priv fn amc_json_i64(v: Option<Json>) -> Option<i64> {
+    match v {
+        .Some(Json.Num { text, is_int }) => {
+            if is_int {
+                ec_parse_i64_opt(text.clone())
+            } else {
+                match ec_parse_f64_opt(text.clone()) {
+                    .Some(f) => Option.Some(f.to_i64()),
+                    .None => ec_parse_i64_opt(text.clone()),
+                }
+            }
+        },
+        .Some(Json.Str { v }) => ec_parse_i64_opt(v.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn amc_json_f64(v: Option<Json>) -> Option<f64> {
+    match v {
+        .Some(Json.Num { text, is_int }) => {
+            if is_int {
+                match ec_parse_i64_opt(text.clone()) {
+                    .Some(i) => Option.Some(i.to_f64()),
+                    .None => ec_parse_f64_opt(text.clone()),
+                }
+            } else {
+                ec_parse_f64_opt(text.clone())
+            }
+        },
+        .Some(Json.Str { v }) => ec_parse_f64_opt(v.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn amc_extract_policy_key(ie: InfoExtractor, account_id: str, player_id: str, embed: str, video_id: str) -> Option<str> needs { HttpClient } fails { DlpError } {
+    let base_url: str = "https://players.brightcove.net/${account_id}/${player_id}_${embed}/"
+    let config_opt: Option<Json> = ie.download_json_opts("${base_url}config.json", video_id.clone(), "JSON metadata", Option.None, false)?
+    match config_opt {
+        .Some(config) => {
+            match j_obj_get(config.clone(), "video_cloud") {
+                .Some(vc) => {
+                    match ec_jget_str(vc, "policy_key") {
+                        .Some(pk) => if pk.len() > 0u64 {
+                            return Option.Some(pk)
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let js_opt: Option<str> = ie.download_webpage_opts("${base_url}index.min.js", video_id.clone(), "webpage", Option.None, false)?
+    let js: str = match js_opt {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    match re_text_idx("catalog\\(({.+?})\\);", js.clone(), 1u64) {
+        .Some(catalog_js) => {
+            let parsed: Result<Json, DlpError> = try { parse_json_local(js_to_json_local(catalog_js), true, true)? }
+            match parsed {
+                .Ok(cat) => {
+                    match ec_jget_str(cat, "policyKey") {
+                        .Some(pk) => if pk.len() > 0u64 {
+                            return Option.Some(pk)
+                        },
+                        .None => {},
+                    }
+                },
+                .Err(_) => {},
+            }
+        },
+        .None => {},
+    }
+    match re_text_named("policyKey\\s*:\\s*([\"'])(?P<pk>.+?)\\1", js, "pk") {
+        .Some(pk) => Option.Some(pk),
+        .None => Option.None,
+    }
+}
+
+priv fn bc_build_format_id(kind: str, tbr: Option<f64>, height: Option<i64>) -> str {
+    let tbr_part: Option<str> = match tbr {
+        .Some(t) => Option.Some("${trunc_i64(t)}k"),
+        .None => Option.None,
+    }
+    let height_part: Option<str> = match height {
+        .Some(h) => Option.Some("${h}p"),
+        .None => Option.None,
+    }
+    ec_join_nonempty([Option.Some(kind.clone()), tbr_part, height_part], "-")
+}
+
+priv fn bc_parse_metadata(ie: InfoExtractor, json_data: Json, video_id: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let formats: Vec<Json> = []
+    let subtitles: Info = Info.new()
+    let sources: Vec<Json> = match j_obj_get(json_data.clone(), "sources") {
+        .Some(Json.List { items }) => items.clone(),
+        _ => [],
+    }
+    for source in sources {
+        let container: Option<str> = ec_jget_str(source.clone(), "container")
+        let ext: Option<str> = match ec_jget_str(source.clone(), "type") {
+            .Some(t) => mimetype2ext_local(t),
+            .None => Option.None,
+        }
+        let src: Option<str> = ec_jget_str(source.clone(), "src")
+        let ext_is_m3u8: bool = match ext.clone() { .Some(e) => e == "m3u8", .None => false }
+        let container_is_m2ts: bool = match container.clone() { .Some(c) => c == "M2TS", .None => false }
+        let is_m3u8: bool = ext_is_m3u8 || container_is_m2ts
+        let ext_is_mpd: bool = match ext.clone() { .Some(e) => e == "mpd", .None => false }
+        let is_mpd: bool = ext_is_mpd
+        let mut_fmts: Vec<Info> = []
+        if is_m3u8 {
+            let s: str = match src.clone() { .Some(v) => v, .None => continue }
+            let (fmts, subs) = ie.extract_m3u8_formats_and_subtitles_opts(s, video_id.clone(), Option.Some("mp4"), "m3u8_native", Option.Some("hls"), false, false, [], [])?
+            mut_fmts = fmts
+            subtitles = ie.merge_subtitles(subtitles, subs)
+        } else if is_mpd {
+            let s: str = match src.clone() { .Some(v) => v, .None => continue }
+            let (fmts, subs) = ie.extract_mpd_formats_and_subtitles_opts(s, video_id.clone(), Option.Some("dash"), false, [], [])?
+            mut_fmts = fmts
+            subtitles = ie.merge_subtitles(subtitles, subs)
+        } else {
+            let streaming_src: Option<str> = ec_jget_str(source.clone(), "streaming_src")
+            let stream_name: Option<str> = ec_jget_str(source.clone(), "stream_name")
+            let app_name: Option<str> = ec_jget_str(source.clone(), "app_name")
+            let has_src: bool = src is .Some(_)
+            let has_streaming: bool = streaming_src is .Some(_)
+            let has_stream_name: bool = stream_name is .Some(_)
+            let has_app_name: bool = app_name is .Some(_)
+            let has_rtmp: bool = has_stream_name && has_app_name
+            if !has_src && !has_streaming && !has_rtmp {
+                continue
+            }
+            let avg_bitrate: Option<f64> = amc_json_f64(j_obj_get(source.clone(), "avg_bitrate"))
+            let tbr: Option<f64> = match avg_bitrate {
+                .Some(b) => Option.Some(b / 1000.0),
+                .None => Option.None,
+            }
+            let height: Option<i64> = amc_json_i64(j_obj_get(source.clone(), "height"))
+            let width: Option<i64> = amc_json_i64(j_obj_get(source.clone(), "width"))
+            let f: Info = Info.new()
+            info_set_opt_f64(mut f, "tbr", tbr)
+            info_set_opt_int(mut f, "filesize", amc_json_i64(j_obj_get(source.clone(), "size")))
+            match container.clone() {
+                .Some(c) => f.set("container", Json.str(c)),
+                .None => f.set("container", Json.Null),
+            }
+            let f_ext: str = match ext.clone() {
+                .Some(e) => e,
+                .None => match container.clone() {
+                    .Some(c) => std.text.ascii_lower_str(c),
+                    .None => "",
+                },
+            }
+            f.set("ext", Json.str(f_ext))
+            let zero_dims: bool = width is .Some(0i64) && height is .Some(0i64)
+            if zero_dims {
+                f.set("vcodec", Json.str("none"))
+            } else {
+                info_set_opt_int(mut f, "width", width)
+                info_set_opt_int(mut f, "height", height)
+                match ec_jget_str(source.clone(), "codec") {
+                    .Some(c) => f.set("vcodec", Json.str(c)),
+                    .None => f.set("vcodec", Json.Null),
+                }
+            }
+            if has_src || has_streaming {
+                let url_s: str = match src.clone() { .Some(u) => u, .None => streaming_src ?? "" }
+                f.set("url", Json.str(url_s))
+                let kind: str = if has_src { "http" } else { "http-streaming" }
+                f.set("format_id", Json.str(bc_build_format_id(kind, tbr, height)))
+                f.set("source_preference", Json.int(if has_src { 0i64 } else { -1i64 }))
+            } else {
+                f.set("url", Json.str(app_name ?? ""))
+                f.set("play_path", Json.str(stream_name ?? ""))
+                f.set("format_id", Json.str(bc_build_format_id("rtmp", tbr, height)))
+            }
+            mut_fmts = [f]
+        }
+        let container_wvm: bool = match container.clone() { .Some(c) => c == "WVM", .None => false }
+        let ext_ism: bool = match ext.clone() { .Some(e) => e == "ism", .None => false }
+        let has_key_systems: bool = match j_obj_get(source.clone(), "key_systems") {
+            .Some(v) => !j_is_null(v.clone()),
+            .None => false,
+        }
+        let drm: bool = container_wvm || ext_ism || has_key_systems
+        for f in mut mut_fmts {
+            if drm {
+                f.set("has_drm", Json.bool(true))
+            }
+            formats.push(f.to_json())
+        }
+    }
+    if formats.len() == 0u64 {
+        fail DlpError.make(.NoFormats, "No video formats found")
+    }
+    let text_tracks: Vec<Json> = match j_obj_get(json_data.clone(), "text_tracks") {
+        .Some(Json.List { items }) => items.clone(),
+        _ => [],
+    }
+    for track in text_tracks {
+        let kind: str = ec_jget_str(track.clone(), "kind") ?? ""
+        if kind != "captions" {
+            continue
+        }
+        let track_url: Option<str> = url_or_none_local(ec_jget_str(track.clone(), "src"))
+        let turl: str = match track_url {
+            .Some(u) => u,
+            .None => continue,
+        }
+        let lang_raw: str = ""
+        match ec_jget_str(track.clone(), "srclang") {
+            .Some(l) => if l.len() > 0u64 { lang_raw = l },
+            .None => {},
+        }
+        if lang_raw.len() == 0u64 {
+            match ec_jget_str(track.clone(), "label") {
+                .Some(l) => if l.len() > 0u64 { lang_raw = l },
+                .None => {},
+            }
+        }
+        if lang_raw.len() == 0u64 {
+            lang_raw = "en".clone()
+        }
+        let lang: str = std.text.ascii_lower_str(lang_raw)
+        let entry: Info = Info.new()
+        entry.set("url", Json.str(turl))
+        let existing: Vec<Json> = match subtitles.get(lang.clone()) {
+            .Some(Json.List { items }) => items.clone(),
+            _ => [],
+        }
+        existing.push(entry.to_json())
+        subtitles.set(lang, Json.list(existing))
+    }
+    let duration_ms: Option<f64> = amc_json_f64(j_obj_get(json_data.clone(), "duration"))
+    let duration: Option<f64> = match duration_ms {
+        .Some(d) => Option.Some(d / 1000.0),
+        .None => Option.None,
+    }
+    let is_live: bool = match duration {
+        .Some(d) => d <= 0.0,
+        .None => false,
+    }
+    let common_res: Vec<(i64, i64)> = [(160i64, 90i64), (320i64, 180i64), (480i64, 720i64), (640i64, 360i64), (768i64, 432i64), (1024i64, 576i64), (1280i64, 720i64), (1366i64, 768i64), (1920i64, 1080i64)].to_vec()
+    let thumb_base: str = match ec_jget_str(json_data.clone(), "poster") {
+        .Some(p) => if p.len() > 0u64 { p } else { ec_jget_str(json_data.clone(), "thumbnail") ?? "" },
+        .None => ec_jget_str(json_data.clone(), "thumbnail") ?? "",
+    }
+    let thumbnails: Vec<Json> = []
+    if thumb_base.len() > 0u64 {
+        for res in common_res {
+            let w: i64 = res.0
+            let h: i64 = res.1
+            let th: Info = Info.new()
+            th.set("url", Json.str(re_replace_all("\\d+x\\d+", thumb_base.clone(), "${w}x${h}")))
+            th.set("width", Json.int(w))
+            th.set("height", Json.int(h))
+            thumbnails.push(th.to_json())
+        }
+    }
+    let tags: Vec<Json> = []
+    let raw_tags: Vec<Json> = match j_obj_get(json_data.clone(), "tags") {
+        .Some(Json.List { items }) => items.clone(),
+        _ => [],
+    }
+    for tag in raw_tags {
+        match amc_json_str(Option.Some(tag.clone())) {
+            .Some(t) => if t.len() > 0u64 {
+                tags.push(Json.str(t))
+            },
+            .None => {},
+        }
+    }
+    let title: str = clean_html_local(ec_jget_str(json_data.clone(), "name") ?? "")
+    let description: Option<str> = match ec_jget_str(json_data.clone(), "description") {
+        .Some(d) => if d.len() > 0u64 { Option.Some(clean_html_local(d)) } else { Option.None },
+        .None => Option.None,
+    }
+    let timestamp: Option<i64> = match ec_jget_str(json_data.clone(), "published_at") {
+        .Some(p) => parse_iso8601_local(p),
+        .None => Option.None,
+    }
+    let uploader_id: str = amc_json_str(j_obj_get(json_data.clone(), "account_id")) ?? ""
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_f64(mut info, "duration", duration)
+    info_set_bool(mut info, "is_live", is_live)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info_set_str(mut info, "uploader_id", uploader_id)
+    if tags.len() > 0u64 {
+        info.set("tags", Json.list(tags))
+    }
+    info.set("formats", Json.list(formats))
+    info.set("thumbnails", Json.list(thumbnails))
+    if subtitles.len() > 0u64 {
+        info.set("subtitles", subtitles.to_json())
+    }
+    info
+}
+
+pub fn brightcove_new_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let account_id: str = re_text_named(BRIGHTCOVE_NEW_VALID_URL, url.clone(), "account_id") ?? ""
+    let player_id: str = re_text_named(BRIGHTCOVE_NEW_VALID_URL, url.clone(), "player_id") ?? ""
+    let embed: str = re_text_named(BRIGHTCOVE_NEW_VALID_URL, url.clone(), "embed") ?? ""
+    let content_type: str = re_text_named(BRIGHTCOVE_NEW_VALID_URL, url.clone(), "content_type") ?? ""
+    let video_id: str = re_text_named(BRIGHTCOVE_NEW_VALID_URL, url.clone(), "video_id") ?? ""
+    if account_id.len() == 0u64 || video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new("BrightcoveNew", "brightcove:new")
+    let policy_key_opt: Option<str> = amc_extract_policy_key(ie, account_id.clone(), player_id.clone(), embed.clone(), video_id.clone())?
+    let policy_key: str = policy_key_opt ?? ""
+    let api_url: str = "https://edge.api.brightcove.com/playback/v1/accounts/${account_id}/${content_type}s/${video_id}"
+    let headers: Vec<(str, str)> = [("Accept", "application/json;pk=${policy_key}")].to_vec()
+    let json_opt: Option<Json> = ie.download_json_full(api_url, video_id.clone(), "JSON metadata", Option.None, true, headers, [])?
+    let json_data: Json = json_opt ?? Json.Null
+    if content_type == "playlist" {
+        fail DlpError.make(.Extractor, "Brightcove playlist extraction not supported")
+    }
+    let info: Info = bc_parse_metadata(ie, json_data, video_id)?
+    info_set_str(mut info, "webpage_url", url)
+    info
+}
+
+pub fn amcnetworks_initial_data_from_html(webpage: str) -> Json fails { DlpError } {
+    match re_compile_opt(AMCNETWORKS_INITIAL_DATA_RE) {
+        .Some(matcher) => {
+            match matcher.captures(webpage.clone()) {
+                .Some(caps) => {
+                    match caps.group(0u64) {
+                        .Some((_lo, hi)) => {
+                            let rest: str = sslice(webpage, hi, webpage.len())
+                            match find_opt(rest, "`") {
+                                .Some(end_rel) => {
+                                    let json_text: str = sslice(webpage, hi, hi + end_rel)
+                                    return parse_json_local(json_text, true, true)?
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    fail DlpError.make(.Extractor, "Unable to extract initial data")
+}
+
+pub fn amcnetworks_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !amcnetworks_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(AMCNETWORKS_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(AMCNETWORKS_IE_KEY, AMCNETWORKS_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id.clone(), "webpage")?
+    let initial_data: Json = amcnetworks_initial_data_from_html(webpage)?
+    let inner: Json = match j_obj_get(initial_data.clone(), "initialData") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let props: Json = match j_obj_get(inner.clone(), "properties") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let vid: str = match j_obj_get(props.clone(), "videoId") {
+        .Some(Json.Num { text, .. }) => text.clone(),
+        .Some(Json.Str { v }) => v.clone(),
+        _ => "",
+    }
+    if vid.len() == 0u64 {
+        fail DlpError.make(.Extractor, "This video is DRM protected")
+    }
+    let config: Json = match j_obj_get(initial_data.clone(), "config") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let brightcove: Json = match j_obj_get(config.clone(), "brightcove") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let account_id: str = ec_jget_str(brightcove.clone(), "accountId") ?? ""
+    let player_id: str = ec_jget_str(brightcove.clone(), "playerId") ?? ""
+    if account_id.len() == 0u64 || player_id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract brightcove player config")
+    }
+    let player_url: str = "https://players.brightcove.net/${account_id}/${player_id}_default/index.html?videoId=${vid}"
+    brightcove_new_extract(player_url)?
+}

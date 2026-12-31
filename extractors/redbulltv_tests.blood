@@ -1,0 +1,231 @@
+namespace bdlp
+
+// Offline tests for the Red Bull extractors (pure helpers and a canned HTTP layer;
+// api.redbull.tv returns 404 {"err":"locale blocked"} from this region and the embed
+// graphql host does not resolve, so no fixture replay dir was captured).
+
+priv const RB_TV_URL: str = "https://www.redbull.tv/video/AP-1PMHKJFCW1W11"
+priv const RB_EMBED_URL: str = "https://www.redbull.com/embed/rrn:content:episode-videos:f3021f4f-3ed4-51ac-915a-11987126e405:en-INT"
+priv const RB_TVRRN_URL: str = "https://www.redbull.com/int-en/tv/video/rrn:content:live-videos:e3e6feb4-e95f-50b7-962a-c70f8fd13c73/mens-dh-finals-fort-william"
+priv const RB_PAGE_URL: str = "https://www.redbull.com/int-en/episodes/grime-hashtags-s02-e04"
+
+priv fn rb_product_json() -> str {
+    "{\"title\":\" Grime \",\"subheading\":\"Hashtags S2E4\",\"long_description\":\"A description\",\"short_description\":\"short\",\"duration\":904000,\"resources\":[\"closed_caption_en.vtt\",\"closed_caption_\",\"other_resource\"]}"
+}
+
+priv fn rb_m3u8() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720\nchunk.m3u8\n"
+}
+
+priv fn rb_stub_response(req: HttpRequest) -> HttpResponse {
+    let url: str = req.url.clone()
+    let status: u16 = 200u16
+    let body_text: str = if url.starts_with("https://api.redbull.tv/v3/session") {
+        "{\"token\":\"tok123\"}"
+    } else if url.starts_with("https://api.redbull.tv/v3/products/AP-NOTFOUND") {
+        status = 404u16
+        "{\"error\":\"Geo restricted\"}"
+    } else if url.starts_with("https://api.redbull.tv/v3/products/") {
+        rb_product_json()
+    } else if url.starts_with("https://dms.redbull.tv/v3/") {
+        rb_m3u8()
+    } else if url.starts_with("https://edge-graphql.crepo-production.redbullaws.com/v1/graphql") {
+        "{\"data\":{\"resource\":{\"videoEssence\":{\"attributes\":{\"assetId\":\"AP-EMBED123\"}}}}}"
+    } else if url.starts_with("https://www.redbull.com/v3/api/graphql/v1/v3/query/") {
+        "{\"data\":{\"id\":\"rrn:content:episode-videos:f3021f4f-3ed4-51ac-915a-11987126e405:en-INT\"}}"
+    } else {
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: status, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn rb_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = rb_stub_response(req)
+    r
+}
+
+layer RedBullTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        rb_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = rb_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = rb_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by RedBullTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by RedBullTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by RedBullTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "redbulltv: URL matching" {
+    assert redbulltv_suitable("https://www.redbull.tv/video/AP-1Q6XCDTAN1W11")
+    assert redbulltv_suitable(RB_TV_URL)
+    assert redbulltv_suitable("https://www.redbull.com/int-en/tv/video/AP-1UWHCAR9S1W11/rob-meets-sam-gaze?playlist=playlists::3f81040a-2f31-4832-8e2e-545b1d39d173")
+    assert redbulltv_suitable("https://www.redbull.com/us-en/videos/AP-1YM9QCYE52111")
+    assert redbulltv_suitable("https://www.redbull.com/us-en/events/AP-1XV2K61Q51W11/live/AP-1XUJ86FDH1W11")
+    assert redbulltv_suitable("https://www.redbull.com/int-en/films/AP-1ZSMAW8FH2111")
+    assert redbulltv_suitable("https://www.redbull.com/int-en/episodes/AP-1TQWK7XE11W11")
+    assert !redbulltv_suitable("https://example.com/video/AP-1Q6XCDTAN1W11")
+
+    assert redbull_tvrrn_suitable(RB_TVRRN_URL)
+    assert redbull_tvrrn_suitable("https://www.redbull.com/int-en/tv/video/rrn:content:videos:a36a0f36-ff1b-5db8-a69d-ee11a14bf48b/tn-ts-style?playlist=rrn:content:event-profiles:83f05926-5de8-5389-b5e4-9bb312d715e8:extras")
+    assert redbull_tvrrn_suitable("https://www.redbull.com/int-en/tv/film/rrn:content:films:d1f4d00e-4c04-5d19-b510-a805ffa2ab83/follow-me")
+    assert !redbull_tvrrn_suitable("https://www.redbull.com/int-en/tv/video/AP-1UWHCAR9S1W11/rob-meets-sam-gaze")
+
+    assert redbull_embed_suitable(RB_EMBED_URL)
+    assert !redbull_embed_suitable("https://www.redbull.com/embed/rrn:content:episode-videos:f3021f4f-3ed4-51ac-915a-11987126e405")
+
+    assert redbull_suitable(RB_PAGE_URL)
+    assert redbull_suitable("https://www.redbull.com/int-en/films/kilimanjaro-mountain-of-greatness")
+    assert redbull_suitable("https://www.redbull.com/int-en/recap-videos/uci-mountain-bike-world-cup-2017-mens-xco-finals-from-vallnord")
+    assert redbull_suitable("https://www.redbull.com/int-en/trailer-videos/kings-of-content")
+    assert redbull_suitable("https://www.redbull.com/int-en/videos/tnts-style-red-bull-dance-your-style-s1-e12")
+    assert redbull_suitable("https://www.redbull.com/int-en/live/mens-dh-finals-fort-william")
+    assert redbull_suitable("https://www.redbull.com/gb-en/live/fia-wrc-saturday-recap-estonia")
+    assert !redbull_suitable("https://www.redbull.com/us-en/videos/AP-1YM9QCYE52111")
+    assert !redbull_suitable(RB_TVRRN_URL)
+    assert !redbull_suitable("https://example.com/int-en/episodes/grime-hashtags-s02-e04")
+}
+
+test "redbulltv: locale and filter type helpers" {
+    assert redbull_locale("int", "en") == "en-INT"
+    assert redbull_locale("gb", "en") == "en-GB>en-INT"
+    assert redbull_locale("ar", "es") == "es-AR>es-LAT>es-INT"
+    assert redbull_locale("us", "en") == "en-US>en-INT"
+    assert redbull_locale("cl", "pt") == "pt-CL>pt-LAT"
+    assert redbull_filter_type("episodes") == "episode-videos"
+    assert redbull_filter_type("live") == "live-videos"
+    assert redbull_filter_type("films") == "films"
+    assert redbull_embed_url("rrn:content:x:y:en-INT") == "https://www.redbull.com/embed/rrn:content:x:y:en-INT"
+    assert redbull_tvrrn_embed_url("int", "en", "rrn:content:live-videos:e3e6feb4-e95f-50b7-962a-c70f8fd13c73") == "https://www.redbull.com/embed/rrn:content:live-videos:e3e6feb4-e95f-50b7-962a-c70f8fd13c73:en-INT"
+    let q: str = redbull_embed_query("rrn:content:episode-videos:f3021f4f-3ed4-51ac-915a-11987126e405:en-INT")
+    assert q.contains("resource(id: \"rrn:content:episode-videos:f3021f4f-3ed4-51ac-915a-11987126e405:en-INT\", enforceGeoBlocking: false)")
+    assert q.contains("... on LiveVideo {")
+    assert q.contains("... on VideoResource {")
+}
+
+test "redbulltv: product JSON parser" {
+    let video: Json = parse_json_local(rb_product_json(), true, true)?
+    let meta: Info = redbulltv_product_info("AP-1PMHKJFCW1W11", video)
+    assert meta.get_str("id") == .Some("AP-1PMHKJFCW1W11")
+    assert meta.get_str("title") == .Some("Grime - Hashtags S2E4")
+    assert meta.get_str("description") == .Some("A description")
+    match meta.get_f64("duration") {
+        .Some(d) => assert d > 903.9 && d < 904.1,
+        .None => assert false,
+    }
+    match meta.get("subtitles") {
+        .Some(Json.Object { keys, .. }) => {
+            assert keys.len() == 1u64
+            let subs: Info = match meta.get("subtitles") {
+                .Some(v) => Info.from_json(v) ?? Info.new(),
+                .None => Info.new(),
+            }
+            match subs.get("en") {
+                .Some(Json.List { items }) => {
+                    assert items.len() == 1u64
+                    let s0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                    assert s0.get_str("url") == .Some("https://resources.redbull.tv/AP-1PMHKJFCW1W11/closed_caption_en.vtt")
+                    assert s0.get_str("ext") == .Some("en.vtt")
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    let video2: Json = parse_json_local("{\"title\":\"Plain\",\"short_description\":\"short only\"}", true, true)?
+    let meta2: Info = redbulltv_product_info("AP-PLAIN", video2)
+    assert meta2.get_str("title") == .Some("Plain")
+    assert meta2.get_str("description") == .Some("short only")
+    assert meta2.get_f64("duration") == .None
+}
+
+test "redbulltv: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), RedBullTestHttp } {
+        let tv: Info = redbulltv_extract(RB_TV_URL)?
+        assert tv.get_str("id") == .Some("AP-1PMHKJFCW1W11")
+        assert tv.get_str("title") == .Some("Grime - Hashtags S2E4")
+        assert tv.get_str("description") == .Some("A description")
+        match tv.get_f64("duration") {
+            .Some(d) => assert d > 903.9 && d < 904.1,
+            .None => assert false,
+        }
+        match tv.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("ext") == .Some("mp4")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_str("url") == .Some("https://dms.redbull.tv/v3/AP-1PMHKJFCW1W11/tok123/chunk.m3u8")
+            },
+            _ => assert false,
+        }
+        match tv.get("subtitles") {
+            .Some(Json.Object { keys, .. }) => assert keys.contains("en"),
+            _ => assert false,
+        }
+
+        let embedded: Info = redbull_embed_extract(RB_EMBED_URL)?
+        assert embedded.get_str("id") == .Some("AP-EMBED123")
+        assert embedded.get_str("title") == .Some("Grime - Hashtags S2E4")
+
+        let rrn: Info = redbull_tvrrn_extract(RB_TVRRN_URL)?
+        assert rrn.get_str("id") == .Some("AP-EMBED123")
+        assert rrn.get_str("webpage_url") == .Some("https://www.redbull.com/embed/rrn:content:live-videos:e3e6feb4-e95f-50b7-962a-c70f8fd13c73:en-INT")
+
+        let page: Info = redbull_extract(RB_PAGE_URL)?
+        assert page.get_str("id") == .Some("AP-EMBED123")
+        assert page.get_str("webpage_url") == .Some("https://www.redbull.com/embed/rrn:content:episode-videos:f3021f4f-3ed4-51ac-915a-11987126e405:en-INT")
+
+        let err_ok: bool = try {
+            let _ = redbulltv_extract("https://www.redbull.tv/video/AP-NOTFOUND")?
+            false
+        } catch {
+            DlpError { kind: .Extractor, msg: m } => m == "RedBullTV said: Geo restricted",
+            DlpError { .. } => false,
+        }
+        assert err_ok
+    }
+}
+
+test "redbulltv: registry dispatch" {
+    match suitable_extractor("https://www.redbull.tv/video/AP-1Q6XCDTAN1W11") {
+        .Some(d) => assert d.ie_key == "RedBullTV",
+        .None => assert false,
+    }
+    match suitable_extractor("https://www.redbull.com/us-en/videos/AP-1YM9QCYE52111") {
+        .Some(d) => assert d.ie_key == "RedBullTV",
+        .None => assert false,
+    }
+    match suitable_extractor(RB_TVRRN_URL) {
+        .Some(d) => assert d.ie_key == "RedBullTVRrnContent",
+        .None => assert false,
+    }
+    match suitable_extractor(RB_EMBED_URL) {
+        .Some(d) => assert d.ie_key == "RedBullEmbed",
+        .None => assert false,
+    }
+    match suitable_extractor(RB_PAGE_URL) {
+        .Some(d) => assert d.ie_key == "RedBull",
+        .None => assert false,
+    }
+}

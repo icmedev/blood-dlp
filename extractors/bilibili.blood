@@ -1,0 +1,143 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="BiliBiliDynamic" name="BiliBiliDynamic" suitable="bilibili_dynamic_suitable" extract="bilibili_dynamic_extract" valid_url="https?://(?:t\\.bilibili\\.com|(?:www\\.)?bilibili\\.com/opus)/(?P<id>\\d+)"
+// @bdlp-extractor ie_key="BiliBiliPlayer" name="BiliBiliPlayer" suitable="bilibili_player_suitable" extract="bilibili_player_extract" valid_url="https?://player\\.bilibili\\.com/player\\.html\\?.*?\\baid=(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/bilibili.py (BiliBiliDynamicIE, BiliBiliPlayerIE).
+// Upstream tests: https://t.bilibili.com/998134289197432852 (dynamic),
+//                 http://player.bilibili.com/player.html?aid=92494333&cid=157926707&page=1 (player).
+// Both return URL results; the referenced video is resolved by the BiliBili extractor.
+
+pub const BILIBILI_DYNAMIC_IE_KEY: str = "BiliBiliDynamic"
+pub const BILIBILI_DYNAMIC_IE_NAME: str = "BiliBiliDynamic"
+pub const BILIBILI_DYNAMIC_VALID_URL: str = "https?://(?:t\\.bilibili\\.com|(?:www\\.)?bilibili\\.com/opus)/(?P<id>\\d+)"
+pub const BILIBILI_PLAYER_IE_KEY: str = "BiliBiliPlayer"
+pub const BILIBILI_PLAYER_IE_NAME: str = "BiliBiliPlayer"
+pub const BILIBILI_PLAYER_VALID_URL: str = "https?://player\\.bilibili\\.com/player\\.html\\?.*?\\baid=(?P<id>\\d+)"
+pub const BILIBILI_DYNAMIC_DETAIL_URL: str = "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail"
+
+pub fn bilibili_dynamic_suitable(url: str) -> bool {
+    re_is_match(BILIBILI_DYNAMIC_VALID_URL, url)
+}
+
+pub fn bilibili_player_suitable(url: str) -> bool {
+    re_is_match(BILIBILI_PLAYER_VALID_URL, url)
+}
+
+// _proto_relative_url: scheme-relative URLs become https.
+pub fn bilibili_proto_relative_url(url: str) -> str {
+    if url.starts_with("//") {
+        "https:$url"
+    } else {
+        url
+    }
+}
+
+// First valid jump_url under data.item[.orig].modules.module_dynamic:
+// major.archive, major.pgc, additional.reserve, additional.common.
+pub fn bilibili_dynamic_video_url(post_data: Json) -> Option<str> {
+    let item: Json = match j_obj_get(post_data, "data") {
+        .Some(d) => match j_obj_get(d, "item") {
+            .Some(v) => v,
+            .None => return Option.None,
+        },
+        .None => return Option.None,
+    }
+    let items: Vec<Json> = [item.clone()]
+    match j_obj_get(item, "orig") {
+        .Some(o) => if j_as_object(o.clone()) is .Some(_) {
+            items.push(o)
+        },
+        .None => {},
+    }
+    for it in items {
+        let module_dynamic: Json = match j_obj_get(it, "modules") {
+            .Some(m) => match j_obj_get(m, "module_dynamic") {
+                .Some(v) => v,
+                .None => continue,
+            },
+            .None => continue,
+        }
+        let containers: Vec<Json> = []
+        match j_obj_get(module_dynamic.clone(), "major") {
+            .Some(major) => {
+                for k in ["archive", "pgc"] {
+                    match j_obj_get(major.clone(), k) {
+                        .Some(v) => containers.push(v),
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+        match j_obj_get(module_dynamic, "additional") {
+            .Some(additional) => {
+                for k in ["reserve", "common"] {
+                    match j_obj_get(additional.clone(), k) {
+                        .Some(v) => containers.push(v),
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+        for c in containers {
+            match ec_jget_str(c, "jump_url") {
+                .Some(raw) => match url_or_none_local(.Some(raw)) {
+                    .Some(u) => return .Some(bilibili_proto_relative_url(u)),
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+    }
+    Option.None
+}
+
+// Pure extraction from the dynamic detail JSON; `bilibili_dynamic_extract` fetches it.
+pub fn bilibili_dynamic_extract_from_json(url: str, post_id: str, post_data: Json) -> Info fails { DlpError } {
+    let _ = url
+    let video_url: str = match bilibili_dynamic_video_url(post_data) {
+        .Some(u) => u,
+        .None => fail DlpError.make(.Extractor, "No valid video URL found"),
+    }
+    if bilibili_dynamic_suitable(video_url.clone()) {
+        let matched_id: str = re_text_named(BILIBILI_DYNAMIC_VALID_URL, video_url.clone(), "id") ?? ""
+        if matched_id == post_id {
+            fail DlpError.make(.Extractor, "No valid video URL found")
+        }
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url"))
+    info.set("url", Json.str(video_url))
+    info
+}
+
+pub fn bilibili_dynamic_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    let post_id: str = re_text_named(BILIBILI_DYNAMIC_VALID_URL, url.clone(), "id") ?? ""
+    if post_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(BILIBILI_DYNAMIC_IE_KEY, BILIBILI_DYNAMIC_IE_NAME)
+    let no_headers: Vec<(str, str)> = []
+    let query: Vec<(str, Option<str>)> = [("id", .Some(post_id.clone()))]
+    let fetched: Option<Json> = ie.download_json_full(BILIBILI_DYNAMIC_DETAIL_URL, post_id.clone(), "JSON metadata", Option.None, true, no_headers, query)?
+    let post_data: Json = match fetched {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    bilibili_dynamic_extract_from_json(url, post_id, post_data)?
+}
+
+pub fn bilibili_player_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    let video_id: str = re_text_named(BILIBILI_PLAYER_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url"))
+    info.set("url", Json.str("http://www.bilibili.tv/video/av$video_id/"))
+    info.set("ie_key", Json.str("BiliBili"))
+    info.set("id", Json.str(video_id))
+    info
+}

@@ -260,19 +260,8 @@ priv fn print_formats_table(info: Info, quiet: bool) needs { std.sys.Stdio } {
 }
 
 priv fn emit_video_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
-    let is_url_result: bool = ytdl_info_s_or(info.clone(), "_type", "video") == "url"
+    let is_url_result: bool = ytdl_info_s_or(info, "_type", "video") == "url"
     let print_info: Info = info.clone()
-    if !print_info.contains("filename") || print_info.get("filename") is .Some(Json.Null) {
-        let fname_res: Result<str, DlpError> = try {
-            .Ok(ydl.prepare_filename(print_info.clone())?)
-        } catch {
-            DlpError { kind: _, msg } => .Err(DlpError.make(.Io, msg)),
-        }
-        match fname_res {
-            .Ok(fname) => print_info.set("filename", Json.str(fname)),
-            .Err(_) => {},
-        }
-    }
     let prints: Vec<str> = []
     let has_forceprint: bool = options.forceprint.len() > 0u64
     if has_forceprint {
@@ -289,9 +278,21 @@ priv fn emit_video_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Resu
             prints.push(t.clone())
         }
     }
+    let needs_filename: bool = prints.len() > 0u64 || options.get_filename || options.dumpjson || options.forcejson
+    if needs_filename && (!print_info.contains("filename") || print_info.get("filename") is .Some(Json.Null)) {
+        let fname_res: Result<str, DlpError> = try {
+            .Ok(ydl.prepare_filename(print_info)?)
+        } catch {
+            DlpError { kind: _, msg } => .Err(DlpError.make(.Io, msg)),
+        }
+        match fname_res {
+            .Ok(fname) => print_info.set("filename", Json.str(fname)),
+            .Err(_) => {},
+        }
+    }
     for tmpl in prints {
         let rendered: Result<str, DlpError> = try {
-            .Ok(ydl.render_print(tmpl.clone(), print_info.clone())?)
+            .Ok(ydl.render_print(tmpl.clone(), print_info)?)
         } catch {
             DlpError { kind: _, msg } => .Err(DlpError.make(.Usage, msg)),
         }
@@ -304,22 +305,22 @@ priv fn emit_video_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Resu
         }
     }
     if options.get_title {
-        print_optional_field(print_info.clone(), "title")
+        print_optional_field(print_info, "title")
     }
     if options.get_id {
-        print_optional_field(print_info.clone(), "id")
+        print_optional_field(print_info, "id")
     }
     if options.get_url {
-        print_optional_field(print_info.clone(), "url")
+        print_optional_field(print_info, "url")
     }
     if options.get_thumbnail {
-        print_optional_field(print_info.clone(), "thumbnail")
+        print_optional_field(print_info, "thumbnail")
     }
     if options.get_description {
-        print_optional_field(print_info.clone(), "description")
+        print_optional_field(print_info, "description")
     }
     if options.get_filename {
-        print_optional_field(print_info.clone(), "filename")
+        print_optional_field(print_info, "filename")
     }
     if options.get_duration {
         match print_info.get("duration") {
@@ -357,21 +358,21 @@ priv fn emit_video_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Resu
 }
 
 priv fn emit_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
-    let t: str = ytdl_info_s_or(info.clone(), "_type", "video")
+    let t: str = ytdl_info_s_or(info, "_type", "video")
     if t == "playlist" || t == "multi_video" {
         let entries: Vec<Json> = match info.get("entries") {
-            .Some(v) => v.as_list() ?? [],
-            .None => [],
+            .Some(Json.List { items }) => items,
+            _ => [],
         }
         for e in entries {
             match e {
                 Json.Object { .. } => {
                     let eo: Info = e.as_object() ?? Info.new()
-                    let et: str = ytdl_info_s_or(eo.clone(), "_type", "video")
+                    let et: str = ytdl_info_s_or(eo, "_type", "video")
                     if et == "playlist" || et == "multi_video" {
-                        emit_outputs(ydl.clone(), options.clone(), eo)?;
+                        emit_outputs(ydl, options, eo)?;
                     } else {
-                        emit_video_outputs(ydl.clone(), options.clone(), eo)?;
+                        emit_video_outputs(ydl, options, eo)?;
                     }
                 },
                 _ => {},
@@ -387,7 +388,7 @@ priv fn emit_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(),
         }
         for tmpl in playlist_prints {
             let rendered: Result<str, DlpError> = try {
-                .Ok(ydl.render_print(tmpl.clone(), info.clone())?)
+                .Ok(ydl.render_print(tmpl.clone(), info)?)
             } catch {
                 DlpError { kind: _, msg } => .Err(DlpError.make(.Usage, msg)),
             }
@@ -400,13 +401,13 @@ priv fn emit_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(),
             }
         }
         if options.dump_single_json {
-            print_out(ydl.dump_json(info.clone()))
+            print_out(ydl.dump_json(info))
         }
         .Ok(())
     } else {
-        emit_video_outputs(ydl, options.clone(), info.clone())?;
+        emit_video_outputs(ydl, options, info)?;
         if options.dump_single_json {
-            print_out(ydl.dump_json(info.clone()))
+            print_out(ydl.dump_json(info))
         }
         .Ok(())
     }
@@ -1224,9 +1225,9 @@ priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std
                                         print_formats_table(info.clone(), options.quiet)
                                     }
                                     if !list_only && (!options.listformats || explicit_sim) {
-                                        print_downloading_line(ydl, options.clone(), eff_quiet, info.clone())
+                                        print_downloading_line(ydl, options, eff_quiet, info)
                                     }
-                                    match run_downloads(ydl, options.clone(), info.clone(), list_only, eff_simulate) {
+                                    match run_downloads(ydl, options, info, list_only, eff_simulate) {
                                         .Ok(_) => {},
                                         .Err(msg) => {
                                             print_err("ERROR: $msg")
@@ -1235,7 +1236,7 @@ priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std
                                             }
                                         },
                                     }
-                                    match emit_outputs(ydl, options.clone(), info) {
+                                    match emit_outputs(ydl, options, info) {
                                         .Ok(_) => 0u8,
                                         .Err(_) => 1u8,
                                     }
@@ -1260,9 +1261,9 @@ priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std
                                     print_formats_table(info.clone(), options.quiet)
                                 }
                                 if !list_only && (!options.listformats || explicit_sim) {
-                                    print_downloading_line(ydl, options.clone(), eff_quiet, info.clone())
+                                    print_downloading_line(ydl, options, eff_quiet, info)
                                 }
-                                match run_downloads(ydl, options.clone(), info.clone(), list_only, eff_simulate) {
+                                match run_downloads(ydl, options, info, list_only, eff_simulate) {
                                     .Ok(_) => {},
                                     .Err(msg) => {
                                         print_err("ERROR: $msg")
@@ -1271,7 +1272,7 @@ priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std
                                         }
                                     },
                                 }
-                                match emit_outputs(ydl, options.clone(), info) {
+                                match emit_outputs(ydl, options, info) {
                                     .Ok(_) => (),
                                     .Err(_) => {
                                         if !options.ignoreerrors {

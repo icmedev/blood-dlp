@@ -1,0 +1,415 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="MicrosoftBuild" name="MicrosoftBuild" suitable="microsoftbuild_suitable" extract="microsoftbuild_extract" valid_url="https?://build\\.microsoft\\.com/[\\w-]+/(?:sessions/(?P<id>[\\da-f-]+)|(?P<sessions>sessions)/?(?:[?#]|$))"
+// @bdlp-extractor ie_key="MicrosoftMedius" name="MicrosoftMedius" suitable="microsoftmedius_suitable" extract="microsoftmedius_extract" valid_url="https?://medius\\.microsoft\\.com/Embed/(?:Video\\?id=|video-nc/|VideoDetails/)(?P<id>[\\da-f-]+)"
+// @bdlp-extractor ie_key="MicrosoftLearnPlaylist" name="MicrosoftLearnPlaylist" suitable="microsoftlearn_playlist_suitable" extract="microsoftlearn_playlist_extract" valid_url="https?://learn\\.microsoft\\.com/(?:[\\w-]+/)?(?P<type>shows|events)/(?P<id>[\\w-]+)/?(?:[?#]|$)"
+// @bdlp-extractor ie_key="MicrosoftLearnSession" name="MicrosoftLearnSession" suitable="microsoftlearn_session_suitable" extract="microsoftlearn_session_extract" valid_url="https?://learn\\.microsoft\\.com/(?:[\\w-]+/)?events/[\\w-]+/(?P<id>[^?#/]+)"
+//
+// Port of yt_dlp/extractor/microsoftembed.py (MicrosoftBuildIE, MicrosoftMediusIE,
+// MicrosoftLearnPlaylistIE, MicrosoftLearnSessionIE).
+// Upstream tests:
+//   https://build.microsoft.com/en-US/sessions/b49feb31-afcd-4217-a538-d3ca1d171198?source=sessions
+//   https://medius.microsoft.com/Embed/video-nc/9640d86c-f513-4889-959e-5dace86e7d2b
+//   https://learn.microsoft.com/en-us/shows/bash-for-beginners
+//   https://learn.microsoft.com/en-us/events/build-2022/ts01-rapidly-code-test-ship-from-secure-cloud-developer-environments
+// MicrosoftBuild and MicrosoftLearnSession delegate transparently to MicrosoftMedius, which reads
+// the medius embed page, its ISM manifest formats and captions configuration subtitles.
+
+pub const MICROSOFTBUILD_IE_KEY: str = "MicrosoftBuild"
+pub const MICROSOFTBUILD_IE_NAME: str = "MicrosoftBuild"
+pub const MICROSOFTBUILD_VALID_URL: str = "https?://build\\.microsoft\\.com/[\\w-]+/(?:sessions/(?P<id>[\\da-f-]+)|(?P<sessions>sessions)/?(?:[?#]|$))"
+pub const MICROSOFTMEDIUS_IE_KEY: str = "MicrosoftMedius"
+pub const MICROSOFTMEDIUS_IE_NAME: str = "MicrosoftMedius"
+pub const MICROSOFTMEDIUS_VALID_URL: str = "https?://medius\\.microsoft\\.com/Embed/(?:Video\\?id=|video-nc/|VideoDetails/)(?P<id>[\\da-f-]+)"
+pub const MICROSOFTLEARN_PLAYLIST_IE_KEY: str = "MicrosoftLearnPlaylist"
+pub const MICROSOFTLEARN_PLAYLIST_IE_NAME: str = "MicrosoftLearnPlaylist"
+pub const MICROSOFTLEARN_PLAYLIST_VALID_URL: str = "https?://learn\\.microsoft\\.com/(?:[\\w-]+/)?(?P<type>shows|events)/(?P<id>[\\w-]+)/?(?:[?#]|$)"
+pub const MICROSOFTLEARN_SESSION_IE_KEY: str = "MicrosoftLearnSession"
+pub const MICROSOFTLEARN_SESSION_IE_NAME: str = "MicrosoftLearnSession"
+pub const MICROSOFTLEARN_SESSION_VALID_URL: str = "https?://learn\\.microsoft\\.com/(?:[\\w-]+/)?events/[\\w-]+/(?P<id>[^?#/]+)"
+pub const MICROSOFTBUILD_API_URL: str = "https://api-v2.build.microsoft.com/api/session/all/en-US"
+
+pub fn microsoftbuild_suitable(url: str) -> bool {
+    re_is_match(MICROSOFTBUILD_VALID_URL, url)
+}
+
+pub fn microsoftmedius_suitable(url: str) -> bool {
+    re_is_match(MICROSOFTMEDIUS_VALID_URL, url)
+}
+
+pub fn microsoftlearn_playlist_suitable(url: str) -> bool {
+    re_is_match(MICROSOFTLEARN_PLAYLIST_VALID_URL, url)
+}
+
+pub fn microsoftlearn_session_suitable(url: str) -> bool {
+    re_is_match(MICROSOFTLEARN_SESSION_VALID_URL, url)
+}
+
+priv fn microsoft_og_text(ie: InfoExtractor, kind: str, webpage: str) -> Option<str> fails { DlpError } {
+    let raw: Option<str> = if kind == "title" {
+        ie.og_search_title(webpage, Option.None, false)?
+    } else if kind == "description" {
+        ie.og_search_description(webpage, Option.None, false)?
+    } else {
+        ie.og_search_thumbnail(webpage, Option.None, false)?
+    }
+    match raw {
+        .Some(v) => .Some(html_decode_entities(v)),
+        .None => Option.None,
+    }
+}
+
+priv fn microsoft_int_or_none(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { .. } => j_as_i64(v),
+        Json.Str { v } => ec_parse_i64_opt(v.trim()),
+        _ => Option.None,
+    }
+}
+
+// Groups subtitle entries by `tag` (default `und`) and drops the tag from each entry.
+pub fn microsoft_medius_sub_to_dict(subs: Vec<Info>) -> Info {
+    let out: Info = Info.new()
+    for sub in subs {
+        let tag: str = match info_get_str(sub.clone(), "tag") {
+            .Some(t) => t,
+            .None => "und".clone(),
+        }
+        let clean: Info = info_remove(sub, "tag")
+        let item: Json = clean.to_json()
+        match out.get(tag.clone()) {
+            .Some(Json.List { items }) => {
+                let list: Vec<Json> = items.clone()
+                list.push(item)
+                out.set(tag, Json.list(list))
+            },
+            _ => {
+                let list: Vec<Json> = []
+                list.push(item)
+                out.set(tag, Json.list(list))
+            },
+        }
+    }
+    out
+}
+
+// Subtitles come from the page's `captionsConfiguration` JSON, with a `var file = {...}` fallback.
+pub fn microsoft_medius_extract_subtitle(webpage: str, video_id: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(MICROSOFTMEDIUS_IE_KEY, MICROSOFTMEDIUS_IE_NAME)
+    let _ = video_id
+    let config: Json = ie.search_json(webpage.clone(), "const\\s+captionsConfiguration\\s*=", .Some(Json.Null), false)?
+    let subs: Vec<Info> = []
+    let languages: Vec<Json> = ec_jget_list(config.clone(), "languageList") ?? []
+    for item in languages {
+        let src: str = ec_jget_str(item.clone(), "src") ?? ""
+        let valid: Option<str> = if src.len() > 0u64 {
+            url_or_none_local(.Some(src))
+        } else {
+            Option.None
+        }
+        match valid {
+            .Some(u) => {
+                let s: Info = Info.new()
+                s.set("url", Json.str(u))
+                match ec_jget_str(item.clone(), "srclang") {
+                    .Some(t) => s.set("tag", Json.str(t)),
+                    .None => {},
+                }
+                match ec_jget_str(item.clone(), "kind") {
+                    .Some(k) => s.set("name", Json.str(k)),
+                    .None => {},
+                }
+                subs.push(s)
+            },
+            .None => {},
+        }
+    }
+    if subs.len() == 0u64 {
+        let urls: Vec<str> = re_find_all_group1("var\\s+file\\s+=\\s+\\{[^}]+'(https://[^']+\\.vtt\\?[^']+)", webpage.clone())
+        for u in urls {
+            let base: str = url_basename(u.clone())
+            let parts: Vec<str> = base.split(".vtt")
+            let before: str = match parts.get_cloned(0u64) {
+                .Some(v) => v,
+                .None => base.clone(),
+            }
+            let segs: Vec<str> = before.split("_")
+            let tag: str = match segs.get_cloned(segs.len() - 1u64) {
+                .Some(v) => v,
+                .None => "und".clone(),
+            }
+            let s: Info = Info.new()
+            s.set("url", Json.str(u))
+            s.set("tag", Json.str(tag))
+            subs.push(s)
+        }
+    }
+    microsoft_medius_sub_to_dict(subs)
+}
+
+pub fn microsoft_medius_apply_ism_language(formats: Vec<Info>) -> Vec<Info> {
+    let out: Vec<Info> = []
+    for i in 0..formats.len() {
+        let f: Info = formats[i].clone()
+        let lang: str = info_get_str(f.clone(), "language") ?? ""
+        let fid: str = info_get_str(f.clone(), "format_id") ?? ""
+        if lang != "eng" && !fid.contains("English") {
+            f.set("language_preference", Json.int(-10i64))
+        }
+        out.push(f)
+    }
+    out
+}
+
+// Pure extraction from the medius embed page; `microsoftmedius_extract` supplies the ISM formats.
+pub fn microsoft_medius_extract_from_html(video_id: str, webpage: str, ism_formats: Vec<Info>) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(MICROSOFTMEDIUS_IE_KEY, MICROSOFTMEDIUS_IE_NAME)
+    let fmts_json: Vec<Json> = []
+    for f in ism_formats {
+        fmts_json.push(f.to_json())
+    }
+    let subs: Info = microsoft_medius_extract_subtitle(webpage.clone(), video_id.clone())?
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_opt_str(mut info, "title", microsoft_og_text(ie.clone(), "title", webpage.clone())?)
+    info_set_opt_str(mut info, "description", microsoft_og_text(ie.clone(), "description", webpage.clone())?)
+    info.set("formats", Json.list(fmts_json))
+    info_set_opt_str(mut info, "thumbnail", microsoft_og_text(ie.clone(), "thumbnail", webpage.clone())?)
+    info.set("subtitles", subs.to_json())
+    info
+}
+
+pub fn microsoftmedius_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !microsoftmedius_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(MICROSOFTMEDIUS_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MICROSOFTMEDIUS_IE_KEY, MICROSOFTMEDIUS_IE_NAME)
+    let page_url: str = "https://medius.microsoft.com/Embed/video-nc/$video_id"
+    let webpage: str = ie.download_webpage(page_url, video_id.clone(), "webpage")?
+    let ism_url: str = ie.search_regex("StreamUrl\\s*=\\s*\"([^\"]+manifest)\"", webpage.clone(), "ism url", Option.None, true)? ?? ""
+    let pair: (Vec<Info>, Info) = ie.extract_ism_formats_and_subtitles(ism_url.clone(), video_id.clone())?
+    let formats: Vec<Info> = microsoft_medius_apply_ism_language(pair.0)
+    microsoft_medius_extract_from_html(video_id, webpage, formats)?
+}
+
+pub fn microsoftbuild_match_id(url: str) -> str {
+    match re_text_named(MICROSOFTBUILD_VALID_URL, url.clone(), "id") {
+        .Some(v) => v,
+        .None => match re_text_named(MICROSOFTBUILD_VALID_URL, url, "sessions") {
+            .Some(v) => v,
+            .None => "",
+        },
+    }
+}
+
+// Pure parsing of the Build sessions API JSON: the `sessions` playlist or one transparent session entry.
+pub fn microsoftbuild_parse(video_id: str, data: Json) -> Info fails { DlpError } {
+    let sessions: Vec<Json> = match j_as_list(data) {
+        .Some(l) => l,
+        .None => [],
+    }
+    let entries: Vec<Info> = []
+    for video_info in sessions {
+        let on_demand: str = ec_jget_str(video_info.clone(), "onDemand") ?? ""
+        if on_demand.len() == 0u64 {
+            continue
+        }
+        let entry: Info = Info.new()
+        entry.set("_type", Json.str("url_transparent"))
+        entry.set("url", Json.str(on_demand))
+        entry.set("ie_key", Json.str(MICROSOFTMEDIUS_IE_KEY))
+        match ec_jget_str(video_info.clone(), "sessionId") {
+            .Some(v) => entry.set("id", Json.str(v)),
+            .None => {},
+        }
+        match ec_jget_str(video_info.clone(), "title") {
+            .Some(v) => entry.set("title", Json.str(v)),
+            .None => {},
+        }
+        match ec_jget_str(video_info.clone(), "description") {
+            .Some(v) => entry.set("description", Json.str(v)),
+            .None => {},
+        }
+        match ec_jget_str(video_info.clone(), "startDateTime") {
+            .Some(v) => match parse_iso8601_local(v) {
+                .Some(ts) => entry.set("timestamp", Json.int(ts)),
+                .None => {},
+            },
+            .None => {},
+        }
+        entries.push(entry)
+    }
+    if video_id == "sessions" {
+        let entries_json: Vec<Json> = []
+        for e in entries {
+            entries_json.push(e.to_json())
+        }
+        let info: Info = Info.new()
+        info.set("_type", Json.str("playlist"))
+        info_set_str(mut info, "id", "sessions")
+        info.set("entries", Json.list(entries_json))
+        return info
+    }
+    for i in 0..entries.len() {
+        let e: Info = entries[i].clone()
+        if (info_get_str(e.clone(), "id") ?? "") == video_id {
+            return e
+        }
+    }
+    fail DlpError.make(.Extractor, "Unable to find session $video_id")
+}
+
+pub fn microsoftbuild_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !microsoftbuild_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = microsoftbuild_match_id(url.clone())
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MICROSOFTBUILD_IE_KEY, MICROSOFTBUILD_IE_NAME)
+    let data: Json = ie.download_json(MICROSOFTBUILD_API_URL.clone(), video_id.clone(), "Downloading video info", Option.None)?
+    microsoftbuild_parse(video_id, data)?
+}
+
+pub fn microsoftlearn_playlist_paths(page: Json) -> Vec<str> {
+    let paths: Vec<str> = []
+    let results: Vec<Json> = ec_jget_list(page, "results") ?? []
+    for item in results {
+        match ec_jget_str(item, "url") {
+            .Some(u) => paths.push(u),
+            .None => {},
+        }
+    }
+    paths
+}
+
+pub fn microsoftlearn_playlist_entries_url(playlist_type: str, playlist_id: str) -> str {
+    let sub_type: str = if playlist_type == "shows" {
+        "episodes"
+    } else {
+        "sessions"
+    }
+    "https://learn.microsoft.com/api/contentbrowser/search/$playlist_type/$playlist_id/$sub_type"
+}
+
+priv fn microsoft_slash_url(url: str) -> str {
+    let q: u64 = url.find("?") ?? std.u64.MAX
+    let h: u64 = url.find("#") ?? std.u64.MAX
+    let cut: u64 = if q < h { q } else { h }
+    let base: str = if cut == std.u64.MAX { url.clone() } else { url[0..cut].clone() }
+    let tail: str = if cut == std.u64.MAX { "" } else { url[cut..].clone() }
+    if base.len() == 0u64 || base.ends_with("/") {
+        return url.clone()
+    }
+    "$base/$tail"
+}
+
+// Recorded redirects that only add a trailing slash replay as a redirect loop because
+// urljoin_local drops trailing slashes, so retry the canonical trailing-slash URL.
+priv fn microsoft_fetch_page(ie: InfoExtractor, url: str, video_id: str) -> str needs { HttpClient } fails { DlpError } {
+    let first: Result<str, DlpError> = try { ie.download_webpage(url.clone(), video_id.clone(), "webpage")? }
+    match first {
+        .Ok(v) => v,
+        .Err(err) => {
+            let alt: str = microsoft_slash_url(url)
+            if alt != url {
+                return ie.download_webpage(alt, video_id, "webpage")?
+            }
+            fail err
+        },
+    }
+}
+
+pub fn microsoftlearn_playlist_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !microsoftlearn_playlist_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let playlist_id: str = re_text_named(MICROSOFTLEARN_PLAYLIST_VALID_URL, url.clone(), "id") ?? ""
+    let playlist_type: str = re_text_named(MICROSOFTLEARN_PLAYLIST_VALID_URL, url.clone(), "type") ?? ""
+    if playlist_id.len() == 0u64 || playlist_type.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MICROSOFTLEARN_PLAYLIST_IE_KEY, MICROSOFTLEARN_PLAYLIST_IE_NAME)
+    let webpage: str = microsoft_fetch_page(ie.clone(), url.clone(), playlist_id.clone())?
+    let title: Option<str> = microsoft_og_text(ie.clone(), "title", webpage.clone())?
+    let description: Option<str> = microsoft_og_text(ie.clone(), "description", webpage.clone())?
+    let url_base: str = microsoftlearn_playlist_entries_url(playlist_type, playlist_id.clone())
+    let entries: Vec<Json> = []
+    let skip: i64 = 0i64
+    loop {
+        let skip_s: str = std.text.show(skip)
+        let no_headers: Vec<(str, str)> = []
+        let query: Vec<(str, Option<str>)> = [("locale".clone(), .Some("en-us".clone())), (r"$skip".clone(), .Some(skip_s.clone()))]
+        let page_opt: Option<Json> = ie.download_json_full(url_base.clone(), playlist_id.clone(), "Downloading entries $skip_s", Option.None, true, no_headers, query)?
+        let page: Json = match page_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+        let paths: Vec<str> = microsoftlearn_playlist_paths(page.clone())
+        for p in paths.clone() {
+            let e: Info = Info.new()
+            e.set("_type", Json.str("url"))
+            e.set("url", Json.str("https://learn.microsoft.com/en-us$p"))
+            entries.push(e.to_json())
+        }
+        skip = skip + paths.len().to_i64()
+        let count: i64 = jget_i64(page.clone(), "count") ?? 0i64
+        if skip >= count || paths.len() == 0u64 {
+            break
+        }
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", playlist_id)
+    info_set_str(mut info, "webpage_url", url)
+    match title {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    match description {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => {},
+    }
+    info.set("entries", Json.list(entries))
+    info
+}
+
+// Pure extraction from the Learn session page: transparent delegation to MicrosoftMedius.
+pub fn microsoftlearn_session_parse_from_html(video_id: str, webpage: str) -> Info fails { DlpError } {
+    let _ = video_id
+    let ie: InfoExtractor = InfoExtractor.new(MICROSOFTLEARN_SESSION_IE_KEY, MICROSOFTLEARN_SESSION_IE_NAME)
+    let title: Option<str> = microsoft_og_text(ie.clone(), "title", webpage.clone())?
+    let description: Option<str> = microsoft_og_text(ie.clone(), "description", webpage.clone())?
+    let start_raw: Option<str> = ie.html_search_meta("startDate", webpage.clone(), Option.None, false)?
+    let timestamp: Option<i64> = match start_raw {
+        .Some(s) => parse_iso8601_local(s),
+        .None => Option.None,
+    }
+    let video_url: str = ie.html_search_meta("externalVideoUrl", webpage.clone(), Option.None, true)? ?? ""
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url_transparent"))
+    info.set("url", Json.str(video_url))
+    info.set("ie_key", Json.str(MICROSOFTMEDIUS_IE_KEY))
+    info_set_opt_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info
+}
+
+pub fn microsoftlearn_session_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !microsoftlearn_session_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(MICROSOFTLEARN_SESSION_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MICROSOFTLEARN_SESSION_IE_KEY, MICROSOFTLEARN_SESSION_IE_NAME)
+    let webpage: str = microsoft_fetch_page(ie.clone(), url.clone(), video_id.clone())?
+    microsoftlearn_session_parse_from_html(video_id, webpage)?
+}

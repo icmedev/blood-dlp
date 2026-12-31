@@ -1,0 +1,159 @@
+namespace bdlp
+
+// Offline tests for the 17live extractors (fixtures: fixtures/extractors/ichinanalive_clip/, ichinanalive_vod/).
+
+priv const ICHI_CLIP_URL: str = "https://17.live/profile/r/1789280/clip/1bHQSK8KUieruFXaCH4A4upCzlN"
+priv const ICHI_VOD_URL: str = "https://17.live/ja/vod/27323042/2cf84520-e65e-4b22-891e-1d3a00b0f068"
+priv const ICHI_LIVE_URL: str = "https://17.live/live/3773096"
+
+test "ichinanalive: URL matching" {
+    assert ichinanalive_suitable(ICHI_LIVE_URL)
+    assert ichinanalive_suitable("https://17.live/ja/live/3773096")
+    assert ichinanalive_suitable("https://www.17.live/profile/r/12345")
+    assert ichinanalive_clip_suitable(ICHI_CLIP_URL)
+    assert ichinanalive_clip_suitable("https://17.live/ja/profile/r/1789280/clip/1bHQSK8KUieruFXaCH4A4upCzlN")
+    assert ichinanalive_vod_suitable(ICHI_VOD_URL)
+    assert !ichinanalive_suitable(ICHI_CLIP_URL)
+    assert !ichinanalive_clip_suitable(ICHI_VOD_URL)
+    assert !ichinanalive_vod_suitable(ICHI_CLIP_URL)
+    assert !ichinanalive_vod_suitable(ICHI_LIVE_URL)
+    assert !ichinanalive_suitable("https://example.com/live/3773096")
+    assert !ichinanalive_clip_suitable("https://example.com/profile/r/1/clip/abc")
+    assert !ichinanalive_vod_suitable("https://example.com/ja/vod/1/abc")
+}
+
+test "ichinanalive: clip parser against captured fixture" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/ichinanalive_clip/req-01.json")?
+        let data: Json = parse_json_local(text, true, true)?
+        let info: Info = ichinanalive_clip_parse("1789280", "1bHQSK8KUieruFXaCH4A4upCzlN", data)
+        assert info.get_str("id") == .Some("1bHQSK8KUieruFXaCH4A4upCzlN")
+        assert info.get_str("title") == .Some("マチコ先生🦋Class💋")
+        assert info.get_str("uploader") == .Some("マチコ先生🦋Class💋")
+        assert info.get_str("uploader_id") == .Some("1789280")
+        assert info.get_i64("like_count") == .Some(1249i64)
+        assert info.get_i64("view_count") == .Some(1911i64)
+        assert info.get_i64("duration") == .Some(58i64)
+        assert info.get_str("upload_date") == .Some("15880208")
+        match info.get_str("description") {
+            .Some(d) => assert d.starts_with("マチ戦隊　第一次　バスターコール"),
+            .None => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("video")
+                assert f0.get_str("ext") == .Some("mp4")
+                assert f0.get_str("protocol") == .Some("https")
+                assert f0.get_str("vcodec") == .Some("h264")
+                assert f0.get_str("acodec") == .Some("aac")
+                assert f0.get_i64("quality") == .Some(-1i64)
+                let f2: Info = Info.from_json(items[2].clone()) ?? Info.new()
+                assert f2.get_str("format_id") == .Some("srcVideo")
+                assert f2.get_i64("quality") == .Some(1i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "ichinanalive: clip extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/ichinanalive_clip") } {
+        let info: Info = ichinanalive_clip_extract(ICHI_CLIP_URL)?
+        assert info.get_str("id") == .Some("1bHQSK8KUieruFXaCH4A4upCzlN")
+        assert info.get_str("title") == .Some("マチコ先生🦋Class💋")
+        assert info.get_i64("view_count") == .Some(1911i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 3u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "ichinanalive: VOD parser against captured fixture" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/ichinanalive_vod/req-01.json")?
+        let data: Json = parse_json_local(text, true, true)?
+        let info: Info = ichinanalive_vod_parse_meta("2cf84520-e65e-4b22-891e-1d3a00b0f068", data)
+        assert info.get_str("id") == .Some("2cf84520-e65e-4b22-891e-1d3a00b0f068")
+        assert info.get_str("title") == .Some("オールナイトニッポン0アフタートーク(2025/03/03_FRUITS ZIPPER)")
+        assert info.get_str("uploader") == .Some("オールナイトニッポンOfficial_アーカイブ")
+        assert info.get_str("uploader_id") == .Some("27323042")
+        assert info.get_str("channel") == .Some("🌟オールナイトニッポン アーカイブ🌟")
+        assert info.get_str("channel_id") == .Some("2b4f85f1-d61e-429d-a901-68d32bdd8645")
+        assert info.get_i64("like_count") == .Some(0i64)
+        assert info.get_i64("view_count") == .Some(998i64)
+        assert info.get_i64("duration") == .Some(549i64)
+        assert info.get_i64("timestamp") == .Some(1741058645i64)
+        assert info.get_str("thumbnail") == .Some("http://cdn.17app.co/go-prod/vod/012d2ebf-fba9-4fa2-bab1-f6e24912eab7.jpg")
+    }
+}
+
+test "ichinanalive: VOD extract via fixture replay layer (m3u8 master)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/ichinanalive_vod") } {
+        let info: Info = ichinanalive_vod_extract(ICHI_VOD_URL)?
+        assert info.get_str("id") == .Some("2cf84520-e65e-4b22-891e-1d3a00b0f068")
+        assert info.get_i64("timestamp") == .Some(1741058645i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("864")
+                assert f0.get_str("ext") == .Some("mp4")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_f64("tbr") == .Some(864.0)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "ichinanalive: live parser with synthetic API payload" {
+    let raw: str = "{\"userInfo\": {\"displayName\": \"Tester\", \"openID\": \"u1\"}, \"rtmpUrls\": [{\"webHigh\": \"https://cdn.example/live_webhigh.flv\", \"High\": \"rtmp://cdn.example/live_high\", \"Low\": \"https://cdn.example/live_low.flv\", \"web\": \"https://cdn.example/live_web.flv\"}], \"receivedLikeCount\": 7, \"viewerCount\": 42, \"coverPhoto\": \"https://cdn.example/cover.jpg\", \"caption\": \"live caption\", \"beginTime\": 1630569012}"
+    let data: Json = parse_json_local(raw, true, true)?
+    let info: Info = ichinanalive_parse_live("3773096", data)?
+    assert info.get_str("id") == .Some("3773096")
+    assert info.get_str("title") == .Some("Tester")
+    assert info.get_str("uploader") == .Some("Tester")
+    assert info.get_str("uploader_id") == .Some("3773096")
+    assert info.get_bool("is_live") == .Some(true)
+    assert info.get_i64("like_count") == .Some(7i64)
+    assert info.get_i64("view_count") == .Some(42i64)
+    assert info.get_i64("timestamp") == .Some(1630569012i64)
+    match info.get("formats") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 3u64
+            let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert f0.get_str("format_id") == .Some("webHigh")
+            assert f0.get_i64("quality") == .Some(2i64)
+            assert f0.get_str("ext") == .Some("flv")
+        },
+        _ => assert false,
+    }
+    let bad: Json = parse_json_local("{}", true, true)?
+    let failed: bool = try {
+        let _ = ichinanalive_parse_live("1", bad)?
+        false
+    } catch { DlpError { .. } => true }
+    assert failed
+}
+
+test "ichinanalive: registry dispatch" {
+    match suitable_extractor(ICHI_CLIP_URL) {
+        .Some(d) => assert d.ie_key == "IchinanaLiveClip",
+        .None => assert false,
+    }
+    match suitable_extractor(ICHI_VOD_URL) {
+        .Some(d) => assert d.ie_key == "IchinanaLiveVOD",
+        .None => assert false,
+    }
+    match suitable_extractor(ICHI_LIVE_URL) {
+        .Some(d) => assert d.ie_key == "IchinanaLive",
+        .None => assert false,
+    }
+    match suitable_extractor("https://example.com/live/1") {
+        .Some(d) => assert d.ie_key != "IchinanaLive" && d.ie_key != "IchinanaLiveClip" && d.ie_key != "IchinanaLiveVOD",
+        .None => assert true,
+    }
+}

@@ -1,0 +1,59 @@
+namespace bdlp
+
+// Offline tests for the TwitterCard extractor.
+// The upstream card/video test URLs all resolve to tweets whose media is no longer
+// available, so this extractor only builds the url result for TwitterIE.
+
+test "twitter: URL matching" {
+    assert twitter_card_suitable("https://twitter.com/i/cards/tfw/v1/560070183650213889")
+    assert twitter_card_suitable("https://twitter.com/i/cards/tfw/v1/623160978427936768")
+    assert twitter_card_suitable("https://twitter.com/i/videos/tweet/705235433198714880")
+    assert twitter_card_suitable("https://twitter.com/i/videos/752274308186120192")
+    assert twitter_card_suitable("https://x.com/i/videos/752274308186120192")
+    assert twitter_card_suitable("https://mobile.twitter.com/i/cards/tfw/v1/123456")
+    assert !twitter_card_suitable("https://twitter.com/Twitter/status/560070131976392705")
+    assert !twitter_card_suitable("https://twitter.com/i/cards/tfw/v1/not-a-number")
+    assert !twitter_card_suitable("https://example.com/i/videos/752274308186120192")
+}
+
+test "twitter: card url returns a url result for Twitter" {
+    provide { std.sys.Host } {
+        let info: Info = twitter_card_extract("https://twitter.com/i/cards/tfw/v1/560070183650213889")?
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("url") == .Some("https://twitter.com/statuses/560070183650213889")
+        assert info.get_str("ie_key") == .Some("Twitter")
+        assert info.get_str("id") == .Some("560070183650213889")
+    }
+}
+
+test "twitter: video url returns a url result for Twitter" {
+    provide { std.sys.Host } {
+        let info: Info = twitter_card_extract("https://twitter.com/i/videos/tweet/705235433198714880")?
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("url") == .Some("https://twitter.com/statuses/705235433198714880")
+        assert info.get_str("ie_key") == .Some("Twitter")
+        assert info.get_str("id") == .Some("705235433198714880")
+    }
+}
+
+test "twitter: registry dispatch" {
+    provide { std.sys.Host } {
+        match suitable_extractor("https://twitter.com/i/cards/tfw/v1/560070183650213889") {
+            .Some(d) => assert d.ie_key == "TwitterCard",
+            .None => assert false,
+        }
+    }
+}
+
+test "twitter: rejects unsupported URL" {
+    provide { std.sys.Host } {
+        let ok: bool = try {
+            let _ = twitter_card_extract("https://twitter.com/Twitter/status/560070131976392705")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}

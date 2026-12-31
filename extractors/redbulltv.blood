@@ -1,0 +1,388 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="RedBullTV" name="RedBullTV" suitable="redbulltv_suitable" extract="redbulltv_extract" valid_url="https?://(?:www\\.)?redbull(?:\\.tv|\\.com(?:/[^/]+)?(?:/tv)?)(?:/events/[^/]+)?/(?:videos?|live|(?:film|episode)s)/(?P<id>AP-\\w+)"
+// @bdlp-extractor ie_key="RedBullTVRrnContent" name="RedBullTVRrnContent" suitable="redbull_tvrrn_suitable" extract="redbull_tvrrn_extract" valid_url="https?://(?:www\\.)?redbull\\.com/(?P<region>[a-z]{2,3})-(?P<lang>[a-z]{2})/tv/(?:video|live|film)/(?P<id>rrn:content:[^:]+:[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12})"
+// @bdlp-extractor ie_key="RedBullEmbed" name="RedBullEmbed" suitable="redbull_embed_suitable" extract="redbull_embed_extract" valid_url="https?://(?:www\\.)?redbull\\.com/embed/(?P<id>rrn:content:[^:]+:[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12}:[a-z]{2}-[A-Z]{2,3})"
+// @bdlp-extractor ie_key="RedBull" name="RedBull" suitable="redbull_suitable" extract="redbull_extract" valid_url="https?://(?:www\\.)?redbull\\.com/(?P<region>[a-z]{2,3})-(?P<lang>[a-z]{2})/(?P<type>(?:episode|film|(?:(?:recap|trailer)-)?video)s|live)/(?P<id>[^/?#&]+)"
+//
+// Port of yt_dlp/extractor/redbulltv.py (RedBullTVIE, RedBullTVRrnContentIE, RedBullEmbedIE, RedBullIE).
+// Upstream tests: https://www.redbull.tv/video/AP-1PMHKJFCW1W11, https://www.redbull.com/int-en/episodes/grime-hashtags-s02-e04,
+// https://www.redbull.com/int-en/tv/video/rrn:content:live-videos:e3e6feb4-e95f-50b7-962a-c70f8fd13c73/mens-dh-finals-fort-william
+// RedBullIE and RedBullTVRrnContentIE resolve to RedBullEmbedIE upstream; here they run the
+// embed graphql lookup and the RedBullTV product/HLS extraction inline so the result is the
+// final video info with webpage_url set to the embed URL.
+// RedBullIE's `(?!AP-|rrn:content:)` lookahead is enforced in `redbull_suitable`; the other
+// redbull extractors are declared first so registry dispatch prefers them for those URLs.
+
+pub const REDBULLTV_IE_KEY: str = "RedBullTV"
+pub const REDBULLTV_IE_NAME: str = "RedBullTV"
+pub const REDBULLTV_VALID_URL: str = "https?://(?:www\\.)?redbull(?:\\.tv|\\.com(?:/[^/]+)?(?:/tv)?)(?:/events/[^/]+)?/(?:videos?|live|(?:film|episode)s)/(?P<id>AP-\\w+)"
+pub const REDBULL_TVRRN_IE_KEY: str = "RedBullTVRrnContent"
+pub const REDBULL_TVRRN_IE_NAME: str = "RedBullTVRrnContent"
+pub const REDBULL_TVRRN_VALID_URL: str = "https?://(?:www\\.)?redbull\\.com/(?P<region>[a-z]{2,3})-(?P<lang>[a-z]{2})/tv/(?:video|live|film)/(?P<id>rrn:content:[^:]+:[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12})"
+pub const REDBULL_EMBED_IE_KEY: str = "RedBullEmbed"
+pub const REDBULL_EMBED_IE_NAME: str = "RedBullEmbed"
+pub const REDBULL_EMBED_VALID_URL: str = "https?://(?:www\\.)?redbull\\.com/embed/(?P<id>rrn:content:[^:]+:[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12}:[a-z]{2}-[A-Z]{2,3})"
+pub const REDBULL_IE_KEY: str = "RedBull"
+pub const REDBULL_IE_NAME: str = "RedBull"
+pub const REDBULL_VALID_URL: str = "https?://(?:www\\.)?redbull\\.com/(?P<region>[a-z]{2,3})-(?P<lang>[a-z]{2})/(?P<type>(?:episode|film|(?:(?:recap|trailer)-)?video)s|live)/(?P<id>[^/?#&]+)"
+pub const REDBULL_SESSION_URL: str = "https://api.redbull.tv/v3/session"
+pub const REDBULL_PRODUCTS_URL: str = "https://api.redbull.tv/v3/products/"
+pub const REDBULL_DMS_URL: str = "https://dms.redbull.tv/v3/"
+pub const REDBULL_RESOURCES_URL: str = "https://resources.redbull.tv/"
+pub const REDBULL_EMBED_API_URL: str = "https://edge-graphql.crepo-production.redbullaws.com/v1/graphql"
+pub const REDBULL_EMBED_API_KEY: str = "e90a1ff11335423998b100c929ecc866"
+pub const REDBULL_GRAPHQL_URL: str = "https://www.redbull.com/v3/api/graphql/v1/v3/query/"
+pub const REDBULL_EMBED_URL: str = "https://www.redbull.com/embed/"
+pub const REDBULL_INT_FALLBACK_LIST: [str; 4] = ["de", "en", "es", "fr"]
+pub const REDBULL_LAT_FALLBACK_MAP: [str; 7] = ["ar", "bo", "car", "cl", "co", "mx", "pe"]
+
+pub fn redbulltv_suitable(url: str) -> bool {
+    re_is_match(REDBULLTV_VALID_URL, url)
+}
+
+pub fn redbull_tvrrn_suitable(url: str) -> bool {
+    re_is_match(REDBULL_TVRRN_VALID_URL, url)
+}
+
+pub fn redbull_embed_suitable(url: str) -> bool {
+    re_is_match(REDBULL_EMBED_VALID_URL, url)
+}
+
+pub fn redbull_suitable(url: str) -> bool {
+    if !re_is_match(REDBULL_VALID_URL, url.clone()) {
+        return false
+    }
+    let display_id: str = re_text_named(REDBULL_VALID_URL, url, "id") ?? ""
+    if display_id.starts_with("AP-") || display_id.starts_with("rrn:content:") {
+        return false
+    }
+    true
+}
+
+// Upstream RedBullIE locale construction: `>`.join(lang-REGION) with LAT/INT fallbacks.
+pub fn redbull_locale(region_code: str, lang: str) -> str {
+    let regions: Vec<str> = [ascii_upper_str(region_code.clone())].to_vec()
+    if region_code != "int" {
+        for r in REDBULL_LAT_FALLBACK_MAP {
+            if r == region_code {
+                regions.push("LAT".clone())
+                break
+            }
+        }
+        for l in REDBULL_INT_FALLBACK_LIST {
+            if l == lang {
+                regions.push("INT".clone())
+                break
+            }
+        }
+    }
+    let parts: Vec<str> = []
+    for reg in regions {
+        parts.push("$lang-$reg")
+    }
+    std.text.join(parts, ">")
+}
+
+pub fn redbull_filter_type(filter_type: str) -> str {
+    if filter_type == "episodes" {
+        return "episode-videos".clone()
+    }
+    if filter_type == "live" {
+        return "live-videos".clone()
+    }
+    filter_type.clone()
+}
+
+priv fn redbull_embed_essence_tmpl(kind: str) -> str {
+    "... on $kind {\n      videoEssence {\n        attributes\n      }\n    }"
+}
+
+pub fn redbull_embed_query(rrn_id: str) -> str {
+    let live: str = redbull_embed_essence_tmpl("LiveVideo")
+    let video: str = redbull_embed_essence_tmpl("VideoResource")
+    "{\n  resource(id: \"$rrn_id\", enforceGeoBlocking: false) {\n    $live\n    $video\n  }\n}"
+}
+
+pub fn redbull_embed_url(rrn_id: str) -> str {
+    "${REDBULL_EMBED_URL}$rrn_id"
+}
+
+pub fn redbull_tvrrn_embed_url(region_code: str, lang: str, rrn_base: str) -> str {
+    let region_upper: str = ascii_upper_str(region_code.clone())
+    let rrn_id: str = "$rrn_base:$lang-$region_upper"
+    redbull_embed_url(rrn_id)
+}
+
+priv fn redbull_add_subtitle(mut subtitles: Info, lang: str, entry: Json) {
+    let existing: Vec<Json> = match subtitles.get(lang.clone()) {
+        .Some(Json.List { items }) => items.clone(),
+        _ => [],
+    }
+    existing.push(entry.clone())
+    subtitles.set(lang.clone(), Json.list(existing))
+}
+
+// Product metadata (title, description, duration, closed-caption resources).
+pub fn redbulltv_product_info(video_id: str, video: Json) -> Info {
+    let title_raw: str = ec_jget_str(video.clone(), "title") ?? ""
+    let title_trimmed: str = title_raw.trim().clone()
+    let title: str = title_trimmed
+    let subheading: Option<str> = match ec_jget_str(video.clone(), "subheading") {
+        .Some(s) => if s.len() > 0u64 { .Some(s) } else { Option.None },
+        .None => Option.None,
+    }
+    match subheading {
+        .Some(sh) => title = "$title - $sh",
+        .None => {},
+    }
+    let long_desc: Option<str> = match ec_jget_str(video.clone(), "long_description") {
+        .Some(d) => if d.len() > 0u64 { .Some(d) } else { Option.None },
+        .None => Option.None,
+    }
+    let description: Option<str> = match long_desc {
+        .Some(d) => .Some(d),
+        .None => ec_jget_str(video.clone(), "short_description"),
+    }
+    let duration: Option<f64> = match j_obj_get(video.clone(), "duration") {
+        .Some(v) => match parse_float_or_none(v) {
+            .Some(ms) => .Some(ms / 1000.0),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let subtitles: Info = Info.new()
+    let resources: Vec<Json> = match j_obj_get(video.clone(), "resources") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    for res in resources {
+        let resource: str = match j_as_str(res.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if !resource.starts_with("closed_caption_") {
+            continue
+        }
+        let parts: Vec<str> = resource.split("_")
+        if parts.len() > 2u64 {
+            let sub_ext: str = parts[2].clone()
+            if sub_ext.len() > 0u64 {
+                let entry: Info = Info.new()
+                entry.set("url", Json.str("${REDBULL_RESOURCES_URL}$video_id/$resource"))
+                entry.set("ext", Json.str(sub_ext))
+                redbull_add_subtitle(mut subtitles, "en", entry.to_json())
+            }
+        }
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_f64(mut info, "duration", duration)
+    info.set("subtitles", subtitles.to_json())
+    info
+}
+
+priv fn redbull_merge_subtitles(base: Info, extra: Info) -> Info {
+    let out: Info = Info.new()
+    for e in base.entries() {
+        out.set(e.0.clone(), e.1.clone())
+    }
+    for k in extra.keys() {
+        let src_items: Vec<Json> = match extra.get(k.clone()) {
+            .Some(Json.List { items }) => items.clone(),
+            _ => [],
+        }
+        let dst_items: Vec<Json> = match out.get(k.clone()) {
+            .Some(Json.List { items }) => items.clone(),
+            _ => [],
+        }
+        for item in src_items {
+            dst_items.push(item.clone())
+        }
+        out.set(k.clone(), Json.list(dst_items))
+    }
+    out
+}
+
+priv fn redbulltv_extract_info(video_id: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(REDBULLTV_IE_KEY, REDBULLTV_IE_NAME)
+    let session_query: Vec<(str, Option<str>)> = [
+        ("category", Option.Some("personal_computer")),
+        ("os_family", Option.Some("http")),
+    ].to_vec()
+    let no_headers: Vec<(str, str)> = []
+    let session_opt: Option<Json> = ie.download_json_full(REDBULL_SESSION_URL, video_id.clone(), "Downloading access token", Option.None, true, no_headers, session_query)?
+    let session: Json = match session_opt {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let code: str = ec_jget_str(session.clone(), "code") ?? ""
+    if code == "error" {
+        let msg: str = ec_jget_str(session.clone(), "message") ?? ""
+        fail DlpError.make(.Extractor, "${REDBULLTV_IE_NAME} said: $msg")
+    }
+    let token: str = match ec_jget_str(session.clone(), "token") {
+        .Some(t) => t,
+        .None => fail DlpError.make(.Extractor, "Unable to extract access token"),
+    }
+    let product_url: str = "${REDBULL_PRODUCTS_URL}$video_id"
+    let req: HttpRequest = HttpRequest.get(product_url.clone()).with_header("Authorization", token.clone())
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    if resp.status == 404u16 {
+        let body: str = std.text.from_utf8_lossy(resp.body.view_of())
+        let parsed: Result<Json, DlpError> = try { parse_json_local(body, true, true)? }
+        let err_msg: str = match parsed {
+            .Ok(v) => match ec_jget_str(v.clone(), "error") {
+                .Some(m) => m,
+                .None => ec_jget_str(v, "err") ?? "Not Found",
+            },
+            .Err(_) => "Not Found".clone(),
+        }
+        fail DlpError.make(.Extractor, "${REDBULLTV_IE_NAME} said: $err_msg")
+    }
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: $product_url")
+    }
+    let product_text: str = std.text.from_utf8_lossy(resp.body.view_of())
+    let video: Json = parse_json_local(product_text, true, true)?
+    let meta: Info = redbulltv_product_info(video_id.clone(), video)
+    let title: str = info_get_str(meta.clone(), "title") ?? ""
+    let description: Option<str> = match info_get_str(meta.clone(), "description") {
+        .Some(d) => .Some(d),
+        .None => Option.None,
+    }
+    let duration: Option<f64> = info_get_f64(meta.clone(), "duration")
+    let meta_subs: Info = match info_get_obj(meta.clone(), "subtitles") {
+        .Some(v) => v,
+        .None => Info.new(),
+    }
+    let m3u8_url: str = "${REDBULL_DMS_URL}$video_id/$token/playlist.m3u8"
+    let no_query: Vec<(str, Option<str>)> = []
+    let (formats, m3u8_subs) = ie.extract_m3u8_formats_and_subtitles_opts(m3u8_url.clone(), video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, true, no_headers, no_query)?
+    let subtitles: Info = redbull_merge_subtitles(m3u8_subs, meta_subs)
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_f64(mut info, "duration", duration)
+    info.set("formats", Json.list(formats_json))
+    info.set("subtitles", subtitles.to_json())
+    info
+}
+
+pub fn redbulltv_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !redbulltv_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(REDBULLTV_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    redbulltv_extract_info(video_id)?
+}
+
+priv fn redbull_embed_asset_id(rrn_id: str) -> str needs { HttpClient } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(REDBULL_EMBED_IE_KEY, REDBULL_EMBED_IE_NAME)
+    let headers: Vec<(str, str)> = [
+        ("Accept", "application/json"),
+        ("API-KEY", REDBULL_EMBED_API_KEY),
+    ].to_vec()
+    let query: Vec<(str, Option<str>)> = [("query", Option.Some(redbull_embed_query(rrn_id.clone())))].to_vec()
+    let data_opt: Option<Json> = ie.download_json_full(REDBULL_EMBED_API_URL, rrn_id.clone(), "Downloading asset information", Option.None, true, headers, query)?
+    let data: Json = match data_opt {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let resource: Json = match j_obj_get(data.clone(), "data") {
+        .Some(d) => match j_obj_get(d, "resource") {
+            .Some(r) => r,
+            .None => Json.Null,
+        },
+        .None => Json.Null,
+    }
+    let essence: Json = match j_obj_get(resource, "videoEssence") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let attrs: Json = match j_obj_get(essence, "attributes") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    match ec_jget_str(attrs, "assetId") {
+        .Some(id) => if id.len() > 0u64 { id } else { fail DlpError.make(.Extractor, "Unable to extract assetId") },
+        .None => fail DlpError.make(.Extractor, "Unable to extract assetId"),
+    }
+}
+
+pub fn redbull_embed_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !redbull_embed_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let rrn_id: str = re_text_named(REDBULL_EMBED_VALID_URL, url.clone(), "id") ?? ""
+    if rrn_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let asset_id: str = redbull_embed_asset_id(rrn_id)?
+    redbulltv_extract_info(asset_id)?
+}
+
+pub fn redbull_tvrrn_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !redbull_tvrrn_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let region_code: str = re_text_named(REDBULL_TVRRN_VALID_URL, url.clone(), "region") ?? ""
+    let lang: str = re_text_named(REDBULL_TVRRN_VALID_URL, url.clone(), "lang") ?? ""
+    let rrn_base: str = re_text_named(REDBULL_TVRRN_VALID_URL, url.clone(), "id") ?? ""
+    if rrn_base.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let embed_url: str = redbull_tvrrn_embed_url(region_code, lang, rrn_base)
+    let info: Info = redbull_embed_extract(embed_url.clone())?
+    info_set_str(mut info, "webpage_url", embed_url)
+    info
+}
+
+pub fn redbull_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !redbull_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(REDBULL_IE_KEY, REDBULL_IE_NAME)
+    let region_code: str = re_text_named(REDBULL_VALID_URL, url.clone(), "region") ?? ""
+    let lang: str = re_text_named(REDBULL_VALID_URL, url.clone(), "lang") ?? ""
+    let filter_type_raw: str = re_text_named(REDBULL_VALID_URL, url.clone(), "type") ?? ""
+    let display_id: str = re_text_named(REDBULL_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let filter_type: str = redbull_filter_type(filter_type_raw)
+    let locale: str = redbull_locale(region_code, lang)
+    let query_url: str = "${REDBULL_GRAPHQL_URL}$locale"
+    let headers: Vec<(str, str)> = []
+    let query: Vec<(str, Option<str>)> = [
+        ("filter[type]", Option.Some(filter_type)),
+        ("filter[uriSlug]", Option.Some(display_id.clone())),
+        ("rb3Schema", Option.Some("v1:hero")),
+    ].to_vec()
+    let data_opt: Option<Json> = ie.download_json_full(query_url, display_id.clone(), "Downloading content metadata", Option.None, true, headers, query)?
+    let data: Json = match data_opt {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let rrn_id: str = match j_obj_get(data.clone(), "data") {
+        .Some(d) => ec_jget_str(d, "id") ?? "",
+        .None => "",
+    }
+    if rrn_id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract rrn id")
+    }
+    let embed_url: str = redbull_embed_url(rrn_id)
+    let info: Info = redbull_embed_extract(embed_url.clone())?
+    info_set_str(mut info, "webpage_url", embed_url)
+    info
+}

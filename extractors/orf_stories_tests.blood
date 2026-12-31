@@ -1,0 +1,106 @@
+namespace bdlp
+
+// Offline tests for the ORF story extractors (fixture: fixtures/extractors/orf_fm4/).
+
+priv const ORF_FM4_URL: str = "http://fm4.orf.at/stories/2865738/"
+priv const ORF_IPTV_URL: str = "http://iptv.orf.at/stories/2275236/"
+
+priv const ORF_STORY_HTML: str = "<html><head><title>Manu Delago und Inner Tongue live - fm4.ORF.at</title><meta property=\"og:title\" content=\"Manu Delago und Inner Tongue live - fm4.ORF.at\" /><meta property=\"og:description\" content=\"Session description\" /><meta name=\"dc.date\" content=\"2017-09-13\" /></head><body><div data-video=\"547792\"></div><div data-videoid=\"547798\"></div><div data-video=\"547792\"></div></body></html>"
+
+priv const ORF_STORY_DATA: str = "[{\"duration\": 1748520, \"sources\": {\"q8c\": {\"loadBalancerUrl\": \"https://lb.example/rendition.js\", \"audioBitrate\": 128, \"bitrate\": 2000, \"videoFps\": 25, \"videoWidth\": 1280, \"videoHeight\": 720, \"preview\": \"https://example.com/preview.jpg\"}}}]"
+
+priv const ORF_STORY_RENDITION: str = "{\"redirect\": {\"rtmp\": \"rtmp://example.com/live\"}}"
+
+test "orf stories: URL matching" {
+    assert orf_fm4_story_suitable(ORF_FM4_URL)
+    assert orf_fm4_story_suitable("https://fm4.orf.at/stories/2865738")
+    assert orf_fm4_story_suitable("https://fm4.orf.at/stories/547792/")
+    assert !orf_fm4_story_suitable("https://fm4.orf.at/stories/abc")
+    assert !orf_fm4_story_suitable("https://example.com/stories/2865738")
+    assert orf_iptv_suitable(ORF_IPTV_URL)
+    assert orf_iptv_suitable("https://iptv.orf.at/#/stories/2275236")
+    assert orf_iptv_suitable("http://iptv.orf.at/stories/2275236")
+    assert !orf_iptv_suitable("https://iptv.orf.at/stories/abc")
+    assert !orf_iptv_suitable("https://example.com/stories/2275236")
+}
+
+test "orf stories: data URL and video id extraction" {
+    assert orf_story_data_url("547792") == "http://bits.orf.at/filehandler/static-api/json/current/data.json?file=547792"
+    let ids: Vec<str> = orf_story_video_ids(ORF_STORY_HTML)
+    assert ids.len() == 2u64
+    assert ids[0] == "547792"
+    assert ids[1] == "547798"
+    assert orf_story_video_ids("<html><body>no video</body></html>").len() == 0u64
+}
+
+test "orf stories: build entry from captured JSON shapes" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ie: InfoExtractor = InfoExtractor.new("ORFFM4Story", "orf:fm4:story")
+        let data_list: Json = parse_json_local(ORF_STORY_DATA, true, true)?
+        let data: Json = j_at(data_list, 0u64)
+        let video: Json = orf_story_source(data.clone(), "q8c", "547792")?
+        let rendition: Json = parse_json_local(ORF_STORY_RENDITION, true, true)?
+        let e0: Info = orf_story_build_entry(ie, "547792", ORF_STORY_HTML, data.clone(), video.clone(), rendition.clone(), " - fm4.ORF.at", 0u64)?
+        assert e0.get_str("id") == .Some("547792")
+        assert e0.get_str("title") == .Some("Manu Delago und Inner Tongue live")
+        assert e0.get_str("description") == .Some("Session description")
+        assert e0.get_str("thumbnail") == .Some("https://example.com/preview.jpg")
+        assert e0.get_str("upload_date") == .Some("20170913")
+        match e0.get_f64("duration") {
+            .Some(d) => assert d > 1748.5 && d < 1748.53,
+            .None => assert false,
+        }
+        match e0.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f.get_str("format_id") == .Some("rtmp")
+                assert f.get_str("url") == .Some("rtmp://example.com/live")
+                assert f.get_i64("abr") == .Some(128i64)
+                assert f.get_i64("vbr") == .Some(2000i64)
+                assert f.get_i64("fps") == .Some(25i64)
+                assert f.get_i64("width") == .Some(1280i64)
+                assert f.get_i64("height") == .Some(720i64)
+            },
+            _ => assert false,
+        }
+        let e1: Info = orf_story_build_entry(ie, "547798", ORF_STORY_HTML, data, video, rendition, " - fm4.ORF.at", 1u64)?
+        assert e1.get_str("title") == .Some("Manu Delago und Inner Tongue live (2)")
+    }
+}
+
+test "orf stories: fm4 extract via fixture replay layer (story page without embeds)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/orf_fm4") } {
+        let info: Info = orf_fm4_story_extract(ORF_FM4_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        match info.get("entries") {
+            .Some(Json.List { items }) => assert items.len() == 0u64,
+            _ => assert false,
+        }
+        match suitable_extractor(ORF_FM4_URL) {
+            .Some(d) => assert d.ie_key == "ORFFM4Story",
+            .None => assert false,
+        }
+    }
+}
+
+test "orf stories: rejects unsupported URLs" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ok_fm4: bool = try {
+            let _ = orf_fm4_story_extract("https://example.com/stories/1")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok_fm4
+        let ok_iptv: bool = try {
+            let _ = orf_iptv_extract("https://example.com/stories/1")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok_iptv
+    }
+}

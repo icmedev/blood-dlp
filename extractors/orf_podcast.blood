@@ -1,0 +1,86 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="ORFPodcast" name="orf:podcast" suitable="orf_podcast_suitable" extract="orf_podcast_extract" valid_url="https?://sound\\.orf\\.at/podcast/(?P<station>bgl|fm4|ktn|noe|oe1|oe3|ooe|sbg|stm|tir|tv|vbg|wie)/(?P<show>[\\w-]+)/(?P<id>[\\w-]+)"
+//
+// Port of yt_dlp/extractor/orf.py (ORFPodcastIE).
+// Upstream test: https://sound.orf.at/podcast/oe3/fruehstueck-bei-mir/nicolas-stockhammer-15102023
+// Fetches the radiothek podcast JSON and returns the first enclosure.
+
+pub const ORF_PODCAST_IE_KEY: str = "ORFPodcast"
+pub const ORF_PODCAST_IE_NAME: str = "orf:podcast"
+pub const ORF_PODCAST_VALID_URL: str = "https?://sound\\.orf\\.at/podcast/(?P<station>bgl|fm4|ktn|noe|oe1|oe3|ooe|sbg|stm|tir|tv|vbg|wie)/(?P<show>[\\w-]+)/(?P<id>[\\w-]+)"
+
+pub fn orf_podcast_suitable(url: str) -> bool {
+    re_is_match(ORF_PODCAST_VALID_URL, url)
+}
+
+pub fn orf_podcast_api_url(station: str, show: str, show_id: str) -> str {
+    "https://audioapi.orf.at/radiothek/api/2.0/podcast/$station/$show/$show_id"
+}
+
+// Pure extraction from the radiothek podcast JSON; `orf_podcast_extract` fetches it.
+pub fn orf_podcast_extract_from_json(url: str, show_id: str, data: Json) -> Info {
+    let _ = url
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", show_id)
+    info_set_str(mut info, "ext", "mp3")
+    info_set_str(mut info, "vcodec", "none")
+    let payload: Json = match j_obj_get(data, "payload") {
+        .Some(v) => v,
+        .None => return info,
+    }
+    if j_as_object(payload.clone()) is .None {
+        return info
+    }
+    let enclosures: Vec<Json> = match j_obj_get(payload.clone(), "enclosures") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    if enclosures.len() > 0u64 {
+        let enc: Json = enclosures[0].clone()
+        match ec_jget_str(enc.clone(), "url") {
+            .Some(u) => info_set_str(mut info, "url", u),
+            .None => {},
+        }
+        match ec_jget_str(enc.clone(), "type") {
+            .Some(t) => match mimetype2ext_local(t) {
+                .Some(e) => info_set_str(mut info, "ext", e),
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    match ec_jget_str(payload.clone(), "title") {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    match ec_jget_str(payload.clone(), "description") {
+        .Some(d) => info_set_str(mut info, "description", clean_html_local(d)),
+        .None => {},
+    }
+    match jget_f64(payload.clone(), "duration") {
+        .Some(ms) => info_set_f64(mut info, "duration", ms / 1000.0),
+        .None => {},
+    }
+    match j_obj_get(payload.clone(), "podcast") {
+        .Some(pod) => match ec_jget_str(pod, "title") {
+            .Some(t) => info_set_str(mut info, "series", t),
+            .None => {},
+        },
+        .None => {},
+    }
+    info
+}
+
+pub fn orf_podcast_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    let station: str = re_text_named(ORF_PODCAST_VALID_URL, url.clone(), "station") ?? ""
+    let show: str = re_text_named(ORF_PODCAST_VALID_URL, url.clone(), "show") ?? ""
+    let show_id: str = re_text_named(ORF_PODCAST_VALID_URL, url.clone(), "id") ?? ""
+    if station.len() == 0u64 || show.len() == 0u64 || show_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ORF_PODCAST_IE_KEY, ORF_PODCAST_IE_NAME)
+    let api_url: str = orf_podcast_api_url(station, show, show_id.clone())
+    let data: Json = ie.download_json(api_url, show_id.clone(), "JSON metadata", Option.None)?
+    orf_podcast_extract_from_json(url, show_id, data)
+}

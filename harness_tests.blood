@@ -434,6 +434,21 @@ test "unit: jsonx yt-info.json dumps byte-parity with Python json.dumps" {
     }
 }
 
+test "unit: jsonx Info.set_owned and Json.as_object" {
+    let info: Info = Info.new()
+    info.set("id", Json.str("x"))
+    info.set("title", Json.str("T"))
+    info.set_owned("id", Json.str("z"))
+    assert info.keys() == ["id", "title"]
+    assert info.get_str("id") == .Some("z")
+    info.set_owned("extra", Json.int(3i64))
+    assert info.keys() == ["id", "title", "extra"]
+    let back: Info = Json.as_object(info.to_json()) ?? Info.new()
+    assert back.keys() == ["id", "title", "extra"]
+    assert back.get_i64("extra") == .Some(3i64)
+    assert Json.as_object(Json.int(1i64)) is .None
+}
+
 test "unit: sanitize_info stamps current epoch via Clock" {
     provide { std.sys.Host } {
         let info: Info = Info.new()

@@ -539,6 +539,22 @@ test "test_default_format_spec_with_ffmpeg" {
     assert default_format_spec_for(live, opts_sim2) == "best/bestvideo+bestaudio"
 }
 
+test "test_duplicate_format_ids_grouped" {
+    let formats: Vec<Info> = [
+        t_fmt([("format_id", Json.str("dup")), ("url", Json.str("http://_/a")), ("ext", Json.str("mp4")), ("tbr", Json.int(100))]),
+        t_fmt([("format_id", Json.str("dup")), ("url", Json.str("http://_/b")), ("ext", Json.str("mp4")), ("tbr", Json.int(200))]),
+        t_fmt([("format_id", Json.str("mp4")), ("url", Json.str("http://_/c")), ("ext", Json.str("mp4")), ("tbr", Json.int(300))]),
+    ]
+    let info: Info = t_make_result(formats, Info.new())
+    let d: Vec<Info> = t_spec_run("all", info)?
+    assert d.len() == 3
+    let ids: Vec<str> = []
+    for i in 0..d.len() {
+        ids.push(fs_t_str(d[i].clone(), "format_id"))
+    }
+    assert ids == ["mp4", "dup-1", "dup-0"]
+}
+
 test "test_format_note" {
     assert format_note(Info.new()) == ""
     let f1: Info = t_fmt([("vbr", Json.int(10))])

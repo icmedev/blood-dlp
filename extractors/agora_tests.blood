@@ -1,0 +1,205 @@
+namespace bdlp
+
+// Offline tests for the Agora extractors (fixtures: wyborcza_video, wyborcza_podcast,
+// tokfm_podcast, tokfm_audition under fixtures/extractors/).
+
+priv const WYBORCZA_VIDEO_URL: str = "https://wyborcza.pl/video/26207634"
+priv const WYBORCZA_PODCAST_URL: str = "https://wyborcza.pl/podcast/0,172673.html?podcast=100720#S.main_topic-K.C-B.6-L.1.podcast"
+priv const TOKFM_PODCAST_URL: str = "https://audycje.tokfm.pl/podcast/90908,-Pierwszym-prezesem-Sadu-Najwyzszego-bedzie-osoba-ktora-nie-zostala-prawidlowo-powolana-na-sedziego"
+priv const TOKFM_AUDITION_URL: str = "https://audycje.tokfm.pl/audycja/395"
+
+priv fn agora_read_fixture(rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(rel)?
+}
+
+test "agora: URL matching" {
+    assert wyborcza_video_suitable(WYBORCZA_VIDEO_URL)
+    assert wyborcza_video_suitable("wyborcza:video:26207634")
+    assert wyborcza_video_suitable("https://wyborcza.pl/api-video/26207634")
+    assert !wyborcza_video_suitable("https://wyborcza.pl/podcast")
+    assert !wyborcza_video_suitable("https://example.com/video/26207634")
+
+    assert wyborcza_podcast_suitable(WYBORCZA_PODCAST_URL)
+    assert wyborcza_podcast_suitable("https://www.wysokieobcasy.pl/wysokie-obcasy/0,176631.html?podcast=100673")
+    assert wyborcza_podcast_suitable("https://wyborcza.pl/podcast")
+    assert wyborcza_podcast_suitable("https://www.wysokieobcasy.pl/wysokie-obcasy/0,176631.html")
+    assert !wyborcza_podcast_suitable("https://wyborcza.pl/video/26207634")
+    assert !wyborcza_podcast_suitable("https://example.com/podcast")
+
+    assert tokfm_podcast_suitable(TOKFM_PODCAST_URL)
+    assert tokfm_podcast_suitable("tokfm:podcast:91275")
+    assert !tokfm_podcast_suitable(TOKFM_AUDITION_URL)
+    assert !tokfm_podcast_suitable("https://example.com/podcast/90908")
+
+    assert tokfm_audition_suitable(TOKFM_AUDITION_URL)
+    assert tokfm_audition_suitable("https://audycje.tokfm.pl/audycja/218,Analizy")
+    assert tokfm_audition_suitable("tokfm:audition:218")
+    assert !tokfm_audition_suitable(TOKFM_PODCAST_URL)
+    assert !tokfm_audition_suitable("https://example.com/audycja/395")
+}
+
+test "agora: wyborcza video formats and MPD URL from api-video JSON" {
+    provide { std.sys.Host } {
+        let text: str = agora_read_fixture("fixtures/extractors/wyborcza_video/req-01.json")?
+        let meta: Json = parse_json_local(text, true, true)?
+        let formats: Vec<Json> = wyborcza_video_formats(meta.clone())
+        assert formats.len() == 2u64
+        let f0: Info = Info.from_json(formats[0].clone()) ?? Info.new()
+        assert f0.get_str("format_id") == .Some("standard")
+        assert f0.get_i64("height") == .Some(288i64)
+        assert f0.get_str("url") == .Some("https://rv.im-g.pl/4/26207/26207634/26207634_130820_BORNAR_W_SENACIE_p288high.mp4")
+        let f1: Info = Info.from_json(formats[1].clone()) ?? Info.new()
+        assert f1.get_str("format_id") == .Some("high")
+        assert f1.get_i64("height") == .Some(576i64)
+        assert f1.get_str("url") == .Some("https://rv.im-g.pl/4/26207/26207634/26207634_130820_BORNAR_W_SENACIE_p576high.mp4")
+        assert wyborcza_video_mpd_url(meta.clone()) == .Some("https://rv.im-g.pl/4/26207/26207634/26207634_130820_BORNAR_W_SENACIE_d.mpd")
+    }
+}
+
+test "agora: wyborcza podcast upload date and API URL" {
+    assert wyborcza_podcast_upload_date(.Some("30 grudnia 2026")) == .Some("20261230")
+    assert wyborcza_podcast_upload_date(.Some("5 stycznia 2021")) == .Some("20210105")
+    assert wyborcza_podcast_upload_date(.Some("15 lutego 2021")) == .Some("20210215")
+    assert wyborcza_podcast_upload_date(.Some("30 unknown 2026")).is_none()
+    assert wyborcza_podcast_upload_date(.Some("not a date")).is_none()
+    assert wyborcza_podcast_upload_date(Option.None).is_none()
+    assert wyborcza_podcast_api_url("100720", false) == "https://wyborcza.pl/api/podcast?guid=100720&type=None"
+    assert wyborcza_podcast_api_url("100673", true) == "https://wyborcza.pl/api/podcast?guid=100673&type=wo"
+}
+
+test "agora: wyborcza podcast playlist URLs redirect to TokFMAudition" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/wyborcza_podcast") } {
+        let info: Info = wyborcza_podcast_extract("https://wyborcza.pl/podcast")?
+        assert info.get_str("_type") == .Some("url_transparent")
+        assert info.get_str("url") == .Some("https://audycje.tokfm.pl/audycja/334")
+        assert info.get_str("ie_key") == .Some("TokFMAudition")
+        assert info.get_str("id") == .Some("334")
+        let info2: Info = wyborcza_podcast_extract("https://www.wysokieobcasy.pl/wysokie-obcasy/0,176631.html")?
+        assert info2.get_str("url") == .Some("https://audycje.tokfm.pl/audycja/395")
+        assert info2.get_str("id") == .Some("395")
+    }
+}
+
+test "agora: tokfm podcast song URL is deterministic" {
+    assert tokfm_podcast_song_url("90908") == "https://api.podcast.radioagora.pl/api4/getSongUrl?podcast_id=90908&device_id=00000000-0000-4000-8000-000000000000&ppre=false&audio=mp3"
+}
+
+test "agora: tokfm audition entry from captured page" {
+    provide { std.sys.Host } {
+        let text: str = agora_read_fixture("fixtures/extractors/tokfm_audition/req-02.json")?
+        let page: Json = parse_json_local(text, true, true)?
+        let items: Vec<Json> = j_as_list(page.clone()) ?? []
+        assert items.len() == 30u64
+        let e: Info = Info.from_json(tokfm_audition_entry(items[0].clone(), .Some("Gościnnie: Wysokie Obcasy"))) ?? Info.new()
+        assert e.get_str("_type") == .Some("url_transparent")
+        assert e.get_str("ie_key") == .Some("TokFMPodcast")
+        assert e.get_str("url") == .Some("https://audycje.tokfm.pl/podcast/202068,Niewidoczne-powstanki-One-tego-scielenia-lozek-czy-mieszania-zupy-nie-uwazaly-za-bohaterstwo")
+        assert e.get_str("title") == .Some("Niewidoczne powstanki. „One tego ścielenia łóżek czy mieszania zupy nie uważały za bohaterstwo”")
+        assert e.get_str("episode") == e.get_str("title")
+        assert e.get_i64("timestamp") == .Some(1797348486i64)
+        assert e.get_str("series") == .Some("Gościnnie: Wysokie Obcasy")
+        match e.get_str("description") {
+            .Some(d) => assert d.len() > 50u64,
+            .None => assert false,
+        }
+    }
+}
+
+test "agora: wyborcza video extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/wyborcza_video") } {
+        let info: Info = wyborcza_video_extract(WYBORCZA_VIDEO_URL)?
+        assert info.get_str("id") == .Some("26207634")
+        assert info.get_str("uploader") == .Some("Dorota Roman")
+        assert info.get_str("description") == .Some(" ")
+        assert info.get_str("thumbnail") == .Some("https://bi.im-g.pl/im/1d/fe/18/z26207773Q.jpg")
+        assert info.get_i64("duration") == .Some(2474i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 8u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("standard")
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f1.get_str("format_id") == .Some("high")
+                let f2: Info = Info.from_json(items[2].clone()) ?? Info.new()
+                assert f2.get_str("format_id") == .Some("1")
+                assert f2.get_str("format_note") == .Some("DASH video")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "agora: wyborcza podcast extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/wyborcza_podcast") } {
+        let info: Info = wyborcza_podcast_extract(WYBORCZA_PODCAST_URL)?
+        assert info.get_str("id") == .Some("100720")
+        assert info.get_str("title") == .Some("Trump poniósł bolesną porażkę. Rok, w którym runęły filary Zachodu")
+        assert info.get_str("uploader") == .Some("Roman Imielski, Bartosz T. Wieliński, Wiktoria Bieliaszyn")
+        assert info.get_str("upload_date") == .Some("20261230")
+        assert info.get_str("thumbnail") == .Some("https://static.radioagora.pl/podcasts/00/00/20/23/36.jpg")
+        assert info.get_str("url") == .Some("https://storage.radioagora.pl/u279J2KYzq0y7gJsmefZ_g/1801353600/podcasts/00/00/20/23/36.mp3")
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 3989.9 && d < 3990.1,
+            .None => assert false,
+        }
+    }
+}
+
+test "agora: tokfm podcast extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/tokfm_podcast") } {
+        let info: Info = tokfm_podcast_extract(TOKFM_PODCAST_URL)?
+        assert info.get_str("id") == .Some("90908")
+        assert info.get_str("title") == .Some("\"Pierwszym prezesem Sądu Najwyższego będzie osoba, która nie została prawidłowo powołana na sędziego\"")
+        assert info.get_str("episode") == info.get_str("title")
+        assert info.get_str("series") == .Some("Analizy")
+        assert info.get_str("url") == .Some("https://storage.tuba.fm/podcast/412491ae5d296f21fe674aede7b483f5/6b5a8500/00/00/09/09/08.mp3")
+        assert info.get_str("ext") == .Some("mp3")
+        assert info.get_str("vcodec") == .Some("none")
+    }
+}
+
+test "agora: tokfm audition extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/tokfm_audition") } {
+        let info: Info = tokfm_audition_extract(TOKFM_AUDITION_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("395")
+        assert info.get_str("title") == .Some("Gościnnie: Wysokie Obcasy")
+        assert info.get_str("series") == .Some("Gościnnie: Wysokie Obcasy")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 88u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("_type") == .Some("url_transparent")
+                assert e0.get_str("ie_key") == .Some("TokFMPodcast")
+                assert e0.get_str("url") == .Some("https://audycje.tokfm.pl/podcast/202068,Niewidoczne-powstanki-One-tego-scielenia-lozek-czy-mieszania-zupy-nie-uwazaly-za-bohaterstwo")
+                assert e0.get_str("title") == .Some("Niewidoczne powstanki. „One tego ścielenia łóżek czy mieszania zupy nie uważały za bohaterstwo”")
+                let e87: Info = Info.from_json(items[87].clone()) ?? Info.new()
+                assert e87.get_str("ie_key") == .Some("TokFMPodcast")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "agora: registry dispatch" {
+    match suitable_extractor(WYBORCZA_VIDEO_URL) {
+        .Some(d) => assert d.ie_key == "WyborczaVideo",
+        .None => assert false,
+    }
+    match suitable_extractor("wyborcza:video:26207634") {
+        .Some(d) => assert d.ie_key == "WyborczaVideo",
+        .None => assert false,
+    }
+    match suitable_extractor(WYBORCZA_PODCAST_URL) {
+        .Some(d) => assert d.ie_key == "WyborczaPodcast",
+        .None => assert false,
+    }
+    match suitable_extractor(TOKFM_PODCAST_URL) {
+        .Some(d) => assert d.ie_key == "TokFMPodcast",
+        .None => assert false,
+    }
+    match suitable_extractor(TOKFM_AUDITION_URL) {
+        .Some(d) => assert d.ie_key == "TokFMAudition",
+        .None => assert false,
+    }
+}

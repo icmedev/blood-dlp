@@ -1,0 +1,66 @@
+namespace bdlp
+
+// Offline tests for the RTNews extractor (fixture: fixtures/extractors/rtnews/).
+
+priv const RTNEWS_URL: str = "https://www.rt.com/shows/in-question/535980-plot-to-assassinate-julian-assange/"
+
+priv fn rtnews_read_fixture(rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(rel)?
+}
+
+test "rtnews: URL matching" {
+    assert rtnews_suitable(RTNEWS_URL)
+    assert rtnews_suitable("https://www.rt.com/sport/546301-djokovic-arrives-belgrade-crowds/")
+    assert rtnews_suitable("https://rt.com/news/546301-some-title/")
+    assert !rtnews_suitable("https://example.com/shows/in-question/535980-plot/")
+    assert !rtnews_suitable("https://www.rt.com/shows/in-question/not-a-number/")
+}
+
+test "rtnews: entries parser" {
+    let html: str = "<html><body>\n<video src=\"https://cdnv.rt.com/files/2021.09/6152271d85f5400464496162.mp4\"></video>\n<a href=\"https://cdnv.rt.com/files/2021.09/6152271d85f5400464496162.mp4\">dup</a>\n</body></html>"
+    let entries: Vec<Json> = rtnews_entries(html)
+    assert entries.len() == 1u64
+    let e: Info = Info.from_json(entries[0].clone()) ?? Info.new()
+    assert e.get_str("id") == .Some("6152271d85f5400464496162")
+    assert e.get_str("title") == .Some("6152271d85f5400464496162")
+    assert e.get_str("url") == .Some("https://cdnv.rt.com/files/2021.09/6152271d85f5400464496162.mp4")
+}
+
+test "rtnews: extract_from_html against captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = rtnews_read_fixture("fixtures/extractors/rtnews/req-02.html")?
+        let info: Info = rtnews_extract_from_html(RTNEWS_URL, "535980", html)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("535980")
+        assert info.get_str("title") == .Some("The plot to assassinate Julian Assange")
+        assert info.get_str("thumbnail") == .Some("https://mf.b37mrtl.ru/files/2021.09/article/615226f42030274e8879b53d.png")
+        match info.get_str("description") {
+            .Some(d) => assert d.starts_with("As Julian Assange remains in Belmarsh Prison"),
+            .None => assert false,
+        }
+        match info.get("entries") {
+            .Some(Json.List { items }) => assert items.len() == 0u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "rtnews: extract via fixture replay layer (rt.com redirect)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/rtnews") } {
+        let info: Info = rtnews_extract(RTNEWS_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("535980")
+        assert info.get_str("title") == .Some("The plot to assassinate Julian Assange")
+        match info.get("entries") {
+            .Some(Json.List { items }) => assert items.len() == 0u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "rtnews: registry dispatch" {
+    match suitable_extractor(RTNEWS_URL) {
+        .Some(d) => assert d.ie_key == "RTNews",
+        .None => assert false,
+    }
+}

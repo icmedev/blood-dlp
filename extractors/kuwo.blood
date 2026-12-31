@@ -1,0 +1,237 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="KuwoAlbum" name="kuwo:album" suitable="kuwo_album_suitable" extract="kuwo_album_extract" valid_url="https?://(?:www\\.)?kuwo\\.cn/album/(?P<id>\\d+?)/"
+// @bdlp-extractor ie_key="KuwoCategory" name="kuwo:category" suitable="kuwo_category_suitable" extract="kuwo_category_extract" valid_url="https?://yinyue\\.kuwo\\.cn/yy/cinfo_(?P<id>\\d+?).htm"
+// @bdlp-extractor ie_key="KuwoChart" name="kuwo:chart" suitable="kuwo_chart_suitable" extract="kuwo_chart_extract" valid_url="https?://yinyue\\.kuwo\\.cn/billboard_(?P<id>[^.]+).htm"
+// @bdlp-extractor ie_key="KuwoSinger" name="kuwo:singer" suitable="kuwo_singer_suitable" extract="kuwo_singer_extract" valid_url="https?://(?:www\\.)?kuwo\\.cn/mingxing/(?P<id>[^/]+)"
+//
+// Port of yt_dlp/extractor/kuwo.py (KuwoAlbumIE, KuwoCategoryIE, KuwoChartIE, KuwoSingerIE).
+// Upstream tests: http://www.kuwo.cn/album/502294/, http://yinyue.kuwo.cn/yy/cinfo_86375.htm,
+// http://yinyue.kuwo.cn/billboard_香港中文龙虎榜.htm, http://www.kuwo.cn/mingxing/bruno+mars/
+// Playlist entries are url results for KuwoIE (`kuwo:song`), which is not ported in this file.
+// KuwoSingerIE expands the upstream lazy paged list eagerly (all `data-page` pages).
+
+pub const KUWO_ALBUM_IE_KEY: str = "KuwoAlbum"
+pub const KUWO_ALBUM_IE_NAME: str = "kuwo:album"
+pub const KUWO_ALBUM_VALID_URL: str = "https?://(?:www\\.)?kuwo\\.cn/album/(?P<id>\\d+?)/"
+pub const KUWO_CATEGORY_IE_KEY: str = "KuwoCategory"
+pub const KUWO_CATEGORY_IE_NAME: str = "kuwo:category"
+pub const KUWO_CATEGORY_VALID_URL: str = "https?://yinyue\\.kuwo\\.cn/yy/cinfo_(?P<id>\\d+?).htm"
+pub const KUWO_CHART_IE_KEY: str = "KuwoChart"
+pub const KUWO_CHART_IE_NAME: str = "kuwo:chart"
+pub const KUWO_CHART_VALID_URL: str = "https?://yinyue\\.kuwo\\.cn/billboard_(?P<id>[^.]+).htm"
+pub const KUWO_SINGER_IE_KEY: str = "KuwoSinger"
+pub const KUWO_SINGER_IE_NAME: str = "kuwo:singer"
+pub const KUWO_SINGER_VALID_URL: str = "https?://(?:www\\.)?kuwo\\.cn/mingxing/(?P<id>[^/]+)"
+pub const KUWO_SINGER_PAGE_SIZE: u64 = 15u64
+pub const KUWO_SINGER_AJAX_URL: str = "http://www.kuwo.cn/artist/contentMusicsAjax"
+
+pub fn kuwo_album_suitable(url: str) -> bool {
+    re_is_match(KUWO_ALBUM_VALID_URL, url)
+}
+
+pub fn kuwo_category_suitable(url: str) -> bool {
+    re_is_match(KUWO_CATEGORY_VALID_URL, url)
+}
+
+pub fn kuwo_chart_suitable(url: str) -> bool {
+    re_is_match(KUWO_CHART_VALID_URL, url)
+}
+
+pub fn kuwo_singer_suitable(url: str) -> bool {
+    re_is_match(KUWO_SINGER_VALID_URL, url)
+}
+
+pub fn kuwo_song_url(song_id: str) -> str {
+    "http://www.kuwo.cn/yinyue/$song_id/"
+}
+
+priv fn kuwo_url_entry(song_url: str) -> Json {
+    let e: Info = Info.new()
+    e.set("_type", Json.str("url"))
+    e.set("url", Json.str(song_url.clone()))
+    e.set("ie_key", Json.str("Kuwo"))
+    e.to_json()
+}
+
+priv fn kuwo_playlist_info(playlist_id: str, title: Option<str>, description: Option<str>, entries: Vec<Json>, url: str) -> Info {
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", playlist_id)
+    match title {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    match description {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => {},
+    }
+    info_set_str(mut info, "webpage_url", url)
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn kuwo_album_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(KUWO_ALBUM_IE_KEY, KUWO_ALBUM_IE_NAME)
+    let album_id: str = re_text_named(KUWO_ALBUM_VALID_URL, url.clone(), "id") ?? ""
+    if album_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let album_name: str = ie.html_search_regex("<div[^>]+class=\"comm\"[^<]+<h1[^>]+title=\"([^\"]+)\"", webpage.clone(), "album name", Option.None, true)? ?? ""
+    let intro_raw: Option<str> = get_element_by_attribute("id", "intro", webpage.clone())
+    let album_intro: Option<str> = match intro_raw {
+        .Some(v) => remove_start(.Some(clean_html_local(v)), "${album_name}简介："),
+        .None => Option.None,
+    }
+    let entries: Vec<Json> = []
+    for song_url in re_find_all_group1("<p[^>]+class=\"listen\"><a[^>]+href=\"(http://www\\.kuwo\\.cn/yinyue/\\d+/)\"", webpage.clone()) {
+        entries.push(kuwo_url_entry(song_url))
+    }
+    kuwo_playlist_info(album_id, .Some(album_name), album_intro, entries, url)
+}
+
+pub fn kuwo_album_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !kuwo_album_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(KUWO_ALBUM_IE_KEY, KUWO_ALBUM_IE_NAME)
+    let album_id: str = re_text_named(KUWO_ALBUM_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), album_id, "Download album info")?
+    kuwo_album_extract_from_html(url, webpage)?
+}
+
+pub fn kuwo_category_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(KUWO_CATEGORY_IE_KEY, KUWO_CATEGORY_IE_NAME)
+    let category_id: str = re_text_named(KUWO_CATEGORY_VALID_URL, url.clone(), "id") ?? ""
+    if category_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let category_name: str = ie.html_search_regex("<h1[^>]+title=\"([^<>]+?)\">[^<>]+?</h1>", webpage.clone(), "category name", Option.None, true)? ?? ""
+    let intro_raw: Option<str> = get_element_by_attribute("id", "intro", webpage.clone())
+    let category_desc: Option<str> = match intro_raw {
+        .Some(v) => {
+            let stripped: str = v.trim().clone()
+            let after: Option<str> = remove_start(.Some(stripped), "${category_name}简介：")
+            match after {
+                .Some(d) => if d == "暂无" { Option.None } else { .Some(d) },
+                .None => Option.None,
+            }
+        },
+        .None => Option.None,
+    }
+    let jsonm_text: str = ie.html_search_regex("var\\s+jsonm\\s*=\\s*([^;]+);", webpage.clone(), "category songs", Option.None, true)? ?? ""
+    let jsonm: Json = ie.parse_json(jsonm_text)?
+    let entries: Vec<Json> = []
+    let musiclist: Vec<Json> = match j_obj_get(jsonm.clone(), "musiclist") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    for song in musiclist {
+        let musicrid: str = match j_obj_get(song.clone(), "musicrid") {
+            .Some(Json.Str { v }) => v.clone(),
+            .Some(Json.Num { text, .. }) => text.clone(),
+            _ => continue,
+        }
+        entries.push(kuwo_url_entry(kuwo_song_url(musicrid)))
+    }
+    kuwo_playlist_info(category_id, .Some(category_name), category_desc, entries, url)
+}
+
+pub fn kuwo_category_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !kuwo_category_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(KUWO_CATEGORY_IE_KEY, KUWO_CATEGORY_IE_NAME)
+    let category_id: str = re_text_named(KUWO_CATEGORY_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), category_id, "Download category info")?
+    kuwo_category_extract_from_html(url, webpage)?
+}
+
+pub fn kuwo_chart_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let chart_id: str = re_text_named(KUWO_CHART_VALID_URL, url.clone(), "id") ?? ""
+    if chart_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let entries: Vec<Json> = []
+    for song_url in re_find_all_group1("<a[^>]+href=\"(http://www\\.kuwo\\.cn/yinyue/\\d+)", webpage.clone()) {
+        entries.push(kuwo_url_entry(song_url))
+    }
+    kuwo_playlist_info(chart_id, Option.None, Option.None, entries, url)
+}
+
+pub fn kuwo_chart_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !kuwo_chart_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(KUWO_CHART_IE_KEY, KUWO_CHART_IE_NAME)
+    let chart_id: str = re_text_named(KUWO_CHART_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), chart_id, "Download chart info")?
+    kuwo_chart_extract_from_html(url, webpage)?
+}
+
+// Parse the singer page header: title (singer name), artistId and page count.
+pub fn kuwo_singer_page_info(webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(KUWO_SINGER_IE_KEY, KUWO_SINGER_IE_NAME)
+    let singer_name: str = ie.html_search_regex("<h1>([^<]+)</h1>", webpage.clone(), "singer name", Option.None, true)? ?? ""
+    let artist_id: str = ie.html_search_regex("data-artistid=\"(\\d+)\"", webpage.clone(), "artist id", Option.None, true)? ?? ""
+    let page_count_s: str = ie.html_search_regex("data-page=\"(\\d+)\"", webpage.clone(), "page count", Option.None, true)? ?? ""
+    let page_count: u64 = match ec_parse_i64_opt(page_count_s) {
+        .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 },
+        .None => fail DlpError.make(.Extractor, "Unable to extract page count"),
+    }
+    let out: Info = Info.new()
+    info_set_str(mut out, "title", singer_name)
+    info_set_str(mut out, "artist_id", artist_id)
+    info_set_int(mut out, "page_count", page_count.to_i64())
+    out
+}
+
+pub fn kuwo_singer_parse_page(base_url: str, page_html: str) -> Vec<Json> {
+    let entries: Vec<Json> = []
+    for song_url in re_find_all_group1("<div[^>]+class=\"name\"><a[^>]+href=\"(/yinyue/\\d+)", page_html) {
+        entries.push(kuwo_url_entry(urljoin_local(base_url.clone(), song_url)))
+    }
+    entries
+}
+
+pub fn kuwo_singer_page_query(artist_id: str, page_num: u64) -> Vec<(str, Option<str>)> {
+    let q: Vec<(str, Option<str>)> = [
+        ("artistId", Option.Some(artist_id.clone())),
+        ("pn", Option.Some("${page_num}")),
+        ("rn", Option.Some("${KUWO_SINGER_PAGE_SIZE}")),
+    ].to_vec()
+    q
+}
+
+pub fn kuwo_singer_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !kuwo_singer_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(KUWO_SINGER_IE_KEY, KUWO_SINGER_IE_NAME)
+    let singer_id: str = re_text_named(KUWO_SINGER_VALID_URL, url.clone(), "id") ?? ""
+    if singer_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let webpage: str = ie.download_webpage(url.clone(), singer_id.clone(), "Download singer info")?
+    let header: Info = kuwo_singer_page_info(webpage)?
+    let singer_name: str = info_get_str(header.clone(), "title") ?? ""
+    let artist_id: str = info_get_str(header.clone(), "artist_id") ?? ""
+    let page_count: u64 = match info_get_i64(header, "page_count") {
+        .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+    let entries: Vec<Json> = []
+    let no_headers: Vec<(str, str)> = []
+    for page_num in 0..page_count {
+        let query: Vec<(str, Option<str>)> = kuwo_singer_page_query(artist_id.clone(), page_num)
+        let page_opt: Option<str> = ie.download_webpage_full(KUWO_SINGER_AJAX_URL, singer_id.clone(), "Download song list page", Option.None, true, no_headers.clone(), query)?
+        let page_html: str = match page_opt {
+            .Some(v) => v,
+            .None => "",
+        }
+        for entry in kuwo_singer_parse_page(url.clone(), page_html) {
+            entries.push(entry.clone())
+        }
+    }
+    kuwo_playlist_info(singer_id, .Some(singer_name), Option.None, entries, url)
+}

@@ -1,0 +1,165 @@
+namespace bdlp
+
+// Offline tests for the Vbox7 extractor.
+// The upstream player API drops the connection from this network, so the HTTP path runs
+// against a local canned-response layer built from the upstream extraction flow.
+
+priv const VBOX7_TEST_URL: str = "http://vbox7.com/play:0946fff23c"
+
+priv const VBOX7_OPTIONS_JSON: str = "{\"options\":{\"src\":\"https://cdn.example.com/v1/video_720.mp4\",\"resolutions\":[0,360,720],\"title\":\"Test Video\",\"uploader\":\"tester\",\"duration\":120}}"
+priv const VBOX7_OPTIONS_UNAVAILABLE_JSON: str = "{\"options\":{\"src\":\"blank\"}}"
+priv const VBOX7_OPTIONS_GEO_JSON: str = "{\"options\":{\"src\":\"https://cdn.example.com/vn_720.mp4\",\"resolutions\":[720]}}"
+priv const VBOX7_MASTER_M3U8: str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n720p/index.m3u8\n"
+priv const VBOX7_MEDIA_M3U8: str = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+priv const VBOX7_PAGE_HTML: str = "<html><head><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"VideoObject\",\"name\":\"JSON-LD Title\",\"description\":\"LD desc\",\"thumbnailUrl\":\"https://i49.vbox7.com/o/094/0946fff23c.jpg\",\"uploadDate\":\"2016-08-12T06:20:14+03:00\",\"duration\":\"PT44M\"}</script></head><body></body></html>"
+
+priv fn vbox7_test_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body_text: str = if req.url.starts_with("https://www.vbox7.com/aj/player/item/options") {
+        if req.url.contains("vid=beef00") {
+            VBOX7_OPTIONS_GEO_JSON.clone()
+        } else if req.url.contains("vid=dead00") {
+            VBOX7_OPTIONS_UNAVAILABLE_JSON.clone()
+        } else {
+            VBOX7_OPTIONS_JSON.clone()
+        }
+    } else if req.url == "https://cdn.example.com/v1/video.m3u8" {
+        VBOX7_MASTER_M3U8.clone()
+    } else if req.url == "https://cdn.example.com/v1/720p/index.m3u8" {
+        VBOX7_MEDIA_M3U8.clone()
+    } else if req.url == "https://www.vbox7.com/play:0946fff23c" {
+        VBOX7_PAGE_HTML.clone()
+    } else {
+        fail DlpError.make(.Download, "unexpected request in Vbox7 test: ${req.url}")
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer Vbox7TestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        vbox7_test_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = vbox7_test_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = vbox7_test_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by Vbox7TestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by Vbox7TestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by Vbox7TestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "vbox7: URL matching" {
+    assert vbox7_suitable(VBOX7_TEST_URL)
+    assert vbox7_suitable("https://vbox7.com/play:249bb972c2")
+    assert vbox7_suitable("http://vbox7.com/emb/external.php?vid=a240d20f9c&autoplay=1")
+    assert vbox7_suitable("http://i49.vbox7.com/player/ext.swf?vid=0946fff23c&autoplay=1")
+    assert !vbox7_suitable("https://vbox7.com/video/0946fff23c")
+    assert !vbox7_suitable("https://example.com/play:0946fff23c")
+}
+
+test "vbox7: stream base name and format base" {
+    assert vbox7_src_base_name("https://cdn.example.com/v1/video_720.mp4") == "video"
+    assert vbox7_src_base_name("https://cdn.example.com/vn_720.mp4") == "vn"
+    assert vbox7_fmt_base("https://cdn.example.com/v1/video_720.mp4") == "https://cdn.example.com/v1/video"
+    let root: Json = parse_json_local(VBOX7_OPTIONS_JSON.clone(), true, true)?
+    let data: Json = match j_obj_get(root.clone(), "options") { .Some(v) => v, .None => Json.Null }
+    let fmts: Vec<Info> = vbox7_http_formats("https://cdn.example.com/v1/video", data)
+    assert fmts.len() == 2u64
+    assert fmts[0].get_str("format_id") == .Some("http-360")
+    assert fmts[0].get_str("url") == .Some("https://cdn.example.com/v1/video_360.mp4")
+    assert fmts[0].get_i64("height") == .Some(360i64)
+    assert fmts[1].get_str("format_id") == .Some("http-720")
+}
+
+test "vbox7: extract via canned HTTP layer (m3u8 + http formats + json-ld)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), Vbox7TestHttp } {
+        let info: Info = vbox7_extract(VBOX7_TEST_URL)?
+        assert info.get_str("id") == .Some("0946fff23c")
+        assert info.get_str("title") == .Some("Test Video")
+        assert info.get_str("uploader") == .Some("tester")
+        assert info.get_i64("duration") == .Some(120i64)
+        assert info.get_str("description") == .Some("LD desc")
+        match info.get("thumbnails") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let th: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert th.get_str("url") == .Some("https://i49.vbox7.com/o/094/0946fff23c.jpg")
+            },
+            _ => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                let ids: Vec<str> = []
+                for it in items.clone() {
+                    let f: Info = Info.from_json(it.clone()) ?? Info.new()
+                    ids.push(f.get_str("format_id") ?? "")
+                }
+                assert ids.contains("http-360")
+                assert ids.contains("http-720")
+            },
+            _ => assert false,
+        }
+        match suitable_extractor(VBOX7_TEST_URL) {
+            .Some(d) => assert d.ie_key == "Vbox7",
+            .None => assert false,
+        }
+    }
+}
+
+test "vbox7: blank source raises video unavailable" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), Vbox7TestHttp } {
+        let ok: bool = try {
+            let _ = vbox7_extract("http://vbox7.com/play:dead00")?
+            false
+        } catch {
+            DlpError { kind: .Extractor, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "vbox7: vn stream base raises geo restriction" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), Vbox7TestHttp } {
+        let ok: bool = try {
+            let _ = vbox7_extract("http://vbox7.com/play:beef00")?
+            false
+        } catch {
+            DlpError { kind: .Geo, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}
+
+test "vbox7: rejects unsupported URL" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ok: bool = try {
+            let _ = vbox7_extract("https://example.com/play:0946fff23c")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok
+    }
+}

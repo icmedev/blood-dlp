@@ -1,0 +1,157 @@
+namespace bdlp
+
+// Offline tests for the Bilibili dynamic and player extractors (URL-result extractors;
+// no fixture: the dynamic reference resolves through the BiliBili video extractor).
+
+priv const BILI_DYNAMIC_URL: str = "https://t.bilibili.com/998134289197432852"
+priv const BILI_PLAYER_URL: str = "http://player.bilibili.com/player.html?aid=92494333&cid=157926707&page=1"
+
+priv const BILI_DYNAMIC_JSON: str = "{\"data\":{\"item\":{\"id_str\":\"998134289197432852\",\"modules\":{\"module_dynamic\":{\"major\":null,\"additional\":null}},\"orig\":{\"modules\":{\"module_dynamic\":{\"major\":{\"type\":\"MAJOR_TYPE_ARCHIVE\",\"archive\":{\"bvid\":\"BV1TAmBYVEJr\",\"jump_url\":\"//www.bilibili.com/video/BV1TAmBYVEJr\"}},\"additional\":null}}}}}}"
+priv const BILI_DYNAMIC_PGC_JSON: str = "{\"data\":{\"item\":{\"modules\":{\"module_dynamic\":{\"major\":{\"pgc\":{\"jump_url\":\"https://www.bilibili.com/bangumi/play/ep12345\"}}}}}}}"
+priv const BILI_DYNAMIC_COMMON_JSON: str = "{\"data\":{\"item\":{\"modules\":{\"module_dynamic\":{\"major\":null,\"additional\":{\"common\":{\"jump_url\":\"https://www.bilibili.com/video/BV1xx411c7mD\"}}}}}}}"
+priv const BILI_DYNAMIC_SELF_JSON: str = "{\"data\":{\"item\":{\"modules\":{\"module_dynamic\":{\"major\":{\"archive\":{\"jump_url\":\"https://t.bilibili.com/998134289197432852\"}}}}}}}"
+
+priv fn bili_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body: Vec<u8> = if req.url == "https://api.bilibili.com/x/polymer/web-dynamic/v1/detail?id=998134289197432852" {
+        std.bytes.of_str(BILI_DYNAMIC_JSON.clone())
+    } else {
+        fail DlpError.make(.Download, "unexpected request in Bilibili test: ${req.url}")
+    }
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer BiliTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        bili_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = bili_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = bili_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by BiliTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by BiliTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by BiliTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "bilibili: URL matching" {
+    assert bilibili_dynamic_suitable(BILI_DYNAMIC_URL)
+    assert bilibili_dynamic_suitable("https://www.bilibili.com/opus/998134289197432852")
+    assert bilibili_dynamic_suitable("https://bilibili.com/opus/123")
+    assert !bilibili_dynamic_suitable("https://t.bilibili.com/abc")
+    assert !bilibili_dynamic_suitable("https://example.com/opus/123")
+    assert bilibili_player_suitable(BILI_PLAYER_URL)
+    assert bilibili_player_suitable("https://player.bilibili.com/player.html?bvid=BV1TAmBYVEJr&aid=92494333")
+    assert !bilibili_player_suitable("https://player.bilibili.com/player.html?cid=157926707")
+    assert !bilibili_player_suitable("https://example.com/player.html?aid=92494333")
+}
+
+test "bilibili: proto-relative URL" {
+    assert bilibili_proto_relative_url("//www.bilibili.com/video/BV1TAmBYVEJr") == "https://www.bilibili.com/video/BV1TAmBYVEJr"
+    assert bilibili_proto_relative_url("https://www.bilibili.com/video/BV1TAmBYVEJr") == "https://www.bilibili.com/video/BV1TAmBYVEJr"
+    assert bilibili_proto_relative_url("http://www.bilibili.com/video/BV1TAmBYVEJr") == "http://www.bilibili.com/video/BV1TAmBYVEJr"
+}
+
+test "bilibili dynamic: video URL traversal" {
+    let data: Json = parse_json_local(BILI_DYNAMIC_JSON, true, true)?
+    assert bilibili_dynamic_video_url(data) == .Some("https://www.bilibili.com/video/BV1TAmBYVEJr")
+    let pgc: Json = parse_json_local(BILI_DYNAMIC_PGC_JSON, true, true)?
+    assert bilibili_dynamic_video_url(pgc) == .Some("https://www.bilibili.com/bangumi/play/ep12345")
+    let common: Json = parse_json_local(BILI_DYNAMIC_COMMON_JSON, true, true)?
+    assert bilibili_dynamic_video_url(common) == .Some("https://www.bilibili.com/video/BV1xx411c7mD")
+    let empty: Json = parse_json_local("{\"data\":{\"item\":{\"modules\":{\"module_dynamic\":{}}}}}", true, true)?
+    assert bilibili_dynamic_video_url(empty) == Option.None
+    let bad: Json = parse_json_local("{\"data\":{\"item\":{\"modules\":{\"module_dynamic\":{\"major\":{\"archive\":{\"jump_url\":\"not a url\"}}}}}}}", true, true)?
+    assert bilibili_dynamic_video_url(bad) == Option.None
+}
+
+test "bilibili dynamic: extract_from_json returns url result" {
+    let data: Json = parse_json_local(BILI_DYNAMIC_JSON, true, true)?
+    let info: Info = bilibili_dynamic_extract_from_json(BILI_DYNAMIC_URL, "998134289197432852", data)?
+    assert info.get_str("_type") == .Some("url")
+    assert info.get_str("url") == .Some("https://www.bilibili.com/video/BV1TAmBYVEJr")
+    assert info.get_str("ie_key") == Option.None
+    assert info.get_str("id") == Option.None
+    let self_data: Json = parse_json_local(BILI_DYNAMIC_SELF_JSON, true, true)?
+    let ok: bool = try {
+        let _ = bilibili_dynamic_extract_from_json(BILI_DYNAMIC_URL, "998134289197432852", self_data)?
+        false
+    } catch {
+        DlpError { kind: .Extractor, msg: _ } => true,
+        DlpError { .. } => false,
+    }
+    assert ok
+    let empty: Json = parse_json_local("{\"data\":{\"item\":{\"modules\":{\"module_dynamic\":{}}}}}", true, true)?
+    let ok2: bool = try {
+        let _ = bilibili_dynamic_extract_from_json(BILI_DYNAMIC_URL, "998134289197432852", empty)?
+        false
+    } catch {
+        DlpError { kind: .Extractor, msg: _ } => true,
+        DlpError { .. } => false,
+    }
+    assert ok2
+}
+
+test "bilibili dynamic: extract queries detail endpoint" {
+    provide { http.Client.Stub(.empty()), BiliTestHttp } {
+        let info: Info = bilibili_dynamic_extract(BILI_DYNAMIC_URL)?
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("url") == .Some("https://www.bilibili.com/video/BV1TAmBYVEJr")
+        match suitable_extractor(BILI_DYNAMIC_URL) {
+            .Some(d) => assert d.ie_key == "BiliBiliDynamic",
+            .None => assert false,
+        }
+    }
+}
+
+test "bilibili player: extract returns BiliBili url result" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let info: Info = bilibili_player_extract(BILI_PLAYER_URL)?
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("url") == .Some("http://www.bilibili.tv/video/av92494333/")
+        assert info.get_str("ie_key") == .Some("BiliBili")
+        assert info.get_str("id") == .Some("92494333")
+        match suitable_extractor(BILI_PLAYER_URL) {
+            .Some(d) => assert d.ie_key == "BiliBiliPlayer",
+            .None => assert false,
+        }
+    }
+}
+
+test "bilibili: rejects unsupported URLs" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Live } {
+        let ok_dyn: bool = try {
+            let _ = bilibili_dynamic_extract("https://example.com/opus/1")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok_dyn
+        let ok_player: bool = try {
+            let _ = bilibili_player_extract("https://example.com/player.html?aid=1")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert ok_player
+    }
+}

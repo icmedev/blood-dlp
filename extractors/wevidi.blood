@@ -1,0 +1,174 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="WeVidi" name="WeVidi" suitable="wevidi_suitable" extract="wevidi_extract" valid_url="https?://(?:www\\.)?wevidi\\.net/watch/(?P<id>[\\w-]{11})"
+//
+// Port of yt_dlp/extractor/wevidi.py (WeVidiIE).
+// Upstream test: https://wevidi.net/watch/2th7UO5F4KV
+// Video URLs are derived from the `WVPlayer({...})` properties object; resolution codes
+// map to heights through the player's table.
+
+pub const WEVIDI_IE_KEY: str = "WeVidi"
+pub const WEVIDI_IE_NAME: str = "WeVidi"
+pub const WEVIDI_VALID_URL: str = "https?://(?:www\\.)?wevidi\\.net/watch/(?P<id>[\\w-]{11})"
+
+pub fn wevidi_suitable(url: str) -> bool {
+    re_is_match(WEVIDI_VALID_URL, url)
+}
+
+pub fn wevidi_resolution_height(res: i64) -> Option<i64> {
+    if res == 1i64 {
+        .Some(144i64)
+    } else if res == 2i64 {
+        .Some(240i64)
+    } else if res == 3i64 {
+        .Some(360i64)
+    } else if res == 4i64 {
+        .Some(480i64)
+    } else if res == 5i64 {
+        .Some(720i64)
+    } else if res == 6i64 {
+        .Some(1080i64)
+    } else {
+        Option.None
+    }
+}
+
+// Python `str(-(res // -2) - 1)` for positive resolution codes: ceil(res / 2) - 1.
+pub fn wevidi_format_id(res: i64) -> str {
+    let n: i64 = (res - 1i64) / 2i64
+    std.text.show(n)
+}
+
+pub fn wevidi_float_or_none(v: Json) -> Option<f64> {
+    match v {
+        Json.Num { text, .. } => ec_parse_f64_opt(text),
+        Json.Str { v } => ec_parse_f64_opt(v),
+        _ => Option.None,
+    }
+}
+
+// `self._search_json(r'WVPlayer\(', webpage, 'player', video_id, transform_source=lambda x: js_to_json(x.replace('||', '}')))`:
+// the regex is greedy to the last `}` and parsing ignores trailing data.
+pub fn wevidi_player_props(webpage: str) -> Option<Json> {
+    let pat: str = "WVPlayer\\("
+    let m = match re_compile_opt(pat) {
+        .Some(x) => x,
+        .None => return Option.None,
+    }
+    match m.captures(webpage.clone()) {
+        .Some(caps) => match caps.group(0u64) {
+            .Some((_lo, hi)) => {
+                let rest: str = sslice(webpage.clone(), hi, webpage.len())
+                let rel_open: u64 = match find_opt(rest, "{") {
+                    .Some(v) => v,
+                    .None => return Option.None,
+                }
+                let start: u64 = hi + rel_open
+                let last_close: u64 = match rfind_opt(webpage.clone(), "}") {
+                    .Some(v) => v,
+                    .None => return Option.None,
+                }
+                if last_close < start {
+                    return Option.None
+                }
+                let raw: str = sslice(webpage.clone(), start, last_close + 1u64)
+                let transformed: str = js_to_json_local(raw.replace("||", "}"))
+                let parsed: Result<Json, DlpError> = try { parse_json_local(transformed, true, true)? }
+                match parsed {
+                    .Ok(v) => .Some(v),
+                    .Err(_) => Option.None,
+                }
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn wevidi_extract_formats(wvplayer_props: Json) -> Vec<Info> {
+    let src_vid: str = ec_jget_str(wvplayer_props.clone(), "srcVID") ?? ""
+    let src_uid: str = ec_jget_str(wvplayer_props.clone(), "srcUID") ?? ""
+    let src_name: str = ec_jget_str(wvplayer_props.clone(), "srcNAME") ?? ""
+    let src_path: str = "$src_vid/$src_uid/$src_name"
+    let formats: Vec<Info> = []
+    let resolutions: Vec<Json> = match j_obj_get(wvplayer_props.clone(), "resolutions") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    for item in resolutions {
+        match json_int_or_none(item) {
+            .Some(res) => {
+                if res == 0i64 {
+                    continue
+                }
+                let format_id: str = wevidi_format_id(res)
+                let f: Info = Info.new()
+                f.set("acodec", Json.str("mp4a.40.2"))
+                f.set("ext", Json.str("mp4"))
+                f.set("format_id", Json.str(format_id.clone()))
+                info_set_opt_int(mut f, "height", wevidi_resolution_height(res))
+                f.set("url", Json.str("https://www.wevidi.net/videoplayback/$src_path/$format_id"))
+                f.set("vcodec", Json.str("avc1.42E01E"))
+                formats.push(f)
+            },
+            .None => {},
+        }
+    }
+    formats
+}
+
+pub fn wevidi_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(WEVIDI_IE_KEY, WEVIDI_IE_NAME)
+    let video_id: str = re_text_named(WEVIDI_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let wvplayer_props: Json = match wevidi_player_props(webpage.clone()) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract player"),
+    }
+    let title_opt: Option<str> = match get_element_by_class("video_title", webpage.clone()) {
+        .Some(v) => .Some(clean_html_local(v)),
+        .None => Option.None,
+    }
+    let desc_opt: Option<str> = match get_element_by_class("descr_long", webpage.clone()) {
+        .Some(v) => .Some(clean_html_local(v)),
+        .None => Option.None,
+    }
+    let uploader_opt: Option<str> = match get_element_by_class("username", webpage.clone()) {
+        .Some(v) => .Some(clean_html_local(v)),
+        .None => Option.None,
+    }
+    let formats: Vec<Info> = wevidi_extract_formats(wvplayer_props.clone())
+    let format_jsons: Vec<Json> = []
+    for f in formats {
+        format_jsons.push(f.to_json())
+    }
+    let thumbnail: Option<str> = ie.og_search_thumbnail(webpage.clone(), Option.None, true)?
+    let duration: Option<f64> = match j_obj_get(wvplayer_props.clone(), "duration") {
+        .Some(v) => wevidi_float_or_none(v),
+        .None => Option.None,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_opt_str(mut info, "title", title_opt)
+    info_set_opt_str(mut info, "description", desc_opt)
+    info_set_opt_str(mut info, "uploader", uploader_opt)
+    info.set("formats", Json.list(format_jsons))
+    match thumbnail {
+        .Some(t) => info_set_str(mut info, "thumbnail", t),
+        .None => {},
+    }
+    info_set_opt_f64(mut info, "duration", duration)
+    info
+}
+
+pub fn wevidi_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !wevidi_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(WEVIDI_IE_KEY, WEVIDI_IE_NAME)
+    let video_id: str = re_text_named(WEVIDI_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage(url.clone(), video_id, "webpage")?
+    wevidi_extract_from_html(url, webpage)?
+}

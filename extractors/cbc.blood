@@ -1,0 +1,388 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="CBC" name="cbc.ca" suitable="cbc_suitable" extract="cbc_extract" valid_url="https?://(?:www\\.)?cbc\\.ca/(?:[^/?#]+/)+(?P<id>[^/?#]+)"
+// @bdlp-extractor ie_key="CBCListen" name="cbc.ca:listen" suitable="cbclisten_suitable" extract="cbclisten_extract" valid_url="https?://(?:www\\.)?cbc\\.ca/listen/(?:cbc-podcasts|live-radio)/[\\w-]+/[\\w-]+/(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/cbc.py (CBCIE, CBCListenIE).
+// Upstream tests:
+//   CBC: http://www.cbc.ca/news/canada/calgary/dog-indoor-exercise-winter-1.3928238
+//   CBCListen: https://www.cbc.ca/listen/cbc-podcasts/1353-the-naked-emperor/episode/16142603-introducing-understood-who-broke-the-internet
+// CBC pages embed window.__INITIAL_STATE__ as a JS object literal; media entries are emitted as
+// `cbcplayer:<media_id>` URL results. CBCListen reads the clip JSON API and falls back to
+// window.__PRELOADED_STATE__ on the episode page.
+// CBCPlayerPlaylistIE is not ported: its upstream playlist pages return 404.
+
+pub const CBC_IE_KEY: str = "CBC"
+pub const CBC_IE_NAME: str = "cbc.ca"
+// Regex crate has no lookahead: the upstream `(?!player/|listen/|i/caffeine/syndicate/)` exclusion is done in cbc_suitable.
+pub const CBC_VALID_URL: str = "https?://(?:www\\.)?cbc\\.ca/(?:[^/?#]+/)+(?P<id>[^/?#]+)"
+pub const CBC_EXCLUDED_PREFIX: str = "^https?://(?:www\\.)?cbc\\.ca/(?:player/|listen/|i/caffeine/syndicate/)"
+pub const CBCLISTEN_IE_KEY: str = "CBCListen"
+pub const CBCLISTEN_IE_NAME: str = "cbc.ca:listen"
+pub const CBCLISTEN_VALID_URL: str = "https?://(?:www\\.)?cbc\\.ca/listen/(?:cbc-podcasts|live-radio)/[\\w-]+/[\\w-]+/(?P<id>\\d+)"
+
+pub fn cbc_suitable(url: str) -> bool {
+    if !re_is_match(CBC_VALID_URL, url) {
+        return false
+    }
+    !re_is_match(CBC_EXCLUDED_PREFIX, url)
+}
+
+pub fn cbclisten_suitable(url: str) -> bool {
+    re_is_match(CBCLISTEN_VALID_URL, url)
+}
+
+priv fn cbc_json_scalar_str(v: Json) -> Option<str> {
+    match v {
+        Json.Str { v } => .Some(v.clone()),
+        Json.Num { text, .. } => .Some(text.clone()),
+        _ => Option.None,
+    }
+}
+
+// Locates `<start_pattern>{...}` in `text`, converts the JS object literal with js_to_json_local
+// and parses it leniently. Mirrors yt-dlp `_search_json(..., transform_source=js_to_json)`.
+pub fn cbc_search_js_state(text: str, start_pattern: str) -> Option<Json> {
+    let matcher = match re_compile_opt(start_pattern) {
+        .Some(m) => m,
+        .None => return Option.None,
+    }
+    match matcher.captures(text.clone()) {
+        .Some(caps) => match caps.group(0u64) {
+            .Some((_lo, hi)) => {
+                let rest: str = sslice(text.clone(), hi, text.len())
+                match find_opt(rest, "{") {
+                    .Some(rel) => {
+                        let start: u64 = hi + rel
+                        match extract_balanced_local(text.clone(), start, 123u8, 125u8) {
+                            .Some(js) => {
+                                let converted: str = js_to_json_local(js)
+                                let parsed: Result<Json, DlpError> = try { parse_json_local(converted, true, true)? }
+                                match parsed {
+                                    .Ok(v) => .Some(v),
+                                    .Err(_) => Option.None,
+                                }
+                            },
+                            .None => Option.None,
+                        }
+                    },
+                    .None => Option.None,
+                }
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+// `self._og_search_title` / twitter:title / `<title>` followed by
+// `_search_regex(r'^(?P<title>.+?)(?:\s*[|–-]\s*CBC.*)?$', title, ..., group='title', default=title)`.
+pub fn cbc_clean_title(raw: str) -> str {
+    let unescaped: str = unescape_html(raw.clone())
+    match re_text_named("^(?P<title>.+?)(?:\\s*[|–-]\\s*CBC.*)?$", unescaped.clone(), "title") {
+        .Some(t) => t,
+        .None => unescaped.clone(),
+    }
+}
+
+// Collects `content.sourceId` of every `polopoly_media` node under `node`, in document order.
+priv fn cbc_collect_polopoly_media(node: Json, mut out: Vec<str>) {
+    match node.clone() {
+        Json.List { items } => {
+            for item in items {
+                cbc_collect_polopoly_media(item, mut out)
+            }
+        },
+        Json.Object { .. } => {
+            let node_type: str = ec_jget_str(node.clone(), "type") ?? ""
+            if node_type == "polopoly_media" {
+                match j_obj_get(node.clone(), "content") {
+                    .Some(content) => match ec_jget_str(content, "sourceId") {
+                        .Some(sid) => if sid.len() > 0u64 { out.push(sid) },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+            for k in j_obj_keys(node.clone()) {
+                match j_obj_get(node.clone(), k) {
+                    .Some(v) => match v.clone() {
+                        Json.Object { .. } => cbc_collect_polopoly_media(v, mut out),
+                        Json.List { .. } => cbc_collect_polopoly_media(v, mut out),
+                        _ => {},
+                    },
+                    .None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+// CBCIE._extract_player_init: resolve a `CBC.APP.Caffeine.initInstance({...})` object to its media id.
+priv fn cbc_player_init_media_id(player_init: str, display_id: str) -> str needs { HttpClient } fails { DlpError } {
+    let converted: str = js_to_json_local(player_init)
+    let player_info: Json = parse_json_local(converted, true, true)?
+    let media_id_opt: Option<str> = match j_obj_get(player_info.clone(), "mediaId") {
+        .Some(v) => match cbc_json_scalar_str(v) {
+            .Some(s) => if s.len() > 0u64 { .Some(s) } else { Option.None },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let media_id: str = match media_id_opt {
+        .Some(m) => m,
+        .None => {
+            let clip_id: str = match j_obj_get(player_info.clone(), "clipId") {
+                .Some(v) => cbc_json_scalar_str(v) ?? "",
+                .None => "",
+            }
+            let ie: InfoExtractor = InfoExtractor.new(CBC_IE_KEY, CBC_IE_NAME)
+            let tpfeed_url: str = "http://tpfeed.cbc.ca/f/ExhSPC/vms_5akSXx4Ng_Zn?byCustomValue={:mpsReleases}{$clip_id}"
+            let feed_opt: Option<Json> = ie.download_json_opts(tpfeed_url, display_id.clone(), "JSON metadata", Option.None, false)?
+            let found: str = ""
+            match feed_opt {
+                .Some(feed) => match j_obj_get(feed.clone(), "entries") {
+                    .Some(Json.List { items }) => {
+                        if items.len() > 0u64 {
+                            match j_obj_get(items[0].clone(), "guid") {
+                                .Some(g) => match j_as_str(g) {
+                                    .Some(s) => found = s,
+                                    .None => {},
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                },
+                .None => {},
+            }
+            if found.len() == 0u64 {
+                let feed_url: str = "http://feed.theplatform.com/f/h9dtGB/punlNGjMlc1F?fields=id&byContent=byReleases%3DbyId%253D$clip_id"
+                let feed2: Json = ie.download_json(feed_url, display_id.clone(), "JSON metadata", Option.None)?
+                match j_obj_get(feed2.clone(), "entries") {
+                    .Some(Json.List { items }) => {
+                        if items.len() > 0u64 {
+                            match j_obj_get(items[0].clone(), "id") {
+                                .Some(v) => match j_as_str(v) {
+                                    .Some(full) => {
+                                        let parts: Vec<str> = full.split("/")
+                                        if parts.len() > 0u64 {
+                                            found = parts[parts.len() - 1u64].clone()
+                                        }
+                                    },
+                                    .None => {},
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            found
+        },
+    }
+    media_id
+}
+
+// Pure extraction from the CBC article page; `cbc_extract` fetches it.
+pub fn cbc_extract_from_html(url: str, display_id: str, webpage: str) -> Info needs { HttpClient } fails { DlpError } {
+    let _ = url
+    let ie: InfoExtractor = InfoExtractor.new(CBC_IE_KEY, CBC_IE_NAME)
+    let title_opt: Option<str> = ie.og_search_title(webpage.clone(), Option.None, false)?
+    if title_opt is .None {
+        title_opt = ie.html_search_meta("twitter:title", webpage.clone(), Option.None, false)?
+    }
+    if title_opt is .None {
+        title_opt = ie.html_extract_title(webpage.clone())
+    }
+    let title_raw: str = match title_opt {
+        .Some(t) => t,
+        .None => "",
+    }
+    let title: str = cbc_clean_title(title_raw)
+    let description_opt: Option<str> = match ie.og_search_description(webpage.clone(), Option.None, false)? {
+        .Some(d) => .Some(unescape_html(d)),
+        .None => Option.None,
+    }
+    let data: Json = match cbc_search_js_state(webpage.clone(), "window\\.__INITIAL_STATE__\\s*=") {
+        .Some(v) => v,
+        .None => Info.new().to_json(),
+    }
+
+    let media_ids: Vec<str> = []
+    for player_init in re_find_all_group1("CBC\\.APP\\.Caffeine\\.initInstance\\(({.+?})\\);", webpage.clone()) {
+        media_ids.push(cbc_player_init_media_id(player_init, display_id.clone())?)
+    }
+    for mid in re_find_all_group1("<iframe[^>]+src=\"[^\"]+?mediaId=(\\d+)\"", webpage.clone()) {
+        media_ids.push(mid.clone())
+    }
+    for mid in re_find_all_group1("<div[^>]+\\bid=[\"']player-(\\d+)", webpage.clone()) {
+        media_ids.push(mid.clone())
+    }
+    for mid in re_find_all_group1("guid[\"']\\s*:\\s*[\"'](\\d+)", webpage.clone()) {
+        media_ids.push(mid.clone())
+    }
+    match j_obj_get(data.clone(), "detail") {
+        .Some(detail) => match j_obj_get(detail, "content") {
+            .Some(content) => match j_obj_get(content, "body") {
+                .Some(body) => cbc_collect_polopoly_media(body, mut media_ids),
+                .None => {},
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(data.clone(), "app") {
+        .Some(app) => match j_obj_get(app, "contentId") {
+            .Some(v) => match j_as_str(v) {
+                .Some(cid) => if cid.len() > 0u64 { media_ids.push(cid) },
+                .None => {},
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+
+    let entries: Vec<Json> = []
+    for media_id in ordered_set_local(media_ids) {
+        let e: Info = Info.new()
+        e.set("_type", Json.str("url"))
+        e.set("id", Json.str(media_id.clone()))
+        e.set("ie_key", Json.str("CBCPlayer"))
+        e.set("url", Json.str("cbcplayer:${media_id}"))
+        entries.push(e.to_json())
+    }
+    let title_trimmed: Option<str> = match strip_or_none(Option.Some(title.clone())) {
+        .Some(t) => if t.len() > 0u64 { .Some(t) } else { Option.None },
+        .None => Option.None,
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", display_id.clone())
+    info_set_opt_str(mut info, "title", title_trimmed)
+    info_set_opt_str(mut info, "description", description_opt)
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn cbc_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !cbc_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(CBC_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(CBC_IE_KEY, CBC_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id.clone(), "webpage")?
+    cbc_extract_from_html(url, display_id, webpage)?
+}
+
+priv fn cbclisten_int_or_none_scaled(v: Option<i64>, scale: i64) -> Option<i64> {
+    match v {
+        .Some(x) => if x >= 0i64 { .Some(x / scale) } else { .Some((x - (scale - 1i64)) / scale) },
+        .None => Option.None,
+    }
+}
+
+// CBCListenIE fallback: find the episode with `clipID == video_id` under
+// podcastDetailData/showDetailData -> <any show> -> episodes.
+pub fn cbclisten_find_episode(state: Json, video_id: str) -> Json fails { DlpError } {
+    for root_key in ["podcastDetailData", "showDetailData"] {
+        match j_obj_get(state.clone(), root_key) {
+            .Some(root) => {
+                let shows: Vec<Json> = match root.clone() {
+                    Json.List { items } => items,
+                    Json.Object { .. } => {
+                        let vals: Vec<Json> = []
+                        for k in j_obj_keys(root.clone()) {
+                            match j_obj_get(root.clone(), k) {
+                                .Some(v) => vals.push(v),
+                                .None => {},
+                            }
+                        }
+                        vals
+                    },
+                    _ => [],
+                }
+                for show in shows {
+                    match j_obj_get(show.clone(), "episodes") {
+                        .Some(episodes) => match j_as_list(episodes) {
+                            .Some(list) => {
+                                for ep in list {
+                                    match j_obj_get(ep.clone(), "clipID") {
+                                        .Some(cid) => match cbc_json_scalar_str(cid) {
+                                            .Some(cid_str) => if cid_str == video_id { return ep.clone() },
+                                            .None => {},
+                                        },
+                                        .None => {},
+                                    }
+                                }
+                            },
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    fail DlpError.make(.Extractor, "Unable to extract episode data")
+}
+
+// Pure extraction from the CBCListen clip `data` object.
+pub fn cbclisten_extract_from_data(video_id: str, data: Json) -> Info fails { DlpError } {
+    let url_opt: Option<str> = match url_or_none_local(cbc_json_scalar_str(j_obj_get(data.clone(), "src") ?? Json.Null)) {
+        .Some(u) => .Some(u),
+        .None => url_or_none_local(cbc_json_scalar_str(j_obj_get(data.clone(), "url") ?? Json.Null)),
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_opt_str(mut info, "url", url_opt)
+    info_set_opt_str(mut info, "title", ec_jget_str(data.clone(), "title"))
+    info_set_opt_str(mut info, "description", ec_jget_str(data.clone(), "description"))
+    info_set_opt_int(mut info, "release_timestamp", cbclisten_int_or_none_scaled(jget_i64(data.clone(), "releasedAt"), 1000i64))
+    info_set_opt_int(mut info, "timestamp", cbclisten_int_or_none_scaled(jget_i64(data.clone(), "airdate"), 1000i64))
+    info_set_opt_int(mut info, "duration", jget_i64(data.clone(), "duration"))
+    info
+}
+
+pub fn cbclisten_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !cbclisten_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(CBCLISTEN_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(CBCLISTEN_IE_KEY, CBCLISTEN_IE_NAME)
+    let api_url: str = "https://www.cbc.ca/listen/api/v1/clips/${video_id}"
+    let response_opt: Option<Json> = ie.download_json_opts(api_url, video_id.clone(), "JSON metadata", Option.None, false)?
+    let data_opt: Option<Json> = match response_opt {
+        .Some(resp) => match j_obj_get(resp, "data") {
+            .Some(v) => match v.clone() {
+                Json.Object { .. } => if j_obj_keys(v.clone()).len() > 0u64 { .Some(v) } else { Option.None },
+                _ => Option.None,
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let data: Json = match data_opt {
+        .Some(d) => d,
+        .None => {
+            ie.report_warning("API failed to return data. Falling back to webpage parsing")
+            let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+            let state: Json = match cbc_search_js_state(webpage.clone(), "window\\.__PRELOADED_STATE__\\s*=") {
+                .Some(v) => v,
+                .None => fail DlpError.make(.Extractor, "Unable to extract preloaded state"),
+            }
+            cbclisten_find_episode(state, video_id.clone())?
+        },
+    }
+    cbclisten_extract_from_data(video_id, data)?
+}

@@ -1,0 +1,94 @@
+namespace bdlp
+
+// Offline tests for the TVP extractor (fixture: fixtures/extractors/tvp/, flat playlist).
+
+priv const TVP_URL: str = "https://jp2.tvp.pl/46925618/filmy"
+
+priv fn tvp_fixture_html() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/tvp/req-01.html")?
+}
+
+test "tvp: URL matching" {
+    assert tvp_suitable("https://jp2.tvp.pl/46925618/filmy")
+    assert tvp_suitable("https://wiadomosci.tvp.pl/50725617/dzieci-na-sprzedaz-dla-homoseksualistow")
+    assert tvp_suitable("https://www.tvp.pl/polska-press-video-uploader/wideo/62042351")
+    assert tvp_suitable("https://swipeto.pl/64095316/uliczny-foxtrot-wypozyczalnia-kaset-kto-pamieta-dvdvideo")
+    assert tvp_suitable("http://vod.tvp.pl/seriale/obyczajowe/na-sygnale/sezon-2-27-/odc-39/17834272")
+    assert tvp_suitable("https://www.tvpparlament.pl/retransmisje-vod/inne/wizyta/48857277")
+    assert tvp_suitable("https://tvpworld.com/48583640/tescos-polish-business-bought-by-danish-chain-netto")
+    assert !tvp_suitable("https://www.tvp.pl/")
+    assert !tvp_suitable("https://www.tvp.pl/sess/TVPlayer2/api.php?id=51233452")
+    assert !tvp_suitable("https://example.com/46925618/filmy")
+}
+
+test "tvp: VOD redirect URL matching" {
+    assert tvp_vod_series_suitable("https://vod.tvp.pl/seriale,18/ranczo-odcinki,316445")
+    assert !tvp_vod_series_suitable("https://vod.tvp.pl/dla-dzieci,24/laboratorium-alchemika-odcinki,309338/odcinek-24,S01E24,311357")
+    assert tvp_vod_video_suitable("https://vod.tvp.pl/dla-dzieci,24/laboratorium-alchemika-odcinki,309338/odcinek-24,S01E24,311357")
+    assert tvp_vod_video_suitable("https://vod.tvp.pl/filmy-dokumentalne,163/ukrainski-sluga-narodu,339667")
+    assert !tvp_vod_video_suitable("https://example.com/ranczo,316445")
+}
+
+test "tvp: vue page parsing against captured fixture" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/tvp") } {
+        let html: str = tvp_fixture_html()?
+        match tvp_parse_vue_website_data(html.clone()) {
+            .Some(data) => {
+                assert ec_jget_str(data.clone(), "title") == .Some("Filmy")
+                assert jget_i64(data.clone(), "id") == .Some(46925618i64)
+            },
+            .None => assert false,
+        }
+        let info: Info = tvp_extract_vue_page(TVP_URL, html, "46925618")?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("46925618")
+        assert info.get_str("title") == .Some("Filmy")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 7u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("_type") == .Some("url_transparent")
+                assert e0.get_str("id") == .Some("92890671")
+                assert e0.get_str("url") == .Some("tvp:92890671")
+                assert e0.get_str("ie_key") == .Some("TVPEmbed")
+                assert e0.get_str("title") == .Some("Wadowickie spotkania z Janem Pawłem II")
+                assert e0.get_str("description") is .None
+                match e0.get("thumbnails") {
+                    .Some(Json.List { items: thumbs }) => assert thumbs.len() == 1u64,
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "tvp: classic iframe page parsing" {
+    let html: str = "<html><head><meta property=\"og:description\" content=\"Opis\"><meta property=\"og:image\" content=\"https://s.tvp.pl/thumb.jpg\"></head><body><iframe src=\"https://www.tvp.pl/sess/TVPlayer2/embed.php?ID=50595757\"></iframe></body></html>"
+    let info: Info = tvp_classic_extract_from_html(html, "50725617")?
+    assert info.get_str("_type") == .Some("url_transparent")
+    assert info.get_str("url") == .Some("tvp:50595757")
+    assert info.get_str("ie_key") == .Some("TVPEmbed")
+    assert info.get_str("description") == .Some("Opis")
+    assert info.get_str("thumbnail") == .Some("https://s.tvp.pl/thumb.jpg")
+}
+
+test "tvp: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/tvp") } {
+        let info: Info = tvp_extract(TVP_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("46925618")
+        assert info.get_str("title") == .Some("Filmy")
+        match info.get("entries") {
+            .Some(Json.List { items }) => assert items.len() == 7u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "tvp: registry dispatch" {
+    match suitable_extractor(TVP_URL) {
+        .Some(d) => assert d.ie_key == "TVP",
+        .None => assert false,
+    }
+}

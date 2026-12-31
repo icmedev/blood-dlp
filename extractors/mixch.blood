@@ -1,0 +1,187 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Mixch" name="mixch" suitable="mixch_suitable" extract="mixch_extract" valid_url="https?://mixch\\.tv/u/(?P<id>\\d+)"
+// @bdlp-extractor ie_key="MixchArchive" name="mixch:archive" suitable="mixch_archive_suitable" extract="mixch_archive_extract" valid_url="https?://mixch\\.tv/archive/(?P<id>\\d+)"
+// @bdlp-extractor ie_key="MixchMovie" name="mixch:movie" suitable="mixch_movie_suitable" extract="mixch_movie_extract" valid_url="https?://mixch\\.tv/m/(?P<id>\\w+)"
+//
+// Port of yt_dlp/extractor/mixch.py (MixchIE, MixchArchiveIE, MixchMovieIE).
+// Upstream tests: https://mixch.tv/u/16943797/live, https://mixch.tv/archive/421, https://mixch.tv/m/Ve8KNkJ5
+// Live and movie metadata come from the site's api-web JSON endpoints; archives require a
+// logged-in session and report a login error on HTTP 401.
+
+pub const MIXCH_IE_KEY: str = "Mixch"
+pub const MIXCH_IE_NAME: str = "mixch"
+pub const MIXCH_VALID_URL: str = "https?://mixch\\.tv/u/(?P<id>\\d+)"
+pub const MIXCH_ARCHIVE_IE_KEY: str = "MixchArchive"
+pub const MIXCH_ARCHIVE_IE_NAME: str = "mixch:archive"
+pub const MIXCH_ARCHIVE_VALID_URL: str = "https?://mixch\\.tv/archive/(?P<id>\\d+)"
+pub const MIXCH_MOVIE_IE_KEY: str = "MixchMovie"
+pub const MIXCH_MOVIE_IE_NAME: str = "mixch:movie"
+pub const MIXCH_MOVIE_VALID_URL: str = "https?://mixch\\.tv/m/(?P<id>\\w+)"
+
+pub fn mixch_suitable(url: str) -> bool {
+    re_is_match(MIXCH_VALID_URL, url)
+}
+
+pub fn mixch_archive_suitable(url: str) -> bool {
+    re_is_match(MIXCH_ARCHIVE_VALID_URL, url)
+}
+
+pub fn mixch_movie_suitable(url: str) -> bool {
+    re_is_match(MIXCH_MOVIE_VALID_URL, url)
+}
+
+pub fn mixch_extract_from_json(url: str, video_id: str, data: Json) -> Info fails { DlpError } {
+    let _ = url
+    let live_info: Json = match j_obj_get(data.clone(), "liveInfo") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    if j_as_object(live_info.clone()) is .None {
+        fail DlpError.make(.Extractor, "The channel is not currently live: $video_id")
+    }
+    let hls: str = ec_jget_str(live_info.clone(), "hls") ?? ""
+    if hls.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract live stream URL")
+    }
+    let broadcaster: Json = match j_obj_get(data.clone(), "broadcasterInfo") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let format: Info = Info.new()
+    format.set("format_id", Json.str("hls"))
+    format.set("url", Json.str(hls.clone()))
+    format.set("ext", Json.str("mp4"))
+    format.set("protocol", Json.str("m3u8"))
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_str(mut info, "uploader_id", video_id.clone())
+    info_set_opt_str(mut info, "title", ec_jget_str(live_info.clone(), "title"))
+    info_set_opt_int(mut info, "comment_count", jget_i64(live_info.clone(), "comments"))
+    info_set_opt_int(mut info, "view_count", jget_i64(live_info.clone(), "visitor"))
+    info_set_opt_int(mut info, "timestamp", jget_i64(live_info.clone(), "created"))
+    info_set_opt_str(mut info, "uploader", ec_jget_str(broadcaster.clone(), "name"))
+    info.set("formats", Json.list([format.to_json()].to_vec()))
+    info_set_bool(mut info, "is_live", true)
+    info
+}
+
+pub fn mixch_archive_metadata_from_json(video_id: str, archive: Json) -> Info fails { DlpError } {
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_opt_str(mut info, "title", ec_jget_str(archive.clone(), "title"))
+    info_set_opt_str(mut info, "thumbnail", url_or_none_local(ec_jget_str(archive.clone(), "thumbnailURL")))
+    info
+}
+
+pub fn mixch_movie_extract_from_json(url: str, video_id: str, data: Json) -> Info fails { DlpError } {
+    let _ = url
+    let movie: Json = match j_obj_get(data.clone(), "movie") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let file: str = ec_jget_str(movie.clone(), "file") ?? ""
+    if file.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract movie URL")
+    }
+    let owner: Json = match j_obj_get(data.clone(), "ownerInfo") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let owner_id: Option<i64> = match j_obj_get(owner.clone(), "id") {
+        .Some(v) => j_as_i64(v),
+        .None => Option.None,
+    }
+    let uploader_id: Option<str> = match owner_id {
+        .Some(v) => .Some("$v"),
+        .None => Option.None,
+    }
+    let uploader_url: Option<str> = match owner_id {
+        .Some(v) => if v != 0i64 { .Some("https://mixch.tv/u/$v") } else { Option.None },
+        .None => Option.None,
+    }
+    let format: Info = Info.new()
+    format.set("format_id", Json.str("mp4"))
+    format.set("url", Json.str(file.clone()))
+    format.set("ext", Json.str("mp4"))
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info.set("formats", Json.list([format.to_json()].to_vec()))
+    info_set_opt_str(mut info, "title", ec_jget_str(movie.clone(), "title"))
+    info_set_opt_str(mut info, "thumbnail", url_or_none_local(ec_jget_str(movie.clone(), "thumbnailURL")))
+    info_set_opt_str(mut info, "uploader", ec_jget_str(owner.clone(), "name"))
+    info_set_opt_str(mut info, "uploader_id", uploader_id)
+    info_set_opt_int(mut info, "channel_follower_count", jget_i64(owner.clone(), "fan"))
+    info_set_opt_int(mut info, "view_count", jget_i64(owner.clone(), "view"))
+    info_set_opt_int(mut info, "like_count", jget_i64(movie.clone(), "favCount"))
+    info_set_opt_int(mut info, "comment_count", jget_i64(movie.clone(), "commentCount"))
+    info_set_opt_int(mut info, "timestamp", jget_i64(movie.clone(), "published"))
+    info_set_opt_str(mut info, "uploader_url", uploader_url)
+    info_set_str(mut info, "live_status", "not_live")
+    info
+}
+
+pub fn mixch_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !mixch_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(MIXCH_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MIXCH_IE_KEY, MIXCH_IE_NAME)
+    let api_url: str = "https://mixch.tv/api-web/users/$video_id/live"
+    let data: Json = ie.download_json(api_url, video_id.clone(), "JSON metadata", Option.None)?
+    mixch_extract_from_json(url, video_id, data)?
+}
+
+pub fn mixch_archive_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !mixch_archive_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(MIXCH_ARCHIVE_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MIXCH_ARCHIVE_IE_KEY, MIXCH_ARCHIVE_IE_NAME)
+    let api_url: str = "https://mixch.tv/api-web/archive/$video_id"
+    let resp: HttpResponse = HttpClient.fetch(HttpRequest.get(api_url.clone()))?
+    if resp.status == 401u16 {
+        ie.raise_login_required("This video requires a Mixch account")?
+    }
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: $api_url")
+    }
+    let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+    let data: Json = parse_json_local(text, true, true)?
+    let archive: Json = match j_obj_get(data, "archive") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract archive metadata"),
+    }
+    let archive_url: str = ec_jget_str(archive.clone(), "archiveURL") ?? ""
+    if archive_url.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract archive URL")
+    }
+    let formats: Vec<Info> = ie.extract_m3u8_formats(archive_url.clone(), video_id.clone())?
+    let info: Info = mixch_archive_metadata_from_json(video_id.clone(), archive)?
+    let format_list: Vec<Json> = []
+    for f in formats {
+        format_list.push(f.to_json())
+    }
+    info.set("formats", Json.list(format_list))
+    info
+}
+
+pub fn mixch_movie_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !mixch_movie_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(MIXCH_MOVIE_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MIXCH_MOVIE_IE_KEY, MIXCH_MOVIE_IE_NAME)
+    let api_url: str = "https://mixch.tv/api-web/movies/$video_id"
+    let data: Json = ie.download_json(api_url, video_id.clone(), "JSON metadata", Option.None)?
+    mixch_movie_extract_from_json(url, video_id, data)?
+}

@@ -1,0 +1,63 @@
+namespace bdlp
+
+// Offline tests for the ElTreceTV extractor (fixture: fixtures/extractors/eltrecetv/).
+
+priv const ELTRECETV_TEST_URL: str = "https://www.eltrecetv.com.ar/ahora-caigo/capitulos/temporada-2023/programa-del-061023/"
+
+priv fn eltrecetv_fixture_html() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/eltrecetv/req-01.html")?
+}
+
+test "eltrecetv: URL matching" {
+    assert eltrecetv_suitable("https://www.eltrecetv.com.ar/ahora-caigo/capitulos/temporada-2023/programa-del-061023/")
+    assert eltrecetv_suitable("https://www.eltrecetv.com.ar/poco-correctos/capitulos/temporada-2023/programa-del-250923-invitada-dalia-gutmann/")
+    assert eltrecetv_suitable("https://eltrecetv.com.ar/ahora-caigo/capitulos/temporada-2023/programa-del-250923/")
+    assert !eltrecetv_suitable("https://www.eltrecetv.com.ar/ahora-caigo/")
+    assert !eltrecetv_suitable("https://example.com/ahora-caigo/capitulos/temporada-2023/programa-del-061023/")
+}
+
+test "eltrecetv: config parser against captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = eltrecetv_fixture_html()?
+        let config: Json = eltrecetv_config_from_html(html, "programa-del-061023")?
+        assert ec_jget_str(config.clone(), "m3u8") == .Some("https://vod.vodgc.net/manifest/AHCA05102023145553329621094.m3u8")
+        assert ec_jget_str(config.clone(), "title") == .Some("AHORA CAIGO - Programa 06/10/23")
+        assert ec_jget_str(config.clone(), "thumbnail") == .Some("https://thumbs.vodgc.net/AHCA05102023145553329621094.JPG?649339")
+        assert eltrecetv_video_id("https://vod.vodgc.net/manifest/AHCA05102023145553329621094.m3u8", "programa-del-061023") == "AHCA05102023145553329621094"
+        assert eltrecetv_video_id("https://example.com/no-id", "fallback-slug") == "fallback-slug"
+    }
+}
+
+test "eltrecetv: extract via fixture replay layer and registry dispatch" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/eltrecetv") } {
+        let info: Info = eltrecetv_extract(ELTRECETV_TEST_URL)?
+        assert info.get_str("id") == .Some("AHCA05102023145553329621094")
+        assert info.get_str("title") == .Some("AHORA CAIGO - Programa 06/10/23")
+        assert info.get_str("thumbnail") == .Some("https://thumbs.vodgc.net/AHCA05102023145553329621094.JPG?649339")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 9u64
+                let found: bool = false
+                for item in items {
+                    let f: Info = Info.from_json(item) ?? Info.new()
+                    if f.get_str("format_id") == .Some("http-242") {
+                        assert f.get_str("url") == .Some("https://vod.vodgc.net/gid1/vod/Artear/Eltrece/76/AHCA05102023145553329621094_240P.mp4")
+                        assert f.get_i64("height") == .Some(240i64)
+                        assert f.get_i64("width") == .Some(426i64)
+                        found = true
+                    }
+                }
+                assert found
+            },
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, .. }) => assert keys.len() == 0u64,
+            _ => assert false,
+        }
+        match suitable_extractor(ELTRECETV_TEST_URL) {
+            .Some(d) => assert d.ie_key == "ElTreceTV",
+            .None => assert false,
+        }
+    }
+}

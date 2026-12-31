@@ -1,0 +1,133 @@
+namespace bdlp
+
+// Offline tests for the TVN24 extractor (canned HTTP responses; the upstream test pages no
+// longer carry the data-quality format map, so there is no fixture).
+
+priv const TVN24_URL: str = "http://www.tvn24.pl/wiadomosci-z-kraju,3/oredzie-artura-andrusa,702428.html"
+priv const TVN24_FALLBACK_URL: str = "https://www.tvn24.pl/wiadomosci-z-kraju,3/fallback,999.html"
+
+priv fn tvn24_sample_html() -> str {
+    r#"<!DOCTYPE html><html><head>
+<meta property="og:title" content="Test TVN24 title" />
+<meta property="og:description" content="Test description" />
+<meta property="og:image" content="https://example.com/image.jpeg" />
+</head><body>
+<div data-quality="{&quot;1080p&quot;: &quot;https://example.com/1080.mp4&quot;, &quot;720p&quot;: &quot;https://example.com/720.mp4&quot;}"
+     data-share-params="{&quot;id&quot;: &quot;1584444&quot;}"></div>
+</body></html>"#
+}
+
+priv fn tvn24_fallback_html() -> str {
+    r#"<!DOCTYPE html><html><head>
+</head><body>
+<h2 class="magazineItemHeader">Fallback title</h2>
+<div data-quality='{"720p": "https://example.com/720.mp4"}'></div>
+<div data-vid-id="777"></div>
+<img data-poster='https://example.com/poster.jpg' />
+</body></html>"#
+}
+
+priv fn tvn24_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body: str = if req.url.contains("fallback") { tvn24_fallback_html() } else { tvn24_sample_html() }
+    let headers: Vec<(str, str)> = [("content-type", "text/html")]
+    HttpResponse { status: 200u16, headers: headers, body: std.bytes.of_str(body), url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer Tvn24TestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        tvn24_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = tvn24_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = tvn24_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by Tvn24TestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by Tvn24TestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by Tvn24TestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "tvn24: URL matching" {
+    assert tvn24_suitable(TVN24_URL)
+    assert tvn24_suitable("https://tvnmeteo.tvn24.pl/magazyny/maja-w-ogrodzie,13/odcinki-online,1,4,1,0/pnacza-ptaki-i-iglaki-odc-691-hgtv-odc-29,1771763.html")
+    assert tvn24_suitable("http://fakty.tvn24.pl/ogladaj-online,60/53-konferencja-bezpieczenstwa-w-monachium,716431.html")
+    assert tvn24_suitable("http://sport.tvn24.pl/pilka-nozna,105/ligue-1-kamil-glik-rozcial-glowe-monaco-tylko-remisuje-z-bastia,716522.html")
+    assert tvn24_suitable("http://tvn24bis.pl/poranek,146,m/gen-koziej-w-tvn24-bis-wracamy-do-czasow-zimnej-wojny,715660.html")
+    assert tvn24_suitable("https://www.tvn24.pl/magazyn-tvn24/angie-w-jednej-czwartej-polka-od-szarej-myszki-do-cesarzowej-europy,119,2158")
+    assert !tvn24_suitable("https://eurosport.tvn24.pl/pilka-nozna,105,1.html")
+    assert !tvn24_suitable("https://example.com/wiadomosci,3,1.html")
+}
+
+test "tvn24: extract_json_attr parser" {
+    let html: str = tvn24_sample_html()
+    let raw: Option<str> = tvn24_find_json_attr("data-quality", html.clone())
+    match raw {
+        .Some(t) => {
+            let parsed: Json = parse_json_local(t, true, true)?
+            assert ec_jget_str(parsed.clone(), "1080p") == .Some("https://example.com/1080.mp4")
+        },
+        .None => assert false,
+    }
+    assert tvn24_find_json_attr("data-missing", html) == .None
+}
+
+test "tvn24: extract with canned HTTP response" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), Tvn24TestHttp } {
+        let info: Info = tvn24_extract(TVN24_URL)?
+        assert info.get_str("id") == .Some("1584444")
+        assert info.get_str("title") == .Some("Test TVN24 title")
+        assert info.get_str("description") == .Some("Test description")
+        assert info.get_str("thumbnail") == .Some("https://example.com/image.jpeg")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("1080p")
+                assert f0.get_i64("height") == .Some(1080i64)
+                assert f0.get_str("url") == .Some("https://example.com/1080.mp4")
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f1.get_str("format_id") == .Some("720p")
+                assert f1.get_i64("height") == .Some(720i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "tvn24: fallback title, thumbnail and video id" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), Tvn24TestHttp } {
+        let info: Info = tvn24_extract(TVN24_FALLBACK_URL)?
+        assert info.get_str("id") == .Some("777")
+        assert info.get_str("title") == .Some("Fallback title")
+        assert info.get_str("thumbnail") == .Some("https://example.com/poster.jpg")
+        assert info.get_str("description") == .None
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 1u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "tvn24: registry dispatch" {
+    match suitable_extractor(TVN24_URL) {
+        .Some(d) => assert d.ie_key == "TVN24",
+        .None => assert false,
+    }
+}

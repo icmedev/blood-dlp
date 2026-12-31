@@ -20,10 +20,10 @@ Status columns:
 | Framework-ready, partial helpers | 220 |
 | Needs base extractor first | 798 |
 | Base classes | 282 |
-| Framework-ready + upstream tests, unported | 642 |
-| Ported (registry) | 93 |
-| Fixtures captured | 51 |
-| Fixtures validated | 49 |
+| Framework-ready + upstream tests, unported | 631 |
+| Ported (registry) | 104 |
+| Fixtures captured | 57 |
+| Fixtures validated | 55 |
 | Supported helper names | 82 |
 
 ## Ported extractors
@@ -34,11 +34,15 @@ Status columns:
 | AMCNetworks | AMCNetworks | amcnetworks | extractors/amcnetworks.blood | - | pending | - |
 | AmericasTestKitchen | AmericasTestKitchen | americastestkitchen | extractors/americastestkitchen.blood | - | pending | - |
 | AmericasTestKitchenSeason | AmericasTestKitchenSeason | americastestkitchen | extractors/americastestkitchen_season.blood | fixtures/extractors/americastestkitchen_season | yes | fixture-validated (70 fields) |
+| APA | APA | apa | extractors/apa.blood | fixtures/extractors/apa | yes | fixture-validated (33 fields) |
 | ARDMediathekCollection | ARDMediathekCollection | ard | extractors/ard.blood | fixtures/extractors/ard | pending | fixture captured (not validated yet) |
+| Arnes | video.arnes.si | arnes | extractors/arnes.blood | fixtures/extractors/arnes | yes | fixture-validated (39 fields) |
 | BiliBiliDynamic | BiliBiliDynamic | bilibili | extractors/bilibili.blood | - | pending | - |
 | BiliBiliPlayer | BiliBiliPlayer | bilibili | extractors/bilibili.blood | - | pending | - |
+| BioBioChileTV | BioBioChileTV | biobiochiletv | extractors/biobiochiletv.blood | - | pending | - |
 | BlackboardCollaborate | BlackboardCollaborate | blackboardcollaborate | extractors/blackboardcollaborate.blood | fixtures/extractors/blackboardcollaborate | yes | fixture-validated (17 fields) |
 | Blob | Blob | commonmistakes | extractors/commonmistakes.blood | - | pending | - |
+| Bloomberg | Bloomberg | bloomberg | extractors/bloomberg.blood | - | pending | - |
 | Bluesky | Bluesky | bluesky | extractors/bluesky.blood | fixtures/extractors/bluesky | yes | fixture-validated (47 fields) |
 | Bpb | Bpb | bpb | extractors/bpb.blood | fixtures/extractors/bpb | yes | fixture-validated (47 fields) |
 | BrightcoveLegacy | brightcove:legacy | brightcove | extractors/brightcove.blood | - | pending | - |
@@ -47,11 +51,13 @@ Status columns:
 | CBCListen | cbc.ca:listen | cbc | extractors/cbc.blood | fixtures/extractors/cbclisten | yes | fixture-validated (10 fields) |
 | CCTV | CCTV | cctv | extractors/cctv.blood | fixtures/extractors/cctv | yes | fixture-validated (20 fields) |
 | CommonMistakes | CommonMistakes | commonmistakes | extractors/commonmistakes.blood | - | pending | - |
+| CondeNast | CondeNast | condenast | extractors/condenast.blood | fixtures/extractors/condenast | yes | fixture-validated (72 fields) |
 | CTVNews | CTVNews | ctvnews | extractors/ctvnews.blood | - | pending | - |
 | DetikEmbed | DetikEmbed | detik | extractors/detik.blood | fixtures/extractors/detik | yes | fixture-validated (39 fields) |
 | DRTVSeason | drtv:season | drtv | extractors/drtv.blood | fixtures/extractors/drtv_season | yes | fixture-validated (46 fields) |
 | DRTVSeries | drtv:series | drtv | extractors/drtv.blood | fixtures/extractors/drtv_series | yes | fixture-validated (82 fields) |
 | Dumpert | Dumpert | dumpert | extractors/dumpert.blood | fixtures/extractors/dumpert | yes | fixture-validated (73 fields) |
+| ElTreceTV | ElTreceTV | eltrecetv | extractors/eltrecetv.blood | fixtures/extractors/eltrecetv | yes | fixture-validated (78 fields) |
 | Expressen | Expressen | expressen | extractors/expressen.blood | fixtures/extractors/expressen | yes | fixture-validated (42 fields) |
 | FacebookPluginsVideo | FacebookPluginsVideo | facebook | extractors/facebook.blood | - | pending | - |
 | FacebookRedirectURL | FacebookRedirectURL | facebook | extractors/facebook.blood | - | pending | - |
@@ -109,22 +115,27 @@ Status columns:
 | Scrolller | Scrolller | scrolller | extractors/scrolller.blood | - | pending | - |
 | Servus | Servus | servus | extractors/servus.blood | fixtures/extractors/servus | yes | fixture-validated (72 fields) |
 | Soundgasm | soundgasm | soundgasm | extractors/soundgasm.blood | fixtures/extractors/soundgasm | yes | fixture-validated (8 fields) |
+| SportBox | SportBox | sportbox | extractors/sportbox.blood | - | pending | - |
 | SRGSSR | SRGSSR | srgssr | - | fixtures/extractors/srgssr | yes | fixture-validated (114 fields) |
 | SRGSSRPlay | SRGSSRPlay | srgssr | extractors/srgssr.blood | - | pending | - |
 | TelecaribePlay | TelecaribePlay | telecaribe | extractors/telecaribe.blood | - | pending | - |
 | TMZ | TMZ | tmz | extractors/tmz.blood | fixtures/extractors/tmz | yes | fixture-validated (11 fields) |
 | TokFMAudition | tokfm:audition | agora | extractors/agora.blood | fixtures/extractors/tokfm_audition | yes | fixture-validated (445 fields) |
 | TokFMPodcast | tokfm:podcast | agora | extractors/agora.blood | fixtures/extractors/tokfm_podcast | yes | fixture-validated (6 fields) |
+| TVN24 | TVN24 | tvn24 | extractors/tvn24.blood | - | pending | - |
 | TVP | tvp | tvp | extractors/tvp.blood | fixtures/extractors/tvp | yes | fixture-validated (48 fields) |
+| TVPlayHome | TVPlayHome | tvplay | extractors/tvplay.blood | - | pending | - |
 | TwitCastingUser | TwitCastingUser | twitcasting | extractors/twitcasting_user.blood | fixtures/extractors/twitcasting_user | yes | fixture-validated (53 fields) |
 | TwitterCard | twitter:card | twitter | extractors/twitter.blood | - | pending | - |
 | UnicodeBOM | UnicodeBOM | commonmistakes | extractors/commonmistakes.blood | - | pending | - |
 | Vbox7 | Vbox7 | vbox7 | extractors/vbox7.blood | - | pending | - |
 | Vocaroo | Vocaroo | vocaroo | extractors/vocaroo.blood | fixtures/extractors/vocaroo | yes | fixture-validated (8 fields) |
+| VoxMedia | VoxMedia | voxmedia | extractors/voxmedia.blood | fixtures/extractors/voxmedia | yes | fixture-validated (6 fields) |
 | WeVidi | WeVidi | wevidi | extractors/wevidi.blood | - | pending | - |
 | Wikimedia | wikimedia.org | wikimedia | extractors/wikimedia.blood | fixtures/extractors/wikimedia | yes | fixture-validated (81 fields) |
 | WyborczaPodcast | WyborczaPodcast | agora | extractors/agora.blood | fixtures/extractors/wyborcza_podcast | yes | fixture-validated (11 fields) |
 | WyborczaVideo | wyborcza:video | agora | extractors/agora.blood | fixtures/extractors/wyborcza_video | yes | fixture-validated (89 fields) |
+| Zapiks | Zapiks | zapiks | extractors/zapiks.blood | fixtures/extractors/zapiks | yes | fixture-validated (40 fields) |
 | Zype | Zype | zype | extractors/zype.blood | fixtures/extractors/americastestkitchen | yes | fixture-validated (57 fields) |
 
 ## Candidate shortlist
@@ -157,13 +168,10 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | Playtvak | Playtvak | playtvak | 1 | 7 | 0 |
 | PlutoTV | PlutoTV | plutotv | 1 | 7 | 0 |
 | SharePoint | SharePoint | sharepoint | 2 | 7 | 0 |
-| Arnes | video.arnes.si | arnes | 1 | 6 | 0 |
 | Art19Show | Art19Show | art19 | 2 | 6 | 0 |
 | BitChute | BitChute | bitchute | 1 | 6 | 0 |
 | CeskaTelevize | CeskaTelevize | ceskatelevize | 1 | 6 | 0 |
 | CNN | CNN | cnn | 1 | 6 | 0 |
-| CondeNast | CondeNast | condenast | 1 | 6 | 0 |
-| ElTreceTV | ElTreceTV | eltrecetv | 1 | 6 | 0 |
 | EuroParlWebstream | EuroParlWebstream | europa | 1 | 6 | 0 |
 | Faz | faz.net | faz | 1 | 6 | 0 |
 | FirstTV | 1tv | firsttv | 1 | 6 | 0 |
@@ -181,8 +189,11 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | ScrippsNetworks | ScrippsNetworks | scrippsnetworks | 1 | 6 | 0 |
 | SenateISVP | senate.gov:isvp | senategov | 1 | 6 | 0 |
 | Spiegel | Spiegel | spiegel | 1 | 6 | 0 |
-| SportBox | SportBox | sportbox | 1 | 6 | 0 |
 | Substack | Substack | substack | 1 | 6 | 0 |
+| VideocampusSachsen | ViMP | videocampus_sachsen | 1 | 6 | 0 |
+| VTVGo | VTVGo | vtv | 2 | 6 | 0 |
+| YandexVideoPreview | YandexVideoPreview | yandexvideo | 1 | 6 | 0 |
+| AtresPlayer | AtresPlayer | atresplayer | 1 | 5 | 0 |
 
 ## Full inventory
 
@@ -260,7 +271,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | AntennaGrWatch | antenna:watch | antenna | 1 | 2 | 0 | needs-base | no | - | base=AntennaBaseIE; missing helpers: _download_and_extract_api_data |
 | Anvato | Anvato | anvato | 1 | 1 | 0 | partial | no | - | missing helpers: _extract_smil_formats, _initialize_geo_bypass |
 | Aol | aol.com | aol | 1 | 11 | 0 | needs-base | no | - | base=YahooIE; missing helpers: _extract_yahoo_video |
-| APA | APA | apa | 1 | 5 | 0 | yes | no | - | - |
+| APA | APA | apa | 1 | 5 | 0 | yes | yes | yes | fixture-validated (33 fields) |
 | Aparat | Aparat | aparat | 1 | 2 | 0 | yes | no | - | - |
 | AppleBase | AppleBase | applepodcasts | 0 | 0 | 0 | base | no | - | base class |
 | AppleConnect | apple:music:connect | appleconnect | 1 | 2 | 0 | needs-base | no | - | base=AppleBaseIE; missing helpers: _get_token |
@@ -273,7 +284,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | ARDBetaMediathek | ARDMediathek | ard | 1 | 11 | 0 | partial | no | - | missing helpers: _get_cookies |
 | ARDMediathekBase | ARDMediathekBase | ard | 0 | 0 | 0 | base | no | - | base class |
 | ARDMediathekCollection | ARDMediathekCollection | ard | 1 | 8 | 0 | yes | yes | pending | fixture captured (not validated yet) |
-| Arnes | video.arnes.si | arnes | 1 | 6 | 0 | yes | no | - | - |
+| Arnes | video.arnes.si | arnes | 1 | 6 | 0 | yes | yes | yes | fixture-validated (39 fields) |
 | Art19 | Art19 | art19 | 2 | 4 | 0 | yes | no | - | - |
 | Art19Show | Art19Show | art19 | 2 | 6 | 0 | yes | no | - | - |
 | ArteTV | ArteTV | arte | 1 | 7 | 0 | needs-base | no | - | base=ArteTVBaseIE |
@@ -370,7 +381,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | BiliIntlBase | BiliIntlBase | bilibili | 0 | 0 | 0 | base | no | - | base class |
 | BiliIntlSeries | biliIntl:series | bilibili | 1 | 4 | 0 | needs-base | no | - | base=BiliIntlBaseIE; missing helpers: _call_api, _parse_video_metadata |
 | BiliLive | BiliLive | bilibili | 1 | 3 | 0 | partial | no | - | missing helpers: _quality |
-| BioBioChileTV | BioBioChileTV | biobiochiletv | 1 | 5 | 0 | yes | no | - | - |
+| BioBioChileTV | BioBioChileTV | biobiochiletv | 1 | 5 | 0 | yes | yes | - | - |
 | Biography | Biography | aenetworks | 1 | 1 | 0 | needs-base | no | - | base=AENetworksBaseIE |
 | BitChute | BitChute | bitchute | 1 | 6 | 0 | yes | no | - | - |
 | BitChuteChannel | BitChuteChannel | bitchute | 1 | 3 | 0 | yes | no | - | - |
@@ -382,7 +393,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | Blerp | blerp | blerp | 1 | 2 | 0 | yes | no | - | - |
 | Blob | Blob | commonmistakes | 1 | 1 | 0 | yes | yes | - | - |
 | Blogger | blogger.com | blogger | 1 | 2 | 0 | yes | no | - | - |
-| Bloomberg | Bloomberg | bloomberg | 1 | 5 | 0 | yes | no | - | - |
+| Bloomberg | Bloomberg | bloomberg | 1 | 5 | 0 | yes | yes | - | - |
 | Bluesky | Bluesky | bluesky | 2 | 10 | 0 | yes | yes | yes | fixture-validated (47 fields) |
 | BongaCams | BongaCams | bongacams | 1 | 3 | 0 | yes | no | - | - |
 | Boosty | Boosty | boosty | 1 | 4 | 0 | partial | no | - | missing helpers: _get_cookies |
@@ -493,7 +504,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | ComedyCentral | ComedyCentral | comedycentral | 1 | 1 | 0 | needs-base | no | - | base=MTVServicesBaseIE |
 | CommonMistakes | CommonMistakes | commonmistakes | 1 | 2 | 0 | yes | yes | - | - |
 | ConanClassic | ConanClassic | teamcoco | 1 | 2 | 0 | needs-base | no | - | base=TeamcocoBaseIE; missing helpers: _extract_ngtv_info, _get_formats_and_subtitles, _initialize_geo_bypass |
-| CondeNast | CondeNast | condenast | 1 | 6 | 0 | yes | no | - | - |
+| CondeNast | CondeNast | condenast | 1 | 6 | 0 | yes | yes | yes | fixture-validated (72 fields) |
 | CookingChannel | CookingChannel | dplay | 1 | 3 | 0 | needs-base | no | - | base=DiscoveryPlusBaseIE |
 | Corus | Corus | corus | 1 | 9 | 0 | needs-base | no | - | base=ThePlatformFeedIE; missing helpers: _parse_smil_namespace |
 | Coub | Coub | coub | 1 | 4 | 0 | yes | no | - | - |
@@ -616,7 +627,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | ElementorEmbed | ElementorEmbed | elementorembed | 0 | 2 | 0 | yes | no | - | - |
 | Elonet | Elonet | elonet | 1 | 3 | 0 | yes | no | - | - |
 | ElPais | ElPais | elpais | 1 | 4 | 0 | yes | no | - | - |
-| ElTreceTV | ElTreceTV | eltrecetv | 1 | 6 | 0 | yes | no | - | - |
+| ElTreceTV | ElTreceTV | eltrecetv | 1 | 6 | 0 | yes | yes | yes | fixture-validated (78 fields) |
 | Embedly | Embedly | embedly | 1 | 4 | 0 | yes | no | - | - |
 | EMPFlix | EMPFlix | tnaflix | 1 | 3 | 0 | needs-base | no | - | base=TNAEMPFlixBaseIE |
 | Epicon | Epicon | epicon | 1 | 4 | 0 | partial | no | - | missing helpers: _proto_relative_url |
@@ -1701,7 +1712,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | SpankBangPlaylist | SpankBangPlaylist | spankbang | 1 | 1 | 0 | partial | no | - | missing helpers: _set_cookie |
 | Spiegel | Spiegel | spiegel | 1 | 6 | 0 | yes | no | - | - |
 | Sport5 | Sport5 | sport5 | 1 | 2 | 0 | partial | no | - | missing helpers: _download_xml |
-| SportBox | SportBox | sportbox | 1 | 6 | 0 | yes | no | - | - |
+| SportBox | SportBox | sportbox | 1 | 6 | 0 | yes | yes | - | - |
 | SportDeutschland | sporteurope | sportdeutschland | 1 | 4 | 0 | yes | no | - | - |
 | Spreaker | Spreaker | spreaker | 2 | 5 | 0 | yes | no | - | - |
 | SpreakerShow | SpreakerShow | spreaker | 3 | 3 | 0 | yes | no | - | - |
@@ -1898,7 +1909,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | TVerOlympic | tver:olympic | tver | 1 | 2 | 0 | needs-base | no | - | base=StreaksBaseIE; missing helpers: _extract_from_streaks_api |
 | Tvigle | tvigle | tvigle | 1 | 3 | 0 | yes | no | - | - |
 | TVIPlayer | TVIPlayer | tviplayer | 1 | 3 | 0 | yes | no | - | - |
-| TVN24 | TVN24 | tvn24 | 1 | 6 | 0 | yes | no | - | - |
+| TVN24 | TVN24 | tvn24 | 1 | 6 | 0 | yes | yes | - | - |
 | TVNoe | tvnoe | tvnoe | 1 | 2 | 0 | yes | no | - | - |
 | Tvo | TVO | tvo | 1 | 3 | 0 | yes | no | - | - |
 | TVOpenGrBase | TVOpenGrBase | tvopengr | 0 | 0 | 0 | base | no | - | base class; missing helpers: _og_search_url |
@@ -1907,7 +1918,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | TVP | tvp | tvp | 1 | 17 | 0 | yes | yes | yes | fixture-validated (48 fields) |
 | TVPEmbed | tvp:embed | tvp | 1 | 5 | 0 | partial | no | - | missing helpers: _extract_ism_formats |
 | TVPlay | mtg | tvplay | 1 | 8 | 0 | partial | no | - | missing helpers: _initialize_geo_bypass |
-| TVPlayHome | TVPlayHome | tvplay | 1 | 6 | 0 | yes | no | - | - |
+| TVPlayHome | TVPlayHome | tvplay | 1 | 6 | 0 | yes | yes | - | - |
 | TVPStream | tvp:stream | tvp | 1 | 5 | 0 | partial | no | - | missing helpers: _proto_relative_url |
 | TVPVODBase | TVPVODBase | tvp | 0 | 0 | 0 | base | no | - | base class; missing helpers: _download_json_handle |
 | TVPVODSeries | tvp:vod:series | tvp | 1 | 3 | 0 | needs-base | no | - | base=TVPVODBaseIE; missing helpers: _call_api |
@@ -2038,7 +2049,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | VolejTVCategoryPlaylist | volejtv:category | volejtv | 1 | 1 | 0 | needs-base | no | - | base=VolejTVPlaylistBaseIE; missing helpers: _call_api, _get_page |
 | VolejTVClubPlaylist | volejtv:club | volejtv | 1 | 1 | 0 | needs-base | no | - | base=VolejTVPlaylistBaseIE; missing helpers: _call_api, _get_page |
 | VolejTVPlaylistBase | VolejTVPlaylistBase | volejtv | 0 | 0 | 0 | base | no | - | base class; missing helpers: _call_api |
-| VoxMedia | VoxMedia | voxmedia | 1 | 6 | 0 | yes | no | - | - |
+| VoxMedia | VoxMedia | voxmedia | 1 | 6 | 0 | yes | yes | yes | fixture-validated (6 fields) |
 | VoxMediaVolume | VoxMediaVolume | voxmedia | 1 | 0 | 0 | yes | no | - | - |
 | VPRO | vpro | npo | 1 | 5 | 0 | needs-base | no | - | base=NPOPlaylistBaseIE |
 | VQQBase | VQQBase | tencent | 0 | 0 | 0 | base | no | - | base class |
@@ -2199,7 +2210,7 @@ Framework-ready extractors with upstream tests that are not ported yet (top 50 b
 | ZaikoBase | ZaikoBase | zaiko | 0 | 0 | 0 | base | no | - | base class |
 | ZaikoETicket | ZaikoETicket | zaiko | 1 | 1 | 0 | needs-base | no | - | base=ZaikoBaseIE; missing helpers: _download_real_webpage, _parse_vue_element_attr |
 | Zan | zan | zan | 1 | 2 | 0 | partial | no | - | missing helpers: _configuration_arg |
-| Zapiks | Zapiks | zapiks | 2 | 6 | 0 | yes | no | - | - |
+| Zapiks | Zapiks | zapiks | 2 | 6 | 0 | yes | yes | yes | fixture-validated (40 fields) |
 | Zattoo | Zattoo | zattoo | 1 | 3 | 0 | needs-base | no | - | base=ZattooBaseIE |
 | ZattooBase | ZattooBase | zattoo | 0 | 0 | 0 | base | no | - | base class |
 | ZattooLive | ZattooLive | zattoo | 1 | 2 | 0 | needs-base | no | - | base=ZattooBaseIE |

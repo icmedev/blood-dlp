@@ -1,0 +1,105 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Bloomberg" name="Bloomberg" suitable="bloomberg_suitable" extract="bloomberg_extract" valid_url="https?://(?:www\\.)?bloomberg\\.com/(?:[^/]+/)*(?P<id>[^/?#]+)"
+//
+// Port of yt_dlp/extractor/bloomberg.py (BloombergIE).
+// Upstream test: https://www.bloomberg.com/news/videos/2021-09-14/apple-unveils-the-new-iphone-13-stock-doesn-t-move-much-video
+// Reads the page video id, then fetches the multimedia embed JSON with HLS (TS) and HDS (f4m) streams.
+
+pub const BLOOMBERG_IE_KEY: str = "Bloomberg"
+pub const BLOOMBERG_IE_NAME: str = "Bloomberg"
+pub const BLOOMBERG_VALID_URL: str = "https?://(?:www\\.)?bloomberg\\.com/(?:[^/]+/)*(?P<id>[^/?#]+)"
+
+pub fn bloomberg_suitable(url: str) -> bool {
+    re_is_match(BLOOMBERG_VALID_URL, url)
+}
+
+// Upstream patterns with backreference/lookahead:
+//   ["']bmmrId["']\s*:\s*(["\'])(?P<id>(?:(?!\1).)+)\1
+//   videoId\s*:\s*(["\'])(?P<id>(?:(?!\1).)+)\1
+//   data-bmmrid=(["\'])(?P<id>(?:(?!\1).)+)\1
+pub fn bloomberg_find_video_id(webpage: str) -> Option<str> {
+    let pats: Vec<str> = [
+        "[\"']bmmrId[\"']\\s*:\\s*(?:\"([^\"]+)\"|'([^']+)')",
+        "videoId\\s*:\\s*(?:\"([^\"]+)\"|'([^']+)')",
+        "data-bmmrid=(?:\"([^\"]+)\"|'([^']+)')",
+    ]
+    for p in pats {
+        match re_first_group(p, webpage.clone()) {
+            .Some(v) => return .Some(v),
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+// Pure extraction from a captured page; `bloomberg_extract` wraps it with the HTTP fetch.
+pub fn bloomberg_extract_from_html(url: str, webpage: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let name: str = re_text_named(BLOOMBERG_VALID_URL, url.clone(), "id") ?? ""
+    if name.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(BLOOMBERG_IE_KEY, BLOOMBERG_IE_NAME)
+    let video_id: str = match bloomberg_find_video_id(webpage.clone()) {
+        .Some(v) => v,
+        .None => {
+            let bplayer_raw: str = ie.search_regex("BPlayer\\(null,\\s*(\\{[^;]+\\})\\);", webpage.clone(), "id", Option.None, true)? ?? ""
+            let bplayer: Json = parse_json_local(bplayer_raw, true, true)?
+            match ec_jget_str(bplayer.clone(), "id") {
+                .Some(v) => v,
+                .None => fail DlpError.make(.Extractor, "Unable to extract video id"),
+            }
+        },
+    }
+    let og_title: str = ie.og_search_title(webpage.clone(), Option.None, true)? ?? ""
+    let title: str = re_replace_all(": Video$", og_title, "")
+
+    let embed_url: str = "http://www.bloomberg.com/multimedia/api/embed?id=$video_id"
+    let embed_info: Json = ie.download_json(embed_url, video_id.clone(), "JSON metadata", Option.None)?
+    let formats: Vec<Json> = []
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let streams: Vec<Json> = match j_obj_get(embed_info.clone(), "streams") {
+        .Some(s) => j_as_list(s) ?? [],
+        .None => [],
+    }
+    for stream in streams {
+        let stream_url: str = match ec_jget_str(stream.clone(), "url") {
+            .Some(u) => u,
+            .None => continue,
+        }
+        if stream_url.len() == 0u64 {
+            continue
+        }
+        let muxing: str = ec_jget_str(stream.clone(), "muxing_format") ?? ""
+        if muxing == "TS" {
+            let fmts: Vec<Info> = ie.extract_m3u8_formats_opts(stream_url.clone(), video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, false, no_headers.clone(), no_query.clone())?
+            for f in fmts {
+                formats.push(f.to_json())
+            }
+        } else {
+            let fmts: Vec<Info> = ie.extract_f4m_formats_opts(stream_url.clone(), video_id.clone(), .Some("hds"), false)?
+            for f in fmts {
+                formats.push(f.to_json())
+            }
+        }
+    }
+
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_str(mut info, "title", title)
+    info.set("formats", Json.list(formats))
+    info_set_opt_str(mut info, "description", ie.og_search_description(webpage.clone(), Option.None, true)?)
+    info_set_opt_str(mut info, "thumbnail", ie.og_search_thumbnail(webpage.clone(), Option.None, true)?)
+    info
+}
+
+pub fn bloomberg_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let name: str = re_text_named(BLOOMBERG_VALID_URL, url.clone(), "id") ?? ""
+    if name.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(BLOOMBERG_IE_KEY, BLOOMBERG_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), name.clone(), "webpage")?
+    bloomberg_extract_from_html(url, webpage)?
+}

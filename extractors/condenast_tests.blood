@@ -1,0 +1,86 @@
+namespace bdlp
+
+// Offline tests for the CondeNast extractor (fixture: fixtures/extractors/condenast/).
+
+priv const CONDENAST_TEST_URL: str = "http://player.cnevids.com/embedjs/55f9cf8b61646d1acf00000c/5511d76261646d5566020000.js"
+
+test "condenast: URL matching" {
+    assert condenast_suitable("http://video.wired.com/watch/3d-printed-speakers-lit-with-led")
+    assert condenast_suitable("http://video.gq.com/watch/the-closer-with-keith-olbermann-the-only-true-surprise-trump-s-an-idiot?c=series")
+    assert condenast_suitable("http://player.cnevids.com/embedjs/55f9cf8b61646d1acf00000c/5511d76261646d5566020000.js")
+    assert condenast_suitable("https://www.vanityfair.com/video/watch/vf-quiz-show-squid-game-s3")
+    assert condenast_suitable("https://player.cnevids.com/inline/video/59138decb57ac36b83000005.js?target=js-cne-player")
+    assert condenast_suitable("http://player-backend.cnevids.com/script/video/59138decb57ac36b83000005.js")
+    assert !condenast_suitable("https://example.com/watch/some-video")
+    assert !condenast_suitable("https://www.vanityfair.com/style/article")
+}
+
+test "condenast: extract via fixture replay layer (embed API + HLS)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/condenast") } {
+        let info: Info = condenast_extract(CONDENAST_TEST_URL)?
+        assert info.get_str("id") == .Some("55f9cf8b61646d1acf00000c")
+        assert info.get_str("title") == .Some("3D printed TSA Travel Sentry keys really do open TSA locks")
+        assert info.get_str("uploader") == .Some("arstechnica")
+        assert info.get_i64("duration") == .Some(180i64)
+        assert info.get_i64("timestamp") == .Some(1442434920i64)
+        assert info.get_str("series") == .Some("Tech")
+        assert info.get_str("season") == .Some("Gear & Gadgets")
+        assert info.get_str("thumbnail") == .Some("https://dwgyu36up6iuz.cloudfront.net/heru80fdn/image/upload/c_fill,d_placeholder_arstechnica.png,fl_progressive,g_face,h_450,q_80,w_800/v1442441792/arstechnica_3d-printed-tsa-travel-sentry-keys-really-do-open-tsa-locks.jpg?_a=BACCg+GT")
+        match info.get("tags") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                assert j_as_str(items[0].clone()) == .Some("ars technica")
+            },
+            _ => assert false,
+        }
+        match info.get("categories") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                assert j_as_str(items[0].clone()) == .Some("technology")
+            },
+            _ => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 9u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("hls-150")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                let f7: Info = Info.from_json(items[7].clone()) ?? Info.new()
+                assert f7.get_str("format_id") == .Some("mp4")
+                assert f7.get_i64("quality") == .Some(0i64)
+                let f8: Info = Info.from_json(items[8].clone()) ?? Info.new()
+                assert f8.get_str("format_id") == .Some("webm")
+            },
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, values }) => {
+                assert keys.len() == 1u64
+                assert keys[0] == "en"
+                match values[0].clone() {
+                    Json.List { items } => {
+                        assert items.len() == 3u64
+                        let s0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                        assert s0.get_str("url") == .Some("http://dp8hsntg6do36.cloudfront.net/55f9cf8b61646d1acf00000c/34863386-8f9c-4539-82db-55c549a6a2d3cc.vtt")
+                        let s2: Info = Info.from_json(items[2].clone()) ?? Info.new()
+                        assert s2.get_str("url") == .Some("http://dp8hsntg6do36.cloudfront.net/55f9cf8b61646d1acf00000c/34863386-8f9c-4539-82db-55c549a6a2d3cc.ttml")
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "condenast: registry dispatch" {
+    match suitable_extractor(CONDENAST_TEST_URL) {
+        .Some(d) => assert d.ie_key == "CondeNast",
+        .None => assert false,
+    }
+    match suitable_extractor("https://www.vanityfair.com/video/watch/vf-quiz-show-squid-game-s3") {
+        .Some(d) => assert d.ie_key == "CondeNast",
+        .None => assert false,
+    }
+}

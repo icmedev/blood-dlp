@@ -1,0 +1,89 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="APA" name="APA" suitable="apa_suitable" extract="apa_extract" valid_url="(?P<base_url>https?://[^/]+\\.apa\\.at)/embed/(?P<id>[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12})"
+//
+// Port of yt_dlp/extractor/apa.py (APAIE).
+// Upstream test: http://uvp.apa.at/embed/293f6d17-692a-44e3-9fd5-7b178f3a1029
+// Fetches the publisher player page, reads the inline source object (title/description/poster/hls/progressive).
+
+pub const APA_IE_KEY: str = "APA"
+pub const APA_IE_NAME: str = "APA"
+pub const APA_VALID_URL: str = "(?P<base_url>https?://[^/]+\\.apa\\.at)/embed/(?P<id>[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12})"
+
+pub fn apa_suitable(url: str) -> bool {
+    re_is_match(APA_VALID_URL, url)
+}
+
+// Equivalent of the upstream `extract(field)` helper:
+// `\b{field}["']\s*:\s*(["\'])(?P<value>(?:(?!\1).)+)\1`, rewritten without
+// backreferences/lookahead as double-quoted and single-quoted alternatives.
+pub fn apa_extract_field(field: str, webpage: str) -> Option<str> {
+    let pat: str = "\\b${field}[\"']\\s*:\\s*(?:\"([^\"]+)\"|'([^']+)')"
+    re_first_group(pat, webpage)
+}
+
+pub fn apa_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let base_url: str = re_text_named(APA_VALID_URL, url.clone(), "base_url") ?? ""
+    let video_id: str = re_text_named(APA_VALID_URL, url.clone(), "id") ?? ""
+    if base_url.len() == 0u64 || video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(APA_IE_KEY, APA_IE_NAME)
+    let webpage: str = ie.download_webpage("$base_url/player/$video_id", video_id.clone(), "webpage")?
+
+    let jwplatform_id: Option<str> = ie.search_regex_group("media[iI]d\\s*:\\s*[\"'](?P<id>[a-zA-Z0-9]{8})", webpage.clone(), "jwplatform id", Option.None, false, "id")?
+    match jwplatform_id {
+        .Some(jid) => {
+            let out: Info = Info.new()
+            out.set("_type", Json.str("url"))
+            out.set("url", Json.str("jwplatform:$jid"))
+            out.set("ie_key", Json.str("JWPlatform"))
+            return out
+        },
+        .None => {},
+    }
+
+    let title: str = match apa_extract_field("title", webpage.clone()) {
+        .Some(t) => if t.len() > 0u64 { t } else { video_id.clone() },
+        .None => video_id.clone(),
+    }
+    let description: Option<str> = apa_extract_field("description", webpage.clone())
+    let thumbnail: Option<str> = apa_extract_field("poster", webpage.clone())
+
+    let formats: Vec<Json> = []
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let format_ids: Vec<str> = ["hls", "progressive"]
+    for format_id in format_ids {
+        let source_opt: Option<str> = url_or_none_local(apa_extract_field(format_id.clone(), webpage.clone()))
+        let source_url: str = match source_opt {
+            .Some(u) => u,
+            .None => continue,
+        }
+        if determine_ext_local(source_url.clone()) == "m3u8" {
+            let fmts: Vec<Info> = ie.extract_m3u8_formats_opts(source_url.clone(), video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, false, no_headers.clone(), no_query.clone())?
+            for f in fmts {
+                formats.push(f.to_json())
+            }
+        } else {
+            let height_opt: Option<str> = ie.search_regex("(\\d+)\\.mp4", source_url.clone(), "height", Option.None, false)?
+            let height: Option<i64> = match height_opt {
+                .Some(h) => ec_parse_i64_opt(h),
+                .None => Option.None,
+            }
+            let f: Info = Info.new()
+            f.set("url", Json.str(source_url.clone()))
+            f.set("format_id", Json.str(format_id.clone()))
+            info_set_opt_int(mut f, "height", height)
+            formats.push(f.to_json())
+        }
+    }
+
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info.set("formats", Json.list(formats))
+    info
+}

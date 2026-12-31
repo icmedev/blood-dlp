@@ -1,0 +1,56 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="BioBioChileTV" name="BioBioChileTV" suitable="biobiochiletv_suitable" extract="biobiochiletv_extract" valid_url="https?://(?:tv|www)\\.biobiochile\\.cl/(?:notas|noticias)/(?:[^/]+/)+(?P<id>[^/]+)\\.shtml"
+//
+// Port of yt_dlp/extractor/biobiochiletv.py (BioBioChileTVIE).
+// Upstream test: http://www.biobiochile.cl/noticias/bbtv/comentarios-bio-bio/2016/07/08/edecanes-del-congreso-figuras-decorativas-que-le-cuestan-muy-caro-a-los-chilenos.shtml
+// Returns a url_transparent result pointing at the rudo.video player (see extractors/rudovideo.blood).
+
+pub const BIOBIOCHILETV_IE_KEY: str = "BioBioChileTV"
+pub const BIOBIOCHILETV_IE_NAME: str = "BioBioChileTV"
+pub const BIOBIOCHILETV_VALID_URL: str = "https?://(?:tv|www)\\.biobiochile\\.cl/(?:notas|noticias)/(?:[^/]+/)+(?P<id>[^/]+)\\.shtml"
+
+pub fn biobiochiletv_suitable(url: str) -> bool {
+    re_is_match(BIOBIOCHILETV_VALID_URL, url)
+}
+
+// Upstream `<iframe[^>]+src=(?P<q1>['"])(?P<url>(?:https?:)?//rudo\.video/vod/[0-9a-zA-Z]+)(?P=q1)`.
+pub fn biobiochiletv_find_rudo_url(webpage: str) -> Option<str> {
+    let pat: str = "<iframe[^>]+src=\"((?:https?:)?//rudo\\.video/vod/[0-9a-zA-Z]+)\"|<iframe[^>]+src='((?:https?:)?//rudo\\.video/vod/[0-9a-zA-Z]+)'"
+    re_first_group(pat, webpage)
+}
+
+// Pure extraction from a captured page; `biobiochiletv_extract` wraps it with the HTTP fetch.
+pub fn biobiochiletv_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let video_id: str = re_text_named(BIOBIOCHILETV_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(BIOBIOCHILETV_IE_KEY, BIOBIOCHILETV_IE_NAME)
+    let rudo_url: str = match biobiochiletv_find_rudo_url(webpage.clone()) {
+        .Some(u) => u,
+        .None => fail DlpError.make(.Extractor, "No videos found"),
+    }
+    let title: Option<str> = remove_end(ie.og_search_title(webpage.clone(), Option.None, true)?, " - BioBioChile TV")
+    let thumbnail: Option<str> = ie.og_search_thumbnail(webpage.clone(), Option.None, true)?
+    let uploader: Option<str> = ie.html_search_regex("<a[^>]+href=[\"'](?:https?://(?:busca|www)\\.biobiochile\\.cl)?/(?:lista/)?(?:author|autor)[^>]+>(.+?)</a>", webpage.clone(), "uploader", Option.None, false)?
+
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url_transparent"))
+    info.set("url", Json.str(rudo_url.clone()))
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_opt_str(mut info, "title", title)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info_set_opt_str(mut info, "uploader", uploader)
+    info
+}
+
+pub fn biobiochiletv_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    let video_id: str = re_text_named(BIOBIOCHILETV_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(BIOBIOCHILETV_IE_KEY, BIOBIOCHILETV_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    biobiochiletv_extract_from_html(url, webpage)?
+}

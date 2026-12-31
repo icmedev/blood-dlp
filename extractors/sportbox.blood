@@ -1,0 +1,124 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="SportBox" name="SportBox" suitable="sportbox_suitable" extract="sportbox_extract" valid_url="https?://(?:news\\.sportbox|matchtv)\\.ru/vdl/player(?:/[^/]+/|\\?.*?\\bn?id=)(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/sportbox.py (SportBoxIE).
+// Upstream test: http://news.sportbox.ru/vdl/player/ci/211355
+// Reads `playerOptions.sources` / `playerOptions` from the player page and merges JSON-LD metadata.
+
+pub const SPORTBOX_IE_KEY: str = "SportBox"
+pub const SPORTBOX_IE_NAME: str = "SportBox"
+pub const SPORTBOX_VALID_URL: str = "https?://(?:news\\.sportbox|matchtv)\\.ru/vdl/player(?:/[^/]+/|\\?.*?\\bn?id=)(?P<id>\\d+)"
+
+pub fn sportbox_suitable(url: str) -> bool {
+    re_is_match(SPORTBOX_VALID_URL, url)
+}
+
+priv fn sportbox_json_int(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { text, is_int } => {
+            if is_int {
+                ec_parse_i64_opt(text)
+            } else {
+                match ec_parse_f64_opt(text) {
+                    .Some(f) => .Some(f.to_i64()),
+                    .None => Option.None,
+                }
+            }
+        },
+        Json.Str { v: s } => ec_parse_i64_opt(s),
+        _ => Option.None,
+    }
+}
+
+// Pure extraction from a captured page; `sportbox_extract` wraps it with the HTTP fetch.
+pub fn sportbox_extract_from_html(url: str, webpage: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let video_id: str = re_text_named(SPORTBOX_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(SPORTBOX_IE_KEY, SPORTBOX_IE_NAME)
+
+    let sources_raw: str = ie.search_regex("(?s)playerOptions\\.sources(?:WithRes)?\\s*=\\s*(\\[.+?\\])\\s*;\\s*\\n", webpage.clone(), "sources", Option.None, true)? ?? ""
+    let sources: Json = parse_json_local(js_to_json_local(sources_raw), true, true)?
+    let formats: Vec<Json> = []
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    for source in j_as_list(sources.clone()) ?? [] {
+        let src: str = match ec_jget_str(source.clone(), "src") {
+            .Some(s) => s,
+            .None => continue,
+        }
+        if src.len() == 0u64 {
+            continue
+        }
+        if determine_ext_local(src.clone()) == "m3u8" {
+            let fmts: Vec<Info> = ie.extract_m3u8_formats_opts(src.clone(), video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, false, no_headers.clone(), no_query.clone())?
+            for f in fmts {
+                formats.push(f.to_json())
+            }
+        } else {
+            let f: Info = Info.new()
+            f.set("url", Json.str(src.clone()))
+            formats.push(f.to_json())
+        }
+    }
+
+    let player_raw: str = ie.search_regex("(?s)playerOptions\\s*=\\s*(\\{.+?\\})\\s*;\\s*\\n", webpage.clone(), "player options", Option.Some("{}"), false)? ?? "{}"
+    let player: Json = parse_json_local(js_to_json_local(player_raw), true, true)?
+    let media_id: str = match j_obj_get(player.clone(), "mediaId") {
+        .Some(v) => match j_as_str(v.clone()) {
+            .Some(s) => s,
+            .None => match j_as_i64(v.clone()) {
+                .Some(n) => std.text.show(n),
+                .None => match j_as_f64(v) {
+                    .Some(f) => std.text.show(f.to_i64()),
+                    .None => fail DlpError.make(.Extractor, "Unable to extract mediaId"),
+                },
+            },
+        },
+        .None => fail DlpError.make(.Extractor, "Unable to extract mediaId"),
+    }
+
+    let jsonld: Json = ie.search_json_ld_opts(webpage.clone(), media_id.clone(), Option.None, false)?
+    let ld_info: Info = Info.from_json(jsonld) ?? Info.new()
+    let extra: Info = Info.new()
+    info_set_str(mut extra, "id", media_id.clone())
+    let og_title: Option<str> = ie.og_search_title(webpage.clone(), Option.None, false)?
+    let title: str = match og_title {
+        .Some(t) => if t.len() > 0u64 { t } else { media_id.clone() },
+        .None => media_id.clone(),
+    }
+    info_set_str(mut extra, "title", title)
+    match j_obj_get(player.clone(), "poster") {
+        .Some(p) => match j_as_str(p) {
+            .Some(s) => info_set_str(mut extra, "thumbnail", s),
+            .None => {},
+        },
+        .None => {},
+    }
+    let duration: Option<i64> = match j_obj_get(player.clone(), "duration") {
+        .Some(d) => sportbox_json_int(d),
+        .None => Option.None,
+    }
+    info_set_opt_int(mut extra, "duration", duration)
+    let view_count: Option<i64> = match ie.search_regex("Просмотров\\s*:\\s*(\\d+)", webpage.clone(), "view count", Option.None, false)? {
+        .Some(v) => ec_parse_i64_opt(v),
+        .None => Option.None,
+    }
+    info_set_opt_int(mut extra, "view_count", view_count)
+    extra.set("formats", Json.list(formats))
+
+    let dicts: Vec<Info> = [ld_info, extra]
+    merge_dicts_ytdlp(dicts)
+}
+
+pub fn sportbox_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let video_id: str = re_text_named(SPORTBOX_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(SPORTBOX_IE_KEY, SPORTBOX_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    sportbox_extract_from_html(url, webpage)?
+}

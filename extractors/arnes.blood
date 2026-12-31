@@ -1,0 +1,153 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Arnes" name="video.arnes.si" suitable="arnes_suitable" extract="arnes_extract" valid_url="https?://video\\.arnes\\.si/(?:[a-z]{2}/)?(?:watch|embed|api/(?:asset|public/video))/(?P<id>[0-9a-zA-Z]{12})"
+//
+// Port of yt_dlp/extractor/arnes.py (ArnesIE, video.arnes.si).
+// Upstream test: https://video.arnes.si/watch/a1qrWTOQfVoU?t=10
+// One JSON API call returns the video record with its transcoded MP4 media list.
+
+pub const ARNES_IE_KEY: str = "Arnes"
+pub const ARNES_IE_NAME: str = "video.arnes.si"
+pub const ARNES_VALID_URL: str = "https?://video\\.arnes\\.si/(?:[a-z]{2}/)?(?:watch|embed|api/(?:asset|public/video))/(?P<id>[0-9a-zA-Z]{12})"
+pub const ARNES_BASE_URL: str = "https://video.arnes.si"
+
+pub fn arnes_suitable(url: str) -> bool {
+    re_is_match(ARNES_VALID_URL, url)
+}
+
+pub fn arnes_start_time(url: str) -> Option<i64> {
+    let parts: UrlParts = parse_url(url)
+    let q: Vec<(str, Vec<str>)> = parse_qs_raw(parts.query.clone(), false)
+    for pair in q {
+        if pair.0 == "t" && pair.1.len() > 0u64 {
+            return ec_parse_i64_opt(pair.1[0].clone())
+        }
+    }
+    Option.None
+}
+
+// Pure extraction from the API `data` object; `arnes_extract` fetches it.
+pub fn arnes_extract_from_json(url: str, video: Json) -> Info fails { DlpError } {
+    let video_id: str = re_text_named(ARNES_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let base: str = "https://video.arnes.si"
+    let title: str = ec_jget_str(video.clone(), "title") ?? ""
+    let formats: Vec<Json> = []
+    let media_list: Vec<Json> = ec_jget_list(video.clone(), "media") ?? []
+    for media in media_list {
+        let media_url: str = ec_jget_str(media.clone(), "url") ?? ""
+        if media_url.len() == 0u64 {
+            continue
+        }
+        let f: Info = Info.new()
+        f.set("url", Json.str("$base$media_url"))
+        let raw_format: Option<str> = ec_jget_str(media.clone(), "format")
+        match remove_start(raw_format, "FORMAT_") {
+            .Some(fid) => f.set("format_id", Json.str(fid)),
+            .None => {},
+        }
+        match ec_jget_str(media.clone(), "formatTranslation") {
+            .Some(note) => f.set("format_note", Json.str(note)),
+            .None => {},
+        }
+        match jget_i64(media.clone(), "width") {
+            .Some(w) => f.set("width", Json.int(w)),
+            .None => {},
+        }
+        match jget_i64(media.clone(), "height") {
+            .Some(h) => f.set("height", Json.int(h)),
+            .None => {},
+        }
+        formats.push(f.to_json())
+    }
+    let channel: Json = match j_obj_get(video.clone(), "channel") {
+        .Some(c) => c,
+        .None => Json.Null,
+    }
+    let channel_id: Option<str> = ec_jget_str(channel.clone(), "url")
+    let channel_name: Option<str> = ec_jget_str(channel.clone(), "name")
+    let thumbnail: Option<str> = ec_jget_str(video.clone(), "thumbnailUrl")
+    let timestamp: Option<i64> = match ec_jget_str(video.clone(), "creationTime") {
+        .Some(ct) => parse_iso8601_local(ct),
+        .None => Option.None,
+    }
+    let duration: Option<f64> = match j_obj_get(video.clone(), "duration") {
+        .Some(d) => match parse_float_or_none(d) {
+            .Some(v) => .Some(v / 1000.0),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_str(mut info, "title", title)
+    info.set("formats", Json.list(formats))
+    match thumbnail {
+        .Some(th) => info_set_str(mut info, "thumbnail", "$base$th"),
+        .None => {},
+    }
+    match ec_jget_str(video.clone(), "description") {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => {},
+    }
+    match ec_jget_str(video.clone(), "license") {
+        .Some(l) => info_set_str(mut info, "license", l),
+        .None => {},
+    }
+    match ec_jget_str(video.clone(), "author") {
+        .Some(a) => info_set_str(mut info, "creator", a),
+        .None => {},
+    }
+    match timestamp {
+        .Some(ts) => info_set_int(mut info, "timestamp", ts),
+        .None => {},
+    }
+    match channel_name {
+        .Some(n) => info_set_str(mut info, "channel", n),
+        .None => {},
+    }
+    match channel_id {
+        .Some(cid) => {
+            info_set_str(mut info, "channel_id", cid.clone())
+            info_set_str(mut info, "channel_url", "$base/?channel=$cid")
+        },
+        .None => {},
+    }
+    match duration {
+        .Some(d) => info_set_f64(mut info, "duration", d),
+        .None => {},
+    }
+    match jget_i64(video.clone(), "views") {
+        .Some(v) => info_set_int(mut info, "view_count", v),
+        .None => {},
+    }
+    match j_obj_get(video.clone(), "hashtags") {
+        .Some(Json.List { items }) => info.set("tags", Json.list(items)),
+        _ => {},
+    }
+    match arnes_start_time(url) {
+        .Some(t) => info_set_int(mut info, "start_time", t),
+        .None => {},
+    }
+    info
+}
+
+pub fn arnes_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !arnes_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(ARNES_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ARNES_IE_KEY, ARNES_IE_NAME)
+    let api_url: str = "https://video.arnes.si/api/public/video/$video_id"
+    let data: Json = ie.download_json(api_url, video_id, "JSON metadata", Option.None)?
+    let video: Json = match j_obj_get(data, "data") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video data"),
+    }
+    arnes_extract_from_json(url, video)?
+}

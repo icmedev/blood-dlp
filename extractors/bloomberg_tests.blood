@@ -1,0 +1,157 @@
+namespace bdlp
+
+// Offline tests for the Bloomberg extractor (canned HTTP responses; bloomberg.com returns 403
+// to automated requests, so there is no fixture).
+
+priv const BLOOMBERG_URL: str = "https://www.bloomberg.com/news/videos/2021-09-14/apple-unveils-the-new-iphone-13-stock-doesn-t-move-much-video"
+priv const BLOOMBERG_BPLAYER_URL: str = "http://www.bloomberg.com/features/2016-hello-world-new-zealand/"
+
+priv fn bloomberg_sample_html() -> str {
+    r#"<!DOCTYPE html><html><head>
+<meta property="og:title" content="Apple Unveils the New IPhone 13, Stock Doesn't Move Much: Video" />
+<meta property="og:description" content="Apple description" />
+<meta property="og:image" content="https://example.com/thumb.jpg" />
+</head><body><script>window.__data = {"bmmrId": "V8cFcYMxTHaMcEiiYVr39A"};</script></body></html>"#
+}
+
+priv fn bloomberg_bplayer_html() -> str {
+    r#"<!DOCTYPE html><html><head>
+<meta property="og:title" content="Meet the Real-Life Tech Wizards of Middle Earth" />
+<meta property="og:description" content="Hello World, Episode 1" />
+<meta property="og:image" content="https://example.com/hello.jpg" />
+</head><body><script>BPlayer(null, {"id": "938c7e72-3f25-4ddb-8b85-a9be731baa74", "title": "Hello World"});</script></body></html>"#
+}
+
+priv fn bloomberg_sample_embed() -> str {
+    r#"{"streams":[{"url":"https://example.com/hls/master.m3u8","muxing_format":"TS"},{"url":"https://example.com/hds/manifest.f4m","muxing_format":"HDS"}]}"#
+}
+
+priv fn bloomberg_sample_m3u8() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360\nlow.m3u8\n"
+}
+
+priv fn bloomberg_sample_f4m() -> str {
+    r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns="http://ns.adobe.com/f4m/1.0">
+  <id>bloomberg</id>
+  <bootstrapInfo profile="named" id="bootstrap0"/>
+  <media bitrate="1200" width="1280" height="720" url="https://example.com/hds/720p.flv"/>
+</manifest>"#
+}
+
+priv fn bloomberg_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let url: str = req.url.clone()
+    let body: str = if url.contains("/multimedia/api/embed") {
+        bloomberg_sample_embed()
+    } else if url.contains(".m3u8") {
+        bloomberg_sample_m3u8()
+    } else if url.contains(".f4m") {
+        bloomberg_sample_f4m()
+    } else if url.contains("hello-world") {
+        bloomberg_bplayer_html()
+    } else {
+        bloomberg_sample_html()
+    }
+    let ct: str = if url.contains("/multimedia/api/embed") {
+        "application/json"
+    } else if url.contains(".m3u8") {
+        "application/vnd.apple.mpegurl"
+    } else if url.contains(".f4m") {
+        "application/xml"
+    } else {
+        "text/html"
+    }
+    let headers: Vec<(str, str)> = [("content-type", ct)]
+    HttpResponse { status: 200u16, headers: headers, body: std.bytes.of_str(body), url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer BloombergTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        bloomberg_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = bloomberg_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = bloomberg_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by BloombergTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by BloombergTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by BloombergTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "bloomberg: URL matching" {
+    assert bloomberg_suitable(BLOOMBERG_URL)
+    assert bloomberg_suitable(BLOOMBERG_BPLAYER_URL)
+    assert bloomberg_suitable("https://www.bloomberg.com/politics/articles/2017-02-08/le-pen-aide-briefed-french-central-banker-on-plan-to-print-money")
+    assert bloomberg_suitable("http://www.bloomberg.com/news/articles/2015-11-12/five-strange-things-that-have-been-happening-in-financial-markets")
+    assert bloomberg_suitable("http://www.bloomberg.com/politics/videos/2015-11-25/karl-rove-on-jeb-bush-s-struggles-stopping-trump")
+    assert !bloomberg_suitable("https://example.com/news/videos/2021-09-14/foo")
+    assert !bloomberg_suitable("https://www.bloomberg.com/")
+}
+
+test "bloomberg: find_video_id parser" {
+    assert bloomberg_find_video_id(bloomberg_sample_html()) == .Some("V8cFcYMxTHaMcEiiYVr39A")
+    assert bloomberg_find_video_id("<div data-bmmrid='abc123'></div>") == .Some("abc123")
+    assert bloomberg_find_video_id("<script>var x = {videoId: \"vid42\"};</script>") == .Some("vid42")
+    assert bloomberg_find_video_id("<html></html>") == .None
+}
+
+test "bloomberg: extract with canned HTTP response" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), BloombergTestHttp } {
+        let info: Info = bloomberg_extract(BLOOMBERG_URL)?
+        assert info.get_str("id") == .Some("V8cFcYMxTHaMcEiiYVr39A")
+        assert info.get_str("title") == .Some("Apple Unveils the New IPhone 13, Stock Doesn't Move Much")
+        assert info.get_str("description") == .Some("Apple description")
+        assert info.get_str("thumbnail") == .Some("https://example.com/thumb.jpg")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let hls: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert hls.get_str("format_id") == .Some("hls-1000")
+                assert hls.get_str("protocol") == .Some("m3u8_native")
+                let hds: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert hds.get_str("format_id") == .Some("hds-1200")
+                assert hds.get_str("ext") == .Some("flv")
+                assert hds.get_str("protocol") == .Some("f4m")
+                assert hds.get_i64("height") == .Some(720i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "bloomberg: BPlayer video id fallback" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), BloombergTestHttp } {
+        let info: Info = bloomberg_extract(BLOOMBERG_BPLAYER_URL)?
+        assert info.get_str("id") == .Some("938c7e72-3f25-4ddb-8b85-a9be731baa74")
+        assert info.get_str("title") == .Some("Meet the Real-Life Tech Wizards of Middle Earth")
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 2u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "bloomberg: registry dispatch" {
+    match suitable_extractor(BLOOMBERG_URL) {
+        .Some(d) => assert d.ie_key == "Bloomberg",
+        .None => assert false,
+    }
+}

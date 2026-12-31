@@ -1,0 +1,198 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="TVPlayHome" name="TVPlayHome" suitable="tvplayhome_suitable" extract="tvplayhome_extract" valid_url="https?://(?:tv3?)?play\\.(?:tv3|skaties)\\.(?P<country>lv|lt|ee)/(?P<live>lives/)?[^?#&]+(?:episode|programme|clip)-(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/tvplay.py (TVPlayHomeIE).
+// Upstream test: https://play.tv3.lt/series/gauju-karai-karveliai,serial-2343791/serija-8,episode-2343828
+// Reads the product JSON from /api/products/{vods|lives/programmes}/<id>, then the HLS playlist JSON.
+
+pub const TVPLAYHOME_IE_KEY: str = "TVPlayHome"
+pub const TVPLAYHOME_IE_NAME: str = "TVPlayHome"
+pub const TVPLAYHOME_VALID_URL: str = "https?://(?:tv3?)?play\\.(?:tv3|skaties)\\.(?P<country>lv|lt|ee)/(?P<live>lives/)?[^?#&]+(?:episode|programme|clip)-(?P<id>\\d+)"
+
+pub fn tvplayhome_suitable(url: str) -> bool {
+    re_is_match(TVPLAYHOME_VALID_URL, url)
+}
+
+priv fn tvplayhome_str_or_none(v: Option<Json>) -> Option<str> {
+    match v {
+        .Some(j) => match j_as_str(j.clone()) {
+            .Some(s) => .Some(s),
+            .None => match j_as_i64(j) {
+                .Some(n) => .Some(std.text.show(n)),
+                .None => Option.None,
+            },
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn tvplayhome_int_or_none(v: Option<Json>) -> Option<i64> {
+    match v {
+        .Some(j) => match j_as_i64(j.clone()) {
+            .Some(n) => .Some(n),
+            .None => match j_as_str(j) {
+                .Some(s) => ec_parse_i64_opt(s),
+                .None => Option.None,
+            },
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn tvplayhome_branch(values: Vec<Json>) -> Vec<Json> {
+    let out: Vec<Json> = []
+    for v in values {
+        match v.clone() {
+            Json.Object { values: vals, .. } => {
+                for item in vals {
+                    out.push(item.clone())
+                }
+            },
+            Json.List { items } => {
+                for item in items {
+                    out.push(item.clone())
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+// `traverse_obj(data, (('galary', 'images', 'artworks'), ..., ..., ('miniUrl', 'mainUrl')), expected_type=url_or_none)`
+pub fn tvplayhome_thumbnails(data: Json) -> Vec<str> {
+    let out: Vec<str> = []
+    let level1: Vec<Json> = []
+    let roots: Vec<str> = ["galary", "images", "artworks"]
+    for rk in roots {
+        match j_obj_get(data.clone(), rk.clone()) {
+            .Some(v) => level1.push(v),
+            .None => {},
+        }
+    }
+    let level2: Vec<Json> = tvplayhome_branch(level1)
+    let level3: Vec<Json> = tvplayhome_branch(level2)
+    for item in level3 {
+        let urls: Vec<str> = ["miniUrl", "mainUrl"]
+        for uk in urls {
+            match url_or_none_local(ec_jget_str(item.clone(), uk.clone())) {
+                .Some(u) => if !out.contains(u.clone()) { out.push(u) },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+pub fn tvplayhome_resolve_title(data: Json) -> str {
+    let fallback: str = tvplayhome_str_or_none(j_obj_get(data.clone(), "title")) ?? ""
+    let season: Json = match j_obj_get(data.clone(), "season") {
+        .Some(s) => s,
+        .None => Json.Null,
+    }
+    let serial: Json = match j_obj_get(season.clone(), "serial") {
+        .Some(s) => s,
+        .None => Json.Null,
+    }
+    let serial_title: Option<str> = tvplayhome_str_or_none(j_obj_get(serial.clone(), "title"))
+    let serial_year: Option<i64> = tvplayhome_int_or_none(j_obj_get(serial.clone(), "year"))
+    let season_number: Option<i64> = tvplayhome_int_or_none(j_obj_get(season.clone(), "number"))
+    let episode: Option<i64> = tvplayhome_int_or_none(j_obj_get(data.clone(), "episode"))
+    let title: Option<str> = tvplayhome_str_or_none(j_obj_get(data.clone(), "title"))
+    if serial_title is .Some(_) && serial_year is .Some(_) && season_number is .Some(_) && episode is .Some(_) && title is .Some(_) {
+        let st: str = serial_title.unwrap_or("")
+        let sy: i64 = serial_year.unwrap_or(0i64)
+        let sn: str = pad_left(std.text.show(season_number.unwrap_or(0i64)), 2u64, "0")
+        let ep: str = pad_left(std.text.show(episode.unwrap_or(0i64)), 2u64, "0")
+        let tt: str = title.unwrap_or("")
+        return "${st} (${sy}) | S${sn}E${ep}: ${tt}"
+    }
+    fallback
+}
+
+pub fn tvplayhome_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let country: str = re_text_named(TVPLAYHOME_VALID_URL, url.clone(), "country") ?? ""
+    let live_opt: Option<str> = re_text_named(TVPLAYHOME_VALID_URL, url.clone(), "live")
+    let video_id: str = re_text_named(TVPLAYHOME_VALID_URL, url.clone(), "id") ?? ""
+    if country.len() == 0u64 || video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let is_live: bool = match live_opt {
+        .Some(v) => v.len() > 0u64,
+        .None => false,
+    }
+    let ie: InfoExtractor = InfoExtractor.new(TVPLAYHOME_IE_KEY, TVPLAYHOME_IE_NAME)
+    let api_path: str = if is_live { "lives/programmes".clone() } else { "vods".clone() }
+    let lang: str = ascii_upper_str(country.clone())
+    let data_url: str = urljoin_local(url.clone(), "/api/products/$api_path/$video_id?platform=BROWSER&lang=$lang")
+    let data: Json = ie.download_json(data_url, video_id.clone(), "JSON metadata", Option.None)?
+
+    let video_type: str = if is_live { "CATCHUP".clone() } else { "MOVIE".clone() }
+    let stream_id: str = if is_live {
+        match tvplayhome_str_or_none(j_obj_get(data.clone(), "programRecordingId")) {
+            .Some(v) => v,
+            .None => video_id.clone(),
+        }
+    } else {
+        video_id.clone()
+    }
+    let stream_url: str = urljoin_local(url.clone(), "/api/products/$stream_id/videos/playlist?videoType=$video_type&platform=BROWSER")
+    let stream: Json = ie.download_json(stream_url, video_id.clone(), "JSON metadata", Option.None)?
+
+    let hls_list: Vec<Json> = match j_obj_get(stream.clone(), "sources") {
+        .Some(sources) => match j_obj_get(sources, "HLS") {
+            .Some(hls) => j_as_list(hls) ?? [],
+            .None => [],
+        },
+        .None => [],
+    }
+    let hls_src: str = if hls_list.len() > 0u64 { ec_jget_str(hls_list[0].clone(), "src") ?? "" } else { "" }
+    if hls_src.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract HLS source")
+    }
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let (formats, subtitles) = ie.extract_m3u8_formats_and_subtitles_opts(hls_src, video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, true, no_headers, no_query)?
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+
+    let thumb_urls: Vec<str> = tvplayhome_thumbnails(data.clone())
+    let thumbnails: Vec<Json> = []
+    for u in thumb_urls {
+        let th: Info = Info.new()
+        th.set("url", Json.str(u.clone()))
+        th.set("ext", Json.str("jpg"))
+        thumbnails.push(th.to_json())
+    }
+
+    let description: Option<str> = match tvplayhome_str_or_none(j_obj_get(data.clone(), "description")) {
+        .Some(d) => if d.len() > 0u64 { .Some(d) } else { tvplayhome_str_or_none(j_obj_get(data.clone(), "lead")) },
+        .None => tvplayhome_str_or_none(j_obj_get(data.clone(), "lead")),
+    }
+    let season: Json = match j_obj_get(data.clone(), "season") {
+        .Some(s) => s,
+        .None => Json.Null,
+    }
+    let serial: Json = match j_obj_get(season.clone(), "serial") {
+        .Some(s) => s,
+        .None => Json.Null,
+    }
+
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_str(mut info, "title", tvplayhome_resolve_title(data.clone()))
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_int(mut info, "duration", tvplayhome_int_or_none(j_obj_get(data.clone(), "duration")))
+    info_set_opt_str(mut info, "season", tvplayhome_str_or_none(j_obj_get(serial.clone(), "title")))
+    info_set_opt_int(mut info, "season_number", tvplayhome_int_or_none(j_obj_get(season.clone(), "number")))
+    info_set_opt_str(mut info, "episode", tvplayhome_str_or_none(j_obj_get(data.clone(), "title")))
+    info_set_opt_int(mut info, "episode_number", tvplayhome_int_or_none(j_obj_get(data.clone(), "episode")))
+    info_set_opt_int(mut info, "release_year", tvplayhome_int_or_none(j_obj_get(serial.clone(), "year")))
+    info.set("thumbnails", Json.list(thumbnails))
+    info.set("formats", Json.list(formats_json))
+    info.set("subtitles", subtitles.to_json())
+    info
+}

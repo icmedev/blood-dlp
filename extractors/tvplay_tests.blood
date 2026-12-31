@@ -1,0 +1,145 @@
+namespace bdlp
+
+// Offline tests for the TVPlayHome extractor (canned HTTP responses; the live play.tv3.lt API
+// returns 404 for the upstream test products, so there is no fixture).
+
+priv const TVPLAYHOME_URL: str = "https://play.tv3.lt/series/gauju-karai-karveliai,serial-2343791/serija-8,episode-2343828"
+priv const TVPLAYHOME_LIVE_URL: str = "https://play.tv3.lt/lives/tv6-lt,live-2838694/optibet-a-lygos-rungtynes-marijampoles-suduva--vilniaus-riteriai,programme-3422014"
+
+priv fn tvplayhome_sample_data() -> str {
+    r#"{"title":"Serija 8","description":"Serial description","duration":2710,"episode":8,"season":{"number":1,"serial":{"title":"Gaujų karai. Karveliai","year":2021}},"galary":{"images":{"artworks":{"miniUrl":"https://example.com/mini.jpg","mainUrl":"https://example.com/main.jpg"}}}}"#
+}
+
+priv fn tvplayhome_live_data() -> str {
+    r#"{"title":"Live match","programRecordingId":"5550001","lead":"Live lead","duration":"120","season":null}"#
+}
+
+priv fn tvplayhome_sample_stream() -> str {
+    r#"{"sources":{"HLS":[{"src":"https://example.com/hls/master.m3u8"}]}}"#
+}
+
+priv fn tvplayhome_sample_m3u8() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n720.m3u8\n"
+}
+
+priv fn tvplayhome_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let url: str = req.url.clone()
+    let body: str = if url.contains(".m3u8") {
+        tvplayhome_sample_m3u8()
+    } else if url.contains("/api/products/lives/programmes/3422014") {
+        tvplayhome_live_data()
+    } else if url.contains("/api/products/5550001/videos/playlist") {
+        tvplayhome_sample_stream()
+    } else if url.contains("/api/products/vods/2343828") {
+        tvplayhome_sample_data()
+    } else if url.contains("/api/products/2343828/videos/playlist") {
+        tvplayhome_sample_stream()
+    } else {
+        ""
+    }
+    let ct: str = if url.contains(".m3u8") { "application/vnd.apple.mpegurl" } else { "application/json" }
+    let headers: Vec<(str, str)> = [("content-type", ct)]
+    HttpResponse { status: 200u16, headers: headers, body: std.bytes.of_str(body), url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer TvplayTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        tvplayhome_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = tvplayhome_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = tvplayhome_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by TvplayTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by TvplayTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by TvplayTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "tvplayhome: URL matching" {
+    assert tvplayhome_suitable(TVPLAYHOME_URL)
+    assert tvplayhome_suitable(TVPLAYHOME_LIVE_URL)
+    assert tvplayhome_suitable("https://tv3play.skaties.lv/series/women-lie-better-lv,serial-1024464/women-lie-better-lv,episode-1038762")
+    assert tvplayhome_suitable("https://play.tv3.ee/series/_,serial-2654462/_,episode-2654474")
+    assert tvplayhome_suitable("https://tv3play.skaties.lv/clips/tv3-zinas-valsti-lidz-15novembrim-bus-majsede,clip-3464509")
+    assert !tvplayhome_suitable("https://example.com/series/foo,episode-123")
+    assert !tvplayhome_suitable("https://play.tv3.lt/series/foo,serial-1")
+}
+
+test "tvplayhome: resolve_title and thumbnails against sample JSON" {
+    let data: Json = parse_json_local(tvplayhome_sample_data(), true, true)?
+    assert tvplayhome_resolve_title(data.clone()) == "Gaujų karai. Karveliai (2021) | S01E08: Serija 8"
+    let live: Json = parse_json_local(tvplayhome_live_data(), true, true)?
+    assert tvplayhome_resolve_title(live) == "Live match"
+    let thumbs: Vec<str> = tvplayhome_thumbnails(data)
+    assert thumbs.len() == 2u64
+    assert thumbs[0] == "https://example.com/mini.jpg"
+    assert thumbs[1] == "https://example.com/main.jpg"
+}
+
+test "tvplayhome: extract VOD with canned HTTP response" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TvplayTestHttp } {
+        let info: Info = tvplayhome_extract(TVPLAYHOME_URL)?
+        assert info.get_str("id") == .Some("2343828")
+        assert info.get_str("title") == .Some("Gaujų karai. Karveliai (2021) | S01E08: Serija 8")
+        assert info.get_str("description") == .Some("Serial description")
+        assert info.get_i64("duration") == .Some(2710i64)
+        assert info.get_str("season") == .Some("Gaujų karai. Karveliai")
+        assert info.get_i64("season_number") == .Some(1i64)
+        assert info.get_str("episode") == .Some("Serija 8")
+        assert info.get_i64("episode_number") == .Some(8i64)
+        assert info.get_i64("release_year") == .Some(2021i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("hls-2000")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_i64("height") == .Some(720i64)
+            },
+            _ => assert false,
+        }
+        match info.get("thumbnails") {
+            .Some(Json.List { items }) => assert items.len() == 2u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "tvplayhome: extract live programme with canned HTTP response" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TvplayTestHttp } {
+        let info: Info = tvplayhome_extract(TVPLAYHOME_LIVE_URL)?
+        assert info.get_str("id") == .Some("3422014")
+        assert info.get_str("title") == .Some("Live match")
+        assert info.get_str("description") == .Some("Live lead")
+        assert info.get_i64("duration") == .Some(120i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 1u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "tvplayhome: registry dispatch" {
+    match suitable_extractor(TVPLAYHOME_URL) {
+        .Some(d) => assert d.ie_key == "TVPlayHome",
+        .None => assert false,
+    }
+}

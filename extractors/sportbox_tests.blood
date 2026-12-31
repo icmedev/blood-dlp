@@ -1,0 +1,103 @@
+namespace bdlp
+
+// Offline tests for the SportBox extractor (canned HTTP responses; the live player page no
+// longer exposes sources, so there is no fixture).
+
+priv const SPORTBOX_URL: str = "http://news.sportbox.ru/vdl/player/ci/211355"
+
+priv fn sportbox_sample_html() -> str {
+    r#"<!DOCTYPE html><html><head>
+<meta property="og:title" content="Test match" />
+<script type="application/ld+json">{"@context":"http://schema.org","@type":"VideoObject","name":"Test match","description":"Match description","thumbnailUrl":"https://example.com/thumb.jpg","duration":"PT4M52S","uploadDate":"2015-03-13T08:56:41Z"}</script>
+</head><body>
+<script>
+playerOptions.sourcesWithRes = [{"src":"https://example.com/hls/master.m3u8"},{"src":"https://example.com/video.mp4"}];
+playerOptions = {"mediaId": "109158", "poster": "https://example.com/poster.jpg", "duration": 292};
+</script>
+<div>Просмотров: 12345</div>
+</body></html>"#
+}
+
+priv fn sportbox_sample_m3u8() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nlow.m3u8\n"
+}
+
+priv fn sportbox_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body: str = if req.url.contains(".m3u8") { sportbox_sample_m3u8() } else { sportbox_sample_html() }
+    let headers: Vec<(str, str)> = [("content-type", "text/html")]
+    HttpResponse { status: 200u16, headers: headers, body: std.bytes.of_str(body), url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer SportboxTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        sportbox_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = sportbox_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = sportbox_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by SportboxTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by SportboxTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by SportboxTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "sportbox: URL matching" {
+    assert sportbox_suitable(SPORTBOX_URL)
+    assert sportbox_suitable("http://news.sportbox.ru/vdl/player?nid=370908&only_player=1&autostart=false&playeri=2&height=340&width=580")
+    assert sportbox_suitable("https://news.sportbox.ru/vdl/player/media/193095")
+    assert sportbox_suitable("https://news.sportbox.ru/vdl/player/media/109158")
+    assert sportbox_suitable("https://matchtv.ru/vdl/player/media/109158")
+    assert !sportbox_suitable("https://example.com/vdl/player/123")
+    assert !sportbox_suitable("http://news.sportbox.ru/vdl/player/ci/abc")
+}
+
+test "sportbox: extract with canned HTTP response" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), SportboxTestHttp } {
+        let info: Info = sportbox_extract(SPORTBOX_URL)?
+        assert info.get_str("id") == .Some("109158")
+        assert info.get_str("title") == .Some("Test match")
+        assert info.get_str("description") == .Some("Match description")
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 291.9 && d < 292.1,
+            .None => assert false,
+        }
+        assert info.get_i64("timestamp") == .Some(1426237001i64)
+        assert info.get_i64("view_count") == .Some(12345i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let hls: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert hls.get_str("format_id") == .Some("hls-500")
+                assert hls.get_str("protocol") == .Some("m3u8_native")
+                let mp4: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert mp4.get_str("url") == .Some("https://example.com/video.mp4")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "sportbox: registry dispatch" {
+    match suitable_extractor(SPORTBOX_URL) {
+        .Some(d) => assert d.ie_key == "SportBox",
+        .None => assert false,
+    }
+}

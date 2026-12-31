@@ -1,0 +1,259 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Zapiks" name="Zapiks" suitable="zapiks_suitable" extract="zapiks_extract" valid_url="(?:https?://(?:www\\.)?zapiks\\.(?:com|fr)/(?P<id>[\\w-]+)\\.html|https?://(?:www\\.)?zapiks\\.fr/index\\.php\\?(?:[^#]+&)?media_id=(?P<id_2>\\d+))"
+//
+// Port of yt_dlp/extractor/zapiks.py (ZapiksIE).
+// Upstream test: https://www.zapiks.fr/index.php?action=playerIframe&media_id=164049
+// Reads the `video-responsive` player attributes (data-media-url redirect to the canonical page,
+// data-playlist JSON with mp4 sources) plus the page metadata for duration/timestamp/tags/uploader.
+
+pub const ZAPIKS_IE_KEY: str = "Zapiks"
+pub const ZAPIKS_IE_NAME: str = "Zapiks"
+pub const ZAPIKS_VALID_URL: str = "(?:https?://(?:www\\.)?zapiks\\.(?:com|fr)/(?P<id>[\\w-]+)\\.html|https?://(?:www\\.)?zapiks\\.fr/index\\.php\\?(?:[^#]+&)?media_id=(?P<id_2>\\d+))"
+
+pub fn zapiks_suitable(url: str) -> bool {
+    re_is_match(ZAPIKS_VALID_URL, url)
+}
+
+pub fn zapiks_match_id(url: str) -> str {
+    match re_text_named(ZAPIKS_VALID_URL, url.clone(), "id") {
+        .Some(v) => v,
+        .None => match re_text_named(ZAPIKS_VALID_URL, url, "id_2") {
+            .Some(v) => v,
+            .None => "",
+        },
+    }
+}
+
+priv fn zapiks_attr(attrs: Vec<(str, Option<str>)>, name: str) -> Option<str> {
+    for a in attrs {
+        if a.0 == name {
+            return match a.1 {
+                .Some(v) => .Some(v.clone()),
+                .None => Option.None,
+            }
+        }
+    }
+    Option.None
+}
+
+// `traverse_obj(webpage, ({find_element(cls='embed-container')}, {find_element(tag='iframe', html=True)},
+//                         {extract_attributes}, 'src', {self._proto_relative_url}, {url_or_none}))`
+pub fn zapiks_embed_iframe_url(webpage: str) -> Option<str> {
+    let container: Option<str> = get_element_html_by_class("embed-container", webpage.clone())
+    let html: str = match container {
+        .Some(h) => h,
+        .None => return Option.None,
+    }
+    let iframe_html: str = match get_element_text_and_html_by_tag("iframe", html.clone()) {
+        .Ok(pair) => pair.1.clone(),
+        .Err(_) => return Option.None,
+    }
+    let attrs: Vec<(str, Option<str>)> = extract_attributes(iframe_html)
+    let src: str = match zapiks_attr(attrs, "src") {
+        .Some(s) => s,
+        .None => return Option.None,
+    }
+    url_or_none_local(.Some(proto_relative_url_local(src)))
+}
+
+pub fn zapiks_video_attrs(webpage: str) -> Vec<(str, Option<str>)> {
+    match get_element_html_by_class("video-responsive", webpage.clone()) {
+        .Some(el) => extract_attributes(el),
+        .None => [],
+    }
+}
+
+// `traverse_obj(video_responsive, ('data-playlist', {json.loads}, ..., any))`
+pub fn zapiks_playlist_data(attrs: Vec<(str, Option<str>)>) -> Option<Json> {
+    let raw: str = match zapiks_attr(attrs, "data-playlist") {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let parsed: Result<Json, DlpError> = try { parse_json_local(raw, true, true)? }
+    match parsed {
+        .Ok(v) => match j_as_list(v.clone()) {
+            .Some(items) => {
+                for item in items {
+                    match j_as_object(item.clone()) {
+                        .Some(obj) => if obj.len() > 0u64 { return .Some(item.clone()) },
+                        .None => {},
+                    }
+                }
+                Option.None
+            },
+            .None => Option.None,
+        },
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn zapiks_str_or_none(v: Option<Json>) -> Option<str> {
+    match v {
+        .Some(j) => match j_as_str(j.clone()) {
+            .Some(s) => .Some(s),
+            .None => match j_as_i64(j) {
+                .Some(n) => .Some(std.text.show(n)),
+                .None => Option.None,
+            },
+        },
+        .None => Option.None,
+    }
+}
+
+// Pure extraction from a captured page; `zapiks_extract` wraps it with the HTTP fetch.
+pub fn zapiks_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let display_id: str = zapiks_match_id(url.clone())
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ZAPIKS_IE_KEY, ZAPIKS_IE_NAME)
+
+    match zapiks_embed_iframe_url(webpage.clone()) {
+        .Some(embed_url) => {
+            if !zapiks_suitable(embed_url.clone()) {
+                let out: Info = Info.new()
+                out.set("_type", Json.str("url"))
+                out.set("url", Json.str(embed_url.clone()))
+                return out
+            }
+        },
+        .None => {},
+    }
+
+    let attrs: Vec<(str, Option<str>)> = zapiks_video_attrs(webpage.clone())
+    let data_media_url: Option<str> = url_or_none_local(zapiks_attr(attrs.clone(), "data-media-url"))
+    if data_media_url is .Some(_) {
+        let p: UrlParts = parse_url(url.clone())
+        if p.path == "/index.php" {
+            let out: Info = Info.new()
+            out.set("_type", Json.str("url"))
+            out.set("url", Json.str(data_media_url.unwrap_or("")))
+            out.set("ie_key", Json.str("Zapiks"))
+            return out
+        }
+    }
+
+    let playlist: Json = match zapiks_playlist_data(attrs.clone()) {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let formats: Vec<Json> = []
+    let sources: Vec<Json> = match j_obj_get(playlist.clone(), "sources") {
+        .Some(s) => j_as_list(s) ?? [],
+        .None => [],
+    }
+    for source in sources {
+        let file_url: str = match url_or_none_local(ec_jget_str(source.clone(), "file")) {
+            .Some(u) => u,
+            .None => continue,
+        }
+        let label: Option<str> = zapiks_str_or_none(j_obj_get(source.clone(), "label"))
+        let f: Info = Info.new()
+        info_set_opt_str(mut f, "format_id", label.clone())
+        f.set("url", Json.str(file_url.clone()))
+        match label {
+            .Some(l) => {
+                let res: Info = parse_resolution_local(l.clone())
+                for e in res.entries() {
+                    f.set(e.0.clone(), e.1.clone())
+                }
+            },
+            .None => {},
+        }
+        formats.push(f.to_json())
+    }
+
+    let duration: Option<f64> = match ie.html_search_meta("duration", webpage.clone(), Option.None, false)? {
+        .Some(d) => parse_duration_local(d),
+        .None => Option.None,
+    }
+    let timestamp: Option<i64> = match ie.html_search_meta("uploadDate", webpage.clone(), Option.None, false)? {
+        .Some(d) => unified_timestamp_local(.Some(d)),
+        .None => Option.None,
+    }
+    let description: Option<str> = match get_element_by_class("description-text", webpage.clone()) {
+        .Some(t) => {
+            let cleaned: str = clean_html_local(t)
+            if cleaned.len() > 0u64 { .Some(cleaned) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+    let tags: Vec<Json> = []
+    for el in get_elements_html_by_class("bs-label", webpage.clone()) {
+        let a: Vec<(str, Option<str>)> = extract_attributes(el)
+        match zapiks_attr(a, "title") {
+            .Some(t) => {
+                let cleaned: str = clean_html_local(t)
+                if cleaned.len() > 0u64 {
+                    tags.push(Json.str(cleaned))
+                }
+            },
+            .None => {},
+        }
+    }
+    let view_count: Option<i64> = match get_element_by_class("video-content-view-counter", webpage.clone()) {
+        .Some(t) => {
+            let cleaned: str = clean_html_local(t)
+            let digits: str = re_replace_all("(?:vues|views|\\s+)", cleaned, "")
+            ec_parse_i64_opt(digits)
+        },
+        .None => Option.None,
+    }
+    let uploader: Option<str> = Option.None
+    let uploader_id: Option<str> = Option.None
+    match get_element_html_by_class("video-content-user-link", webpage.clone()) {
+        .Some(el) => {
+            let cleaned: str = clean_html_local(el.clone())
+            if cleaned.len() > 0u64 {
+                uploader = .Some(cleaned)
+            }
+            let a: Vec<(str, Option<str>)> = extract_attributes(el)
+            match zapiks_attr(a, "href") {
+                .Some(href) => match re_text_named("^/pro(?:fil)?/(?P<id>[^/?#]+)/?$", href.clone(), "id") {
+                    .Some(id) => uploader_id = .Some(id),
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+
+    let media_id: Option<str> = zapiks_str_or_none(j_obj_get(playlist.clone(), "mediaid"))
+    let title: Option<str> = match ec_jget_str(playlist.clone(), "title") {
+        .Some(t) => {
+            let cleaned: str = clean_html_local(t)
+            if cleaned.len() > 0u64 { .Some(cleaned) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+    let thumbnail: Option<str> = url_or_none_local(ec_jget_str(playlist.clone(), "image"))
+
+    let info: Info = Info.new()
+    info_set_opt_str(mut info, "id", media_id)
+    info_set_str(mut info, "display_id", display_id.clone())
+    info_set_opt_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_f64(mut info, "duration", duration)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info_set_opt_int(mut info, "view_count", view_count)
+    info_set_opt_str(mut info, "uploader", uploader)
+    info_set_opt_str(mut info, "uploader_id", uploader_id)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    if tags.len() > 0u64 {
+        info.set("tags", Json.list(tags))
+    }
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn zapiks_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    let display_id: str = zapiks_match_id(url.clone())
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ZAPIKS_IE_KEY, ZAPIKS_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id.clone(), "webpage")?
+    zapiks_extract_from_html(url, webpage)?
+}

@@ -1,0 +1,128 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="VoxMedia" name="VoxMedia" suitable="voxmedia_suitable" extract="voxmedia_extract" valid_url="https?://(?:www\\.)?(?:(?:theverge|vox|sbnation|eater|polygon|curbed|racked|funnyordie)\\.com|recode\\.net)/(?:[^/]+/)*(?P<id>[^/?]+)"
+//
+// Port of yt_dlp/extractor/voxmedia.py (VoxMediaIE).
+// Upstream test: http://www.theverge.com/2014/6/27/5849272/material-world-how-google-discovered-what-software-is-made-of
+// Collects Chorus/Volume/SBN video entries from the page and emits url_transparent entries (or a playlist).
+
+pub const VOXMEDIA_IE_KEY: str = "VoxMedia"
+pub const VOXMEDIA_IE_NAME: str = "VoxMedia"
+pub const VOXMEDIA_VALID_URL: str = "https?://(?:www\\.)?(?:(?:theverge|vox|sbnation|eater|polygon|curbed|racked|funnyordie)\\.com|recode\\.net)/(?:[^/]+/)*(?P<id>[^/?]+)"
+
+pub fn voxmedia_suitable(url: str) -> bool {
+    re_is_match(VOXMEDIA_VALID_URL, url)
+}
+
+// Upstream `self._search_regex([p1, p2, p3], webpage, 'video data', default=None)`.
+pub fn voxmedia_find_entries_data(webpage: str) -> Option<str> {
+    let pats: Vec<str> = [
+        "Chorus\\.VideoContext\\.addVideo\\((\\[\\{.+?\\}\\])\\);",
+        "var\\s+entry\\s*=\\s*(\\{.+?\\});",
+        "SBN\\.VideoLinkset\\.entryGroup\\(\\s*(\\[.+\\])",
+    ]
+    for p in pats {
+        match re_first_group(p, webpage.clone()) {
+            .Some(v) => return .Some(v),
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+pub fn voxmedia_entry_url(provider_video_id: str, provider_video_type: str) -> str {
+    if provider_video_type == "youtube" {
+        provider_video_id.clone()
+    } else if provider_video_type == "volume" {
+        "http://volume.vox-cdn.com/embed/$provider_video_id"
+    } else {
+        ""
+    }
+}
+
+priv fn voxmedia_create_entry(provider_video_id: str, provider_video_type: str, title_opt: Option<str>, description_opt: Option<str>, webpage: str, ie: InfoExtractor) -> Info fails { DlpError } {
+    let video_url: str = voxmedia_entry_url(provider_video_id, provider_video_type.clone())
+    if video_url.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unsupported provider video type $provider_video_type")
+    }
+    let og_title: str = match title_opt {
+        .Some(t) => if t.len() > 0u64 { t } else { ie.og_search_title(webpage.clone(), Option.None, true)? ?? "" },
+        .None => ie.og_search_title(webpage.clone(), Option.None, true)? ?? "",
+    }
+    let description: str = match description_opt {
+        .Some(d) => if d.len() > 0u64 { d } else { ie.og_search_description(webpage.clone(), Option.None, true)? ?? "" },
+        .None => ie.og_search_description(webpage.clone(), Option.None, true)? ?? "",
+    }
+    let entry: Info = Info.new()
+    entry.set("_type", Json.str("url_transparent"))
+    entry.set("url", Json.str(video_url.clone()))
+    info_set_str(mut entry, "title", og_title)
+    info_set_str(mut entry, "description", description)
+    entry
+}
+
+// Pure extraction from a captured page; `voxmedia_extract` wraps it with the HTTP fetch.
+pub fn voxmedia_extract_from_html(url: str, webpage_raw: str) -> Info fails { DlpError } {
+    let display_id: str = re_text_named(VOXMEDIA_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let webpage: str = url_percent_decode(webpage_raw.clone(), false)
+    let ie: InfoExtractor = InfoExtractor.new(VOXMEDIA_IE_KEY, VOXMEDIA_IE_NAME)
+    let entries: Vec<Json> = []
+
+    match voxmedia_find_entries_data(webpage.clone()) {
+        .Some(entries_data) => {
+            let parsed: Result<Json, DlpError> = try { parse_json_local(entries_data, true, true)? }
+            let data: Json = match parsed {
+                .Ok(v) => v,
+                .Err(_) => fail DlpError.make(.Extractor, "Unable to parse video data"),
+            }
+            let items: Vec<Json> = match j_as_object(data.clone()) {
+                .Some(_) => [data.clone()].to_vec(),
+                .None => j_as_list(data.clone()) ?? [],
+            }
+            for video_data in items {
+                let provider_video_id: Option<str> = ec_jget_str(video_data.clone(), "provider_video_id")
+                let provider_video_type: Option<str> = ec_jget_str(video_data.clone(), "provider_video_type")
+                if provider_video_id is .Some(_) && provider_video_type is .Some(_) {
+                    let title_opt: Option<str> = ec_jget_str(video_data.clone(), "title")
+                    let description_opt: Option<str> = ec_jget_str(video_data.clone(), "description")
+                    let entry: Info = voxmedia_create_entry(provider_video_id.unwrap_or(""), provider_video_type.unwrap_or(""), title_opt, description_opt, webpage.clone(), ie.clone())?
+                    entries.push(entry.to_json())
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let volume_uuid: Option<str> = ie.search_regex("data-volume-uuid=\"([^\"]+)\"", webpage.clone(), "volume uuid", Option.None, false)?
+    match volume_uuid {
+        .Some(uuid) => {
+            let entry: Info = voxmedia_create_entry(uuid, "volume".clone(), Option.None, Option.None, webpage.clone(), ie.clone())?
+            entries.push(entry.to_json())
+        },
+        .None => {},
+    }
+
+    if entries.len() == 1u64 {
+        return Info.from_json(entries[0].clone()) ?? Info.new()
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", display_id.clone())
+    info_set_opt_str(mut info, "title", ie.og_search_title(webpage.clone(), Option.None, true)?)
+    info_set_opt_str(mut info, "description", ie.og_search_description(webpage.clone(), Option.None, true)?)
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn voxmedia_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    let display_id: str = re_text_named(VOXMEDIA_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(VOXMEDIA_IE_KEY, VOXMEDIA_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id.clone(), "webpage")?
+    voxmedia_extract_from_html(url, webpage)?
+}

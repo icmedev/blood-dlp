@@ -1,0 +1,356 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="CondeNast" name="CondeNast" suitable="condenast_suitable" extract="condenast_extract" valid_url="https?://(?:video|www|player(?:-backend)?)\\.(?:allure|architecturaldigest|arstechnica|bonappetit|brides|cnevids|cntraveler|details|epicurious|glamour|golfdigest|gq|newyorker|self|teenvogue|vanityfair|vogue|wired|wmagazine)\\.com/(?:(?:embed(?:js)?|(?:script|inline)/video)/(?P<id>[0-9a-f]{24})(?:/(?P<player_id>[0-9a-f]{24}))?(?:.+?\\btarget=(?P<target>[^&]+))?|(?P<type>watch|series|video)/(?P<display_id>[^/?#]+))"
+//
+// Port of yt_dlp/extractor/condenast.py (CondeNastIE).
+// Upstream test: http://player.cnevids.com/embedjs/55f9cf8b61646d1acf00000c/5511d76261646d5566020000.js
+// Embed URLs resolve the video through player.cnevids.com/embed-api.json; watch/series pages
+// read __PRELOADED_STATE__ or the embedded player element.
+
+pub const CONDENAST_IE_KEY: str = "CondeNast"
+pub const CONDENAST_IE_NAME: str = "CondeNast"
+pub const CONDENAST_VALID_URL: str = "https?://(?:video|www|player(?:-backend)?)\\.(?:allure|architecturaldigest|arstechnica|bonappetit|brides|cnevids|cntraveler|details|epicurious|glamour|golfdigest|gq|newyorker|self|teenvogue|vanityfair|vogue|wired|wmagazine)\\.com/(?:(?:embed(?:js)?|(?:script|inline)/video)/(?P<id>[0-9a-f]{24})(?:/(?P<player_id>[0-9a-f]{24}))?(?:.+?\\btarget=(?P<target>[^&]+))?|(?P<type>watch|series|video)/(?P<display_id>[^/?#]+))"
+
+pub fn condenast_suitable(url: str) -> bool {
+    re_is_match(CONDENAST_VALID_URL, url)
+}
+
+priv fn condenast_param_str(v: Json) -> str {
+    match v {
+        Json.Str { v } => v.clone(),
+        Json.Num { text, .. } => text.clone(),
+        Json.Bool { v } => if v { "true".clone() } else { "false".clone() },
+        _ => "None".clone(),
+    }
+}
+
+priv fn condenast_params_query(params: Json) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    match j_as_object(params) {
+        .Some(obj) => {
+            for e in obj.entries() {
+                out.push((e.0.clone(), .Some(condenast_param_str(e.1.clone()))))
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn condenast_extract_video(params: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(CONDENAST_IE_KEY, CONDENAST_IE_NAME)
+    let video_id: str = ec_jget_str(params.clone(), "videoId") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract video id")
+    }
+    let base_query: Vec<(str, Option<str>)> = condenast_params_query(params.clone())
+    let query: Vec<(str, Option<str>)> = base_query.clone()
+    query.push(("embedType", .Some("inline".clone())))
+    let no_headers: Vec<(str, str)> = []
+
+    let info_page_opt: Option<Json> = ie.download_json_full("http://player.cnevids.com/embed-api.json", video_id.clone(), "Downloading embed info", Option.None, false, no_headers.clone(), query)?
+    let video_info_opt: Option<Json> = match info_page_opt {
+        .Some(page) => match j_obj_get(page, "video") {
+            .Some(v) => if j_is_null(v.clone()) { Option.None } else { .Some(v) },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let mut_video_opt: Option<Json> = video_info_opt
+    let player_id_present: bool = match ec_jget_str(params.clone(), "playerId") {
+        .Some(v) => v.len() > 0u64,
+        .None => false,
+    }
+    if mut_video_opt is .None && player_id_present {
+        let page2: Option<Json> = ie.download_json_full("http://player.cnevids.com/player/video.js", video_id.clone(), "Downloading video info", Option.None, false, no_headers.clone(), base_query.clone())?
+        mut_video_opt = match page2 {
+            .Some(page) => match j_obj_get(page, "video") {
+                .Some(v) => if j_is_null(v.clone()) { Option.None } else { .Some(v) },
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+    }
+    let info_text: str = ""
+    if mut_video_opt is .None {
+        let t: Option<str> = ie.download_webpage_full("http://player.cnevids.com/player/loader.js", video_id.clone(), "Downloading loader info", Option.None, true, no_headers.clone(), base_query.clone())?
+        info_text = t ?? ""
+    }
+    if mut_video_opt is .None {
+        let target_q: Vec<(str, Option<str>)> = []
+        let target_val: str = match j_obj_get(params.clone(), "target") {
+            .Some(v) => condenast_param_str(v),
+            .None => "embedplayer".clone(),
+        }
+        target_q.push(("target", .Some(target_val)))
+        let t2: Option<str> = ie.download_webpage_full("https://player.cnevids.com/inline/video/$video_id.js", video_id.clone(), "Downloading inline info", Option.None, true, no_headers.clone(), target_q)?
+        info_text = t2 ?? ""
+    }
+    if mut_video_opt is .None {
+        let cfg_opt: Option<str> = ie.search_regex("(?s)var\\s+config\\s*=\\s*(\\{.+?});", info_text.clone(), "config", Option.None, true)?
+        let cfg_str: str = cfg_opt ?? ""
+        let parsed: Json = parse_json_local(js_to_json_local(cfg_str), true, true)?
+        mut_video_opt = match j_obj_get(parsed, "video") {
+            .Some(v) => if j_is_null(v.clone()) { Option.None } else { .Some(v) },
+            .None => Option.None,
+        }
+    }
+    let video_info: Json = match mut_video_opt {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video info"),
+    }
+
+    let title: str = ec_jget_str(video_info.clone(), "title") ?? ""
+    let formats: Vec<Json> = []
+    let sources: Vec<Json> = ec_jget_list(video_info.clone(), "sources") ?? []
+    for fdata in sources {
+        let src: str = ec_jget_str(fdata.clone(), "src") ?? ""
+        if src.len() == 0u64 {
+            continue
+        }
+        let mime: str = ec_jget_str(fdata.clone(), "type") ?? ""
+        let ext: str = match mimetype2ext_local(mime) {
+            .Some(e) => e,
+            .None => determine_ext_local(src.clone()),
+        }
+        if ext == "m3u8" {
+            let no_h: Vec<(str, str)> = []
+            let no_q: Vec<(str, Option<str>)> = []
+            let pair: (Vec<Info>, Info) = ie.extract_m3u8_formats_and_subtitles_opts(src.clone(), video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, false, no_h, no_q)?
+            for mf in pair.0 {
+                formats.push(mf.to_json())
+            }
+            continue
+        }
+        let quality_opt: Option<str> = ec_jget_str(fdata.clone(), "quality")
+        let quality_s: str = match quality_opt {
+            .Some(q) => q,
+            .None => "",
+        }
+        let format_id: str = if quality_s.len() > 0u64 { "$ext-$quality_s" } else { ext.clone() }
+        let f: Info = Info.new()
+        f.set("format_id", Json.str(format_id))
+        f.set("url", Json.str(src.clone()))
+        f.set("ext", Json.str(ext))
+        f.set("quality", Json.int(if quality_s == "high" { 1i64 } else { 0i64 }))
+        formats.push(f.to_json())
+    }
+
+    let subtitles: Info = Info.new()
+    match j_obj_get(video_info.clone(), "captions") {
+        .Some(Json.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let t: str = keys[i].clone()
+                let caption: Json = values[i].clone()
+                if t != "vtt" && t != "srt" && t != "tml" {
+                    continue
+                }
+                match ec_jget_str(caption, "src") {
+                    .Some(cu) => {
+                        let entry: Info = Info.new()
+                        entry.set("url", Json.str(cu))
+                        let existing: Vec<Json> = match subtitles.get("en") {
+                            .Some(Json.List { items }) => items.clone(),
+                            _ => [],
+                        }
+                        existing.push(entry.to_json())
+                        subtitles.set("en", Json.list(existing))
+                    },
+                    .None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info.set("formats", Json.list(formats))
+    info_set_str(mut info, "title", title)
+    match ec_jget_str(video_info.clone(), "poster_frame") {
+        .Some(v) => info_set_str(mut info, "thumbnail", v),
+        .None => {},
+    }
+    match ec_jget_str(video_info.clone(), "brand") {
+        .Some(v) => info_set_str(mut info, "uploader", v),
+        .None => {},
+    }
+    match jget_i64(video_info.clone(), "duration") {
+        .Some(v) => info_set_int(mut info, "duration", v),
+        .None => {},
+    }
+    match j_obj_get(video_info.clone(), "tags") {
+        .Some(Json.List { items }) => info.set("tags", Json.list(items)),
+        _ => {},
+    }
+    match ec_jget_str(video_info.clone(), "series_title") {
+        .Some(v) => info_set_str(mut info, "series", v),
+        .None => {},
+    }
+    match ec_jget_str(video_info.clone(), "season_title") {
+        .Some(v) => info_set_str(mut info, "season", v),
+        .None => {},
+    }
+    match ec_jget_str(video_info.clone(), "premiere_date") {
+        .Some(v) => match parse_iso8601_local(v) {
+            .Some(ts) => info_set_int(mut info, "timestamp", ts),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(video_info.clone(), "categories") {
+        .Some(Json.List { items }) => info.set("categories", Json.list(items)),
+        _ => {},
+    }
+    info.set("subtitles", subtitles.to_json())
+    info
+}
+
+priv fn condenast_extract_video_params(webpage: str, display_id: str) -> Json fails { DlpError } {
+    let _ = display_id
+    let ie: InfoExtractor = InfoExtractor.new(CONDENAST_IE_KEY, CONDENAST_IE_NAME)
+    let raw_params: str = ie.search_regex("(?s)var\\s+params\\s*=\\s*(\\{.+?})[;,]", webpage.clone(), "player params", .Some("{}".clone()), false)? ?? "{}"
+    let parsed_res: Result<Json, DlpError> = try { parse_json_local(js_to_json_local(raw_params), true, true)? }
+    let query_opt: Option<Json> = match parsed_res {
+        .Ok(v) => .Some(v),
+        .Err(_) => Option.None,
+    }
+    let query_obj: Option<Info> = match query_opt {
+        .Some(v) => match j_as_object(v) {
+            .Some(obj) => if obj.len() > 0u64 { .Some(obj) } else { Option.None },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    match query_obj {
+        .Some(obj) => {
+            let vid: Option<str> = ie.search_regex("(?:data-video-id=|currentVideoId\\s*=\\s*)[\"']([\\da-f]+)", webpage.clone(), "video id", Option.None, false)?
+            match vid {
+                .Some(v) => obj.set("videoId", Json.str(v)),
+                .None => obj.set("videoId", Json.Null),
+            }
+            obj.to_json()
+        },
+        .None => {
+            let elem: str = ie.search_regex("(<[^>]+data-js=\"video-player\"[^>]+>)", webpage.clone(), "player params element", Option.None, true)? ?? ""
+            let attrs: Vec<(str, str)> = html_attr_parse(elem)
+            let q: Info = Info.new()
+            match attrs_get(attrs.clone(), "data-video") {
+                .Some(v) => q.set("videoId", Json.str(v)),
+                .None => {},
+            }
+            match attrs_get(attrs.clone(), "data-player") {
+                .Some(v) => q.set("playerId", Json.str(v)),
+                .None => {},
+            }
+            match attrs_get(attrs, "id") {
+                .Some(v) => q.set("target", Json.str(v)),
+                .None => {},
+            }
+            q.to_json()
+        },
+    }
+}
+
+priv fn condenast_extract_series(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(CONDENAST_IE_KEY, CONDENAST_IE_NAME)
+    let title: str = ie.html_search_regex("(?s)<div class=\"cne-series-info\">.*?<h1>(.+?)</h1>", webpage.clone(), "series title", Option.None, true)? ?? ""
+    let parts: UrlParts = parse_url(url.clone())
+    let scheme: str = parts.scheme
+    let netloc: str = parts.netloc
+    let base_url: str = "$scheme://$netloc"
+    let raw_paths: Vec<str> = re_find_all_group1("(?s)<p class=\"cne-thumb-title\">.*?<a href=\"(/watch/.+?)[\"?]", webpage)
+    let paths: Vec<str> = ordered_set_local(raw_paths)
+    let entries: Vec<Json> = []
+    for path in paths {
+        let entry: Info = Info.new()
+        entry.set("_type", Json.str("url"))
+        entry.set("url", Json.str(urljoin_local(base_url.clone(), path)))
+        entry.set("ie_key", Json.str("CondeNast"))
+        entries.push(entry.to_json())
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "title", title)
+    info_set_str(mut info, "webpage_url", url)
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn condenast_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !condenast_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(CONDENAST_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() > 0u64 {
+        let params: Info = Info.new()
+        params.set("videoId", Json.str(video_id))
+        match re_text_named(CONDENAST_VALID_URL, url.clone(), "player_id") {
+            .Some(v) => params.set("playerId", Json.str(v)),
+            .None => params.set("playerId", Json.Null),
+        }
+        match re_text_named(CONDENAST_VALID_URL, url.clone(), "target") {
+            .Some(v) => params.set("target", Json.str(v)),
+            .None => params.set("target", Json.Null),
+        }
+        return condenast_extract_video(params.to_json())?
+    }
+    let display_id: str = re_text_named(CONDENAST_VALID_URL, url.clone(), "display_id") ?? ""
+    let url_type: str = re_text_named(CONDENAST_VALID_URL, url.clone(), "type") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(CONDENAST_IE_KEY, CONDENAST_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id.clone(), "webpage")?
+    if url_type == "series" {
+        return condenast_extract_series(url, webpage)?
+    }
+    let preloaded_raw: str = ie.search_regex("__PRELOADED_STATE__\\s*=\\s*(\\{.+?});", webpage.clone(), "preload state", .Some("{}".clone()), false)? ?? "{}"
+    let preloaded: Json = parse_json_local(preloaded_raw, true, true)?
+    let pre_video: Option<Json> = match j_obj_get(preloaded, "transformed") {
+        .Some(t) => match j_obj_get(t, "video") {
+            .Some(v) => if j_is_null(v.clone()) { Option.None } else { .Some(v) },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let base_info: Info = Info.new()
+    let params: Json = match pre_video {
+        .Some(v) => {
+            match ec_jget_str(v.clone(), "description") {
+                .Some(d) => {
+                    let dt: str = d.trim()
+                    if dt.len() > 0u64 {
+                        base_info.set("description", Json.str(dt.clone()))
+                    }
+                },
+                .None => {},
+            }
+            let p: Info = Info.new()
+            match ec_jget_str(v, "id") {
+                .Some(id) => p.set("videoId", Json.str(id)),
+                .None => {},
+            }
+            p.to_json()
+        },
+        .None => {
+            let ld: Json = ie.search_json_ld_opts(webpage.clone(), display_id.clone(), Option.None, false)?
+            match j_as_object(ld) {
+                .Some(obj) => {
+                    for e in obj.entries() {
+                        base_info.set(e.0.clone(), e.1.clone())
+                    }
+                },
+                .None => {},
+            }
+            condenast_extract_video_params(webpage.clone(), display_id.clone())?
+        },
+    }
+    let video_info: Info = condenast_extract_video(params)?
+    match j_as_object(video_info.to_json()) {
+        .Some(obj) => {
+            for e in obj.entries() {
+                base_info.set(e.0.clone(), e.1.clone())
+            }
+        },
+        .None => {},
+    }
+    base_info
+}

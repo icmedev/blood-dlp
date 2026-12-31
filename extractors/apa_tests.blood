@@ -1,0 +1,79 @@
+namespace bdlp
+
+// Offline tests for the APA extractor (fixture: fixtures/extractors/apa/).
+
+priv const APA_URL: str = "http://uvp.apa.at/embed/293f6d17-692a-44e3-9fd5-7b178f3a1029"
+
+priv fn apa_fixture_html() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/apa/req-01.bin")?
+}
+
+test "apa: URL matching" {
+    assert apa_suitable(APA_URL)
+    assert apa_suitable("https://uvp-apapublisher.sf.apa.at/embed/2f94e9e6-d945-4db2-9548-f9a41ebf7b78")
+    assert apa_suitable("http://uvp-rma.sf.apa.at/embed/70404cca-2f47-4855-bbb8-20b1fae58f76")
+    assert apa_suitable("http://uvp-kleinezeitung.sf.apa.at/embed/f1c44979-dba2-4ebf-b021-e4cf2cac3c81")
+    assert !apa_suitable("https://www.vol.at/blue-man-group/5593454")
+    assert !apa_suitable("https://example.com/embed/293f6d17-692a-44e3-9fd5-7b178f3a1029")
+    assert !apa_suitable("http://uvp.apa.at/embed/not-a-uuid")
+}
+
+test "apa: extract_field parser against captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = apa_fixture_html()?
+        assert apa_extract_field("title", html.clone()) == .None
+        assert apa_extract_field("description", html.clone()) == .None
+        assert apa_extract_field("poster", html.clone()) == .Some("https://kf-vn.sf.apa.at/vn/20171215_20_169570_bluemangroupe.00024.jpg")
+        match apa_extract_field("hls", html.clone()) {
+            .Some(u) => assert u.starts_with("https://vs-str-russmedia.sf.apa.at/vod/_definst_/http/russmedia/smil:20171215_20_169570_bluemangroupe_720.smil/playlist.m3u8"),
+            .None => assert false,
+        }
+        match apa_extract_field("progressive", html.clone()) {
+            .Some(u) => assert u.starts_with("https://vs-dl-russmedia.sf.apa.at/apavideoservice/russmedia/20171215_20_169570_bluemangroupe_720.mp4"),
+            .None => assert false,
+        }
+        assert apa_extract_field("missing", html) == .None
+    }
+}
+
+test "apa: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/apa") } {
+        let info: Info = apa_extract(APA_URL)?
+        assert info.get_str("id") == .Some("293f6d17-692a-44e3-9fd5-7b178f3a1029")
+        assert info.get_str("title") == .Some("293f6d17-692a-44e3-9fd5-7b178f3a1029")
+        assert info.get_str("thumbnail") == .Some("https://kf-vn.sf.apa.at/vn/20171215_20_169570_bluemangroupe.00024.jpg")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 4u64
+                let has_prog: bool = false
+                let has_2097: bool = false
+                for item in items {
+                    let f: Info = Info.from_json(item.clone()) ?? Info.new()
+                    match f.get_str("format_id") {
+                        .Some(fid) => {
+                            if fid == "progressive" {
+                                has_prog = true
+                                assert f.get_i64("height") == .Some(720i64)
+                            }
+                            if fid == "hls-2097" {
+                                has_2097 = true
+                                assert f.get_str("protocol") == .Some("m3u8_native")
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                assert has_prog
+                assert has_2097
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "apa: registry dispatch" {
+    match suitable_extractor(APA_URL) {
+        .Some(d) => assert d.ie_key == "APA",
+        .None => assert false,
+    }
+}

@@ -1,0 +1,129 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="TVN24" name="TVN24" suitable="tvn24_suitable" extract="tvn24_extract" valid_url="https?://(?:[^/?#]+\\.)?tvn24(?:bis)?\\.pl/(?:[^/?#]+/)*(?P<id>[^/?#]+)"
+//
+// Port of yt_dlp/extractor/tvn24.py (TVN24IE).
+// Upstream test: http://www.tvn24.pl/wiadomosci-z-kraju,3/oredzie-artura-andrusa,702428.html
+// Reads the page's data-quality format map and data-share-params / data-vid-id video id.
+
+pub const TVN24_IE_KEY: str = "TVN24"
+pub const TVN24_IE_NAME: str = "TVN24"
+// Regex crate has no lookahead: the upstream `(?!eurosport)` host exclusion is done in tvn24_suitable.
+pub const TVN24_VALID_URL: str = "https?://(?:[^/?#]+\\.)?tvn24(?:bis)?\\.pl/(?:[^/?#]+/)*(?P<id>[^/?#]+)"
+
+pub fn tvn24_suitable(url: str) -> bool {
+    if !re_is_match(TVN24_VALID_URL, url) {
+        return false
+    }
+    !re_is_match("^https?://eurosport[^/?#]*\\.tvn24(?:bis)?\\.pl", url)
+}
+
+// Upstream `\b{attr}=(["\'])(?P<json>(?!\1).+?)\1` with unescapeHTML applied to the value.
+pub fn tvn24_find_json_attr(attr: str, webpage: str) -> Option<str> {
+    let pat: str = "\\b${attr}=\"([^\"\\n]+)\"|\\b${attr}='([^'\\n]+)'"
+    match re_first_group(pat, webpage) {
+        .Some(raw) => .Some(html_decode_entities(raw)),
+        .None => Option.None,
+    }
+}
+
+priv fn tvn24_title(webpage: str, ie: InfoExtractor) -> str fails { DlpError } {
+    match ie.og_search_title(webpage.clone(), Option.None, false)? {
+        .Some(t) => if t.len() > 0u64 { return t },
+        .None => {},
+    }
+    let found: Option<str> = ie.search_regex("<h\\d+[^>]+class=[\"']magazineItemHeader[^>]+>(.+?)</h", webpage.clone(), "title", Option.None, true)?
+    found ?? ""
+}
+
+priv fn tvn24_thumbnail_fallback(webpage: str, ie: InfoExtractor) -> Option<str> fails { DlpError } {
+    ie.html_search_regex("\\bdata-poster=\"([^\"\\n]+)\"|\\bdata-poster='([^'\\n]+)'", webpage, "thumbnail", Option.None, true)?
+}
+
+// Pure extraction from a captured page; `tvn24_extract` wraps it with the HTTP fetch.
+pub fn tvn24_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let display_id: str = re_text_named(TVN24_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(TVN24_IE_KEY, TVN24_IE_NAME)
+    let title: str = tvn24_title(webpage.clone(), ie.clone())?
+
+    let quality_raw: str = match tvn24_find_json_attr("data-quality", webpage.clone()) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract formats"),
+    }
+    let quality_data: Json = parse_json_local(quality_raw, true, true)?
+    let quality_obj: Info = match j_as_object(quality_data) {
+        .Some(o) => o,
+        .None => fail DlpError.make(.Extractor, "Unable to extract formats"),
+    }
+    let formats: Vec<Json> = []
+    for e in quality_obj.entries() {
+        let format_id: str = e.0.clone()
+        match j_as_str(e.1.clone()) {
+            .Some(u) => {
+                let height: Option<i64> = ec_parse_i64_opt(trim_end_char(format_id.clone(), 'p'))
+                let f: Info = Info.new()
+                f.set("url", Json.str(u.clone()))
+                f.set("format_id", Json.str(format_id.clone()))
+                info_set_opt_int(mut f, "height", height)
+                formats.push(f.to_json())
+            },
+            .None => {},
+        }
+    }
+
+    let description: Option<str> = ie.og_search_description(webpage.clone(), Option.None, false)?
+    let thumbnail: Option<str> = match ie.og_search_thumbnail(webpage.clone(), Option.None, false)? {
+        .Some(t) => if t.len() > 0u64 { .Some(t) } else { tvn24_thumbnail_fallback(webpage.clone(), ie.clone())? },
+        .None => tvn24_thumbnail_fallback(webpage.clone(), ie.clone())?,
+    }
+
+    let video_id: str = ""
+    let share_params: Json = match tvn24_find_json_attr("data-share-params", webpage.clone()) {
+        .Some(v) => parse_json_local(v, true, true)?,
+        .None => Info.new().to_json(),
+    }
+    match j_as_object(share_params.clone()) {
+        .Some(obj) => match obj.get("id") {
+            .Some(v) => match j_as_str(v.clone()) {
+                .Some(s) => video_id = s,
+                .None => match j_as_i64(v) {
+                    .Some(n) => video_id = std.text.show(n),
+                    .None => {},
+                },
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    if video_id.len() == 0u64 {
+        match ie.search_regex("data-vid-id=[\"'](\\d+)", webpage.clone(), "video id", Option.None, false)? {
+            .Some(v) => video_id = v,
+            .None => {},
+        }
+    }
+    if video_id.len() == 0u64 {
+        let fallback_id: Option<str> = ie.search_regex(",(\\d+)\\.html", url.clone(), "video id", Option.Some(display_id.clone()), false)?
+        video_id = fallback_id ?? display_id.clone()
+    }
+
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn tvn24_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    let display_id: str = re_text_named(TVN24_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(TVN24_IE_KEY, TVN24_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id.clone(), "webpage")?
+    tvn24_extract_from_html(url, webpage)?
+}

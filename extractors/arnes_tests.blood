@@ -1,0 +1,81 @@
+namespace bdlp
+
+// Offline tests for the Arnes extractor (fixture: fixtures/extractors/arnes/).
+
+priv const ARNES_TEST_URL: str = "https://video.arnes.si/watch/a1qrWTOQfVoU?t=10"
+
+priv fn arnes_fixture_json() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/arnes/req-01.json")?
+}
+
+test "arnes: URL matching" {
+    assert arnes_suitable("https://video.arnes.si/watch/a1qrWTOQfVoU?t=10")
+    assert arnes_suitable("https://video.arnes.si/api/asset/s1YjnV7hadlC/play.mp4")
+    assert arnes_suitable("https://video.arnes.si/embed/s1YjnV7hadlC")
+    assert arnes_suitable("https://video.arnes.si/en/watch/s1YjnV7hadlC")
+    assert arnes_suitable("https://video.arnes.si/embed/s1YjnV7hadlC?t=123&hideRelated=1")
+    assert arnes_suitable("https://video.arnes.si/api/public/video/s1YjnV7hadlC")
+    assert !arnes_suitable("https://video.arnes.si/watch/short")
+    assert !arnes_suitable("https://example.com/watch/a1qrWTOQfVoU")
+}
+
+test "arnes: start time from query" {
+    assert arnes_start_time("https://video.arnes.si/watch/a1qrWTOQfVoU?t=10") == .Some(10i64)
+    assert arnes_start_time("https://video.arnes.si/watch/a1qrWTOQfVoU") == Option.None
+    assert arnes_start_time("https://video.arnes.si/watch/a1qrWTOQfVoU?t=abc") == Option.None
+}
+
+test "arnes: extract_from_json against captured fixture" {
+    provide { std.sys.Host } {
+        let text: str = arnes_fixture_json()?
+        let data: Json = parse_json_local(text, true, true)?
+        let video: Json = j_obj_get(data, "data") ?? Json.Null
+        let info: Info = arnes_extract_from_json(ARNES_TEST_URL, video)?
+        assert info.get_str("id") == .Some("a1qrWTOQfVoU")
+        assert info.get_str("title") == .Some("Linearna neodvisnost, definicija")
+        assert info.get_str("description") == .Some("Linearna neodvisnost, definicija")
+        assert info.get_str("license") == .Some("PRIVATE")
+        assert info.get_str("creator") == .Some("Polona Oblak")
+        assert info.get_str("channel") == .Some("Polona Oblak")
+        assert info.get_str("channel_id") == .Some("q6pc04hw24cj")
+        assert info.get_str("channel_url") == .Some("https://video.arnes.si/?channel=q6pc04hw24cj")
+        assert info.get_i64("timestamp") == .Some(1585063725i64)
+        assert info.get_f64("duration") == .Some(596.75)
+        assert info.get_i64("view_count") == .Some(1142i64)
+        assert info.get_i64("start_time") == .Some(10i64)
+        assert info.get_str("thumbnail") == .Some("https://video.arnes.si/attachments/video/a1/a1qrWTOQfVoU/transcoded/image/ZfOtoJ9CVl7AKcZIpK3jTEvB.480p.jpg")
+        match info.get("tags") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                assert j_as_str(items[0].clone()) == .Some("linearna_algebra")
+            },
+            _ => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("720P")
+                assert f0.get_str("format_note") == .Some("HD (720p)")
+                assert f0.get_i64("width") == .Some(1280i64)
+                assert f0.get_i64("height") == .Some(720i64)
+                assert f0.get_str("url") == .Some("https://video.arnes.si/attachments/video/a1/a1qrWTOQfVoU/transcoded/video/KAZgK9WWQNQH8lvvcEitULG4.720p.mp4")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "arnes: extract via fixture replay layer and registry dispatch" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/arnes") } {
+        let info: Info = arnes_extract(ARNES_TEST_URL)?
+        assert info.get_str("id") == .Some("a1qrWTOQfVoU")
+        assert info.get_str("title") == .Some("Linearna neodvisnost, definicija")
+        assert info.get_i64("timestamp") == .Some(1585063725i64)
+        assert info.get_i64("start_time") == .Some(10i64)
+        match suitable_extractor(ARNES_TEST_URL) {
+            .Some(d) => assert d.ie_key == "Arnes",
+            .None => assert false,
+        }
+    }
+}

@@ -20,7 +20,7 @@ It runs 3 to 260 times faster.
 **blood-dlp** is [yt-dlp](https://github.com/yt-dlp/yt-dlp)'s core rewritten from scratch in
 [Blood](https://blood-lang.org), a systems language that compiles to a single native binary. It
 contains the option parser, the `YoutubeDL` engine, YouTube extraction with a real player-JS
-n-sig solver, the download engine, FFmpeg post-processing, subtitles and cookies.
+n-sig solver, the download engine, FFmpeg merging, subtitles and cookies.
 
 On YouTube, the CLI is a drop-in replacement. `--help` at 62,474 bytes, `--dump-json`,
 `--dump-single-json`, the `-F` format table and downloaded media are byte-identical to
@@ -210,9 +210,10 @@ for the full list.
 - **Downloads.** `HttpFD` (streaming, `.part`, Range/206 resume, `--no-part`) and `FragmentFD`
   (HLS/m3u8 and DASH fragments, `EXT-X-MAP`, `BYTERANGE`, AES-128 decryption, live playlist reload,
   fragment-level resume, `-N` concurrent fragments with ordered output)
-- **FFmpeg post-processing.** Merge video and audio with output identical to yt-dlp's,
-  `--merge-output-format`, `-k`, extract audio, embed subtitles/metadata/thumbnail, remux, split
-  chapters, the SponsorBlock chapter/cut algorithm, `--exec`, xattrs
+- **FFmpeg merge.** Video and audio merging via `FFmpegMergerPP` (output identical to yt-dlp's),
+  `--merge-output-format`, `-k`. The rest of the postprocessor library (extract audio, embed
+  thumbnail/subtitles/metadata, remux, chapters, SponsorBlock, `--exec`, xattrs) is ported and
+  unit-tested in `postprocessor.blood` but not yet wired into the CLI flags
 - **Networking.** HTTP/1.1 over `pkg/http`, TLS 1.3, gzip/deflate/zstd/brotli, redirects, retries,
   timeouts, `--proxy` (HTTP CONNECT and SOCKS4/4a/5/5h), `--source-address`, cookies
   (`--cookies FILE`)
@@ -297,6 +298,13 @@ blood-dlp currently targets YouTube. Known limits:
   (`tv-player-ias.js`) or `player_ias_tcl` player variants yet. Live formats use direct URLs that
   do not need n-sig.
 - **Playlists load the first page only.** Continuation tokens are not followed yet.
+- **Post-processing beyond merging is not wired yet.** The CLI runs FFmpeg merging plus subtitle
+  writing and conversion; `--extract-audio`, `--remux-video`, `--recode-video`, `--embed-thumbnail`,
+  `--embed-subs`, `--embed-metadata`, `--sponsorblock-*`, `--exec` and `--xattrs` are parsed but
+  not connected to the ported postprocessor functions. Likewise `--write-thumbnail`,
+  `--write-description`, `--write-comments`, `--write-info-json`, `--download-archive`,
+  `--match-filter`, `--download-sections`, `--limit-rate` and `--dateafter` are accepted by the
+  option parser but not implemented.
 - **`--max-downloads` exits with code `0`** where yt-dlp exits with code `101`.
 - **500-format videos are slower than yt-dlp.** They take 1.45 times the wall time at 2.5 times
   lower memory.

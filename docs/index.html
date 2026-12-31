@@ -1,0 +1,570 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>blood-dlp: yt-dlp, reimplemented in Blood</title>
+    <meta name="description" content="blood-dlp is a native YouTube downloader written in Blood. It matches yt-dlp's CLI, output and files, and runs 3 to 260 times faster.">
+    <meta name="theme-color" content="#090909">
+    <meta property="og:title" content="blood-dlp: yt-dlp, reimplemented in Blood">
+    <meta property="og:description" content="A native YouTube downloader written in Blood. Same flags, same output, same files. 3 to 260 times faster than yt-dlp.">
+    <meta property="og:type" content="website">
+    <meta property="og:site_name" content="blood-dlp">
+    <meta name="twitter:card" content="summary_large_image">
+    <link rel="icon" href="favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="fonts/fonts.css">
+    <link rel="stylesheet" href="style.css">
+  </head>
+  <body>
+    <!-- Roughens the edges of the logo and the red labels, like ink. -->
+    <svg class="filters" aria-hidden="true">
+      <filter id="ink" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.025 0.0325" numOctaves="2" seed="3" result="noise"/>
+        <feDisplacementMap in="SourceGraphic" in2="noise" scale="1.9" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+      <filter id="stamp" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="7" result="noise"/>
+        <feDisplacementMap in="SourceGraphic" in2="noise" scale="3.4" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+      <filter id="stamp-2" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="19" result="noise"/>
+        <feDisplacementMap in="SourceGraphic" in2="noise" scale="3.4" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+      <filter id="stamp-3" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="31" result="noise"/>
+        <feDisplacementMap in="SourceGraphic" in2="noise" scale="3.4" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+      <filter id="stamp-4" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="43" result="noise"/>
+        <feDisplacementMap in="SourceGraphic" in2="noise" scale="3.4" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+      <symbol id="out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5">
+        <path d="M2.25 9.75 9.5 2.5M4.25 2.25h5.5v5.5"/>
+      </symbol>
+    </svg>
+    <div class="ink-grain" aria-hidden="true"></div>
+    <div class="ink-grain ink-paper" aria-hidden="true"></div>
+
+    <header class="masthead">
+      <div class="ink-field" aria-hidden="true">
+        <canvas id="ink-field"></canvas>
+      </div>
+
+      <div class="hero">
+        <p class="hero-source">
+          <a href="https://github.com/icmedev/blood-dlp">github.com/icmedev/blood-dlp <svg aria-hidden="true"><use href="#out"/></svg></a>
+        </p>
+
+        <h1 class="wordmark">
+          <svg class="wordmark-drop" viewBox="0 0 64 64" aria-hidden="true">
+            <defs>
+              <mask id="download-cutout">
+                <rect width="64" height="64" fill="#FFFFFF" />
+                <g fill="none" stroke="#000000" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M32 24.5 V40.5" />
+                  <path d="M24.5 33 L32 40.5 L39.5 33" />
+                  <path d="M22.5 43.5 V48 H41.5 V43.5" />
+                </g>
+              </mask>
+            </defs>
+            <path d="M32 5 C36 14 52 27 52 39 A20 20 0 0 1 12 39 C12 27 28 14 32 5 Z" fill="#DC182E" mask="url(#download-cutout)" />
+          </svg>
+          <span>blood-dlp</span>
+        </h1>
+
+        <div class="hero-ledger">
+          <div class="hero-copy">
+            <p class="lede">a <mark>native youtube downloader</mark> written in <mark>Blood</mark>.</p>
+            <p class="lede">same flags. same output. <mark>3 to 260 times faster</mark>.</p>
+            <p class="sublede">
+              yt-dlp's core rebuilt from scratch as one native binary: option parser, <code>YoutubeDL</code>
+              pipeline, YouTube extraction with a real player-JS n-sig solver, download engine, FFmpeg
+              post-processing, subtitles, cookies and playlists.
+            </p>
+            <p class="links">
+              <a href="https://github.com/icmedev/blood-dlp">GitHub <svg aria-hidden="true"><use href="#out"/></svg></a>
+              <a href="https://github.com/icmedev/blood-dlp/blob/main/README.md">README <svg aria-hidden="true"><use href="#out"/></svg></a>
+              <a href="https://github.com/icmedev/blood-dlp/blob/main/GUIDE.md">extractor guide <svg aria-hidden="true"><use href="#out"/></svg></a>
+            </p>
+          </div>
+
+        </div>
+
+        <div class="box terminal hero-console">
+          <div class="terminal-bar">
+            <span class="dots" aria-hidden="true">● ● ●</span>
+            <span>quick start</span>
+            <button class="copy" type="button" data-copy="hero-commands">copy</button>
+          </div>
+          <pre id="hero-commands"><code><span class="prompt">$</span> blood pkg fetch
+<span class="prompt">$</span> blood build bdlp.main -o blood-dlp
+<span class="prompt">$</span> ./blood-dlp --version
+<span class="out" data-skip>2026.12.06</span>
+
+<span class="prompt">$</span> ./blood-dlp -f <span class="arg">'bestvideo[height&lt;=720]+bestaudio/best'</span> \
+    --print format_id <span class="arg">'https://www.youtube.com/watch?v=jNQXAC9IVRw'</span>
+<span class="out" data-skip>395+251</span></code></pre>
+        </div>
+
+        <div class="stat-ribbon" aria-label="Key numbers">
+          <div class="ribbon-cell">
+            <strong>261.6×</strong>
+            <span>faster CLI startup than yt-dlp</span>
+          </div>
+          <div class="ribbon-cell">
+            <strong>3.72×</strong>
+            <span>faster live YouTube download</span>
+          </div>
+          <div class="ribbon-cell">
+            <strong>12.0×</strong>
+            <span>lower peak memory at startup</span>
+          </div>
+          <div class="ribbon-cell">
+            <strong>681</strong>
+            <span>Blood tests passing</span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section id="benchmarks" class="spread">
+        <header class="spread-head">
+          <span class="spread-index" aria-hidden="true">01</span>
+          <h2>benchmarks</h2>
+          <p>same machine, same yt-dlp 2026.12.06, medians. Every row produced identical stdout or an identical file sha256.</p>
+        </header>
+
+        <div class="bench-shell">
+          <aside class="bench-claim" aria-live="polite">
+            <p class="bench-claim-line"><mark id="bench-claim-mark">261.6×</mark> <span id="bench-claim-tail">faster than yt-dlp for --version.</span></p>
+            <p class="bench-claim-sub" id="bench-claim-sub">5.48 ms vs 1,433.76 ms.</p>
+            <a class="bench-full" href="https://github.com/icmedev/blood-dlp/blob/main/README.md#benchmarks">full results <svg aria-hidden="true"><use href="#out"/></svg></a>
+          </aside>
+
+          <div class="bench-chart">
+            <div class="bench-tabs" role="tablist" aria-label="Benchmark groups">
+              <button type="button" role="tab" id="bench-tab-cli" aria-controls="bench-panel-cli" aria-selected="true" data-bench="cli">CLI</button>
+              <button type="button" role="tab" id="bench-tab-downloads" aria-controls="bench-panel-downloads" aria-selected="false" data-bench="downloads">downloads</button>
+              <button type="button" role="tab" id="bench-tab-memory" aria-controls="bench-panel-memory" aria-selected="false" data-bench="memory">memory</button>
+              <button type="button" role="tab" id="bench-tab-playlists" aria-controls="bench-panel-playlists" aria-selected="false" data-bench="playlists">playlists</button>
+            </div>
+
+            <div class="bench-panels">
+            <div class="bench-panel is-current" id="bench-panel-cli" role="tabpanel" aria-labelledby="bench-tab-cli" data-panel="cli" data-claim-mark="261.6×" data-claim-tail="faster than yt-dlp for --version." data-sub="5.48 ms vs 1,433.76 ms.">
+              <div class="bench-legend" aria-hidden="true">
+                <span>case</span><span>blood-dlp vs yt-dlp</span><span>gain</span><span>blood-dlp</span><span>yt-dlp</span>
+              </div>
+              <div class="bench-row" style="--w: 0.38%; --i: 0">
+                <code class="bench-label">--version</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">261.6×</span>
+                <b class="bench-bd">5.48 ms</b>
+                <b class="bench-yt">1,433.76 ms</b>
+              </div>
+              <div class="bench-row" style="--w: 0.39%; --i: 1">
+                <code class="bench-label">--help</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">258.6×</span>
+                <b class="bench-bd">5.62 ms</b>
+                <b class="bench-yt">1,453.51 ms</b>
+              </div>
+              <div class="bench-row" style="--w: 0.64%; --i: 2">
+                <code class="bench-label">40-flag option parse</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">157.0×</span>
+                <b class="bench-bd">8.87 ms</b>
+                <b class="bench-yt">1,392.97 ms</b>
+              </div>
+              <div class="bench-row" style="--w: 3.80%; --i: 3">
+                <code class="bench-label">--dump-json --load-info-json</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">26.3×</span>
+                <b class="bench-bd">78.73 ms</b>
+                <b class="bench-yt">2,073.77 ms</b>
+              </div>
+              <div class="bench-row" style="--w: 3.24%; --i: 4">
+                <code class="bench-label">--print title --load-info-json</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">30.9×</span>
+                <b class="bench-bd">66.44 ms</b>
+                <b class="bench-yt">2,052.59 ms</b>
+              </div>
+              <div class="bench-row" style="--w: 3.32%; --i: 5">
+                <code class="bench-label">format selection</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">30.2×</span>
+                <b class="bench-bd">65.17 ms</b>
+                <b class="bench-yt">1,965.75 ms</b>
+              </div>
+              <div class="bench-row" style="--w: 4.17%; --i: 6">
+                <code class="bench-label">URL matching</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">~24×</span>
+                <b class="bench-bd">3.37 µs</b>
+                <b class="bench-yt">80.9 µs</b>
+              </div>
+            </div>
+
+            <div class="bench-panel" id="bench-panel-downloads" role="tabpanel" aria-labelledby="bench-tab-downloads" data-panel="downloads" data-claim-mark="3.72×" data-claim-tail="faster for a live format 251 download." data-sub="1,024.3 ms vs 3,806.6 ms." aria-hidden="true" inert>
+              <div class="bench-legend" aria-hidden="true">
+                <span>case</span><span>blood-dlp vs yt-dlp</span><span>gain</span><span>blood-dlp</span><span>yt-dlp</span>
+              </div>
+              <div class="bench-row" style="--w: 0.56%; --i: 0">
+                <code class="bench-label">startup --version</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">178×</span>
+                <b class="bench-bd">9.12 ms</b>
+                <b class="bench-yt">1,628.56 ms</b>
+              </div>
+              <div class="bench-row" style="--w: 31.48%; --i: 1">
+                <code class="bench-label">-f 160 end-to-end</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">3.18×</span>
+                <b class="bench-bd">1,081.5 ms</b>
+                <b class="bench-yt">3,434.9 ms</b>
+              </div>
+              <div class="bench-row" style="--w: 26.91%; --i: 2">
+                <code class="bench-label">-f 251 end-to-end</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">3.72×</span>
+                <b class="bench-bd">1,024.3 ms</b>
+                <b class="bench-yt">3,806.6 ms</b>
+              </div>
+              <div class="bench-row" style="--w: 0.41%; --i: 3">
+                <code class="bench-label">loopback 256 KiB</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">244×</span>
+                <b class="bench-bd">9.63 ms</b>
+                <b class="bench-yt">2,349.3 ms</b>
+              </div>
+            </div>
+
+            <div class="bench-panel" id="bench-panel-memory" role="tabpanel" aria-labelledby="bench-tab-memory" data-panel="memory" data-claim-mark="12.0×" data-claim-tail="lower peak memory for --version." data-sub="5.2 MiB vs 62.3 MiB." aria-hidden="true" inert>
+              <div class="bench-legend" aria-hidden="true">
+                <span>case</span><span>blood-dlp vs yt-dlp</span><span>gain</span><span>blood-dlp</span><span>yt-dlp</span>
+              </div>
+              <div class="bench-row" style="--w: 8.35%; --i: 0">
+                <code class="bench-label">--version</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">12.0× lower</span>
+                <b class="bench-bd">5.2 MiB</b>
+                <b class="bench-yt">62.3 MiB</b>
+              </div>
+              <div class="bench-row" style="--w: 9.15%; --i: 1">
+                <code class="bench-label">--help</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">10.9× lower</span>
+                <b class="bench-bd">5.7 MiB</b>
+                <b class="bench-yt">62.3 MiB</b>
+              </div>
+              <div class="bench-row" style="--w: 11.22%; --i: 2">
+                <code class="bench-label">--dump-json --load-info-json</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">8.9× lower</span>
+                <b class="bench-bd">8.9 MiB</b>
+                <b class="bench-yt">79.3 MiB</b>
+              </div>
+              <div class="bench-row" style="--w: 19.50%; --i: 3">
+                <code class="bench-label">live --dump-json</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">5.1× lower</span>
+                <b class="bench-bd">15.7 MiB</b>
+                <b class="bench-yt">80.5 MiB</b>
+              </div>
+              <div class="bench-row" style="--w: 19.28%; --i: 4">
+                <code class="bench-label">live -f 160 download</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">5.2× lower</span>
+                <b class="bench-bd">15.6 MiB</b>
+                <b class="bench-yt">80.9 MiB</b>
+              </div>
+              <div class="bench-row" style="--w: 55.81%; --i: 5">
+                <code class="bench-label">500-entry playlist</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">1.8× lower</span>
+                <b class="bench-bd">44.2 MiB</b>
+                <b class="bench-yt">79.2 MiB</b>
+              </div>
+              <div class="bench-row" style="--w: 40.43%; --i: 6">
+                <code class="bench-label">500-format video</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">2.5× lower</span>
+                <b class="bench-bd">32.1 MiB</b>
+                <b class="bench-yt">79.4 MiB</b>
+              </div>
+            </div>
+
+            <div class="bench-panel" id="bench-panel-playlists" role="tabpanel" aria-labelledby="bench-tab-playlists" data-panel="playlists" data-claim-mark="6.5×" data-claim-tail="faster for a 500-entry playlist." data-sub="2.16 s vs 13.98 s." aria-hidden="true" inert>
+              <div class="bench-legend" aria-hidden="true">
+                <span>case</span><span>blood-dlp vs yt-dlp</span><span>gain</span><span>blood-dlp</span><span>yt-dlp</span>
+              </div>
+              <div class="bench-row" style="--w: 15.45%; --i: 0">
+                <code class="bench-label">500-entry playlist</code>
+                <div class="bench-track"><i></i></div>
+                <span class="bench-gain">6.5×</span>
+                <b class="bench-bd">2.16 s</b>
+                <b class="bench-yt">13.98 s</b>
+              </div>
+            </div>
+            </div>
+          </div>
+        </div>
+
+        <p class="bench-caveat">500-format video: 7.62 s vs 5.26 s, which is 0.7× wall time at 2.5× less RAM.</p>
+        <p class="note">Every row produced identical stdout or an identical file sha256. Full tables and method notes are in <a href="https://github.com/icmedev/blood-dlp/blob/main/README.md#benchmarks">the README</a>.</p>
+      </section>
+
+      <section id="usage" class="spread">
+        <header class="spread-head">
+          <span class="spread-index" aria-hidden="true">02</span>
+          <h2>usage</h2>
+          <p>most yt-dlp flags work unchanged. Run <code>./blood-dlp --help</code> for the full list.</p>
+        </header>
+
+        <div class="command-ledger">
+          <article class="cmd">
+            <div class="cmd-meta">
+              <span class="cmd-index">01</span>
+              <span class="cmd-name">download</span>
+              <span class="cmd-note">best quality, video and audio merged with ffmpeg</span>
+              <button class="copy" type="button" data-copy="cmd-1">copy</button>
+            </div>
+            <code id="cmd-1">./blood-dlp 'https://www.youtube.com/watch?v=jNQXAC9IVRw'</code>
+          </article>
+
+          <article class="cmd">
+            <div class="cmd-meta">
+              <span class="cmd-index">02</span>
+              <span class="cmd-name">pick a format</span>
+              <span class="cmd-note">same <code>-f</code> syntax as yt-dlp</span>
+              <button class="copy" type="button" data-copy="cmd-2">copy</button>
+            </div>
+            <code id="cmd-2">./blood-dlp -f 'bestvideo[height&lt;=720]+bestaudio/best' 'https://www.youtube.com/watch?v=jNQXAC9IVRw'</code>
+          </article>
+
+          <article class="cmd">
+            <div class="cmd-meta">
+              <span class="cmd-index">03</span>
+              <span class="cmd-name">list formats</span>
+              <span class="cmd-note">byte-identical to yt-dlp <code>-F</code></span>
+              <button class="copy" type="button" data-copy="cmd-3">copy</button>
+            </div>
+            <code id="cmd-3">./blood-dlp -F 'https://www.youtube.com/watch?v=jNQXAC9IVRw'</code>
+          </article>
+
+          <article class="cmd">
+            <div class="cmd-meta">
+              <span class="cmd-index">04</span>
+              <span class="cmd-name">subtitles</span>
+              <span class="cmd-note">manual and automatic captions, vtt, srt, ttml or json3</span>
+              <button class="copy" type="button" data-copy="cmd-4">copy</button>
+            </div>
+            <code id="cmd-4">./blood-dlp --skip-download --write-subs --write-auto-subs --sub-langs en --sub-format vtt -o 'sub.%(ext)s' 'https://www.youtube.com/watch?v=jNQXAC9IVRw'</code>
+          </article>
+
+          <article class="cmd">
+            <div class="cmd-meta">
+              <span class="cmd-index">05</span>
+              <span class="cmd-name">playlists and channels</span>
+              <span class="cmd-note">flat listing, per-entry dumps and single JSON</span>
+              <button class="copy" type="button" data-copy="cmd-5">copy</button>
+            </div>
+            <code id="cmd-5">./blood-dlp --flat-playlist --print '%(id)s' 'https://www.youtube.com/@veritasium/videos'</code>
+          </article>
+
+          <article class="cmd">
+            <div class="cmd-meta">
+              <span class="cmd-index">06</span>
+              <span class="cmd-name">inspect JSON</span>
+              <span class="cmd-note">formats, subtitles, thumbnails and metadata</span>
+              <button class="copy" type="button" data-copy="cmd-6">copy</button>
+            </div>
+            <code id="cmd-6">./blood-dlp --simulate --dump-json 'https://www.youtube.com/watch?v=jNQXAC9IVRw' | jq .formats[0]</code>
+          </article>
+        </div>
+      </section>
+
+      <section id="extractors" class="spread">
+        <header class="spread-head">
+          <span class="spread-index" aria-hidden="true">03</span>
+          <h2>extractors</h2>
+          <p>a framework for porting yt-dlp extractors to Blood.</p>
+        </header>
+
+        <div class="ext-stats">
+          <div class="ext-stat">
+            <strong>37</strong>
+            <span>extractor classes ported</span>
+          </div>
+          <div class="ext-stat">
+            <strong>26</strong>
+            <span>fixture-validated against upstream</span>
+          </div>
+          <div class="ext-stat">
+            <strong>2,042</strong>
+            <span>extractor classes in yt-dlp's inventory</span>
+          </div>
+          <div class="ext-stat">
+            <strong>28</strong>
+            <span>fixtures captured</span>
+          </div>
+        </div>
+
+        <div class="ext-layout">
+          <div class="box ext-sites">
+            <h3>ported sites</h3>
+            <p class="muted">The registry covers YouTube, PeerTube, Bluesky, public broadcasters and more. The full inventory lives in <code>EXTRACTOR_COMPAT.md</code>.</p>
+            <ul class="site-cloud">
+              <li>YouTube</li>
+              <li>PeerTube</li>
+              <li>Bluesky</li>
+              <li>Wikimedia</li>
+              <li>Freesound</li>
+              <li>Soundgasm</li>
+              <li>Vocaroo</li>
+              <li>ABC</li>
+              <li>ARD</li>
+              <li>NRK</li>
+              <li>SRGSSR</li>
+              <li>CCTV</li>
+              <li>Zype</li>
+              <li>TMZ</li>
+              <li>Servus</li>
+              <li>Mojevideo</li>
+              <li>Bpb</li>
+              <li>Ina</li>
+              <li>LA7</li>
+              <li>Pyvideo</li>
+            </ul>
+            <a class="card-link" href="https://github.com/icmedev/blood-dlp/blob/main/EXTRACTOR_COMPAT.md">EXTRACTOR_COMPAT.md <svg aria-hidden="true"><use href="#out"/></svg></a>
+          </div>
+
+          <div class="box ext-tools">
+            <h3>tooling</h3>
+            <p class="muted">Capture a fixture, generate the registry, validate against yt-dlp and refresh the compatibility tracker.</p>
+            <pre class="snippet"><code>python3 tools/capture_fixture.py &lt;url&gt; --name &lt;name&gt;
+python3 tools/gen_registry.py
+python3 tools/validate_extractor.py --all
+python3 tools/extractor_inventory.py</code></pre>
+            <a class="card-link" href="https://github.com/icmedev/blood-dlp/blob/main/GUIDE.md">GUIDE.md <svg aria-hidden="true"><use href="#out"/></svg></a>
+          </div>
+        </div>
+      </section>
+
+      <section id="limits" class="spread">
+        <header class="spread-head">
+          <span class="spread-index" aria-hidden="true">04</span>
+          <h2>known limits</h2>
+          <p>blood-dlp currently targets YouTube. These limits are deliberate and documented.</p>
+        </header>
+
+        <div class="limits-panel">
+          <p class="limits-lead"><mark>YouTube-first</mark> today. Everything below is listed in the README.</p>
+          <ul class="limits">
+            <li><b>Playlists load the first page only.</b> Continuation tokens are not followed yet.</li>
+            <li><b><code>--cookies-from-browser</code> is not supported.</b> Blood has no SQLite package and no keyring access. <code>--cookies FILE</code> in Netscape format works.</li>
+            <li><b>TLS is version 1.3 only</b> through Blood's <code>pkg/tls</code>. The standard library blocks TLS 1.2-only servers, client certificates and <code>--no-check-certificates</code>.</li>
+            <li><b>n-sig covers the modern web player generation.</b> The TV (<code>tv-player-ias.js</code>) and <code>player_ias_tcl</code> variants are not handled yet.</li>
+            <li><b><code>--max-downloads</code> exits with code <code>0</code></b> where yt-dlp exits with code <code>101</code>.</li>
+            <li><b>500-format videos are slower than yt-dlp</b> at 0.7× wall time, but use 2.5× less memory.</li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer bleed">
+      <div class="footer-inner">
+        <div class="footer-brand">
+          <p class="footer-mark">blood-dlp</p>
+          <p class="footer-line">same flags. same output. same files. <span>3 to 260 times faster.</span></p>
+        </div>
+        <div class="footer-links">
+          <a href="https://github.com/icmedev/blood-dlp">GitHub <svg aria-hidden="true"><use href="#out"/></svg></a>
+          <a href="https://github.com/icmedev/blood-dlp/blob/main/README.md">README <svg aria-hidden="true"><use href="#out"/></svg></a>
+          <a href="https://github.com/icmedev/blood-dlp/blob/main/GUIDE.md">GUIDE <svg aria-hidden="true"><use href="#out"/></svg></a>
+          <a href="https://github.com/icmedev/blood-dlp/blob/main/EXTRACTOR_COMPAT.md">EXTRACTOR_COMPAT <svg aria-hidden="true"><use href="#out"/></svg></a>
+          <a href="https://github.com/icmedev/blood-dlp/blob/main/LICENSE">Unlicense <svg aria-hidden="true"><use href="#out"/></svg></a>
+        </div>
+        <p class="footer-legal">released under the Unlicense, public domain, same as yt-dlp. written in <a href="https://blood-lang.org/">Blood</a>.</p>
+      </div>
+    </footer>
+
+    <script src="ink-field.js" defer></script>
+    <script>
+      const benchTabs = Array.from(document.querySelectorAll("[data-bench]"));
+      const benchPanels = Array.from(document.querySelectorAll("[data-panel]"));
+      const claimLine = document.querySelector(".bench-claim-line");
+      const claimMark = document.getElementById("bench-claim-mark");
+      const claimTail = document.getElementById("bench-claim-tail");
+      const claimSub = document.getElementById("bench-claim-sub");
+
+      function selectBench(name) {
+        benchTabs.forEach((tab) => {
+          const on = tab.dataset.bench === name;
+          tab.setAttribute("aria-selected", on ? "true" : "false");
+          tab.tabIndex = on ? 0 : -1;
+        });
+        benchPanels.forEach((panel) => {
+          const on = panel.dataset.panel === name;
+          panel.classList.toggle("is-current", on);
+          panel.setAttribute("aria-hidden", on ? "false" : "true");
+          if (on) panel.removeAttribute("inert");
+          else panel.setAttribute("inert", "");
+          panel.classList.remove("is-animating");
+          if (!on) return;
+          void panel.offsetWidth;
+          panel.classList.add("is-animating");
+          claimMark.textContent = panel.dataset.claimMark;
+          claimTail.textContent = panel.dataset.claimTail;
+          claimSub.textContent = panel.dataset.sub;
+          claimLine.classList.remove("is-swap");
+          void claimLine.offsetWidth;
+          claimLine.classList.add("is-swap");
+        });
+      }
+
+      benchTabs.forEach((tab) => {
+        tab.tabIndex = tab.getAttribute("aria-selected") === "true" ? 0 : -1;
+      });
+
+      benchTabs.forEach((tab, index) => {
+        tab.addEventListener("click", () => selectBench(tab.dataset.bench));
+        tab.addEventListener("keydown", (event) => {
+          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+          event.preventDefault();
+          let next = index;
+          if (event.key === "ArrowRight") next = (index + 1) % benchTabs.length;
+          if (event.key === "ArrowLeft") next = (index - 1 + benchTabs.length) % benchTabs.length;
+          if (event.key === "Home") next = 0;
+          if (event.key === "End") next = benchTabs.length - 1;
+          benchTabs[next].focus();
+          selectBench(benchTabs[next].dataset.bench);
+        });
+      });
+
+      for (const button of document.querySelectorAll(".copy")) {
+        button.addEventListener("click", async () => {
+          const source = document.getElementById(button.dataset.copy);
+          if (!source) return;
+          const clone = source.cloneNode(true);
+          clone.querySelectorAll("[data-skip]").forEach((line) => line.remove());
+          const text = clone.innerText
+            .split("\n")
+            .filter((line) => !line.trim().startsWith("#"))
+            .map((line) => line.replace(/^\$\s*/, ""))
+            .join("\n")
+            .replace(/\n{3,}/g, "\n\n")
+            .trim();
+          try {
+            await navigator.clipboard.writeText(text);
+            button.textContent = "copied";
+          } catch {
+            button.textContent = "select + copy";
+          }
+          setTimeout(() => { button.textContent = "copy"; }, 1400);
+        });
+      }
+    </script>
+  </body>
+</html>

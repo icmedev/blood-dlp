@@ -153,7 +153,7 @@ priv fn load_safari_cookies(profile: Option<str>) -> Result<YoutubeDLCookieJar, 
 /// cookie jar that `HttpClient.Configured` sends on matching-domain requests
 /// (extractor webpages/APIs, subtitle fetches, and media downloads).
 pub fn http_config_from_options(options: Options) -> Result<HttpClientConfig, str> needs { std.sys.Fs, std.sys.Env } {
-    let config: HttpClientConfig = http_client_config_from_options(options.clone())
+    let config: HttpClientConfig = http_client_config_from_options(options)
     match options.cookiefile.clone() {
         .Some(path_raw) => {
             let path: str = expand_path_env({ name => std.sys.Env.var(name) }, path_raw.clone(), "")
@@ -3051,7 +3051,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
     run_cli_parsed(parsed)
 }
 
-priv fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, HttpClient, http.Client, std.tasks.Tasks } {
+pub fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, HttpClient, http.Client, std.tasks.Tasks } {
     match parsed {
         .Err(err) => {
             match err.kind {
@@ -3282,26 +3282,47 @@ pub fn main() -> u8 {
             },
             .None => {
                 let args: Vec<str> = std.os.args()
-                let cfg_res: Result<HttpClientConfig, str> = config_for_args(args.clone())
-                match cfg_res {
-                    .Ok(config) => {
+                let parsed: Result<ParseOutcome, DlpError> = try parse_args(args.view_of())
+                match move parsed {
+                    .Ok(outcome) => {
+                        let cfg_res: Result<HttpClientConfig, str> = http_config_from_options(outcome.options)
+                        match cfg_res {
+                            .Ok(config) => {
+                                let allow_loopback: bool = match std.sys.Env.var("BLOOD_DLP_ALLOW_LOOPBACK_HTTP") {
+                                    .Some(v) => v == "1",
+                                    .None => false,
+                                }
+                                if allow_loopback {
+                                    provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Unaudited, http.tls.Live, HttpClient.Configured(config) } {
+                                        run_cli_parsed(.Ok(outcome))
+                                    }
+                                } else {
+                                    provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, tls.Unaudited, http.tls.Live, HttpClient.Configured(config) } {
+                                        run_cli_parsed(.Ok(outcome))
+                                    }
+                                }
+                            },
+                            .Err(msg) => {
+                                print_err("ERROR: $msg")
+                                1u8
+                            },
+                        }
+                    },
+                    .Err(err) => {
+                        let config: HttpClientConfig = HttpClientConfig.default()
                         let allow_loopback: bool = match std.sys.Env.var("BLOOD_DLP_ALLOW_LOOPBACK_HTTP") {
                             .Some(v) => v == "1",
                             .None => false,
                         }
                         if allow_loopback {
                             provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), tls.Unaudited, http.tls.Live, HttpClient.Configured(config) } {
-                                run_cli(args)
+                                run_cli_parsed(.Err(err))
                             }
                         } else {
                             provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live, tls.Unaudited, http.tls.Live, HttpClient.Configured(config) } {
-                                run_cli(args)
+                                run_cli_parsed(.Err(err))
                             }
                         }
-                    },
-                    .Err(msg) => {
-                        print_err("ERROR: $msg")
-                        1u8
                     },
                 }
             },

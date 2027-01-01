@@ -420,18 +420,76 @@ pub fn FFmpegPostProcessor.run_full(pp: FFmpegPostProcessor, info: Info) -> (Vec
     ([], info.clone())
 }
 
-pub fn FFmpegPostProcessor.ffmpeg_path(pp: FFmpegPostProcessor) -> Option<str> {
-    match pp.ffmpeg_location {
-        .Some(loc) => .Some(loc.clone()),
-        .None => .Some("ffmpeg"),
+pub fn pp_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => match st.kind {
+            std.sys.FileKind.Dir => true,
+            _ => false,
+        },
+        .Err(_) => false,
     }
 }
 
-pub fn FFmpegPostProcessor.ffprobe_path(pp: FFmpegPostProcessor) -> Option<str> {
-    match pp.ffmpeg_location {
-        .Some(loc) => .Some("$loc/ffprobe"),
-        .None => .Some("ffprobe"),
+/// Mirrors `FFmpegPostProcessor._determine_executables` from ffmpeg.py.
+pub fn FFmpegPostProcessor.determine_executables(pp: FFmpegPostProcessor) -> (Option<str>, Option<str>) needs { std.sys.Fs } {
+    let programs: Vec<str> = ["ffmpeg", "ffprobe"]
+    let loc: str = match pp.ffmpeg_location {
+        .Some(l) => l.clone(),
+        .None => return (.Some("ffmpeg".clone()), .Some("ffprobe".clone())),
     }
+    if !pp_exists(loc.clone()) {
+        return (Option.None, Option.None)
+    }
+    let dirname: str = ""
+    let filename: str = ""
+    let basename: str = ""
+    let has_basename: bool = false
+    if pp_is_dir(loc.clone()) {
+        dirname = loc.clone()
+    } else {
+        filename = pp_basename(loc.clone())
+        basename = "ffmpeg"
+        for p in programs {
+            if filename.contains(p.clone()) {
+                basename = p.clone()
+                break
+            }
+        }
+        has_basename = true
+        dirname = pp_dirname(pp_abspath(loc.clone()))
+    }
+    let ffmpeg: str = pp_join(dirname.clone(), "ffmpeg".clone())
+    let ffprobe: str = pp_join(dirname.clone(), "ffprobe".clone())
+    if has_basename && filename.contains(basename.clone()) {
+        for p in programs {
+            let path: str = pp_join(dirname.clone(), filename.replace(basename.clone(), p.clone()))
+            if pp_exists(path.clone()) {
+                if p == "ffmpeg" {
+                    ffmpeg = path
+                } else {
+                    ffprobe = path
+                }
+            }
+        }
+    }
+    if has_basename {
+        if basename == "ffmpeg" {
+            ffmpeg = loc.clone()
+        } else {
+            ffprobe = loc.clone()
+        }
+    }
+    (.Some(ffmpeg), .Some(ffprobe))
+}
+
+pub fn FFmpegPostProcessor.ffmpeg_path(pp: FFmpegPostProcessor) -> Option<str> needs { std.sys.Fs } {
+    let (ffmpeg, _probe) = pp.determine_executables()
+    ffmpeg
+}
+
+pub fn FFmpegPostProcessor.ffprobe_path(pp: FFmpegPostProcessor) -> Option<str> needs { std.sys.Fs } {
+    let (_ffmpeg, probe) = pp.determine_executables()
+    probe
 }
 
 pub struct ProcResult {
@@ -517,29 +575,29 @@ pub fn pp_detect_ffmpeg_version(exe: str) -> Option<str> needs { std.sys.Process
     .Some(ver)
 }
 
-pub fn FFmpegPostProcessor.available(pp: FFmpegPostProcessor) -> bool needs { std.sys.Process } {
+pub fn FFmpegPostProcessor.available(pp: FFmpegPostProcessor) -> bool needs { std.sys.Process, std.sys.Fs } {
     match pp.ffmpeg_path() {
         .Some(exe) => pp_detect_ffmpeg_version(exe).is_some(),
         .None => false,
     }
 }
 
-pub fn FFmpegPostProcessor.executable(pp: FFmpegPostProcessor) -> Option<str> {
+pub fn FFmpegPostProcessor.executable(pp: FFmpegPostProcessor) -> Option<str> needs { std.sys.Fs } {
     pp.ffmpeg_path()
 }
 
-pub fn FFmpegPostProcessor.probe_available(pp: FFmpegPostProcessor) -> bool needs { std.sys.Process } {
+pub fn FFmpegPostProcessor.probe_available(pp: FFmpegPostProcessor) -> bool needs { std.sys.Process, std.sys.Fs } {
     match pp.ffprobe_path() {
         .Some(exe) => pp_detect_ffmpeg_version(exe).is_some(),
         .None => false,
     }
 }
 
-pub fn FFmpegPostProcessor.probe_executable(pp: FFmpegPostProcessor) -> Option<str> {
+pub fn FFmpegPostProcessor.probe_executable(pp: FFmpegPostProcessor) -> Option<str> needs { std.sys.Fs } {
     pp.ffprobe_path()
 }
 
-pub fn FFmpegPostProcessor.check_version(pp: FFmpegPostProcessor) needs { std.sys.Process } fails { DlpError } {
+pub fn FFmpegPostProcessor.check_version(pp: FFmpegPostProcessor) needs { std.sys.Process, std.sys.Fs } fails { DlpError } {
     if !pp.available() {
         fail DlpError.make(.PostProcessing, "ffmpeg not found. Please install or provide the path using --ffmpeg-location")
     }
@@ -615,7 +673,7 @@ pub fn FFmpegPostProcessor.real_run_ffmpeg(
     input_path_opts: Vec<(str, Vec<str>)>,
     output_path_opts: Vec<(str, Vec<str>)>,
     expected_retcodes: Vec<i64>,
-) -> str needs { std.sys.Process } fails { DlpError } {
+) -> str needs { std.sys.Process, std.sys.Fs } fails { DlpError } {
     pp.check_version()?
     let exe: str = pp.executable() ?? "ffmpeg"
     let cmd: Vec<str> = [exe.clone(), "-y"]
@@ -671,7 +729,7 @@ pub fn FFmpegPostProcessor.run_ffmpeg(
     path: str,
     out_path: Option<str>,
     opts: Vec<str>,
-) needs { std.sys.Process } fails { DlpError } {
+) needs { std.sys.Process, std.sys.Fs } fails { DlpError } {
     let outputs: Vec<(str, Vec<str>)> = []
     match out_path {
         .Some(p) => outputs.push((p.clone(), opts.clone())),
@@ -685,7 +743,7 @@ pub fn FFmpegPostProcessor.run_ffmpeg_multiple_files(
     input_paths: Vec<str>,
     out_path: str,
     opts: Vec<str>,
-) needs { std.sys.Process } fails { DlpError } {
+) needs { std.sys.Process, std.sys.Fs } fails { DlpError } {
     let inputs: Vec<(str, Vec<str>)> = []
     for p in input_paths {
         inputs.push((p.clone(), []))
@@ -693,7 +751,7 @@ pub fn FFmpegPostProcessor.run_ffmpeg_multiple_files(
     let _: str = pp.real_run_ffmpeg(inputs, [(out_path.clone(), opts.clone())], [0i64])?
 }
 
-pub fn FFmpegPostProcessor.get_audio_codec(pp: FFmpegPostProcessor, path: str) -> Option<str> needs { std.sys.Process } fails { DlpError } {
+pub fn FFmpegPostProcessor.get_audio_codec(pp: FFmpegPostProcessor, path: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } fails { DlpError } {
     let use_ffprobe: bool = pp.probe_available()
     if !use_ffprobe && !pp.available() {
         fail DlpError.make(.PostProcessing, "ffprobe and ffmpeg not found. Please install or provide the path using --ffmpeg-location")
@@ -759,7 +817,7 @@ pub fn FFmpegPostProcessor.get_metadata_object(
     pp: FFmpegPostProcessor,
     path: str,
     opts: Vec<str>,
-) -> Json needs { std.sys.Process } fails { DlpError } {
+) -> Json needs { std.sys.Process, std.sys.Fs } fails { DlpError } {
     let args: Vec<str> = [
         pp.probe_executable() ?? "ffprobe",
         "-hide_banner",
@@ -782,7 +840,7 @@ pub fn FFmpegPostProcessor.get_stream_number(
     path: str,
     keys: Vec<str>,
     value: Json,
-) -> (Option<u64>, u64) needs { std.sys.Process } fails { DlpError } {
+) -> (Option<u64>, u64) needs { std.sys.Process, std.sys.Fs } fails { DlpError } {
     let meta: Json = pp.get_metadata_object(path, [])?
     let streams: Vec<Json> = match meta {
         Json.Object { keys: ks, values: vs } => {
@@ -875,7 +933,7 @@ pub fn FFmpegPostProcessor.fixup_chapters(pp: FFmpegPostProcessor, mut info: Inf
     let _ = pp
 }
 
-pub fn FFmpegPostProcessor.get_real_video_duration(pp: FFmpegPostProcessor, filepath: str, fatal: bool) -> f64 needs { std.sys.Process } fails { DlpError } {
+pub fn FFmpegPostProcessor.get_real_video_duration(pp: FFmpegPostProcessor, filepath: str, fatal: bool) -> f64 needs { std.sys.Process, std.sys.Fs } fails { DlpError } {
     let meta: Json = pp.get_metadata_object(filepath.clone(), [])?
     let duration: Option<f64> = .None
     match meta {
@@ -922,7 +980,7 @@ pub fn FFmpegPostProcessor.duration_mismatch(pp: FFmpegPostProcessor, d1: Option
     }
 }
 
-pub fn FFmpegPostProcessor.force_keyframes(pp: FFmpegPostProcessor, filename: str, timestamps: Vec<f64>) -> str needs { std.sys.Process } fails { DlpError } {
+pub fn FFmpegPostProcessor.force_keyframes(pp: FFmpegPostProcessor, filename: str, timestamps: Vec<f64>) -> str needs { std.sys.Process, std.sys.Fs } fails { DlpError } {
     let uniq: Vec<f64> = []
     for t in timestamps {
         if !uniq.contains(t) {
@@ -2205,11 +2263,11 @@ pub fn FFmpegThumbnailsConvertorPP.base(pp: FFmpegThumbnailsConvertorPP) -> FFmp
     FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
 }
 
-pub fn FFmpegThumbnailsConvertorPP.available(pp: FFmpegThumbnailsConvertorPP) -> bool needs { std.sys.Process } {
+pub fn FFmpegThumbnailsConvertorPP.available(pp: FFmpegThumbnailsConvertorPP) -> bool needs { std.sys.Process, std.sys.Fs } {
     pp.base().available()
 }
 
-pub fn FFmpegThumbnailsConvertorPP.executable(pp: FFmpegThumbnailsConvertorPP) -> str {
+pub fn FFmpegThumbnailsConvertorPP.executable(pp: FFmpegThumbnailsConvertorPP) -> str needs { std.sys.Fs } {
     pp.base().executable() ?? "ffmpeg"
 }
 
@@ -2226,7 +2284,7 @@ pub fn FFmpegThumbnailsConvertorPP.convert_thumbnail(
     pp: FFmpegThumbnailsConvertorPP,
     thumbnail_filename: str,
     target_ext: str,
-) -> str needs { std.sys.Process } fails { DlpError } {
+) -> str needs { std.sys.Process, std.sys.Fs } fails { DlpError } {
     let thumbnail_conv_filename: str = pp_replace_extension(thumbnail_filename.clone(), target_ext.clone(), Option.None)
     let (_, source_ext) = pp_split_ext(thumbnail_filename.clone())
     let in_opts: Vec<str> = if source_ext == ".gif" { [] } else { ["-f", "image2", "-pattern_type", "none"] }
@@ -2927,7 +2985,7 @@ pub fn FFmpegExtractAudioPP.run_ffmpeg(
     out_path: str,
     codec: Option<str>,
     more_opts: Vec<str>,
-) needs { std.sys.Process } fails { DlpError } {
+) needs { std.sys.Process, std.sys.Fs } fails { DlpError } {
     let opts: Vec<str> = ["-vn"]
     match codec {
         .Some(c) => {
@@ -3715,7 +3773,7 @@ pub fn FFmpegFixupM3u8PP.new(downloader: Option<YoutubeDL>, ffmpeg_location: Opt
     FFmpegFixupM3u8PP { downloader: downloader.clone(), ffmpeg_location: ffmpeg_location.clone() }
 }
 
-pub fn FFmpegFixupM3u8PP.needs_fixup(pp: FFmpegFixupM3u8PP, info: Info) -> bool needs { std.sys.Process } {
+pub fn FFmpegFixupM3u8PP.needs_fixup(pp: FFmpegFixupM3u8PP, info: Info) -> bool needs { std.sys.Process, std.sys.Fs } {
     let ext: str = pp_info_str(info.clone(), "ext") ?? ""
     if !(ext == "mp4" || ext == "m4a") {
         return false
@@ -4032,7 +4090,7 @@ pub fn FFmpegConcatPP.new(downloader: Option<YoutubeDL>, ffmpeg_location: Option
     FFmpegConcatPP { downloader: downloader.clone(), ffmpeg_location: ffmpeg_location.clone(), only_multi_video: only_multi_video }
 }
 
-pub fn FFmpegConcatPP.get_codecs(pp: FFmpegConcatPP, file: str) -> str needs { std.sys.Process } fails { DlpError } {
+pub fn FFmpegConcatPP.get_codecs(pp: FFmpegConcatPP, file: str) -> str needs { std.sys.Process, std.sys.Fs } fails { DlpError } {
     let base = FFmpegPostProcessor { ffmpeg_location: pp.ffmpeg_location.clone(), downloader: pp.downloader.clone() }
     let meta: Json = base.get_metadata_object(file.clone(), [])?
     let names: Vec<str> = []

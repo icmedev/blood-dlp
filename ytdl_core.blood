@@ -1868,6 +1868,8 @@ pub struct YoutubeDL {
     pub params: Info = Info.new(),
     pub fn_extractors: Vec<FnExtractor> = [],
     pub downloaded_info_dicts: Vec<Info> = [],
+    pub archive: Vec<str> = [],
+    pub archive_path: Option<str> = .None,
     pub msgs: Vec<str> = [],
     pub cookie_jar: YdlCookieJar = YdlCookieJar.new(),
     pub header_cookies: Vec<YdlCookie> = [],
@@ -2099,7 +2101,7 @@ pub fn YoutubeDL._write_info_json(mut ydl: YoutubeDL, label: str, ie_result: Inf
     }
     let clean: bool = ytdl_info_b_or(ydl.params, "clean_infojson", true)
     let clean_info: Info = ytdl_sanitize_info(ie_result.clone(), clean)
-    let text: str = ytdl_dumps_json(clean_info.to_json(), true)
+    let text: str = ytdl_dumps_json(clean_info.to_json(), false)
     let ok: bool = try {
         std.sys.write_text(infofn.clone(), text.clone())?
         true
@@ -2480,13 +2482,165 @@ pub fn YoutubeDL.match_filter_incomplete(ydl: YoutubeDL, info: Info, incomplete_
         .Some(mf) => return mf.evaluate(info, incomplete_kind),
         .None => (),
     }
-    match ytdl_info_s(ydl.params, "match_filter") {
-        .Some(spec) => {
-            let specs: Vec<str> = [spec.clone()]
+    match ydl.params.get("match_filter") {
+        .Some(Json.Str { v }) => {
+            let specs: Vec<str> = [v.clone()]
             let mf: MatchFilter = match_filter_func(specs)
             mf.evaluate(info, incomplete_kind)
         },
-        .None => Option.None,
+        .Some(Json.List { items }) => {
+            let specs: Vec<str> = []
+            for j in items {
+                match j.as_str() {
+                    .Some(s) => specs.push(s),
+                    .None => (),
+                }
+            }
+            let mf: MatchFilter = match_filter_func(specs)
+            mf.evaluate(info, incomplete_kind)
+        },
+        _ => Option.None,
+    }
+}
+
+// ---------- download archive ----------
+
+pub fn ytdl_make_archive_id(info: Info) -> Option<str> {
+    let video_id: str = match info.get("id") {
+        .Some(v) => match v.clone() {
+            Json.Str { v } => v,
+            Json.Num { text, .. } => text,
+            _ => "",
+        },
+        .None => "",
+    }
+    if video_id.len() == 0u64 {
+        return Option.None
+    }
+    let extractor: str = ""
+    match ytdl_info_s(info.clone(), "extractor_key") {
+        .Some(e) => extractor = e,
+        .None => (),
+    }
+    if extractor.len() == 0u64 {
+        match ytdl_info_s(info.clone(), "ie_key") {
+            .Some(e) => extractor = e,
+            .None => (),
+        }
+    }
+    if extractor.len() == 0u64 {
+        match ytdl_info_s(info.clone(), "url") {
+            .Some(url) => {
+                match suitable_extractor(url.clone()) {
+                    .Some(d) => extractor = d.ie_key.clone(),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    if extractor.len() == 0u64 {
+        return Option.None
+    }
+    Option.Some("${std.text.ascii_lower_str(extractor)} ${video_id}")
+}
+
+pub fn YoutubeDL.in_download_archive(ydl: YoutubeDL, info: Info) -> bool {
+    if ydl.archive.len() == 0u64 {
+        return false
+    }
+    match ytdl_make_archive_id(info.clone()) {
+        .Some(id) => if ydl.archive.contains(id.clone()) { return true },
+        .None => (),
+    }
+    match ytdl_info_l(info.clone(), "_old_archive_ids") {
+        .Some(items) => {
+            for j in items {
+                match j.as_str() {
+                    .Some(s) => if ydl.archive.contains(s.clone()) { return true },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    false
+}
+
+pub fn YoutubeDL.load_download_archive(mut ydl: YoutubeDL, path: str) needs { std.sys.Fs } {
+    ydl.archive_path = .Some(path.clone())
+    let exists: bool = std.sys.Fs.exists(path.clone()) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return
+    }
+    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    match text_opt {
+        .Some(text) => {
+            for line in text.lines() {
+                ydl.archive.push(ytdl_own(line.trim()))
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn YoutubeDL.record_download_archive(mut ydl: YoutubeDL, info: Info) needs { std.sys.Fs } {
+    let fn_path: str = match ytdl_info_s(ydl.params.clone(), "download_archive") {
+        .Some(p) => p,
+        .None => return,
+    }
+    if fn_path.len() == 0u64 {
+        return
+    }
+    let vid_id: str = match ytdl_make_archive_id(info.clone()) {
+        .Some(v) => v,
+        .None => return,
+    }
+    if ydl.archive.contains(vid_id.clone()) {
+        return
+    }
+    let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(fn_path.clone(), std.sys.OpenHow.Append)
+    match open_res {
+        .Ok(fd) => {
+            let line: str = "${vid_id}\n"
+            let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, std.bytes.of_str(line.clone()).view_of())
+            match wr {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            let _ = std.sys.Fs.close(fd) ?? ()
+        },
+        .Err(_) => (),
+    }
+    ydl.archive.push(vid_id)
+}
+
+pub fn ytdl_year_str(y: i64) -> str {
+    let out: str = ""
+    let v: i64 = y
+    if v < 0i64 {
+        out.push("-")
+        v = -v
+    }
+    let s: str = std.text.show(v)
+    let need: u64 = if s.len() < 4u64 { 4u64 - s.len() } else { 0u64 }
+    let k: u64 = 0u64
+    while k < need {
+        out.push("0")
+        k += 1u64
+    }
+    out.push(s)
+    out
+}
+
+pub fn ytdl_date_tuple_iso(t: (i64, i64, i64)) -> str {
+    "${ytdl_year_str(t.0)}-${pad2(t.1.to_u64())}-${pad2(t.2.to_u64())}"
+}
+
+pub fn ytdl_date_iso(date_str: str) -> str needs { std.sys.Clock } {
+    match date_from_str(date_str.clone()) {
+        .Some(t) => ytdl_date_tuple_iso(t),
+        .None => date_str.clone(),
     }
 }
 
@@ -3250,8 +3404,16 @@ pub fn ytdl_select_formats_fallback(info: Info, formats: Vec<Info>, spec: str) -
 
 // ---------- match_entry ----------
 
-pub fn YoutubeDL.match_entry(ydl: YoutubeDL, info: Info, incomplete_kind: u8, silent: bool) -> Option<str> {
+pub fn YoutubeDL.match_entry(ydl: YoutubeDL, info: Info, incomplete_kind: u8, silent: bool) -> Option<str> needs { std.sys.Clock } {
     let _type: str = ytdl_info_s_or(info, "_type", "video")
+    if ydl.in_download_archive(info) {
+        let vid: str = ytdl_info_s_or(info, "id", "")
+        let title: str = ytdl_info_s_or(info, "title", "")
+        let id_part: str = if vid.len() > 0u64 { "${vid}: " } else { "" }
+        let title_part: str = if title.len() > 0u64 { "${title} " } else { "" }
+        let _ = silent
+        return .Some("${id_part}${title_part}has already been recorded in the archive")
+    }
     if _type == "playlist" || _type == "multi_video" {
         return Option.None
     }
@@ -3282,6 +3444,24 @@ pub fn YoutubeDL.match_entry(ydl: YoutubeDL, info: Info, incomplete_kind: u8, si
                         if matched {
                             return .Some("\"$title\" title matched reject pattern \"$pat\"")
                         }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    // upload date range
+    match ytdl_info_s(info.clone(), "upload_date") {
+        .Some(date) => {
+            let range_opt: Option<DateRange> = match ytdl_info_s(ydl.params.clone(), "date") {
+                .Some(day) => DateRange.day(day),
+                .None => DateRange.new(ytdl_info_s(ydl.params.clone(), "dateafter"), ytdl_info_s(ydl.params.clone(), "datebefore")),
+            }
+            match range_opt {
+                .Some(range) => {
+                    if !DateRange.contains(range, date.clone()) {
+                        return .Some("${ytdl_date_iso(date)} upload date is not in range ${ytdl_date_tuple_iso(range.start)} to ${ytdl_date_tuple_iso(range.end)}")
                     }
                 },
                 .None => (),
@@ -3324,7 +3504,6 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
     if _type != "video" {
         fail DlpError.make(.Extractor, "Only video result can be processed here")
     }
-    ydl.num_videos += 1
     if !info.contains("id") {
         fail DlpError.make(.Extractor, "Missing \"id\" field in extractor result")
     }
@@ -3702,10 +3881,13 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
     match reason {
         .Some(r) => {
             ydl.msgs.push("[download] $r")
+            info.set("__filtered", Json.bool(true))
+            info.set("__filter_reason", Json.str(r.clone()))
             return info
         },
         .None => (),
     }
+    ydl.num_videos += 1
     // select formats
     let fopts: FormatSelectOptions = FormatSelectOptions.from_params(ydl.params)
     let sel_info: Info = Info.new()
@@ -3767,6 +3949,17 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
             downloaded_formats.push(new_info)
         }
         info.set("requested_downloads", ytdl_info_list_json(downloaded_formats))
+        let any_true: bool = false
+        let any_false: bool = false
+        for df in downloaded_formats.clone() {
+            match ytdl_info_b(df.clone(), "__write_download_archive") {
+                .Some(true) => any_true = true,
+                _ => any_false = true,
+            }
+        }
+        if any_true && !any_false {
+            ydl.record_download_archive(info.clone())
+        }
     }
     let best_entries: Vec<(str, Json)> = best_format.entries()
     for e in best_entries {
@@ -4341,7 +4534,10 @@ pub fn YoutubeDL.process_playlist(mut ydl: YoutubeDL, ie_result_in: Info, downlo
     }
     let match_r: Option<str> = ydl.match_entry(common_info.clone(), 1u8, false)
     match match_r {
-        .Some(_) => return ie_result,
+        .Some(r) => {
+            ydl.msgs.push("[download] $r")
+            return ie_result
+        },
         .None => (),
     }
     let src: LazyEntries = match source_opt {
@@ -4396,7 +4592,8 @@ pub fn YoutubeDL.process_playlist(mut ydl: YoutubeDL, ie_result_in: Info, downlo
         entry_view = ytdl_info_merge(entry_view, entry.clone())
         let mr: Option<str> = ydl.match_entry(entry_view, 1u8, false)
         match mr {
-            .Some(_) => {
+            .Some(r) => {
+                ydl.msgs.push("[download] $r")
                 resolved.push(Option.None)
                 continue
             },

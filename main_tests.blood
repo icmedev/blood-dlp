@@ -396,7 +396,7 @@ test "playlist --playlist-items/--playlist-start/--playlist-end/--max-downloads 
             assert mt_nonempty_lines(o2.clone()) == ["v2", "v3"]
             let a3: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--dump-json", "--max-downloads", "2", "--load-info-json", "fixtures/playlist-info.json"]
             let (c3, o3, _e3) = mt_run_cli_capture(a3)?
-            assert c3 == 0u8
+            assert c3 == 101u8
             let l3: Vec<str> = mt_nonempty_lines(o3.clone())
             assert l3.len() == 2u64
             assert mt_line_ids(l3) == ["v1", "v2"]
@@ -435,4 +435,568 @@ test "playlist --flat-playlist keeps url entries and emits one line per entry" {
             assert mt_nonempty_lines(o2.clone()) == ["f1|Flat 1|1", "f2|Flat 2|2", "f3|Flat 3|3"]
         }
     }
+}
+
+// ---------- output/filter options: sidecars, archive, match-filter, sections, limit-rate, dates, max-downloads ----------
+
+priv fn mt_serve_once_bytes(listener: std.os.Fd, log_path: str, body: Vec<u8>) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let head: str = mt_read_head(conn)?
+    let _ = std.sys.Fs.write(log_path.clone(), std.bytes.of_str(head.clone()))?
+    let hdr: str = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(hdr)
+    out.push_bytes(body)
+    std.sys.Net.send(conn, out.view_of())?
+}
+
+priv fn mt_loop_info_body(port: u16, id: str, title: str, duration: i64) -> str {
+    "{\"_type\":\"video\",\"id\":\"$id\",\"title\":\"$title\",\"ext\":\"mp4\",\"duration\":$duration,\"extractor\":\"test\",\"extractor_key\":\"Test\",\"url\":\"http://127.0.0.1:$port/media\",\"protocol\":\"http\",\"formats\":[{\"format_id\":\"0\",\"url\":\"http://127.0.0.1:$port/media\",\"ext\":\"mp4\",\"protocol\":\"http\"}]}"
+}
+
+priv fn mt_sections1(spec: str) -> Result<DownloadSections, str> {
+    let specs: Vec<str> = [spec.clone()]
+    parse_download_sections(specs)
+}
+
+@timeout(ms: 20000)
+test "write-info-json matches yt-dlp and write-description writes sidecar" {
+    provide { std.sys.Host } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            let td = std.r#test.TempDir.with_prefix("bdlp-sidecar")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let dir: str = std.r#test.TempDir.path(td)
+            let outdir: str = "$dir/out"
+            let args: Vec<str> = ["--ignore-config", "--skip-download", "--write-info-json", "--write-description", "--load-info-json", "fixtures/yt-info.json", "-o", "$outdir/%(id)s.%(ext)s"]
+            let (code, out, err) = mt_run_cli_capture(args)?
+            assert code == 0u8
+            assert err == ""
+            assert out.contains("[info] Writing video metadata as JSON to: $outdir/jNQXAC9IVRw.info.json")
+            assert out.contains("[info] Writing video description to: $outdir/jNQXAC9IVRw.description")
+            let info_path: str = "$outdir/jNQXAC9IVRw.info.json"
+            let raw: str = std.sys.Fs.read_text(info_path.clone())?
+            assert raw.starts_with("{\"id\": \"jNQXAC9IVRw\", \"title\": \"Me at the zoo\"")
+            assert raw.contains("\", \"")
+            assert !raw.ends_with("\n")
+            let parsed: Json = yt_parse_json(raw.clone()) ?? Json.Null
+            assert jget_str(parsed.clone(), "id") == Option.Some("jNQXAC9IVRw")
+            assert jget_str(parsed.clone(), "upload_date") == Option.Some("20050424")
+            assert jget(parsed.clone(), "requested_downloads").is_none()
+            assert jget(parsed.clone(), "filename").is_none()
+            assert jget(parsed.clone(), "_filename").is_none()
+            let ytdlp_ok: bool = std.sys.Fs.exists("/usr/bin/yt-dlp".clone()) ?? false
+            if ytdlp_ok {
+                let ytdir: str = "$dir/yt"
+                let yt_args: Vec<str> = ["/usr/bin/yt-dlp", "--ignore-config", "--skip-download", "--write-info-json", "--load-info-json", "fixtures/yt-info.json", "-o", "$ytdir/%(id)s.%(ext)s"]
+                let yt_res: ProcResult = pp_run_process(yt_args)
+                assert yt_res.ok
+                let yt_raw: str = std.sys.Fs.read_text("$ytdir/jNQXAC9IVRw.info.json".clone())?
+                assert yt_raw == raw
+            }
+            let fixture_text: str = load_fixture("yt-info.json")?
+            let fixture_json: Json = yt_parse_json(fixture_text.clone()) ?? Json.Null
+            let expected_desc: str = jget_str(fixture_json.clone(), "description") ?? ""
+            let desc: str = std.sys.Fs.read_text("$outdir/jNQXAC9IVRw.description".clone())?
+            assert desc == expected_desc
+            let args2: Vec<str> = ["--ignore-config", "--skip-download", "--no-overwrites", "--write-description", "--load-info-json", "fixtures/yt-info.json", "-o", "$outdir/%(id)s.%(ext)s"]
+            let (code2, out2, _err2) = mt_run_cli_capture(args2)?
+            assert code2 == 0u8
+            assert out2.contains("[info] Video description is already present")
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "write-thumbnail downloads last thumbnail and write-comments implies info json" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-thumb")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let log_path: str = "$dir/head.txt"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let info_path: str = "$dir/info.json"
+        let body: str = "{\"_type\":\"video\",\"id\":\"tiny\",\"title\":\"Tiny\",\"ext\":\"mp4\",\"duration\":2,\"description\":\"hello\",\"extractor\":\"test\",\"extractor_key\":\"Test\",\"url\":\"http://127.0.0.1:$port/media\",\"protocol\":\"http\",\"formats\":[{\"format_id\":\"0\",\"url\":\"http://127.0.0.1:$port/media\",\"ext\":\"mp4\",\"protocol\":\"http\"}],\"thumbnails\":[{\"id\":\"0\",\"url\":\"http://127.0.0.1:$port/pic.webp\"}]}"
+        std.sys.Fs.write(info_path.clone(), std.bytes.of_str(body.clone()))?
+        let outdir: str = "$dir/out"
+        let got_ok: bool = scope {
+            provide { std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+                let srv = fork { mt_serve_once(listener, log_path.clone(), "THUMBBYTES")? }
+                let res: Result<bool, DlpError> = try {
+                    let args: Vec<str> = ["--ignore-config", "--skip-download", "--write-thumbnail", "--load-info-json", info_path.clone(), "-o", "$outdir/%(id)s.%(ext)s"]
+                    let cap: Result<(u8, str, str), std.Malformed> = try mt_run_cli_capture(args)
+                    let (code, out, err) = match cap {
+                        .Ok(v) => v,
+                        .Err(_) => fail DlpError.make(.Io, "capture failed"),
+                    }
+                    assert code == 0u8
+                    assert err == ""
+                    assert out.contains("[info] Downloading video thumbnail 0 ...")
+                    assert out.contains("[info] Writing video thumbnail 0 to: $outdir/tiny.webp")
+                    true
+                }
+                let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+                assert joined.is_ok()
+                match res {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+            }
+        }
+        assert got_ok
+        let thumb: str = std.sys.Fs.read_text("$outdir/tiny.webp".clone())?
+        assert thumb == "THUMBBYTES"
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            let args2: Vec<str> = ["--ignore-config", "--skip-download", "--write-comments", "--load-info-json", "fixtures/yt-info.json", "-o", "$dir/comments/%(id)s.%(ext)s"]
+            let (code2, _out2, _err2) = mt_run_cli_capture(args2)?
+            assert code2 == 0u8
+            let implied: bool = std.sys.Fs.exists("$dir/comments/jNQXAC9IVRw.info.json".clone()) ?? false
+            assert implied
+            let args3: Vec<str> = ["--ignore-config", "--skip-download", "--write-comments", "--no-write-info-json", "--load-info-json", "fixtures/yt-info.json", "-o", "$dir/comments2/%(id)s.%(ext)s"]
+            let (code3, _out3, _err3) = mt_run_cli_capture(args3)?
+            assert code3 == 0u8
+            let suppressed: bool = std.sys.Fs.exists("$dir/comments2/jNQXAC9IVRw.info.json".clone()) ?? false
+            assert !suppressed
+        }
+    }
+}
+
+test "download-archive skips recorded ids and force-write records on simulate" {
+    provide { std.sys.Host } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            let td = std.r#test.TempDir.with_prefix("bdlp-archive")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let dir: str = std.r#test.TempDir.path(td)
+            let arc: str = "$dir/archive.txt"
+            std.sys.Fs.write(arc.clone(), std.bytes.of_str("youtube jNQXAC9IVRw\n".clone()))?
+            let args: Vec<str> = ["--ignore-config", "--simulate", "--download-archive", arc.clone(), "--load-info-json", "fixtures/yt-info.json"]
+            let (code, out, err) = mt_run_cli_capture(args)?
+            assert code == 0u8
+            assert err == ""
+            assert out == "[download] jNQXAC9IVRw: Me at the zoo has already been recorded in the archive\n"
+            let args2: Vec<str> = ["--ignore-config", "--simulate", "--dump-json", "--download-archive", arc.clone(), "--load-info-json", "fixtures/yt-info.json"]
+            let (code2, out2, _err2) = mt_run_cli_capture(args2)?
+            assert code2 == 0u8
+            assert out2 == ""
+            let arc2: str = "$dir/arc2.txt"
+            let args3: Vec<str> = ["--ignore-config", "--simulate", "--force-write-download-archive", "--download-archive", arc2.clone(), "--load-info-json", "fixtures/yt-info.json"]
+            let (code3, _out3, _err3) = mt_run_cli_capture(args3)?
+            assert code3 == 0u8
+            let arc2_text: str = std.sys.Fs.read_text(arc2.clone())?
+            assert arc2_text == "youtube jNQXAC9IVRw\n"
+            let arc3: str = "$dir/arc3.txt"
+            let args4: Vec<str> = ["--ignore-config", "--simulate", "--download-archive", arc3.clone(), "--load-info-json", "fixtures/yt-info.json"]
+            let (code4, _out4, _err4) = mt_run_cli_capture(args4)?
+            assert code4 == 0u8
+            let created: bool = std.sys.Fs.exists(arc3.clone()) ?? false
+            assert !created
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "download-archive records completed loopback download and skips rerun" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-arcdl")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let log_path: str = "$dir/head.txt"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let info_path: str = "$dir/info.json"
+        let body: str = mt_loop_info_body(port, "tiny".clone(), "Tiny".clone(), 3i64)
+        std.sys.Fs.write(info_path.clone(), std.bytes.of_str(body.clone()))?
+        let arc: str = "$dir/archive.txt"
+        let outdir: str = "$dir/out"
+        let got_ok: bool = scope {
+            provide { std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+                let srv = fork { mt_serve_once(listener, log_path.clone(), "MEDIABYTES")? }
+                let res: Result<bool, DlpError> = try {
+                    let args: Vec<str> = ["--ignore-config", "--download-archive", arc.clone(), "--load-info-json", info_path.clone(), "-o", "$outdir/%(id)s.%(ext)s"]
+                    let cap: Result<(u8, str, str), std.Malformed> = try mt_run_cli_capture(args)
+                    let (code, out, err) = match cap {
+                        .Ok(v) => v,
+                        .Err(_) => fail DlpError.make(.Io, "capture failed"),
+                    }
+                    assert code == 0u8
+                    assert err == ""
+                    assert out.contains("[download] Destination: $outdir/tiny.mp4")
+                    true
+                }
+                let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+                assert joined.is_ok()
+                match res {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+            }
+        }
+        assert got_ok
+        let arc_text: str = std.sys.Fs.read_text(arc.clone())?
+        assert arc_text == "test tiny\n"
+        let media_text: str = std.sys.Fs.read_text("$outdir/tiny.mp4".clone())?
+        assert media_text == "MEDIABYTES"
+        let _ = std.sys.Fs.remove("$outdir/tiny.mp4".clone()) ?? ()
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            let args2: Vec<str> = ["--ignore-config", "--download-archive", arc.clone(), "--load-info-json", info_path.clone(), "-o", "$outdir/%(id)s.%(ext)s"]
+            let (code2, out2, err2) = mt_run_cli_capture(args2)?
+            assert code2 == 0u8
+            assert err2 == ""
+            assert out2 == "[download] tiny: Tiny has already been recorded in the archive\n"
+        }
+        let recreated: bool = std.sys.Fs.exists("$outdir/tiny.mp4".clone()) ?? false
+        assert !recreated
+        let arc_text2: str = std.sys.Fs.read_text(arc.clone())?
+        assert arc_text2 == "test tiny\n"
+    }
+}
+
+test "match-filter and date options filter videos offline" {
+    provide { std.sys.Host } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            let f1: Vec<str> = ["--ignore-config", "--simulate", "--match-filters", "duration<10", "--load-info-json", "fixtures/yt-info.json"]
+            let (c1, o1, e1) = mt_run_cli_capture(f1)?
+            assert c1 == 0u8
+            assert e1 == ""
+            assert o1 == "[download] Me at the zoo does not pass filter (duration<10), skipping ..\n"
+            let f2: Vec<str> = ["--ignore-config", "--simulate", "--dump-json", "--match-filters", "duration<10", "--load-info-json", "fixtures/yt-info.json"]
+            let (c2, o2, _e2) = mt_run_cli_capture(f2)?
+            assert c2 == 0u8
+            assert o2 == ""
+            let f3: Vec<str> = ["--ignore-config", "--simulate", "--print", "%(id)s", "--match-filters", "duration<10", "--match-filters", "duration>10", "--load-info-json", "fixtures/yt-info.json"]
+            let (c3, o3, _e3) = mt_run_cli_capture(f3)?
+            assert c3 == 0u8
+            assert mt_nonempty_lines(o3.clone()) == ["jNQXAC9IVRw"]
+            let p1: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--print", "%(id)s", "--match-filters", "duration>15", "--load-info-json", "fixtures/playlist-info.json"]
+            let (pc1, po1, _pe1) = mt_run_cli_capture(p1)?
+            assert pc1 == 0u8
+            assert mt_nonempty_lines(po1.clone()) == ["v2", "v3", "v4"]
+            let d1: Vec<str> = ["--ignore-config", "--simulate", "--dateafter", "20060101", "--load-info-json", "fixtures/yt-info.json"]
+            let (dc1, do1, de1) = mt_run_cli_capture(d1)?
+            assert dc1 == 0u8
+            assert de1 == ""
+            assert do1 == "[download] 2005-04-24 upload date is not in range 2006-01-01 to 9999-12-31\n"
+            let d2: Vec<str> = ["--ignore-config", "--simulate", "--datebefore", "20040101", "--load-info-json", "fixtures/yt-info.json"]
+            let (dc2, do2, _de2) = mt_run_cli_capture(d2)?
+            assert dc2 == 0u8
+            assert do2 == "[download] 2005-04-24 upload date is not in range 0001-01-01 to 2004-01-01\n"
+            let d3: Vec<str> = ["--ignore-config", "--simulate", "--print", "%(id)s", "--date", "20050424", "--load-info-json", "fixtures/yt-info.json"]
+            let (dc3, do3, _de3) = mt_run_cli_capture(d3)?
+            assert dc3 == 0u8
+            assert mt_nonempty_lines(do3.clone()) == ["jNQXAC9IVRw"]
+            let d4: Vec<str> = ["--ignore-config", "--simulate", "--date", "20050425", "--load-info-json", "fixtures/yt-info.json"]
+            let (dc4, do4, _de4) = mt_run_cli_capture(d4)?
+            assert dc4 == 0u8
+            assert do4 == "[download] 2005-04-24 upload date is not in range 2005-04-25 to 2005-04-25\n"
+        }
+    }
+}
+
+test "date filter skips playlist entries outside range" {
+    provide { std.sys.Host } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            let td = std.r#test.TempDir.with_prefix("bdlp-datepl")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let dir: str = std.r#test.TempDir.path(td)
+            let p: str = "$dir/pl.json"
+            let body: str = "{\"_type\":\"playlist\",\"id\":\"PLD\",\"title\":\"Dates\",\"webpage_url\":\"https://example.com/playlist?list=PLD\",\"extractor\":\"test\",\"extractor_key\":\"Test\",\"entries\":[{\"_type\":\"video\",\"id\":\"old\",\"title\":\"Old\",\"upload_date\":\"20050101\",\"extractor\":\"test\",\"extractor_key\":\"Test\",\"webpage_url\":\"https://example.com/old\",\"url\":\"https://example.com/old.mp4\",\"ext\":\"mp4\",\"formats\":[{\"format_id\":\"0\",\"url\":\"https://example.com/old.mp4\",\"ext\":\"mp4\"}],\"protocol\":\"https\",\"duration\":5},{\"_type\":\"video\",\"id\":\"new\",\"title\":\"New\",\"upload_date\":\"20100101\",\"extractor\":\"test\",\"extractor_key\":\"Test\",\"webpage_url\":\"https://example.com/new\",\"url\":\"https://example.com/new.mp4\",\"ext\":\"mp4\",\"formats\":[{\"format_id\":\"0\",\"url\":\"https://example.com/new.mp4\",\"ext\":\"mp4\"}],\"protocol\":\"https\",\"duration\":5}]}"
+            std.sys.Fs.write(p.clone(), std.bytes.of_str(body.clone()))?
+            let args: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--print", "%(id)s", "--dateafter", "20060101", "--load-info-json", p.clone()]
+            let (code, out, err) = mt_run_cli_capture(args)?
+            assert code == 0u8
+            assert err == ""
+            assert mt_nonempty_lines(out.clone()) == ["new"]
+        }
+    }
+}
+
+test "parse_download_sections parses ranges, chapters and errors" {
+    match mt_sections1("*0-5".clone()) {
+        .Ok(s) => {
+            assert s.active
+            assert s.ranges.len() == 1u64
+            assert s.ranges[0].start == 0.0
+            assert s.ranges[0].end == 5.0
+            assert s.ranges[0].has_end
+        },
+        .Err(_) => assert false,
+    }
+    match mt_sections1("*10:15-inf".clone()) {
+        .Ok(s) => {
+            assert s.ranges.len() == 1u64
+            assert s.ranges[0].start == 615.0
+            assert !s.ranges[0].has_end
+        },
+        .Err(_) => assert false,
+    }
+    let specs: Vec<str> = ["*1-2,3-4", "intro", "*from-url"]
+    match parse_download_sections(specs) {
+        .Ok(s) => {
+            assert s.ranges.len() == 2u64
+            assert s.chapters == ["intro"]
+            assert s.from_url
+            assert s.active
+        },
+        .Err(_) => assert false,
+    }
+    match mt_sections1("*bogus".clone()) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("Must be of the form \"*start-end\""),
+    }
+    match mt_sections1("*0--inf".clone()) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("\"-inf\" is not a valid end"),
+    }
+    match mt_sections1("[".clone()) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("invalid --download-sections regex"),
+    }
+}
+
+test "resolve_download_sections maps chapters, negative times and from-url" {
+    let info: Info = Info.new()
+    info.set("id", Json.str("vid"))
+    info.set("duration", Json.int(19))
+    let chs: Vec<Json> = []
+    let ch1: Info = Info.new()
+    ch1.set("title", Json.str("Intro"))
+    ch1.set("start_time", Json.int(0))
+    ch1.set("end_time", Json.int(5))
+    chs.push(ch1.to_json())
+    let ch2: Info = Info.new()
+    ch2.set("title", Json.str("The cool thing"))
+    ch2.set("start_time", Json.int(5))
+    ch2.set("end_time", Json.int(17))
+    chs.push(ch2.to_json())
+    info.set("chapters", Json.list(chs))
+    let s1: DownloadSections = match mt_sections1("cool".clone()) {
+        .Ok(s) => s,
+        .Err(_) => DownloadSections {},
+    }
+    let r1: Vec<DownloadRange> = resolve_download_sections(s1, info.clone())
+    assert r1.len() == 1u64
+    assert r1[0].start == 5.0
+    assert r1[0].end == 17.0
+    assert r1[0].title == "The cool thing"
+    let s2: DownloadSections = match mt_sections1("*-5-inf".clone()) {
+        .Ok(s) => s,
+        .Err(_) => DownloadSections {},
+    }
+    let r2: Vec<DownloadRange> = resolve_download_sections(s2, info.clone())
+    assert r2.len() == 1u64
+    assert r2[0].start == 14.0
+    assert !r2[0].has_end
+    let s3: DownloadSections = match mt_sections1("*from-url".clone()) {
+        .Ok(s) => s,
+        .Err(_) => DownloadSections {},
+    }
+    let r3: Vec<DownloadRange> = resolve_download_sections(s3.clone(), info.clone())
+    assert r3.len() == 0u64
+    let info2: Info = info.clone()
+    info2.set("start_time", Json.int(2))
+    info2.set("end_time", Json.int(8))
+    let r4: Vec<DownloadRange> = resolve_download_sections(s3, info2.clone())
+    assert r4.len() == 1u64
+    assert r4[0].start == 2.0
+    assert r4[0].end == 8.0
+    let s4: DownloadSections = DownloadSections {}
+    let r5: Vec<DownloadRange> = resolve_download_sections(s4, info.clone())
+    assert r5.len() == 1u64
+    assert r5[0].start == 0.0
+    assert !r5[0].has_end
+}
+
+test "download-sections prints time ranges and reports chapter mismatches" {
+    provide { std.sys.Host } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            let a1: Vec<str> = ["--ignore-config", "--simulate", "--download-sections", "*0-5", "--load-info-json", "fixtures/yt-info.json"]
+            let (c1, o1, e1) = mt_run_cli_capture(a1)?
+            assert c1 == 0u8
+            assert e1 == ""
+            assert o1.contains("[info] jNQXAC9IVRw: Downloading 1 time ranges: 0.0-5.0")
+            let a2: Vec<str> = ["--ignore-config", "--simulate", "--download-sections", "*-5-inf", "--load-info-json", "fixtures/yt-info.json"]
+            let (c2, o2, _e2) = mt_run_cli_capture(a2)?
+            assert c2 == 0u8
+            assert o2.contains("[info] jNQXAC9IVRw: Downloading 1 time ranges: 14.0-inf")
+            let a3: Vec<str> = ["--ignore-config", "--simulate", "--download-sections", "cool", "--load-info-json", "fixtures/yt-info.json"]
+            let (c3, o3, _e3) = mt_run_cli_capture(a3)?
+            assert c3 == 0u8
+            assert o3.contains("[info] jNQXAC9IVRw: Downloading 1 time ranges: 5.0-17.0")
+            let a4: Vec<str> = ["--ignore-config", "--simulate", "--download-sections", "zzz", "--load-info-json", "fixtures/yt-info.json"]
+            let (c4, o4, _e4) = mt_run_cli_capture(a4)?
+            assert c4 == 0u8
+            assert o4.contains("[info] jNQXAC9IVRw: There are no chapters matching the regex")
+            let td = std.r#test.TempDir.with_prefix("bdlp-nochapters")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let dir: str = std.r#test.TempDir.path(td)
+            let p: str = "$dir/noch.json"
+            let body: str = "{\"_type\":\"video\",\"id\":\"noch\",\"title\":\"No Chapters\",\"ext\":\"mp4\",\"duration\":10,\"extractor\":\"test\",\"extractor_key\":\"Test\",\"url\":\"https://example.com/v.mp4\",\"protocol\":\"https\",\"formats\":[{\"format_id\":\"0\",\"url\":\"https://example.com/v.mp4\",\"ext\":\"mp4\",\"protocol\":\"https\"}]}"
+            std.sys.Fs.write(p.clone(), std.bytes.of_str(body.clone()))?
+            let a5: Vec<str> = ["--ignore-config", "--simulate", "--download-sections", "intro", "--load-info-json", p.clone()]
+            let (c5, o5, _e5) = mt_run_cli_capture(a5)?
+            assert c5 == 0u8
+            assert o5.contains("[info] noch: Cannot match chapters since chapter information is unavailable")
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "download-sections cuts loopback media with ffmpeg" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-sections")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let media_path: str = "$dir/tiny.mp4"
+        let gen_args: Vec<str> = ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=3:size=64x64:rate=10", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:v", "mpeg4", "-c:a", "aac", "-shortest", media_path.clone()]
+        let gen: ProcResult = pp_run_process(gen_args)
+        if !gen.ok {
+            return
+        }
+        let media_bytes: Vec<u8> = std.sys.Fs.read(media_path.clone())?
+        let full_size: u64 = media_bytes.len()
+        assert full_size > 1000u64
+        let log_path: str = "$dir/head.txt"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let info_path: str = "$dir/info.json"
+        let body: str = mt_loop_info_body(port, "tiny".clone(), "Tiny".clone(), 3i64)
+        std.sys.Fs.write(info_path.clone(), std.bytes.of_str(body.clone()))?
+        let outdir: str = "$dir/out"
+        let got_ok: bool = scope {
+            provide { std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+                let srv = fork { mt_serve_once_bytes(listener, log_path.clone(), media_bytes.clone())? }
+                let res: Result<bool, DlpError> = try {
+                    let args: Vec<str> = ["--ignore-config", "--download-sections", "*0.5-1.5", "--load-info-json", info_path.clone(), "-o", "$outdir/tiny.%(ext)s"]
+                    let cap: Result<(u8, str, str), std.Malformed> = try mt_run_cli_capture(args)
+                    let (code, out, err) = match cap {
+                        .Ok(v) => v,
+                        .Err(_) => fail DlpError.make(.Io, "capture failed"),
+                    }
+                    assert code == 0u8
+                    assert err == ""
+                    assert out.contains("[info] tiny: Downloading 1 time ranges: 0.5-1.5")
+                    assert out.contains("[download] Destination: $outdir/tiny.mp4")
+                    true
+                }
+                let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+                assert joined.is_ok()
+                match res {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+            }
+        }
+        assert got_ok
+        let out_bytes: Vec<u8> = std.sys.Fs.read("$outdir/tiny.mp4".clone())?
+        assert out_bytes.len() > 0u64
+        assert out_bytes.len() < full_size
+    }
+}
+
+test "parse_rate_limit parses yt-dlp byte units" {
+    assert parse_rate_limit(Option.Some("50K".clone())) == Option.Some(51200u64)
+    assert parse_rate_limit(Option.Some("4.2M".clone())) == Option.Some(4404019u64)
+    assert parse_rate_limit(Option.Some("1024".clone())) == Option.Some(1024u64)
+    assert parse_rate_limit(Option.Some("1.5K".clone())) == Option.Some(1536u64)
+    assert parse_rate_limit(Option.Some("0".clone())) == Option.Some(0u64)
+    assert parse_rate_limit(Option.Some("bogus".clone())) == Option.None
+    assert parse_rate_limit(Option.Some("1e3".clone())) == Option.None
+    assert parse_rate_limit(Option.Some("1000b".clone())) == Option.None
+    assert parse_rate_limit(Option.Some("-5K".clone())) == Option.None
+    assert parse_rate_limit(Option.Some("1.5.2K".clone())) == Option.None
+    assert parse_rate_limit(Option.None) == Option.None
+}
+
+test "validate_options rejects bad dates, rate limits and sections" {
+    provide { std.sys.Host } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            let a1: Vec<str> = ["--ignore-config", "--simulate", "--dateafter", "bogus", "--load-info-json", "fixtures/yt-info.json"]
+            let (c1, _o1, e1) = mt_run_cli_capture(a1)?
+            assert c1 == 2u8
+            assert e1.contains("blood-dlp: error: Invalid date format \"bogus\"")
+            let a2: Vec<str> = ["--ignore-config", "--simulate", "--dateafter", "20050101", "--datebefore", "20040101", "--load-info-json", "fixtures/yt-info.json"]
+            let (c2, _o2, e2) = mt_run_cli_capture(a2)?
+            assert c2 == 2u8
+            assert e2.contains("Date range: \"2005-01-01 to 2004-01-01\" , the start date must be before the end date")
+            let a3: Vec<str> = ["--ignore-config", "--simulate", "--limit-rate", "bogus", "--load-info-json", "fixtures/yt-info.json"]
+            let (c3, _o3, e3) = mt_run_cli_capture(a3)?
+            assert c3 == 2u8
+            assert e3.contains("invalid rate limit \"bogus\" given")
+            let a4: Vec<str> = ["--ignore-config", "--simulate", "--limit-rate", "0", "--load-info-json", "fixtures/yt-info.json"]
+            let (c4, _o4, e4) = mt_run_cli_capture(a4)?
+            assert c4 == 2u8
+            assert e4.contains("rate limit \"0\" must be positive")
+            let a5: Vec<str> = ["--ignore-config", "--simulate", "--download-sections", "*bogus", "--load-info-json", "fixtures/yt-info.json"]
+            let (c5, _o5, e5) = mt_run_cli_capture(a5)?
+            assert c5 == 2u8
+            assert e5.contains("invalid --download-sections time range \"*bogus\". Must be of the form \"*start-end\"")
+        }
+    }
+}
+
+test "--max-downloads exits 101 and reports the limit" {
+    provide { std.sys.Host } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            let a1: Vec<str> = ["--ignore-config", "--simulate", "--max-downloads", "1", "--load-info-json", "fixtures/yt-info.json"]
+            let (c1, o1, e1) = mt_run_cli_capture(a1)?
+            assert c1 == 101u8
+            assert e1 == ""
+            assert o1.contains("[info] Maximum number of downloads reached, stopping due to --max-downloads")
+            assert o1.contains("Aborting remaining downloads")
+            let a2: Vec<str> = ["--ignore-config", "--simulate", "--dump-json", "--max-downloads", "1", "--load-info-json", "fixtures/yt-info.json"]
+            let (c2, o2, _e2) = mt_run_cli_capture(a2)?
+            assert c2 == 101u8
+            let l2: Vec<str> = mt_nonempty_lines(o2.clone())
+            assert l2.len() == 1u64
+            assert !o2.contains("Aborting remaining downloads")
+            let a3: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--max-downloads", "5", "--load-info-json", "fixtures/playlist-info.json"]
+            let (c3, _o3, _e3) = mt_run_cli_capture(a3)?
+            assert c3 == 0u8
+            let a4: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--simulate", "--max-downloads", "2", "--load-info-json", "fixtures/playlist-info.json"]
+            let (c4, o4, _e4) = mt_run_cli_capture(a4)?
+            assert c4 == 101u8
+            assert o4.contains("[info] Maximum number of downloads reached, stopping due to --max-downloads")
+        }
+    }
+}
+
+test "ytdl_make_archive_id formats extractor and id" {
+    let info: Info = Info.new()
+    info.set("id", Json.str("abc"))
+    info.set("extractor_key", Json.str("Youtube"))
+    assert ytdl_make_archive_id(info.clone()) == Option.Some("youtube abc")
+    let info2: Info = Info.new()
+    info2.set("id", Json.int(42))
+    info2.set("ie_key", Json.str("Vimeo"))
+    assert ytdl_make_archive_id(info2.clone()) == Option.Some("vimeo 42")
+    let info3: Info = Info.new()
+    info3.set("id", Json.str("x"))
+    info3.set("url", Json.str("https://www.youtube.com/watch?v=jNQXAC9IVRw"))
+    assert ytdl_make_archive_id(info3.clone()) == Option.Some("youtube x")
+    let info4: Info = Info.new()
+    info4.set("extractor_key", Json.str("Youtube"))
+    assert ytdl_make_archive_id(info4.clone()) == Option.None
+    let ydl: YoutubeDL = YoutubeDL.from_params(Info.new())
+    ydl.archive.push("youtube abc".clone())
+    assert ydl.in_download_archive(info.clone())
+    let info5: Info = Info.new()
+    info5.set("id", Json.str("new"))
+    info5.set("extractor_key", Json.str("Youtube"))
+    let old_ids: Vec<Json> = [Json.str("youtube abc")]
+    info5.set("_old_archive_ids", Json.list(old_ids))
+    assert ydl.in_download_archive(info5.clone())
+    assert !ydl.in_download_archive(info4.clone())
 }

@@ -8,10 +8,30 @@ namespace bdlp
 pub struct FileDownloader {
     pub quiet: bool = false,
     pub noprogress: bool = false,
+    pub ratelimit: u64 = 0,
 }
 
 pub fn FileDownloader.new() -> FileDownloader {
     FileDownloader {}
+}
+
+/// Sleep so that `bytes` transferred since `start_ns` stay at or below `ratelimit` bytes/sec.
+priv fn fd_slow_down(ratelimit: u64, start_ns: i64, now_ns: i64, bytes: u64) needs { std.sys.Clock } {
+    if ratelimit == 0u64 || bytes == 0u64 {
+        return
+    }
+    let elapsed_ns: i64 = now_ns - start_ns
+    if elapsed_ns <= 0i64 {
+        return
+    }
+    let need_f: f64 = bytes.to_f64() * 1_000_000_000.0 / ratelimit.to_f64()
+    let need_ns: i64 = need_f.to_i64()
+    if need_ns > elapsed_ns {
+        let sleep_ns: i64 = need_ns - elapsed_ns
+        if sleep_ns > 0i64 {
+            std.time.sleep(std.time.nanos(sleep_ns.to_u64()))
+        }
+    }
 }
 
 pub struct HttpFD {
@@ -49,6 +69,12 @@ pub fn HttpFD.with_header(fd: HttpFD, name: str, value: str) -> HttpFD {
 pub fn HttpFD.with_max_bytes(fd: HttpFD, max_bytes: u64) -> HttpFD {
     let out: HttpFD = fd.clone()
     out.max_bytes = max_bytes
+    out
+}
+
+pub fn HttpFD.with_ratelimit(fd: HttpFD, rate: u64) -> HttpFD {
+    let out: HttpFD = fd.clone()
+    out.base.ratelimit = rate
     out
 }
 
@@ -142,9 +168,10 @@ priv struct HfdPass {
 
 /// Streams one response body into `out_fd` and reports how many bytes were written plus the
 /// offset to continue from when the server capped a 206 range before the end of the resource.
-priv fn hfd_stream_pass(fd: HttpFD, move stream: HttpStream, status: u16, offset: u64, cr_start: u64, cr_end: u64, cr_total: u64, out_fd: std.os.Fd, part: str) -> HfdPass needs { HttpClient, std.sys.Fs } fails { DlpError } {
+priv fn hfd_stream_pass(fd: HttpFD, move stream: HttpStream, status: u16, offset: u64, cr_start: u64, cr_end: u64, cr_total: u64, out_fd: std.os.Fd, part: str) -> HfdPass needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     let written: u64 = 0u64
     let read_err: Option<DlpError> = Option.None
+    let start_ns: i64 = std.time.wall_ns()
     loop {
         let chunk_res: Result<StreamChunk, DlpError> = try HttpClient.read_stream(mut stream, fd.chunk_size)
         match chunk_res {
@@ -153,7 +180,10 @@ priv fn hfd_stream_pass(fd: HttpFD, move stream: HttpStream, status: u16, offset
                 if data.len() > 0u64 {
                     let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(out_fd, data.view_of())
                     match wres {
-                        .Ok(_) => written += data.len(),
+                        .Ok(_) => {
+                            written += data.len()
+                            fd_slow_down(fd.base.ratelimit, start_ns, std.time.wall_ns(), written)
+                        },
                         .Err(e) => {
                             read_err = .Some(DlpError.make(.Download, "Unable to write $part: ${std.text.show(e)}"))
                             break
@@ -185,7 +215,7 @@ priv fn hfd_stream_pass(fd: HttpFD, move stream: HttpStream, status: u16, offset
     HfdPass { written: written, next_offset: next }
 }
 
-priv fn hfd_fetch_from(fd: HttpFD, url: str, offset: u64, out_fd: std.os.Fd, part: str) -> HfdPass needs { HttpClient, std.sys.Fs } fails { DlpError } {
+priv fn hfd_fetch_from(fd: HttpFD, url: str, offset: u64, out_fd: std.os.Fd, part: str) -> HfdPass needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     let req: HttpRequest = HttpRequest.get(url.clone())
     req.max_bytes = fd.max_bytes
     req.allow_error_status = true
@@ -204,7 +234,7 @@ priv fn hfd_fetch_from(fd: HttpFD, url: str, offset: u64, out_fd: std.os.Fd, par
     hfd_stream_pass(fd, move stream, status, offset, cr_start, cr_end, cr_total, out_fd, part)?
 }
 
-pub fn HttpFD.download(fd: HttpFD, url: str, dest: str) -> u64 needs { HttpClient, std.sys.Fs } fails { DlpError } {
+pub fn HttpFD.download(fd: HttpFD, url: str, dest: str) -> u64 needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     let part: str = if fd.nopart { dest.clone() } else { "${dest}.part" }
     let resume_len: u64 = if fd.resume { hfd_part_size(part.clone()) } else { 0u64 }
     // Always send a Range request: YouTube's googlevideo throttles non-Range GETs to ~20 KB/s.
@@ -307,6 +337,12 @@ pub fn FragmentFD.with_header(fd: FragmentFD, name: str, value: str) -> Fragment
 pub fn FragmentFD.with_max_bytes(fd: FragmentFD, max_bytes: u64) -> FragmentFD {
     let out: FragmentFD = fd.clone()
     out.max_bytes = max_bytes
+    out
+}
+
+pub fn FragmentFD.with_ratelimit(fd: FragmentFD, rate: u64) -> FragmentFD {
+    let out: FragmentFD = fd.clone()
+    out.base.ratelimit = rate
     out
 }
 
@@ -747,6 +783,7 @@ priv fn hls_download_media(
     let total_written: u64 = start_written
     let reload_errors: u64 = 0u64
     let done: bool = false
+    let throttle_start: i64 = std.time.wall_ns()
     while !done {
         match current_pl.map_url.clone() {
             .Some(murl) => {
@@ -822,7 +859,10 @@ priv fn hls_download_media(
                     if data.len() > 0u64 {
                         let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(out_fd, data.view_of())
                         match wres {
-                            .Ok(_) => total_written += data.len(),
+                            .Ok(_) => {
+                                total_written += data.len()
+                                fd_slow_down(fd.base.ratelimit, throttle_start, std.time.wall_ns(), total_written - start_written)
+                            },
                             .Err(e) => fail DlpError.make(.Download, "Unable to write HLS output: ${std.text.show(e)}"),
                         }
                     }
@@ -1039,6 +1079,8 @@ pub fn FragmentFD.download_dash(fd: FragmentFD, info: Info, dest: str) -> u64 ne
     let part: str = "${dest}.part"
     let total: u64 = 0u64
     let workers: u64 = if fd.concurrent_fragments < 1u64 { 1u64 } else { fd.concurrent_fragments }
+    let throttle_start: i64 = std.time.wall_ns()
+    let fetched_total: u64 = 0u64
     let i: u64 = 0u64
     while i < urls.len() {
         let end: u64 = std.num.min<u64>(i + workers, urls.len())
@@ -1059,7 +1101,10 @@ pub fn FragmentFD.download_dash(fd: FragmentFD, info: Info, dest: str) -> u64 ne
                 if existing == 0u64 {
                     let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write(frag_path.clone(), datas[k].clone())
                     match wres {
-                        .Ok(_) => (),
+                        .Ok(_) => {
+                            fetched_total += datas[k].len()
+                            fd_slow_down(fd.base.ratelimit, throttle_start, std.time.wall_ns(), fetched_total)
+                        },
                         .Err(e) => fail DlpError.make(.Download, "Unable to write fragment $frag_path: ${std.text.show(e)}"),
                     }
                     k += 1u64

@@ -1,0 +1,1125 @@
+namespace bdlp
+
+// Tests for CLI post-processing wiring (main.blood) and the postprocessor
+// library integration (postprocessor.blood).
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn pt_run(args: Vec<str>) -> (bool, str, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(args[0].clone())
+    for i in 1..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        let ok: bool = match out.status {
+            std.sys.Exit.Code { code } => code.to_i64() == 0i64,
+            _ => false,
+        }
+        (ok, out.stdout.clone(), out.stderr.clone())
+    } catch {
+        std.sys.Nonzero { output } => (false, output.stdout.clone(), output.stderr.clone()),
+        std.sys.IoError { .. } => (false, "", ""),
+    }
+}
+
+priv fn pt_make_audio(dir: str, name: str, secs: f64) -> str needs { std.sys.Process } {
+    let path: str = "$dir/$name"
+    let (ok, _out, _err) = pt_run([
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=${std.text.show(secs)}",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "64k",
+        "-f",
+        "ipod",
+        path.clone(),
+    ])
+    assert ok
+    path
+}
+
+priv fn pt_make_video(dir: str, name: str, secs: f64) -> str needs { std.sys.Process } {
+    let path: str = "$dir/$name"
+    let (ok, _out, _err) = pt_run([
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=duration=${std.text.show(secs)}:size=64x64:rate=10",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=${std.text.show(secs)}",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "64k",
+        "-shortest",
+        path.clone(),
+    ])
+    assert ok
+    path
+}
+
+priv fn pt_make_thumb(dir: str, name: str) -> str needs { std.sys.Process } {
+    let path: str = "$dir/$name"
+    let (ok, _out, _err) = pt_run([
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=red:size=16x16",
+        "-frames:v",
+        "1",
+        path.clone(),
+    ])
+    assert ok
+    path
+}
+
+priv fn pt_ffprobe(path: str) -> Json needs { std.sys.Process } {
+    let (ok, out, _err) = pt_run(["ffprobe", "-v", "error", "-show_format", "-show_streams", "-show_chapters", "-of", "json", path.clone()])
+    if !ok {
+        return Json.Null
+    }
+    yt_parse_json(out) ?? Json.Null
+}
+
+priv fn pt_streams(probe: Json) -> Vec<Json> {
+    match jget(probe, "streams") {
+        .Some(v) => v.as_list() ?? [],
+        .None => [],
+    }
+}
+
+priv fn pt_chapters(probe: Json) -> Vec<Json> {
+    match jget(probe, "chapters") {
+        .Some(v) => v.as_list() ?? [],
+        .None => [],
+    }
+}
+
+priv fn pt_format_tags(probe: Json) -> Info {
+    let fmt: Json = jget(probe, "format") ?? Json.Null
+    match jget(fmt, "tags") {
+        .Some(v) => v.as_object() ?? Info.new(),
+        .None => Info.new(),
+    }
+}
+
+priv fn pt_has_attached_pic(probe: Json) -> bool {
+    for s in pt_streams(probe.clone()) {
+        match jget(s.clone(), "disposition") {
+            .Some(d) => if jget_int_any(d, "attached_pic") == Option.Some(1i64) {
+                return true
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+priv fn pt_has_stream_type(probe: Json, kind: str, codec: str) -> bool {
+    for s in pt_streams(probe.clone()) {
+        let ct: str = jget_str(s.clone(), "codec_type") ?? ""
+        let cn: str = jget_str(s.clone(), "codec_name") ?? ""
+        if ct == kind && (codec.len() == 0u64 || cn == codec) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pt_getfattr(path: str, name: str) -> Option<str> needs { std.sys.Process } {
+    let (ok, out, _err) = pt_run(["getfattr", "--only-values", "-n", name.clone(), path.clone()])
+    if !ok {
+        return Option.None
+    }
+    .Some(out.trim().clone())
+}
+
+priv fn pt_parse(args: Vec<str>) -> (Options, PostprocessConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { DlpError } {
+    let full: Vec<str> = ["--ignore-config"]
+    for a in args {
+        full.push(a.clone())
+    }
+    full.push("https://example.test/watch?v=test")
+    let parsed: ParseOutcome = parse_args(full.view_of())?
+    let options: Options = apply_option_defaults(parsed.options.clone(), parsed.values.clone())
+    let cfg: PostprocessConfig = postprocess_config(parsed.options.clone(), parsed.values.clone())
+    (options, cfg)
+}
+
+priv fn pt_run_chain(options: Options, cfg: PostprocessConfig, info: Info) -> Result<Info, str> needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let ydl: YoutubeDL = YoutubeDL.new(options.clone())
+    run_post_processors(ydl, options.clone(), cfg.clone(), mut info.clone())
+}
+
+priv fn pt_video_info(path: str, ext: str, id: str) -> Info {
+    let info: Info = Info.new()
+    info.set("id", Json.str(id.clone()))
+    info.set("title", Json.str("Test Title"))
+    info.set("uploader", Json.str("Test Uploader"))
+    info.set("upload_date", Json.str("20250102"))
+    info.set("description", Json.str("Test description"))
+    info.set("webpage_url", Json.str("https://example.test/watch?v=$id"))
+    info.set("extractor", Json.str("generic"))
+    info.set("extractor_key", Json.str("Generic"))
+    info.set("ext", Json.str(ext.clone()))
+    info.set("format", Json.str("0 - 64x64 (tiny)"))
+    info.set("format_id", Json.str("0"))
+    info.set("vcodec", Json.str("h264"))
+    info.set("acodec", Json.str("aac"))
+    info.set("duration", Json.int(4i64))
+    info.set("filepath", Json.str(path.clone()))
+    info.set("_filename", Json.str(path.clone()))
+    info
+}
+
+priv fn pt_audio_info(path: str, ext: str, id: str) -> Info {
+    let info: Info = Info.new()
+    info.set("id", Json.str(id.clone()))
+    info.set("title", Json.str("Test Title"))
+    info.set("uploader", Json.str("Test Uploader"))
+    info.set("upload_date", Json.str("20250102"))
+    info.set("description", Json.str("Test description"))
+    info.set("webpage_url", Json.str("https://example.test/watch?v=$id"))
+    info.set("extractor", Json.str("generic"))
+    info.set("extractor_key", Json.str("Generic"))
+    info.set("ext", Json.str(ext.clone()))
+    info.set("format", Json.str("140 - audio only (tiny)"))
+    info.set("format_id", Json.str("140"))
+    info.set("vcodec", Json.str("none"))
+    info.set("acodec", Json.str("aac"))
+    info.set("duration", Json.int(1i64))
+    info.set("filepath", Json.str(path.clone()))
+    info.set("_filename", Json.str(path.clone()))
+    info
+}
+
+priv fn pt_with_sponsor_chapters(info: Info, segments: Vec<Info>) -> Info {
+    let out: Info = info.clone()
+    let seg_json: Vec<Json> = []
+    for s in segments {
+        seg_json.push(s.to_json())
+    }
+    out.set("sponsor_segments", Json.list(seg_json))
+    let pp: SponsorBlockPP = SponsorBlockPP.new(Option.None, SponsorBlockPP.default_categories(), Option.None)
+    let res: Result<(Vec<str>, Info), DlpError> = try SponsorBlockPP.run_full(pp, mut out.clone())
+    match res {
+        .Ok((_files, ni)) => ni,
+        .Err(_) => {
+            assert false
+            out
+        },
+    }
+}
+
+priv fn pt_sponsor_seg(start: f64, end: f64, cat: str, action: str, duration: f64) -> Info {
+    let seg: Info = Info.new()
+    seg.set("segment", Json.list([Json.num(pp_num_text(start)), Json.num(pp_num_text(end))]))
+    seg.set("category", Json.str(cat.clone()))
+    seg.set("actionType", Json.str(action.clone()))
+    seg.set("videoDuration", Json.num(pp_num_text(duration)))
+    seg
+}
+
+// ---------------------------------------------------------------------------
+// Option resolution
+// ---------------------------------------------------------------------------
+
+test "postprocess options: extract audio default format and keep-video" {
+    provide { std.sys.Host } {
+        let (o1, _c1) = pt_parse(["-x", "--audio-format", "mp3"])?
+        assert o1.extractaudio
+        assert o1.audioformat == "mp3"
+        assert o1.format == Option.Some("bestaudio/best")
+        let (o2, _c2) = pt_parse(["-x", "-k", "-f", "18"])?
+        assert o2.format == Option.Some("18")
+        let (o3, _c3) = pt_parse(["-x", "-k"])?
+        assert o3.format == Option.None
+        let (o4, _c4) = pt_parse(["--audio-format", "mp3"])?
+        assert o4.format == Option.None
+    }
+}
+
+test "postprocess options: embed-subs implies write-subs" {
+    provide { std.sys.Host } {
+        let (o1, c1) = pt_parse(["--embed-subs"])?
+        assert o1.write_subs
+        assert !c1.already_have_subtitle
+        assert c1.keep_subs
+        let (o2, c2) = pt_parse(["--embed-subs", "--write-subs"])?
+        assert o2.write_subs
+        assert c2.already_have_subtitle
+        let (o3, c3) = pt_parse(["--embed-subs", "--write-auto-subs"])?
+        assert !o3.write_subs
+        assert o3.write_auto_subs
+        assert !c3.already_have_subtitle
+        let (o4, c4) = pt_parse(["--embed-subs", "--compat-options", "no-keep-subs"])?
+        assert !o4.write_subs
+        assert !c4.keep_subs
+    }
+}
+
+test "postprocess options: embed metadata, chapters and info-json defaults" {
+    provide { std.sys.Host } {
+        let (o1, c1) = pt_parse(["--embed-metadata"])?
+        assert o1.addmetadata
+        assert o1.addchapters
+        assert c1.add_chapters
+        assert c1.embed_infojson == "if_exists"
+        let (o2, c2) = pt_parse(["--embed-metadata", "--no-embed-chapters", "--no-embed-info-json"])?
+        assert o2.addmetadata
+        assert !o2.addchapters
+        assert !c2.add_chapters
+        assert c2.embed_infojson == "never"
+        let (_o3, c3) = pt_parse(["--embed-chapters"])?
+        assert c3.add_chapters
+        assert c3.embed_infojson == "never"
+        let (_o4, c4) = pt_parse(["--embed-info-json"])?
+        assert !c4.add_chapters
+        assert c4.embed_infojson == "always"
+        let (_o5, c5) = pt_parse(["--embed-metadata", "--embed-info-json"])?
+        assert c5.embed_infojson == "always"
+        let (_o6, c6) = pt_parse(["--sponsorblock-mark", "sponsor"])?
+        assert c6.add_chapters
+        let (_o7, c7) = pt_parse(["--sponsorblock-remove", "sponsor"])?
+        assert !c7.add_chapters
+    }
+}
+
+test "postprocess options: sponsorblock and remux/recode conflicts" {
+    provide { std.sys.Host } {
+        let (o1, _c1) = pt_parse(["--sponsorblock-mark", "sponsor", "--no-sponsorblock"])?
+        assert !o1.sponsorblock
+        assert o1.sponsorblock_mark.len() == 0u64
+        assert o1.sponsorblock_remove.len() == 0u64
+        let (o2, _c2) = pt_parse(["--sponsorblock-mark", "sponsor,intro", "--sponsorblock-remove", "outro"])?
+        assert o2.sponsorblock
+        assert o2.sponsorblock_mark.len() == 2u64
+        assert o2.sponsorblock_remove.len() == 1u64
+        assert o2.sponsorblock_mark.contains("sponsor")
+        assert o2.sponsorblock_mark.contains("intro")
+        let (_o3, c3) = pt_parse(["--remux-video", "mkv", "--recode-video", "mp4"])?
+        assert c3.recode_video == Option.Some("mp4")
+        assert c3.remux_video == Option.None
+        let (_o4, c4) = pt_parse(["--remux-video", "mkv"])?
+        assert c4.remux_video == Option.Some("mkv")
+        assert c4.recode_video == Option.None
+    }
+}
+
+test "postprocess options: exec stages and unsafe validation" {
+    provide { std.sys.Host } {
+        let (o1, _c1) = pt_parse(["--exec", "echo hi"])?
+        assert exec_commands_for_when(o1.clone(), "after_move") == ["echo hi"]
+        assert exec_commands_for_when(o1.clone(), "post_process").len() == 0u64
+        let (o2, _c2) = pt_parse(["--exec", "post_process:echo pp", "--exec", "echo move"])?
+        assert exec_commands_for_when(o2.clone(), "post_process") == ["echo pp"]
+        assert exec_commands_for_when(o2.clone(), "after_move") == ["echo move"]
+        let ydl: YoutubeDL = YoutubeDL.new(o2.clone())
+        match validate_exec_commands(ydl.clone(), o2.clone()) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        let (o3, _c3) = pt_parse(["--exec", "echo %(id)s"])?
+        let ydl3: YoutubeDL = YoutubeDL.new(o3.clone())
+        match validate_exec_commands(ydl3, o3) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("Unsafe conversion"),
+        }
+        let (o4, _c4) = pt_parse(["--exec", "echo %(id)q"])?
+        let ydl4: YoutubeDL = YoutubeDL.new(o4.clone())
+        match validate_exec_commands(ydl4, o4) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FFmpegExtractAudio / FFmpegVideoRemuxer / FFmpegVideoConvertor
+// ---------------------------------------------------------------------------
+
+test "postprocess: extract audio mp3 converts and removes original" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-x")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let src: str = pt_make_audio(dir.clone(), "audio.m4a", 1.0)
+        let info: Info = pt_audio_info(src.clone(), "m4a", "vid1")
+        let (options, cfg) = pt_parse(["-x", "--audio-format", "mp3", "--audio-quality", "5"])?
+        let res: Result<Info, str> = pt_run_chain(options, cfg, info)
+        let out_info: Info = match res {
+            .Ok(i) => i,
+            .Err(_) => {
+                assert false
+                Info.new()
+            },
+        }
+        let new_fp: str = pp_info_str(out_info.clone(), "filepath") ?? ""
+        assert new_fp.ends_with(".mp3")
+        assert path_exists(new_fp.clone())
+        assert !path_exists(src.clone())
+        assert (pp_info_str(out_info.clone(), "ext") ?? "") == "mp3"
+        let probe: Json = pt_ffprobe(new_fp.clone())
+        let fmt: Json = jget(probe, "format") ?? Json.Null
+        assert (jget_str(fmt, "format_name") ?? "").contains("mp3")
+    }
+}
+
+test "postprocess: extract audio with keep-video keeps original" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-xk")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let src: str = pt_make_audio(dir.clone(), "audio.m4a", 1.0)
+        let info: Info = pt_audio_info(src.clone(), "m4a", "vid1")
+        let (options, cfg) = pt_parse(["-x", "--audio-format", "mp3", "-k"])?
+        let res: Result<Info, str> = pt_run_chain(options, cfg, info)
+        let out_info: Info = match res {
+            .Ok(i) => i,
+            .Err(_) => {
+                assert false
+                Info.new()
+            },
+        }
+        let new_fp: str = pp_info_str(out_info.clone(), "filepath") ?? ""
+        assert new_fp.ends_with(".mp3")
+        assert path_exists(new_fp.clone())
+        assert path_exists(src.clone())
+    }
+}
+
+test "postprocess: remux video to mkv and recode video to mkv" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-remux")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let src1: str = pt_make_video(dir.clone(), "remux.mp4", 1.0)
+        let info1: Info = pt_video_info(src1.clone(), "mp4", "vid1")
+        let (o1, c1) = pt_parse(["--remux-video", "mkv"])?
+        let res1: Result<Info, str> = pt_run_chain(o1, c1, info1)
+        let out1: Info = match res1 {
+            .Ok(i) => i,
+            .Err(_) => {
+                assert false
+                Info.new()
+            },
+        }
+        let fp1: str = pp_info_str(out1.clone(), "filepath") ?? ""
+        assert fp1.ends_with(".mkv")
+        assert path_exists(fp1.clone())
+        assert !path_exists(src1.clone())
+        let probe1: Json = pt_ffprobe(fp1.clone())
+        let fmt1: Json = jget(probe1.clone(), "format") ?? Json.Null
+        assert (jget_str(fmt1, "format_name") ?? "").contains("matroska")
+        assert pt_has_stream_type(probe1, "video", "h264")
+
+        let src2: str = pt_make_video(dir.clone(), "recode.mp4", 1.0)
+        let info2: Info = pt_video_info(src2.clone(), "mp4", "vid2")
+        let (o2, c2) = pt_parse(["--recode-video", "mkv"])?
+        let res2: Result<Info, str> = pt_run_chain(o2, c2, info2)
+        let out2: Info = match res2 {
+            .Ok(i) => i,
+            .Err(_) => {
+                assert false
+                Info.new()
+            },
+        }
+        let fp2: str = pp_info_str(out2.clone(), "filepath") ?? ""
+        assert fp2.ends_with(".mkv")
+        assert path_exists(fp2.clone())
+        assert !path_exists(src2.clone())
+        let probe2: Json = pt_ffprobe(fp2.clone())
+        assert pt_has_stream_type(probe2, "video", "h264")
+    }
+}
+
+test "postprocess: remux with keep-video keeps source" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-remuxk")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let src: str = pt_make_video(dir.clone(), "keep.mp4", 1.0)
+        let info: Info = pt_video_info(src.clone(), "mp4", "vid1")
+        let (options, cfg) = pt_parse(["--remux-video", "mkv", "-k"])?
+        let res: Result<Info, str> = pt_run_chain(options, cfg, info)
+        let out_info: Info = match res {
+            .Ok(i) => i,
+            .Err(_) => {
+                assert false
+                Info.new()
+            },
+        }
+        let fp: str = pp_info_str(out_info.clone(), "filepath") ?? ""
+        assert fp.ends_with(".mkv")
+        assert path_exists(fp.clone())
+        assert path_exists(src.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EmbedThumbnail / EmbedSubtitle / Metadata
+// ---------------------------------------------------------------------------
+
+test "postprocess: embed thumbnail in mp4 and mp3" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-thumb")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let src: str = pt_make_video(dir.clone(), "thumb.mp4", 1.0)
+        let thumb: str = pt_make_thumb(dir.clone(), "cover.jpg")
+        let info: Info = pt_video_info(src.clone(), "mp4", "vid1")
+        let t0: Info = Info.new()
+        t0.set("id", Json.str("0"))
+        t0.set("url", Json.str("https://example.test/cover.jpg"))
+        t0.set("filepath", Json.str(thumb.clone()))
+        info.set("thumbnails", Json.list([t0.to_json()]))
+        let (o1, c1) = pt_parse(["--embed-thumbnail"])?
+        let res1: Result<Info, str> = pt_run_chain(o1, c1, info.clone())
+        let out1: Info = match res1 {
+            .Ok(i) => i,
+            .Err(_) => {
+                assert false
+                Info.new()
+            },
+        }
+        let fp1: str = pp_info_str(out1.clone(), "filepath") ?? ""
+        assert fp1 == src.clone()
+        assert !path_exists(thumb.clone())
+        let probe1: Json = pt_ffprobe(fp1.clone())
+        assert pt_has_attached_pic(probe1)
+
+        let src2: str = pt_make_audio(dir.clone(), "cover.m4a", 1.0)
+        let thumb2: str = pt_make_thumb(dir.clone(), "cover2.jpg")
+        let info2: Info = pt_audio_info(src2.clone(), "m4a", "vid2")
+        let t2: Info = Info.new()
+        t2.set("id", Json.str("0"))
+        t2.set("url", Json.str("https://example.test/cover2.jpg"))
+        t2.set("filepath", Json.str(thumb2.clone()))
+        info2.set("thumbnails", Json.list([t2.to_json()]))
+        let (o2, c2) = pt_parse(["-x", "--audio-format", "mp3", "--embed-thumbnail"])?
+        let res2: Result<Info, str> = pt_run_chain(o2, c2, info2)
+        let out2: Info = match res2 {
+            .Ok(i) => i,
+            .Err(_) => {
+                assert false
+                Info.new()
+            },
+        }
+        let fp2: str = pp_info_str(out2.clone(), "filepath") ?? ""
+        assert fp2.ends_with(".mp3")
+        assert path_exists(fp2.clone())
+        assert !path_exists(thumb2.clone())
+        let probe2: Json = pt_ffprobe(fp2.clone())
+        assert pt_has_stream_type(probe2.clone(), "audio", "mp3")
+        assert pt_has_attached_pic(probe2)
+    }
+}
+
+test "postprocess: embed thumbnail keeps file with write-thumbnail" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-thumbk")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let src: str = pt_make_video(dir.clone(), "thumbk.mp4", 1.0)
+        let thumb: str = pt_make_thumb(dir.clone(), "coverk.jpg")
+        let info: Info = pt_video_info(src.clone(), "mp4", "vid1")
+        let t0: Info = Info.new()
+        t0.set("id", Json.str("0"))
+        t0.set("url", Json.str("https://example.test/coverk.jpg"))
+        t0.set("filepath", Json.str(thumb.clone()))
+        info.set("thumbnails", Json.list([t0.to_json()]))
+        let (options, cfg) = pt_parse(["--embed-thumbnail", "--write-thumbnail"])?
+        let res: Result<Info, str> = pt_run_chain(options, cfg, info)
+        match res {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        assert path_exists(thumb.clone())
+    }
+}
+
+test "postprocess: embed metadata and chapters" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-meta")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let src: str = pt_make_video(dir.clone(), "meta.mp4", 2.0)
+        let info: Info = pt_video_info(src.clone(), "mp4", "vid1")
+        let ch1: Info = Info.new()
+        ch1.set("start_time", Json.int(0i64))
+        ch1.set("end_time", Json.int(1i64))
+        ch1.set("title", Json.str("Intro"))
+        let ch2: Info = Info.new()
+        ch2.set("start_time", Json.int(1i64))
+        ch2.set("end_time", Json.int(2i64))
+        ch2.set("title", Json.str("Outro"))
+        info.set("chapters", Json.list([ch1.to_json(), ch2.to_json()]))
+        let (options, cfg) = pt_parse(["--embed-metadata", "--embed-chapters"])?
+        let res: Result<Info, str> = pt_run_chain(options, cfg, info)
+        match res {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        let probe: Json = pt_ffprobe(src.clone())
+        let tags: Info = pt_format_tags(probe.clone())
+        assert (pp_info_str(tags.clone(), "title") ?? "") == "Test Title"
+        assert (pp_info_str(tags.clone(), "artist") ?? "") == "Test Uploader"
+        assert (pp_info_str(tags.clone(), "date") ?? "") == "20250102"
+        assert (pp_info_str(tags.clone(), "description") ?? "") == "Test description"
+        let chapters: Vec<Json> = pt_chapters(probe)
+        assert chapters.len() == 2u64
+        let c0_tags: Json = jget(chapters[0].clone(), "tags") ?? Json.Null
+        assert (jget_str(c0_tags, "title") ?? "") == "Intro"
+        let c1_tags: Json = jget(chapters[1].clone(), "tags") ?? Json.Null
+        assert (jget_str(c1_tags, "title") ?? "") == "Outro"
+    }
+}
+
+test "postprocess: embed info-json into mkv attaches and removes generated file" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-infojson")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let src: str = pt_make_video(dir.clone(), "info.mp4", 1.0)
+        let info: Info = pt_video_info(src.clone(), "mp4", "vid1")
+        let (options, cfg) = pt_parse(["--remux-video", "mkv", "--embed-info-json"])?
+        let res: Result<Info, str> = pt_run_chain(options, cfg, info)
+        let out_info: Info = match res {
+            .Ok(i) => i,
+            .Err(_) => {
+                assert false
+                Info.new()
+            },
+        }
+        let fp: str = pp_info_str(out_info.clone(), "filepath") ?? ""
+        assert fp.ends_with(".mkv")
+        assert path_exists(fp.clone())
+        let info_json_path: str = "$dir/info.info.json"
+        assert !path_exists(info_json_path.clone())
+        let probe: Json = pt_ffprobe(fp.clone())
+        let found_attachment: bool = false
+        for s in pt_streams(probe) {
+            let ct: str = jget_str(s.clone(), "codec_type") ?? ""
+            if ct == "attachment" {
+                let tags: Json = jget(s.clone(), "tags") ?? Json.Null
+                if (jget_str(tags.clone(), "filename") ?? "") == "info.json" {
+                    assert (jget_str(tags, "mimetype") ?? "") == "application/json"
+                    found_attachment = true
+                }
+            }
+        }
+        assert found_attachment
+    }
+}
+
+test "postprocess: embed subtitles into mp4 and keep with write-subs" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-sub")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let src: str = pt_make_video(dir.clone(), "sub.mp4", 1.0)
+        let sub_path: str = "$dir/sub.en.vtt"
+        let vtt: str = "WEBVTT\n\n00:00:00.000 --> 00:00:00.500\nhello\n"
+        std.sys.write_text(sub_path.clone(), vtt.clone())?
+        let info: Info = pt_video_info(src.clone(), "mp4", "vid1")
+        let sub: Info = Info.new()
+        sub.set("ext", Json.str("vtt"))
+        sub.set("filepath", Json.str(sub_path.clone()))
+        sub.set("name", Json.str("English"))
+        let subs: Info = Info.new()
+        subs.set("en", sub.to_json())
+        info.set("requested_subtitles", subs.to_json())
+        let (o1, c1) = pt_parse(["--embed-subs"])?
+        let res1: Result<Info, str> = pt_run_chain(o1, c1, info.clone())
+        match res1 {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        assert !path_exists(sub_path.clone())
+        let probe1: Json = pt_ffprobe(src.clone())
+        assert pt_has_stream_type(probe1, "subtitle", "mov_text")
+
+        let src2: str = pt_make_video(dir.clone(), "sub2.mp4", 1.0)
+        let sub2_path: str = "$dir/sub2.en.vtt"
+        std.sys.write_text(sub2_path.clone(), vtt.clone())?
+        let info2: Info = pt_video_info(src2.clone(), "mp4", "vid2")
+        let sub2: Info = Info.new()
+        sub2.set("ext", Json.str("vtt"))
+        sub2.set("filepath", Json.str(sub2_path.clone()))
+        sub2.set("name", Json.str("English"))
+        let subs2: Info = Info.new()
+        subs2.set("en", sub2.to_json())
+        info2.set("requested_subtitles", subs2.to_json())
+        let (o2, c2) = pt_parse(["--embed-subs", "--write-subs"])?
+        let res2: Result<Info, str> = pt_run_chain(o2, c2, info2)
+        match res2 {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        assert path_exists(sub2_path.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SponsorBlock / ModifyChapters
+// ---------------------------------------------------------------------------
+
+test "sponsorblock: segment url, fetch and chapter conversion" {
+    provide { std.sys.Host } {
+        let (options, _cfg) = pt_parse(["--sponsorblock-mark", "sponsor", "--sponsorblock-remove", "intro"])?
+        let info: Info = pt_video_info("/tmp/none.mp4", "mp4", "vid1")
+        info.set("extractor", Json.str("youtube"))
+        info.set("extractor_key", Json.str("Youtube"))
+        info.set("duration", Json.int(4i64))
+        let cats: Vec<str> = []
+        for c in options.sponsorblock_mark.clone() {
+            cats.push(c.clone())
+        }
+        for c in options.sponsorblock_remove.clone() {
+            if !cats.contains(c.clone()) {
+                cats.push(c.clone())
+            }
+        }
+        let sb: SponsorBlockPP = SponsorBlockPP.new(Option.None, cats, options.sponsorblock_api.clone())
+        let url_opt: Option<str> = sponsorblock_segments_url(info.clone(), sb)
+        let url: str = match url_opt {
+            .Some(u) => u,
+            .None => {
+                assert false
+                ""
+            },
+        }
+        let vid_hash: str = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("vid1")))
+        assert url.contains("/api/skipSegments/${vid_hash[0..4]}")
+        assert url.contains("service=YouTube")
+        assert url.contains("categories=")
+        assert url.contains("sponsor")
+        assert url.contains("intro")
+        assert url.contains("actionTypes=")
+
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        let body: str = "[{\"videoID\": \"vid1\", \"segments\": [{\"segment\": [1.0, 2.0], \"category\": \"sponsor\", \"actionType\": \"skip\", \"videoDuration\": 4.0, \"UUID\": \"u1\"}]}]"
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Prefix { prefix: "/api/skipSegments/" }, 200u16, body.clone())
+            let ydl: YoutubeDL = YoutubeDL.new(options.clone())
+            let res: Result<Info, str> = run_sponsorblock_stage(ydl, options.clone(), mut info.clone())
+            let out_info: Info = match res {
+                .Ok(i) => i,
+                .Err(_) => {
+                    assert false
+                    Info.new()
+                },
+            }
+            let segs: Vec<Json> = pp_info_list(out_info.clone(), "sponsor_segments")
+            assert segs.len() == 1u64
+            let chaps: Vec<Info> = pp_info_chapter_list(out_info.clone(), "sponsorblock_chapters")
+            assert chaps.len() == 1u64
+            assert (pp_info_str(chaps[0].clone(), "category") ?? "") == "sponsor"
+            assert (pp_info_str(chaps[0].clone(), "title") ?? "") == "Sponsor"
+        }
+    }
+}
+
+test "sponsorblock: mark adds chapters and embeds them" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-sbmark")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let src: str = pt_make_video(dir.clone(), "sb.mp4", 4.0)
+        let base: Info = pt_video_info(src.clone(), "mp4", "vid1")
+        base.set("duration", Json.num("4"))
+        let info: Info = pt_with_sponsor_chapters(base, [pt_sponsor_seg(1.0, 2.0, "sponsor", "skip", 4.0)])
+        let (options, cfg) = pt_parse(["--sponsorblock-mark", "sponsor", "--sponsorblock-chapter-title", "[SB]: %(category_names)l", "--embed-chapters"])?
+        let res: Result<Info, str> = pt_run_chain(options, cfg, info)
+        let out_info: Info = match res {
+            .Ok(i) => i,
+            .Err(_) => {
+                assert false
+                Info.new()
+            },
+        }
+        let chapters: Vec<Info> = pp_info_chapter_list(out_info.clone(), "chapters")
+        let saw_sb: bool = false
+        for c in chapters {
+            let title: str = pp_info_str(c.clone(), "title") ?? ""
+            if title == "[SB]: Sponsor" {
+                saw_sb = true
+            }
+        }
+        assert saw_sb
+        let probe: Json = pt_ffprobe(src.clone())
+        let probe_chaps: Vec<Json> = pt_chapters(probe)
+        let saw_probe_sb: bool = false
+        for c in probe_chaps {
+            let tags: Json = jget(c.clone(), "tags") ?? Json.Null
+            if (jget_str(tags, "title") ?? "") == "[SB]: Sponsor" {
+                saw_probe_sb = true
+            }
+        }
+        assert saw_probe_sb
+    }
+}
+
+test "sponsorblock: remove cuts the file" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-sbcut")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let src: str = pt_make_video(dir.clone(), "cut.mp4", 4.0)
+        let base: Info = pt_video_info(src.clone(), "mp4", "vid1")
+        base.set("duration", Json.num("4"))
+        let info: Info = pt_with_sponsor_chapters(base, [pt_sponsor_seg(1.5, 2.5, "sponsor", "skip", 4.0)])
+        let (options, cfg) = pt_parse(["--sponsorblock-remove", "sponsor"])?
+        let res: Result<Info, str> = pt_run_chain(options, cfg, info)
+        let out_info: Info = match res {
+            .Ok(i) => i,
+            .Err(_) => {
+                assert false
+                Info.new()
+            },
+        }
+        let fp: str = pp_info_str(out_info.clone(), "filepath") ?? ""
+        assert path_exists(fp.clone())
+        assert !path_exists("$dir/cut.uncut.mp4")
+        let probe: Json = pt_ffprobe(fp.clone())
+        let fmt: Json = jget(probe, "format") ?? Json.Null
+        let dur: f64 = jget_f64_any(fmt, "duration") ?? 0.0
+        assert dur > 2.5 && dur < 3.5
+        let chaps: Vec<Info> = pp_info_chapter_list(out_info.clone(), "chapters")
+        let saw_sponsor: bool = false
+        for c in chaps {
+            if (pp_info_str(c.clone(), "title") ?? "") == "Sponsor" {
+                saw_sponsor = true
+            }
+        }
+        assert !saw_sponsor
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exec / XAttrMetadata
+// ---------------------------------------------------------------------------
+
+test "postprocess: exec post_process runs before after_move" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-exec")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let src: str = pt_make_video(dir.clone(), "my video.mp4", 1.0)
+        let log_path: str = "$dir/log.txt"
+        let info: Info = pt_video_info(src.clone(), "mp4", "vid1")
+        let cmd1: str = "post_process:printf 'POST [%s]\\n' {} >> $dir/log.txt"
+        let cmd2: str = "after_move:printf 'MOVE [%s]\\n' {} >> $dir/log.txt"
+        let (options, cfg) = pt_parse(["--exec", cmd1.clone(), "--exec", cmd2.clone()])?
+        let res: Result<Info, str> = pt_run_chain(options, cfg, info)
+        let out_info: Info = match res {
+            .Ok(i) => i,
+            .Err(_) => {
+                assert false
+                Info.new()
+            },
+        }
+        let log: str = std.sys.Fs.read_text(log_path.clone())?
+        let lines: Vec<str> = log.lines()
+        assert lines.len() == 2u64
+        assert lines[0].starts_with("POST [")
+        assert lines[0].contains("my video.mp4")
+        assert lines[1].starts_with("MOVE [")
+        let out_fp: str = pp_info_str(out_info.clone(), "filepath") ?? ""
+        assert lines[1].contains(out_fp.clone())
+        assert out_fp.starts_with("/")
+    }
+}
+
+test "postprocess: exec field template, quoting and failure" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-execcmd")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let src: str = pt_make_video(dir.clone(), "exec.mp4", 1.0)
+        let info: Info = pt_video_info(src.clone(), "mp4", "id with space")
+        let (options, cfg) = pt_parse(["--exec", "echo %(id)q > $dir/id.txt"])?
+        let res: Result<Info, str> = pt_run_chain(options, cfg, info.clone())
+        match res {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        let written: str = std.sys.Fs.read_text("$dir/id.txt".clone())?
+        assert written.trim() == "id with space"
+
+        let (o2, c2) = pt_parse(["--exec", "false"])?
+        let res2: Result<Info, str> = pt_run_chain(o2, c2, info.clone())
+        match res2 {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("Command returned error code 1"),
+        }
+    }
+}
+
+test "postprocess: relative filepath resolves to absolute" {
+    provide { std.sys.Host } {
+        let rel: str = pp_abspath("relative.mp4")
+        assert rel.starts_with("/")
+        assert rel.ends_with("/relative.mp4")
+        assert pp_abspath("/tmp/absolute.mp4") == "/tmp/absolute.mp4"
+    }
+}
+
+test "postprocess: xattrs write dublin core metadata" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-xattr")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let src: str = pt_make_video(dir.clone(), "xattr.mp4", 1.0)
+        let info: Info = pt_video_info(src.clone(), "mp4", "vid1")
+        let (options, cfg) = pt_parse(["--xattrs"])?
+        let res: Result<Info, str> = pt_run_chain(options, cfg, info)
+        match res {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        assert pt_getfattr(src.clone(), "user.dublincore.title") == Option.Some("Test Title")
+        assert pt_getfattr(src.clone(), "user.dublincore.date") == Option.Some("2025-01-02")
+        assert pt_getfattr(src.clone(), "user.dublincore.contributor") == Option.Some("Test Uploader")
+        assert pt_getfattr(src.clone(), "user.dublincore.description") == Option.Some("Test description")
+        assert pt_getfattr(src.clone(), "user.xdg.referrer.url") == Option.Some("https://example.test/watch?v=vid1")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thumbnail and subtitle writers (local HTTP)
+// ---------------------------------------------------------------------------
+
+priv fn pt_read_head(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+        let s: str = buf.to_str() ?? ""
+        if s.contains("\r\n\r\n") {
+            return s
+        }
+        if got == 0u64 {
+            return s
+        }
+    }
+}
+
+priv fn pt_serve_once(listener: std.os.Fd, content_type: str, body: Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let _head: str = pt_read_head(conn)?
+    let head: str = "HTTP/1.1 200 OK\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(head.clone())
+    out.push_bytes(body.view_of())
+    std.sys.Net.send(conn, out.view_of())?
+}
+
+test "write_subtitles_full records filepath and converted ext" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-subw")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let vtt: str = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhello subs\n"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let sub_url: str = "http://127.0.0.1:$port/subs.en.vtt"
+        let params: Info = Info.new()
+        params.set("outtmpl", Json.str("$dir/video.%(ext)s"))
+        params.set("writesubtitles", Json.bool(true))
+        params.set("overwrites", Json.bool(true))
+        let ydl: YoutubeDL = YoutubeDL.from_params(params)
+        let info: Info = Info.new()
+        info.set("id", Json.str("vid"))
+        info.set("title", Json.str("T"))
+        info.set("ext", Json.str("mp4"))
+        let sub: Info = Info.new()
+        sub.set("ext", Json.str("vtt"))
+        sub.set("url", Json.str(sub_url.clone()))
+        let req_subs: Info = Info.new()
+        req_subs.set("en", sub.to_json())
+        info.set("requested_subtitles", req_subs.to_json())
+        let (options, _cfg) = pt_parse(["--write-subs", "--convert-subs", "srt"])?
+        let got: bool = scope {
+            let srv = fork { pt_serve_once(listener, "text/vtt", std.bytes.of_str(vtt.clone()))? }
+            let r: Result<Info, str> = write_subtitles_full(ydl.clone(), options.clone(), info.clone())
+            let ok: bool = match r {
+                .Ok(out) => {
+                    let updated: Info = match out.get("requested_subtitles") {
+                        .Some(v) => v.as_object() ?? Info.new(),
+                        .None => Info.new(),
+                    }
+                    let en: Info = match updated.get("en") {
+                        .Some(v) => v.as_object() ?? Info.new(),
+                        .None => Info.new(),
+                    }
+                    let fp: str = pp_info_str(en.clone(), "filepath") ?? ""
+                    let ext: str = pp_info_str(en.clone(), "ext") ?? ""
+                    assert ext == "srt"
+                    assert fp.ends_with("video.en.srt")
+                    assert path_exists(fp.clone())
+                    true
+                },
+                .Err(_) => false,
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            ok
+        }
+        assert got
+        assert path_exists("$dir/video.en.srt".clone())
+        assert !path_exists("$dir/video.en.vtt".clone())
+    }
+}
+
+test "write_thumbnails downloads best thumbnail and falls back on 404" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-thumbw")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let params: Info = Info.new()
+        params.set("outtmpl", Json.str("$dir/video.%(ext)s"))
+        let ydl: YoutubeDL = YoutubeDL.from_params(params)
+        let info: Info = Info.new()
+        info.set("id", Json.str("vid"))
+        info.set("ext", Json.str("mp4"))
+        let t0: Info = Info.new()
+        t0.set("id", Json.str("0"))
+        t0.set("url", Json.str("https://example.test/mq.jpg"))
+        let t1: Info = Info.new()
+        t1.set("id", Json.str("1"))
+        t1.set("url", Json.str("https://example.test/hq.jpg"))
+        info.set("thumbnails", Json.list([t0.to_json(), t1.to_json()]))
+        let (options, _cfg) = pt_parse(["--embed-thumbnail"])?
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            http.ClientStubCtrl.on_get("/hq.jpg", 404u16, "")
+            http.ClientStubCtrl.on_get("/mq.jpg", 200u16, "JPGDATA")
+            let res: Result<Info, str> = write_thumbnails(ydl.clone(), options.clone(), info.clone())
+            let out_info: Info = match res {
+                .Ok(i) => i,
+                .Err(_) => {
+                    assert false
+                    Info.new()
+                },
+            }
+            let thumbs: Vec<Info> = pp_info_chapter_list(out_info.clone(), "thumbnails")
+            assert thumbs.len() == 2u64
+            let fp1: str = pp_info_str(thumbs[1].clone(), "filepath") ?? ""
+            assert fp1.len() == 0u64
+            let fp0: str = pp_info_str(thumbs[0].clone(), "filepath") ?? ""
+            assert fp0.ends_with("video.jpg")
+            assert path_exists(fp0.clone())
+            let body: str = std.sys.Fs.read_text(fp0.clone())?
+            assert body == "JPGDATA"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end CLI: local HTTP download + post-processing
+// ---------------------------------------------------------------------------
+
+test "cli: local download runs extract-audio, exec and xattrs" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-cli")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let media: str = pt_make_audio(dir.clone(), "source.m4a", 1.0)
+        let body: Vec<u8> = std.sys.Fs.read(media.clone())?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let info: Info = Info.new()
+        info.set("id", Json.str("cli1"))
+        info.set("title", Json.str("CLI Test"))
+        info.set("url", Json.str("http://127.0.0.1:$port/media.m4a"))
+        info.set("ext", Json.str("m4a"))
+        info.set("protocol", Json.str("http"))
+        info.set("format_id", Json.str("0"))
+        info.set("format", Json.str("0 - audio only (tiny)"))
+        info.set("vcodec", Json.str("none"))
+        info.set("acodec", Json.str("aac"))
+        info.set("duration", Json.int(1i64))
+        info.set("extractor", Json.str("generic"))
+        info.set("extractor_key", Json.str("Generic"))
+        let info_path: str = "$dir/info.json"
+        std.sys.write_text(info_path.clone(), info.dump_json())?
+        let ran_path: str = "$dir/ran.txt"
+        let args: Vec<str> = [
+            "--ignore-config",
+            "--no-clean-infojson",
+            "-o",
+            "$dir/out.%(ext)s",
+            "--load-info-json",
+            info_path.clone(),
+            "-x",
+            "--audio-format",
+            "mp3",
+            "--exec",
+            "after_move:echo RAN {} > $dir/ran.txt",
+            "--xattrs",
+        ]
+        let ok: bool = scope {
+            let srv = fork { pt_serve_once(listener, "audio/mp4", body.clone())? }
+            let ran_ok: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                let code: u8 = run_cli(args.clone())
+                let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+                let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+                assert code == 0u8
+                assert err == ""
+                assert out.contains("[ExtractAudio] Destination:")
+                assert out.contains("[Exec] Executing command:")
+                assert out.contains("[XAttrMetadata] Writing metadata to file's xattrs")
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            ran_ok
+        }
+        assert ok
+        let mp3_path: str = "$dir/out.mp3"
+        assert path_exists(mp3_path.clone())
+        assert !path_exists("$dir/out.m4a".clone())
+        assert path_exists(ran_path.clone())
+        let ran: str = std.sys.Fs.read_text(ran_path.clone())?
+        assert ran.contains("RAN")
+        assert ran.contains("out.mp3")
+        assert pt_getfattr(mp3_path.clone(), "user.dublincore.title") == Option.Some("CLI Test")
+        let probe: Json = pt_ffprobe(mp3_path)
+        let fmt: Json = jget(probe, "format") ?? Json.Null
+        assert (jget_str(fmt, "format_name") ?? "").contains("mp3")
+    }
+}

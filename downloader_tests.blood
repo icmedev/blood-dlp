@@ -296,3 +296,43 @@ test "test_httphd_range_chunked" {
         assert got_ok
     }
 }
+
+test "downloader ratelimit builders set rate" {
+    assert HttpFD.new().with_ratelimit(5u64).base.ratelimit == 5u64
+    assert FragmentFD.new().with_ratelimit(7u64).base.ratelimit == 7u64
+}
+
+@timeout(ms: 20000)
+test "test_httphd_ratelimit_throttles" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hfd-rate")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/file.mp4"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/file"
+        let start_ns: i64 = std.time.wall_ns()
+        let got_ok: bool = scope {
+            let srv = fork { dt_serve(listener, 1u64)? }
+            let res: Result<bool, DlpError> = try {
+                let fd: HttpFD = HttpFD.new().with_ratelimit(8192u64)
+                let n: u64 = fd.download(url.clone(), dest.clone())?
+                assert n == DT_SIZE
+                assert dt_file_ok(dest)
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+        let elapsed_ms: i64 = (std.time.wall_ns() - start_ns) / 1_000_000i64
+        assert elapsed_ms >= 1000i64
+        assert elapsed_ms <= 10000i64
+    }
+}

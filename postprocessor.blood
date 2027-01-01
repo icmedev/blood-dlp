@@ -2313,11 +2313,22 @@ pub fn pp_join(a: str, b: str) -> str {
     "$a/$b"
 }
 
-pub fn pp_abspath(path: str) -> str {
+pub fn pp_abspath(path: str) -> str needs { std.sys.Fs } {
     if path.starts_with("/") {
         return path.clone()
     }
-    path.clone()
+    let res: Result<str, std.sys.IoError> = try { std.sys.Fs.resolve(".")? }
+    let cwd: str = match res {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+    if cwd.len() == 0u64 {
+        return path.clone()
+    }
+    if path.len() == 0u64 {
+        return cwd.clone()
+    }
+    pp_join(cwd, path)
 }
 
 pub fn pp_exists(path: str) -> bool needs { std.sys.Fs } {
@@ -2813,19 +2824,18 @@ pub fn SponsorBlockPP.get_sponsor_chapters(pp: SponsorBlockPP, segments: Vec<Inf
 }
 
 pub fn SponsorBlockPP.run_full(pp: SponsorBlockPP, mut info: Info) -> (Vec<str>, Info) fails { DlpError } {
-    let _ = pp
-    // Network fetch of skipSegments is wired through the net seam; when
-    // segments are already present on the info dict, convert them.
     let segments: Vec<Info> = pp_info_chapter_list(info.clone(), "sponsor_segments")
-    if segments.len() > 0 {
-        let dur: Option<f64> = pp_info_f64(info.clone(), "duration")
-        let chapters: Vec<Info> = pp.get_sponsor_chapters(segments, dur)
-        let vals: Vec<Json> = []
-        for ch in chapters {
-            vals.push(ch.to_json())
-        }
-        info.set("sponsorblock_chapters", Json.list(vals))
+    let dur: Option<f64> = pp_info_f64(info.clone(), "duration")
+    let chapters: Vec<Info> = if segments.len() > 0u64 {
+        pp.get_sponsor_chapters(segments, dur)
+    } else {
+        []
     }
+    let vals: Vec<Json> = []
+    for ch in chapters {
+        vals.push(ch.to_json())
+    }
+    info.set("sponsorblock_chapters", Json.list(vals))
     (pp_empty_files(), info.clone())
 }
 
@@ -3533,6 +3543,12 @@ pub fn FFmpegMetadataPP.run_full(
             for o in pp.infojson_opts(mut info, infojson_filename.clone())? {
                 options.push(o.clone())
             }
+            if infojson_filename is .None {
+                match pp_info_str(info.clone(), "infojson_filename") {
+                    .Some(gen_fn) => files_to_delete.push(gen_fn.clone()),
+                    .None => {},
+                }
+            }
         }
     }
     if options.len() == 0 {
@@ -4234,7 +4250,7 @@ pub fn EmbedThumbnailPP.run_full(
 }
 
 // ---------------------------------------------------------------------------
-// XAttrMetadataPP (xattrpp.py) — xattrs are not exposed by std.sys; no-op.
+// XAttrMetadataPP (xattrpp.py)
 // ---------------------------------------------------------------------------
 
 pub struct XAttrMetadataPP {
@@ -4245,8 +4261,72 @@ pub fn XAttrMetadataPP.new(downloader: Option<YoutubeDL>) -> XAttrMetadataPP {
     XAttrMetadataPP { downloader: downloader.clone() }
 }
 
-pub fn XAttrMetadataPP.run_full(pp: XAttrMetadataPP, info: Info) -> (Vec<str>, Info) {
+pub fn pp_hyphenate_date(s: str) -> str {
+    if s.len() == 8u64 {
+        let all_digits: bool = true
+        for i in 0..s.len() {
+            let b: u8 = s.byte(i)
+            if b < 48u8 || b > 57u8 {
+                all_digits = false
+                break
+            }
+        }
+        if all_digits {
+            return "${s[0..4]}-${s[4..6]}-${s[6..8]}"
+        }
+    }
+    s.clone()
+}
+
+pub fn XAttrMetadataPP.run_full(pp: XAttrMetadataPP, info: Info) -> (Vec<str>, Info) needs { std.sys.Process, std.sys.Fs } fails { DlpError } {
     let _ = pp
+    let filepath: str = pp_info_str(info.clone(), "filepath") ?? ""
+    if filepath.len() == 0u64 || !pp_exists(filepath.clone()) {
+        return (pp_empty_files(), info.clone())
+    }
+    let mapping: Vec<(str, str)> = [
+        ("user.xdg.referrer.url", "webpage_url"),
+        ("user.dublincore.title", "title"),
+        ("user.dublincore.date", "upload_date"),
+        ("user.dublincore.contributor", "uploader"),
+        ("user.dublincore.format", "format"),
+        ("user.dublincore.description", "description"),
+        ("com.apple.metadata:kMDItemWhereFroms", "webpage_url"),
+    ]
+    for pair in mapping {
+        let xattrname: str = pair.0
+        let infoname: str = pair.1
+        let raw: Option<str> = pp_info_str(info.clone(), infoname.clone())
+        let value_opt: Option<str> = match raw {
+            .Some(v) => if v.len() > 0u64 { .Some(v) } else { Option.None },
+            .None => Option.None,
+        }
+        match value_opt {
+            .Some(v0) => {
+                let value: str = v0.clone()
+                if infoname == "upload_date" {
+                    value = pp_hyphenate_date(value.clone())
+                } else if xattrname == "com.apple.metadata:kMDItemWhereFroms" {
+                    if !std.os.macos() {
+                        continue
+                    }
+                    value = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<array>\n\t<string>${value}</string>\n</array>\n</plist>"
+                }
+                let res: ProcResult = pp_run_process(["setfattr", "-n", xattrname.clone(), "-v", value.clone(), filepath.clone()])
+                if res.ok {
+                    continue
+                }
+                if res.code == -1i64 && res.stderr.len() == 0u64 {
+                    continue
+                }
+                let err_l: str = std.text.ascii_lower_str(res.stderr.clone())
+                if err_l.contains("not supported") {
+                    fail DlpError.make(.PostProcessing, "This filesystem doesn't support extended attributes. You may have to enable them in your \"/etc/fstab\"")
+                }
+            },
+            .None => {},
+        }
+    }
     (pp_empty_files(), info.clone())
 }
 
@@ -4313,7 +4393,7 @@ pub fn pp_chain_run(
             PostProcessorKind.Concat(p) => p.run_full(mut info)?,
             PostProcessorKind.EmbedThumbnail(p) => p.run_full(mut info)?,
             PostProcessorKind.SponsorBlock(p) => p.run_full(mut info)?,
-            PostProcessorKind.XAttrMetadata(p) => p.run_full(info.clone()),
+            PostProcessorKind.XAttrMetadata(p) => p.run_full(info.clone())?,
         }
         for f in files {
             all_files.push(f.clone())

@@ -128,10 +128,18 @@
               },
               {
                 "@type": "Question",
-                "name": "How do I build blood-dlp?",
+                "name": "How do I install or update blood-dlp?",
                 "acceptedAnswer": {
                   "@type": "Answer",
-                  "text": "Install the release binary with curl -fsSL https://raw.githubusercontent.com/icmedev/blood-dlp/main/install.sh | sh, or with Homebrew via brew tap icmedev/blood-dlp and brew install blood-dlp. To build from source, install Blood 0.0.28 or newer, then run blood pkg fetch and blood build bdlp.main -o blood-dlp. FFmpeg on PATH is required for merging and post-processing."
+                  "text": "Run curl -fsSL https://raw.githubusercontent.com/icmedev/blood-dlp/main/install.sh | sh, or use Homebrew with brew tap icmedev/blood-dlp and brew install blood-dlp. brew upgrade blood-dlp updates it. The script verifies the release SHA-256 and installs to ~/.local/bin/blood-dlp, and releases are built by GitHub Actions from v* tags."
+                }
+              },
+              {
+                "@type": "Question",
+                "name": "How do I build blood-dlp from source?",
+                "acceptedAnswer": {
+                  "@type": "Answer",
+                  "text": "Install Blood 0.0.28 or newer, then run blood pkg fetch and blood build bdlp.main -o blood-dlp. FFmpeg on PATH is required for merging and post-processing."
                 }
               },
               {
@@ -226,20 +234,19 @@
 
         </div>
 
-        <div class="box terminal hero-console">
-          <div class="terminal-bar">
-            <span class="dots" aria-hidden="true">● ● ●</span>
-            <span>quick start</span>
-            <button class="copy" type="button" data-copy="hero-commands">copy</button>
+        <div class="install" aria-label="Install blood-dlp">
+          <div class="install-tabs" role="tablist" aria-label="Install method">
+            <button type="button" role="tab" id="install-tab-linux" aria-controls="install-panel-linux" aria-selected="true" data-install-tab="linux">Linux</button>
+            <button type="button" role="tab" id="install-tab-macos" aria-controls="install-panel-macos" aria-selected="false" data-install-tab="macos" tabindex="-1">macOS</button>
           </div>
-          <pre id="hero-commands"><code><span class="prompt">$</span> blood pkg fetch
-<span class="prompt">$</span> blood build bdlp.main -o blood-dlp
-<span class="prompt">$</span> ./blood-dlp --version
-<span class="out" data-skip>2026.12.06</span>
-
-<span class="prompt">$</span> ./blood-dlp -f <span class="arg">'bestvideo[height&lt;=720]+bestaudio/best'</span> \
-    --print format_id <span class="arg">'https://www.youtube.com/watch?v=jNQXAC9IVRw'</span>
-<span class="out" data-skip>395+251</span></code></pre>
+          <div class="install-panel" id="install-panel-linux" role="tabpanel" aria-labelledby="install-tab-linux" data-install-panel="linux">
+            <code id="install-cmd-linux">curl -fsSL <span class="install-url">https://raw.githubusercontent.com/icmedev/blood-dlp/main/install.sh</span> | sh</code>
+            <button class="copy install-copy" type="button" data-copy="install-cmd-linux">copy</button>
+          </div>
+          <div class="install-panel" id="install-panel-macos" role="tabpanel" aria-labelledby="install-tab-macos" data-install-panel="macos" hidden>
+            <code id="install-cmd-macos">brew tap icmedev/blood-dlp &amp;&amp; brew install blood-dlp</code>
+            <button class="copy install-copy" type="button" data-copy="install-cmd-macos">copy</button>
+          </div>
         </div>
 
         <div class="stat-ribbon" aria-label="Key numbers">
@@ -256,7 +263,7 @@
             <span>lower peak memory at startup</span>
           </div>
           <div class="ribbon-cell">
-            <strong>1371</strong>
+            <strong>1393</strong>
             <span>Blood tests passing</span>
           </div>
         </div>
@@ -633,8 +640,12 @@ python3 tools/extractor_inventory.py</code></pre>
             <dd>YouTube is the main target today, including watch pages, Shorts, live streams, playlists and channels. The extractor framework includes 194 ported extractor classes, 87 of them fixture-validated, with PeerTube, Bluesky, Wikimedia, Freesound, Soundgasm, Vocaroo and others. Many ported extractors are not yet fixture-validated because their sites are dead or geo-blocked from the test network.</dd>
           </div>
           <div>
-            <dt>How do I build blood-dlp?</dt>
-            <dd>Install the release binary with <code>curl -fsSL https://raw.githubusercontent.com/icmedev/blood-dlp/main/install.sh | sh</code>, or with Homebrew via <code>brew tap icmedev/blood-dlp</code> and <code>brew install blood-dlp</code>. To build from source, install Blood 0.0.28 or newer, then run <code>blood pkg fetch</code> and <code>blood build bdlp.main -o blood-dlp</code>. FFmpeg on <code>PATH</code> is required for merging and post-processing.</dd>
+            <dt>How do I install or update blood-dlp?</dt>
+            <dd>Run <code>curl -fsSL https://raw.githubusercontent.com/icmedev/blood-dlp/main/install.sh | sh</code>, or use Homebrew with <code>brew tap icmedev/blood-dlp</code> and <code>brew install blood-dlp</code>. <code>brew upgrade blood-dlp</code> updates it. The script verifies the release SHA-256 and installs to <code>~/.local/bin/blood-dlp</code>, and releases are built by GitHub Actions from <code>v*</code> tags.</dd>
+          </div>
+          <div>
+            <dt>How do I build blood-dlp from source?</dt>
+            <dd>Install Blood 0.0.28 or newer, then run <code>blood pkg fetch</code> and <code>blood build bdlp.main -o blood-dlp</code>. FFmpeg on <code>PATH</code> is required for merging and post-processing.</dd>
           </div>
           <div>
             <dt>What license does blood-dlp use?</dt>
@@ -711,6 +722,35 @@ python3 tools/extractor_inventory.py</code></pre>
           if (event.key === "End") next = benchTabs.length - 1;
           benchTabs[next].focus();
           selectBench(benchTabs[next].dataset.bench);
+        });
+      });
+
+      const installTabs = Array.from(document.querySelectorAll("[data-install-tab]"));
+      const installPanels = Array.from(document.querySelectorAll("[data-install-panel]"));
+
+      function selectInstall(name) {
+        installTabs.forEach((tab) => {
+          const on = tab.dataset.installTab === name;
+          tab.setAttribute("aria-selected", on ? "true" : "false");
+          tab.tabIndex = on ? 0 : -1;
+        });
+        installPanels.forEach((panel) => {
+          panel.hidden = panel.dataset.installPanel !== name;
+        });
+      }
+
+      installTabs.forEach((tab, index) => {
+        tab.addEventListener("click", () => selectInstall(tab.dataset.installTab));
+        tab.addEventListener("keydown", (event) => {
+          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+          event.preventDefault();
+          let next = index;
+          if (event.key === "ArrowRight") next = (index + 1) % installTabs.length;
+          if (event.key === "ArrowLeft") next = (index - 1 + installTabs.length) % installTabs.length;
+          if (event.key === "Home") next = 0;
+          if (event.key === "End") next = installTabs.length - 1;
+          selectInstall(installTabs[next].dataset.installTab);
+          installTabs[next].focus();
         });
       });
 

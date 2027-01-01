@@ -7,7 +7,9 @@
 A native YouTube downloader with yt-dlp's CLI: same flags, same output, same files.
 It runs 3 to 260 times faster.
 
-[![Tests](https://img.shields.io/badge/tests-1371%20passing-brightgreen?style=flat-square)](#tests--parity)
+[![Tests](https://github.com/icmedev/blood-dlp/actions/workflows/tests.yml/badge.svg)](https://github.com/icmedev/blood-dlp/actions/workflows/tests.yml)
+[![Release](https://github.com/icmedev/blood-dlp/actions/workflows/release.yml/badge.svg)](https://github.com/icmedev/blood-dlp/actions/workflows/release.yml)
+[![Blood tests](https://img.shields.io/badge/tests-1393%20passing-brightgreen?style=flat-square)](#tests--parity)
 [![CLI parity](https://img.shields.io/badge/CLI%20parity-15%2F15-blue?style=flat-square)](#tests--parity)
 [![Output](https://img.shields.io/badge/output-byte--identical-8b5cf6?style=flat-square)](#tests--parity)
 [![Blood](https://img.shields.io/badge/Blood-0.0.28-e34f26?style=flat-square)](https://blood-lang.org)
@@ -151,9 +153,21 @@ against the release's `SHA256SUMS.txt`, and installs it to `~/.local/bin/blood-d
 `BLOOD_DLP_VERSION=v2026.12.06` to pin a release, or `BLOOD_DLP_INSTALL_DIR=/usr/local/bin` to
 change the target directory. `ffmpeg` on `PATH` is still needed for merging and post-processing.
 
-Binaries are published to [Releases](https://github.com/icmedev/blood-dlp/releases) by the
-release workflow when a `v*` tag is pushed. The Linux binary needs glibc 2.39 or newer
-(Ubuntu 24.04+, Debian 13+, Fedora 40+).
+Or with [Homebrew](https://brew.sh), on macOS arm64 and Linux x86_64:
+
+```sh
+brew tap icmedev/blood-dlp
+brew install blood-dlp
+brew upgrade blood-dlp
+```
+
+Binaries are published to [Releases](https://github.com/icmedev/blood-dlp/releases) when a `v*`
+tag is pushed, and the [Homebrew tap](https://github.com/icmedev/homebrew-blood-dlp) follows the
+latest release. The Linux binary needs glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+, Fedora 40+).
+
+GitHub Actions runs the full gate set on every push to `main` and every pull request: `blood
+check`, `blood lint`, the build, all 1393 tests, CLI parity, extractor validation and the tooling
+tests.
 
 ## Quick start
 
@@ -325,7 +339,7 @@ flowchart TD
 
 ## Tests & parity
 
-- **1371 Blood tests pass.** `blood test` reports 1371 passed, 0 failed and 6 skipped.
+- **1393 Blood tests pass.** `blood test` reports 1393 passed, 0 failed and 6 skipped.
 - **448 / 448 of yt-dlp's offline test cases are mapped to Blood.** 442 pass, 6 are skipped and 0
   fail. Five skips match yt-dlp's own skips (`test_windows_escaping`, `test_comments`, `test_packed`,
   `test_replace`, `test_load_certifi`). The sixth is Python zipimport plugin loading, which does not
@@ -389,7 +403,7 @@ Every command runs through the Blood toolchain (`blood 0.0.28`):
 blood check                                # type/effect check
 blood lint                                 # lint (exit 0; 5 known advice-only notes in utils.blood)
 blood build bdlp.main -o blood-dlp         # build the binary (needed before blood test: some tests spawn it)
-blood test                                 # 1371 tests
+blood test                                 # 1393 tests
 python3 tools/parity.py                    # CLI parity vs /usr/bin/yt-dlp
 python3 tools/validate_extractor.py --all  # extractor fixtures vs yt-dlp reference
 python3 tools/gen_registry.py --check      # extractor registry is up to date

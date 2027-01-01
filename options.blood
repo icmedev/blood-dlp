@@ -74,6 +74,11 @@ pub fn Val.truthy(v: Val) -> bool {
 /// Ordered map from option dest to value (optparse's Values namespace).
 pub struct Values {
     priv map: Map<str, Val>,
+    priv version_requested: bool = false,
+}
+
+pub fn Values.version_requested(v: Values) -> bool {
+    v.version_requested
 }
 
 pub fn Values.new() -> Values {
@@ -3320,6 +3325,9 @@ priv fn scan_args(move specs: Vec<OptSpec>, move values: Values, move args: Vec<
             st.rargs = st.rargs.slice(1u64, st.rargs.len())
         }
     }
+    if st.version_requested {
+        st.values.version_requested = true
+    }
     ScanOutcome {
         specs: st.specs,
         values: st.values,
@@ -4429,6 +4437,17 @@ pub enum ArgsMode {
     Override,
 }
 
+priv fn version_outcome() -> ParseOutcome {
+    ParseOutcome {
+        options: Options {},
+        urls: Vec.new<str>(),
+        early_exit: .Some(0u8),
+        early_output: "${version_line()}\n",
+        verbose_output: "",
+        values: .None,
+    }
+}
+
 priv fn parse_core_run(
     mode: ArgsMode,
     args: Vec<str>,
@@ -4453,6 +4472,14 @@ priv fn parse_core_run(
     let keep: bool = false
     if ignore_config_files {
         keep = false
+        match move cmd_values {
+            .Some(v) => {
+                if v.version_requested() {
+                    return version_outcome()
+                }
+            },
+            .None => {},
+        }
     } else {
         keep = true
         let root_dirty: bool = true
@@ -4460,6 +4487,9 @@ priv fn parse_core_run(
         let root_paths: Vec<(str, str)> = []
         match move cmd_values {
             .Some(v) => {
+                if v.version_requested() {
+                    return version_outcome()
+                }
                 if root_configs.len() == 1u64 && root_configs[0].children.len() == 0u64 {
                     root_ignore = v.bool_is_true("ignoreconfig")
                     root_paths = v.str_map("paths")
@@ -4576,15 +4606,7 @@ priv fn parse_core_run(
     let scan: ScanOutcome = scan_args(move specs, base_values, all_args, true)?
     let values: Values = scan.values
     if scan.version_requested {
-        let out: ParseOutcome = ParseOutcome {
-            options: Options {},
-            urls: Vec.new<str>(),
-            early_exit: .Some(0u8),
-            early_output: "${version_line()}\n",
-            verbose_output: "",
-            values: .None,
-        }
-        return out
+        return version_outcome()
     }
     let verbose: bool = values.bool_is_true("verbose")
     let verbose_out: str = if verbose { verbose_config_output(root_configs.clone()) } else { "" }

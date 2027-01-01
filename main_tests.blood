@@ -420,6 +420,59 @@ test "YouTube watch page and innertube player requests carry cookies from HttpCl
     }
 }
 
+@timeout(ms: 30000)
+test "CLI --no-playlist selects the referenced video and composes with --flat-playlist and --playlist-items" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let watch_html: str = load_fixture("yt-watch.html")?
+        let pr_json: str = load_fixture("yt-player-response.json")?
+        let pl_html: str = load_fixture("yt-tab-playlist.html")?
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            http.ClientStubCtrl.on_get("/watch", 200u16, watch_html.clone())
+            http.ClientStubCtrl.on_post("/youtubei/v1/player", 200u16, pr_json.clone())
+            http.ClientStubCtrl.on_get("/playlist", 200u16, pl_html.clone())
+            let url: str = "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PL6IaIsEjSbf96XFRuNccS_RuEXwNdsoEu"
+            let a1: Vec<str> = ["--ignore-config", "--simulate", "--ignore-no-formats-error", "--print", "%(title)s", "--no-playlist", url.clone()]
+            let (c1, o1, e1) = mt_run_cli_capture(a1)?
+            assert c1 == 0u8
+            assert e1 == ""
+            assert mt_nonempty_lines(o1) == ["Me at the zoo"]
+            let saw_playlist: bool = false
+            for r in http.ClientStubCtrl.requests() {
+                if r.url.contains("/playlist") {
+                    saw_playlist = true
+                }
+            }
+            assert !saw_playlist
+            http.ClientStubCtrl.clear_requests()
+            let a2: Vec<str> = ["--ignore-config", "--simulate", "--ignore-no-formats-error", "--flat-playlist", "--print", "%(id)s", "--no-playlist", url.clone()]
+            let (c2, o2, e2) = mt_run_cli_capture(a2)?
+            assert c2 == 0u8
+            assert e2 == ""
+            assert mt_nonempty_lines(o2) == ["jNQXAC9IVRw"]
+            let saw_playlist2: bool = false
+            for r in http.ClientStubCtrl.requests() {
+                if r.url.contains("/playlist") {
+                    saw_playlist2 = true
+                }
+            }
+            assert !saw_playlist2
+            http.ClientStubCtrl.clear_requests()
+            let a3: Vec<str> = ["--ignore-config", "--simulate", "--flat-playlist", "--print", "%(id)s", "--yes-playlist", "--playlist-items", "2", url.clone()]
+            let (c3, o3, e3) = mt_run_cli_capture(a3)?
+            assert c3 == 0u8
+            assert e3 == ""
+            assert mt_nonempty_lines(o3) == ["aVjGozRKnS0"]
+            http.ClientStubCtrl.clear_requests()
+            let a4: Vec<str> = ["--ignore-config", "--simulate", "--flat-playlist", "--print", "%(id)s", "--no-playlist", "--playlist-items", "2", "https://www.youtube.com/playlist?list=PL6IaIsEjSbf96XFRuNccS_RuEXwNdsoEu"]
+            let (c4, o4, e4) = mt_run_cli_capture(a4)?
+            assert c4 == 0u8
+            assert e4 == ""
+            assert mt_nonempty_lines(o4) == ["aVjGozRKnS0"]
+        }
+    }
+}
+
 // ---------- playlist output modes (per-entry lines, dump-single-json, filters) ----------
 
 priv fn mt_run_cli_capture(args: Vec<str>) -> (u8, str, str) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, HttpClient, http.Client, std.tasks.Tasks } fails { std.Malformed } {

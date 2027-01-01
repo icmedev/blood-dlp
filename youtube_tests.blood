@@ -542,6 +542,45 @@ test "YoutubeTabIE: channel and watch?list URL forms route to tab requests" {
     }
 }
 
+test "YoutubeTabIE: --no-playlist selects the referenced video without fetching the playlist" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let pl_html: str = load_fixture("yt-tab-playlist.html")?
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            http.ClientStubCtrl.on_get("/playlist", 200u16, pl_html.clone())
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let no_pl: Info = Info.new()
+            no_pl.set("noplaylist", Json.bool(true))
+            let url: str = "https://www.youtube.com/watch?v=yN-Q-tFFElc&list=PL6IaIsEjSbf96XFRuNccS_RuEXwNdsoEu"
+            let info: Info = ie.extract_opts(url.clone(), Option.Some(no_pl.clone()))?
+            assert ytdl_info_s_or(info.clone(), "_type", "") == "url"
+            assert ytdl_info_s_or(info.clone(), "ie_key", "") == "Youtube"
+            assert ytdl_info_s_or(info.clone(), "id", "") == "yN-Q-tFFElc"
+            assert ytdl_info_s_or(info.clone(), "url", "") == "https://www.youtube.com/watch?v=yN-Q-tFFElc"
+            assert http.ClientStubCtrl.requests().len() == 0u64
+            http.ClientStubCtrl.clear_requests()
+            let yes_pl: Info = Info.new()
+            yes_pl.set("noplaylist", Json.bool(false))
+            let pl: Info = ie.extract_opts(url.clone(), Option.Some(yes_pl))?
+            assert ytdl_info_s_or(pl.clone(), "_type", "") == "playlist"
+            assert yt_tab_entry_ids(pl.clone()).len() == 4u64
+            assert http.ClientStubCtrl.requests().len() > 0u64
+            http.ClientStubCtrl.clear_requests()
+            let pv: Info = ie.extract_opts("https://www.youtube.com/playlist?list=PL6IaIsEjSbf96XFRuNccS_RuEXwNdsoEu&v=yN-Q-tFFElc", Option.Some(no_pl.clone()))?
+            assert ytdl_info_s_or(pv.clone(), "_type", "") == "url"
+            assert ytdl_info_s_or(pv.clone(), "ie_key", "") == "Youtube"
+            assert ytdl_info_s_or(pv.clone(), "id", "") == "yN-Q-tFFElc"
+            assert http.ClientStubCtrl.requests().len() == 0u64
+            let pure: Info = ie.extract_opts("https://www.youtube.com/playlist?list=PL6IaIsEjSbf96XFRuNccS_RuEXwNdsoEu", Option.Some(no_pl.clone()))?
+            assert ytdl_info_s_or(pure.clone(), "_type", "") == "playlist"
+            assert yt_tab_entry_ids(pure.clone()).len() == 4u64
+            let nolistv: Info = ie.extract_opts("https://www.youtube.com/watch?list=PL6IaIsEjSbf96XFRuNccS_RuEXwNdsoEu", Option.Some(no_pl))?
+            assert ytdl_info_s_or(nolistv.clone(), "_type", "") == "playlist"
+            assert yt_tab_entry_ids(nolistv.clone()).len() == 4u64
+        }
+    }
+}
+
 test "YoutubeTabIE: innertube browse fallback when webpage has no ytInitialData" {
     provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let cfg: HttpClientConfig = HttpClientConfig.default()

@@ -1021,3 +1021,63 @@ test "clients: web client keeps watch page player n-sig and sig" {
         }
     }
 }
+
+test "mark-watched: extract_opts sends watch-state requests only with cookies and mark_watched" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let watch_html: str = load_fixture("yt-watch.html")?
+        let pr_json: str = load_fixture("yt-player-response.json")?
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            http.ClientStubCtrl.on_get("/watch", 200u16, watch_html.clone())
+            http.ClientStubCtrl.on_post("/youtubei/v1/player", 200u16, pr_json.clone())
+            http.ClientStubCtrl.on_get("/api/stats/playback", 200u16, "ok")
+            http.ClientStubCtrl.on_get("/api/stats/watchtime", 200u16, "ok")
+            let ie: YoutubeIE = YoutubeIE.new()
+            let params: Info = Info.new()
+            params.set("mark_watched", Json.bool(true))
+            params.set("cookiefile", Json.str("/tmp/bdlp-cookies.txt"))
+            let info: Info = ie.extract_opts("https://www.youtube.com/watch?v=jNQXAC9IVRw", Option.Some(params.clone()))?
+            assert info.contains("formats")
+            let stats: Vec<str> = []
+            for req in http.ClientStubCtrl.requests() {
+                if req.url.contains("s.youtube.com/api/stats/") {
+                    stats.push(req.url.clone())
+                }
+            }
+            assert stats.len() == 2u64
+            assert stats[0].contains("/api/stats/playback?")
+            assert stats[1].contains("/api/stats/watchtime?")
+            http.ClientStubCtrl.clear_requests()
+            let no_cookies: Info = Info.new()
+            no_cookies.set("mark_watched", Json.bool(true))
+            let _ = ie.extract_opts("https://www.youtube.com/watch?v=jNQXAC9IVRw", Option.Some(no_cookies))?
+            let stats2: Vec<str> = []
+            for req in http.ClientStubCtrl.requests() {
+                if req.url.contains("s.youtube.com/api/stats/") {
+                    stats2.push(req.url.clone())
+                }
+            }
+            assert stats2.len() == 0u64
+        }
+    }
+}
+
+test "mark-watched: URL builder matches yt-dlp query shape" {
+    let base: str = "https://s.youtube.com/api/stats/playback?cl=1&docid=abc&el=detailpage&len=19&fexp="
+    let pb: str = yt_mark_watched_url(base.clone(), "ABCDEFGHIJKLMNOP", false) ?? ""
+    assert pb.starts_with("https://s.youtube.com/api/stats/playback?")
+    assert pb.contains("ver=2")
+    assert pb.contains("cpn=ABCDEFGHIJKLMNOP")
+    assert pb.contains("cmt=18.0")
+    assert pb.contains("el=detailpage")
+    assert pb.contains("len=19")
+    assert !pb.contains("st=")
+    assert !pb.contains("et=")
+    assert !pb.contains("fexp=")
+    let wt: str = yt_mark_watched_url("https://s.youtube.com/api/stats/watchtime?docid=abc&len=10.5".clone(), "ABCDEFGHIJKLMNOP", true) ?? ""
+    assert wt.contains("cmt=9.5")
+    assert wt.contains("st=0")
+    assert wt.contains("et=9.5")
+    let no_len: str = yt_mark_watched_url("https://s.youtube.com/api/stats/playback?docid=abc".clone(), "ABCDEFGHIJKLMNOP", false) ?? ""
+    assert no_len.contains("cmt=0.5")
+}

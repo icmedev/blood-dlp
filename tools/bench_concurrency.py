@@ -9,7 +9,7 @@ of requests in flight. Verifies the output is byte-identical to
 init || seg0 || seg1 || ... || seg15 (order preserved).
 
 blood-dlp runs with BLOOD_DLP_ALLOW_LOOPBACK_HTTP=1 (cleartext localhost).
-The default `--max-cpu-percent 50` governor caps workers at 2 on this 4-CPU
+The default `--max-cpu-percent 100` governor caps workers at 4 on this 4-CPU
 box; the sweep passes `--max-cpu-percent 200` to allow up to 8 workers, plus a
 `governor_default_N8` case showing the default clamp.
 
@@ -81,6 +81,12 @@ def playlist_text():
 
 
 PLAYLIST_BYTES = playlist_text()
+
+
+class HlsServer(http.server.ThreadingHTTPServer):
+    # The client opens up to -N connections at once; the stdlib default listen backlog (5)
+    # drops SYNs past it and triggers 1 s TCP retransmits that look like client stalls.
+    request_queue_size = 64
 
 
 class HlsState:
@@ -267,7 +273,7 @@ def main():
         r = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=60)
         return r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "unknown"
 
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HlsHandler)
+    srv = HlsServer(("127.0.0.1", 0), HlsHandler)
     srv.daemon_threads = True
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -310,7 +316,7 @@ def main():
             "findings": [],
             "caveats": [
                 "Loopback HTTP with a 60 ms artificial delay per segment: measures fragment scheduling/parallelism, not YouTube CDN throughput.",
-                "blood-dlp enforces the Limits governor: effective workers = min(N, clamp(logical_cpus * --max-cpu-percent / 100, 1, 64)). Default --max-cpu-percent 50 on 4 logical CPUs caps at 2 workers; the sweep passes --max-cpu-percent 200 to allow up to 8.",
+                "blood-dlp enforces the Limits governor: effective workers = min(N, clamp(logical_cpus * --max-cpu-percent / 100, 1, 64)). Default --max-cpu-percent 100 on 4 logical CPUs caps at 4 workers; the sweep passes --max-cpu-percent 200 to allow up to 8.",
                 "The server is a Python ThreadingHTTPServer; per-connection threads handle the delayed segments concurrently, so peak in-flight equals what the client actually issued.",
                 "yt-dlp is run with the same --load-info-json (protocol m3u8_native) and -N; its downloader concatenates init + fragments natively without ffmpeg.",
             ],
@@ -326,11 +332,11 @@ def main():
             res["cases"]["blood-dlp"][key] = m
             print("blood-dlp N=%d: %s ms peak_inflight=%s ok=%s" % (n, m["wall_ms_median"], m["server_peak_inflight_median"], m["output_ok"]), flush=True)
 
-        # Default governor: -N 8 clamps to 2 workers (50% of 4 logical CPUs).
+        # Default governor: -N 8 clamps to 4 workers (100% of 4 logical CPUs).
         out_path = os.path.join(tmpdir, "blood-default-N8.mp4")
         cmd = [blood, "--ignore-config", "-N", "8", "--load-info-json", info_path, "-o", out_path]
         m = measure(cmd, args.runs, out_path, env=blood_env)
-        m.update({"label": "blood-dlp -N 8 (default governor)", "requested_n": 8, "effective_n": 2, "governor_cap": "default 50% (2)"})
+        m.update({"label": "blood-dlp -N 8 (default governor)", "requested_n": 8, "effective_n": 4, "governor_cap": "default 100% (4)"})
         res["cases"]["blood-dlp"]["governor_default_N8"] = m
         print("blood-dlp default governor N=8: %s ms peak_inflight=%s ok=%s" % (m["wall_ms_median"], m["server_peak_inflight_median"], m["output_ok"]), flush=True)
 
@@ -361,7 +367,7 @@ def main():
             g = bc.get("governor_default_N8")
             if g and g.get("wall_ms_median"):
                 res["findings"].append(
-                    "Default governor (50%% of 4 logical CPUs = 2 workers) clamps -N 8 to ~2 in-flight: %.1f ms (peak in-flight %s), confirming the CPU-budget cap works; raise with --max-cpu-percent to use more fragment workers." % (
+                    "Default governor (100%% of 4 logical CPUs = 4 workers) clamps -N 8 to ~4 in-flight: %.1f ms (peak in-flight %s), confirming the CPU-budget cap works; raise with --max-cpu-percent to use more fragment workers." % (
                         g["wall_ms_median"], g["server_peak_inflight_median"]
                     )
                 )

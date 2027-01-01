@@ -339,6 +339,16 @@ test "test_config_override_files" {
     }
 }
 
+test "test_governor_default_workers" {
+    let outcome: ParseOutcome = verbose_run(Vec.new<str>())?
+    assert outcome.options.max_cpu == 100u64
+    assert Limits.from_options(outcome.options.clone()).workers() == 4u64
+    let limited_args: Vec<str> = vec_str(["--ignore-config", "--max-cpu-percent", "50"])
+    let limited: ParseOutcome = verbose_run(limited_args)?
+    assert limited.options.max_cpu == 50u64
+    assert Limits.from_options(limited.options.clone()).workers() == 2u64
+}
+
 test "test_private_info_arg" {
     let args: Vec<str> = vec_str(["-v", "--ignore-config", "--username", "johnsmith@gmail.com", "--password", "my_secret_password"])
     let outcome: ParseOutcome = verbose_run(args)?

@@ -728,3 +728,49 @@ test "TestProxy.test_http_connect_fetch_and_stream" {
         assert srv_ok
     }
 }
+
+test "unit: net_client_get_bytes_many keeps order and maps status errors" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/a", 200u16, "AAA")
+        http.ClientStubCtrl.on_get("/b", 404u16, "missing")
+        http.ClientStubCtrl.on_get("/c", 206u16, "CCC")
+        let jobs: Vec<ClientGet> = [
+            ClientGet { url: "http://example.test/a" },
+            ClientGet { url: "http://example.test/b" },
+            ClientGet { url: "http://example.test/c" },
+        ]
+        let got: Vec<Result<Vec<u8>, DlpError>> = net_client_get_bytes_many(move jobs, 1024u64, 3u64)?
+        assert got.len() == 3u64
+        let r0: Result<Vec<u8>, DlpError> = got[0].clone()
+        match r0 {
+            .Ok(v) => assert v == std.bytes.of_str("AAA"),
+            .Err(_) => assert false,
+        }
+        let r1: Result<Vec<u8>, DlpError> = got[1].clone()
+        match r1 {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.msg == "HTTP Error 404 for http://example.test/b",
+        }
+        let r2: Result<Vec<u8>, DlpError> = got[2].clone()
+        match r2 {
+            .Ok(v) => assert v == std.bytes.of_str("CCC"),
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "unit: net_client_get_bytes reads body in large chunks and enforces max_bytes" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/big", 200u16, "0123456789")
+        let no_headers: Vec<(str, str)> = []
+        let body: Vec<u8> = net_client_get_bytes("http://example.test/big", no_headers.clone(), 1024u64)?
+        assert body == std.bytes.of_str("0123456789")
+        let capped: bool = try {
+            let _ = net_client_get_bytes("http://example.test/big", no_headers.clone(), 4u64)?
+            false
+        } catch {
+            DlpError { .. } => true,
+        }
+        assert capped
+    }
+}

@@ -2027,19 +2027,87 @@ priv fn http_client_fetch_core(
     HttpResponse { status: status, headers: raw_headers, body: body, url: original_url, final_url: final_url, reason: reason }
 }
 
+/// Largest single `Client.read_body` request used by `net_client_get_bytes`.
+priv const NET_CLIENT_READ_CHUNK: u64 = 1_048_576u64
+
 /// Buffered GET through the shareable `http.Client` service directly (safe inside PoolTasks
 /// workers). Headers are sent as-is; no cookie jar, redirects, retries, or decompression.
+/// Reads the body in up to 1 MiB chunks instead of `Client.execute`'s 16 KiB chunks.
 pub fn net_client_get_bytes(url: str, headers: Vec<(str, str)>, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { DlpError } {
     let timeout: http.ClientTimeout = http.ClientTimeout {}
-    let cr: http.ClientRequest = net_build_client_request("GET", url, headers, Option.None, timeout, max_bytes)?
-    let resp: http.ClientResponse = match (try http.Client.execute(cr)) {
-        .Ok(r) => move r,
+    let cr: http.ClientRequest = net_build_client_request("GET", url.clone(), headers, Option.None, timeout, max_bytes)?
+    let opened: http.OpenedResponse = match (try http.Client.open(cr)) {
+        .Ok(o) => move o,
         .Err(err) => fail net_map_client_error(err),
     }
-    if resp.status != 200u16 && resp.status != 206u16 {
-        fail DlpError.make(.Download, "HTTP Error ${resp.status} for $url")
+    let (status, _headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if status != 200u16 && status != 206u16 {
+        fail DlpError.make(.Download, "HTTP Error $status for $url")
     }
-    resp.body
+    let out: Vec<u8> = []
+    let done: bool = false
+    while !done {
+        let have: u64 = out.len()
+        let rem: u64 = max_bytes - have
+        let probe: u64 = if rem == std.u64.MAX { std.u64.MAX } else { rem + 1u64 }
+        let ask: u64 = if probe < NET_CLIENT_READ_CHUNK { probe } else { NET_CLIENT_READ_CHUNK }
+        let chunk: http.ClientBodyChunk = match (try http.Client.read_body(mut body, ask)) {
+            .Ok(c) => move c,
+            .Err(err) => fail net_map_client_error(err),
+        }
+        let http.ClientBodyChunk { data, done: chunk_done } = move chunk
+        if data.len() > rem {
+            fail DlpError.make(.Download, "response body too large (${have + data.len()} > $max_bytes bytes): $url")
+        }
+        if data.len() > 0u64 {
+            out.push_bytes(data.view_of())
+        }
+        done = chunk_done
+    }
+    out
+}
+
+/// One buffered GET in a `net_client_get_bytes_many` batch.
+pub struct ClientGet {
+    pub url: str = "",
+    pub headers: Vec<(str, str)> = [],
+    pub range_start: u64 = 0u64,
+    pub range_len: u64 = 0u64,
+}
+
+/// Buffered GETs through one `http.Client.execute_all` batch with at most `max_in_flight`
+/// requests running at once. Results keep input order; transport and non-200/206 status failures
+/// are returned per entry, while invalid URLs or headers fail the whole call.
+pub fn net_client_get_bytes_many(move jobs: Vec<ClientGet>, max_bytes: u64, max_in_flight: u64) -> Vec<Result<Vec<u8>, DlpError>> needs { http.Client } fails { DlpError } {
+    let reqs: Vec<http.ClientRequest> = Vec.with_capacity(jobs.len())
+    let timeout: http.ClientTimeout = http.ClientTimeout {}
+    for i in 0..jobs.len() {
+        let headers: Vec<(str, str)> = jobs[i].headers.clone()
+        if jobs[i].range_len > 0u64 {
+            let end: u64 = jobs[i].range_start + jobs[i].range_len - 1u64
+            headers.push(("Range", "bytes=${jobs[i].range_start}-${end}"))
+        }
+        reqs.push(net_build_client_request("GET", jobs[i].url.clone(), headers, Option.None, timeout, max_bytes)?)
+    }
+    let responses: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs, max_in_flight)
+    let out: Vec<Result<Vec<u8>, DlpError>> = Vec.with_capacity(responses.len())
+    let idx: u64 = 0u64
+    Vec.drain_with<Result<http.ClientResponse, http.ClientError>>(move responses, |move res: Result<http.ClientResponse, http.ClientError>| {
+        let job_url: str = jobs[idx].url.clone()
+        match res {
+            .Ok(resp) => {
+                if resp.status != 200u16 && resp.status != 206u16 {
+                    out.push(Result.Err(DlpError.make(.Download, "HTTP Error ${resp.status} for $job_url")))
+                } else {
+                    out.push(Result.Ok(resp.body))
+                }
+            },
+            .Err(err) => out.push(Result.Err(net_map_client_error(err))),
+        }
+        idx += 1u64
+    })
+    out
 }
 
 priv fn net_fetch_text_core(

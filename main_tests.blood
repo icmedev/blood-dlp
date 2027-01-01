@@ -473,6 +473,123 @@ test "CLI --no-playlist selects the referenced video and composes with --flat-pl
     }
 }
 
+// ---------- mark-watched request wiring ----------
+
+priv fn mt_query_first(url: str, key: str) -> Option<str> {
+    for pair in parse_qs(url.clone()) {
+        if pair.0 == key && pair.1.len() > 0u64 {
+            return Option.Some(pair.1[0].clone())
+        }
+    }
+    Option.None
+}
+
+priv fn mt_stats_urls(sent: Vec<http.ClientRequest>) -> Vec<str> {
+    let out: Vec<str> = []
+    for req in sent {
+        if req.url.contains("s.youtube.com/api/stats/") {
+            out.push(req.url.clone())
+        }
+    }
+    out
+}
+
+priv fn mt_cpn_valid(cpn: str) -> bool {
+    if cpn.len() != 16u64 {
+        return false
+    }
+    for i in 0..cpn.len() {
+        let b: u8 = cpn.byte(i)
+        let ok: bool = (b >= 0x61u8 && b <= 0x7Au8) || (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x30u8 && b <= 0x39u8) || b == 0x2Du8 || b == 0x5Fu8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+@timeout(ms: 20000)
+test "mark-watched: --mark-watched with --cookies sends playback and watchtime requests under --simulate" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-mark-watched")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let cookie_path: str = mt_write_cookie_file(dir.clone())?
+        let watch_html: str = load_fixture("yt-watch.html")?
+        let pr_json: str = load_fixture("yt-player-response.json")?
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            http.ClientStubCtrl.on_get("/watch", 200u16, watch_html.clone())
+            http.ClientStubCtrl.on_post("/youtubei/v1/player", 200u16, pr_json.clone())
+            http.ClientStubCtrl.on_get("/api/stats/playback", 200u16, "ok")
+            http.ClientStubCtrl.on_get("/api/stats/watchtime", 200u16, "ok")
+            let args: Vec<str> = ["--ignore-config", "--simulate", "--ignore-no-formats-error", "--format", "bestvideo", "--mark-watched", "--cookies", cookie_path.clone(), "--print", "%(id)s", "https://www.youtube.com/watch?v=jNQXAC9IVRw"]
+            let (code, out, _err) = mt_run_cli_capture(args)?
+            assert code == 0u8
+            assert out.trim() == "jNQXAC9IVRw"
+            let stats: Vec<str> = mt_stats_urls(http.ClientStubCtrl.requests())
+            assert stats.len() == 2u64
+            let playback_url: str = stats[0].clone()
+            let watchtime_url: str = stats[1].clone()
+            assert playback_url.starts_with("https://s.youtube.com/api/stats/playback?")
+            assert watchtime_url.starts_with("https://s.youtube.com/api/stats/watchtime?")
+            assert mt_query_first(playback_url.clone(), "docid") == Option.Some("jNQXAC9IVRw")
+            assert mt_query_first(playback_url.clone(), "ver") == Option.Some("2")
+            assert mt_query_first(playback_url.clone(), "el") == Option.Some("detailpage")
+            assert mt_query_first(playback_url.clone(), "len") == Option.Some("19")
+            assert mt_query_first(playback_url.clone(), "cmt") == Option.Some("18.0")
+            assert mt_query_first(playback_url.clone(), "st").is_none()
+            assert mt_query_first(playback_url.clone(), "et").is_none()
+            let cpn: str = mt_query_first(playback_url.clone(), "cpn") ?? ""
+            assert mt_cpn_valid(cpn.clone())
+            assert mt_query_first(watchtime_url.clone(), "docid") == Option.Some("jNQXAC9IVRw")
+            assert mt_query_first(watchtime_url.clone(), "ver") == Option.Some("2")
+            assert mt_query_first(watchtime_url.clone(), "el") == Option.Some("detailpage")
+            assert mt_query_first(watchtime_url.clone(), "len") == Option.Some("19")
+            assert mt_query_first(watchtime_url.clone(), "cmt") == Option.Some("18.0")
+            assert mt_query_first(watchtime_url.clone(), "st") == Option.Some("0")
+            assert mt_query_first(watchtime_url.clone(), "et") == Option.Some("18.0")
+            assert mt_query_first(watchtime_url.clone(), "cpn") == Option.Some(cpn)
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "mark-watched: default, --no-mark-watched and signed-out runs send no watch-state requests" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-mark-watched-off")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let cookie_path: str = mt_write_cookie_file(dir.clone())?
+        let watch_html: str = load_fixture("yt-watch.html")?
+        let pr_json: str = load_fixture("yt-player-response.json")?
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            http.ClientStubCtrl.on_get("/watch", 200u16, watch_html.clone())
+            http.ClientStubCtrl.on_post("/youtubei/v1/player", 200u16, pr_json.clone())
+            http.ClientStubCtrl.on_get("/api/stats/playback", 200u16, "ok")
+            http.ClientStubCtrl.on_get("/api/stats/watchtime", 200u16, "ok")
+            let a1: Vec<str> = ["--ignore-config", "--simulate", "--ignore-no-formats-error", "--format", "bestvideo", "--cookies", cookie_path.clone(), "--print", "%(id)s", "https://www.youtube.com/watch?v=jNQXAC9IVRw"]
+            let (c1, o1, _e1) = mt_run_cli_capture(a1)?
+            assert c1 == 0u8
+            assert o1.trim() == "jNQXAC9IVRw"
+            assert mt_stats_urls(http.ClientStubCtrl.requests()).len() == 0u64
+            http.ClientStubCtrl.clear_requests()
+            let a2: Vec<str> = ["--ignore-config", "--simulate", "--ignore-no-formats-error", "--format", "bestvideo", "--mark-watched", "--print", "%(id)s", "https://www.youtube.com/watch?v=jNQXAC9IVRw"]
+            let (c2, o2, _e2) = mt_run_cli_capture(a2)?
+            assert c2 == 0u8
+            assert o2.trim() == "jNQXAC9IVRw"
+            assert mt_stats_urls(http.ClientStubCtrl.requests()).len() == 0u64
+            http.ClientStubCtrl.clear_requests()
+            let a3: Vec<str> = ["--ignore-config", "--simulate", "--ignore-no-formats-error", "--format", "bestvideo", "--mark-watched", "--no-mark-watched", "--cookies", cookie_path.clone(), "--print", "%(id)s", "https://www.youtube.com/watch?v=jNQXAC9IVRw"]
+            let (c3, o3, _e3) = mt_run_cli_capture(a3)?
+            assert c3 == 0u8
+            assert o3.trim() == "jNQXAC9IVRw"
+            assert mt_stats_urls(http.ClientStubCtrl.requests()).len() == 0u64
+        }
+    }
+}
+
 // ---------- playlist output modes (per-entry lines, dump-single-json, filters) ----------
 
 priv fn mt_run_cli_capture(args: Vec<str>) -> (u8, str, str) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, HttpClient, http.Client, std.tasks.Tasks } fails { std.Malformed } {

@@ -319,6 +319,11 @@ def main():
             ],
         }
 
+        if args.skip_live:
+            cases_spec = [c for c in cases_spec if c[0] not in ("live_dump_json", "download_160")]
+            res["meta"]["live_runs"] = 0
+            res["caveats"][1] = "Live cases skipped (--skip-live): no network requests were made."
+
         for name, label, argv_tpl, runs, sleep_s, env, check in cases_spec:
             case = {"label": label, "command": " ".join(argv_tpl) if argv_tpl else label, "blood-dlp": {}, "yt-dlp": {}}
             for tool_name, binary in (("blood-dlp", blood), ("yt-dlp", yt)):

@@ -102,6 +102,53 @@ priv fn print_extractor_names() needs { std.sys.Stdio } {
     }
 }
 
+priv fn load_safari_cookies(profile: Option<str>) -> Result<YoutubeDLCookieJar, str> needs { std.sys.Fs, std.sys.Env } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => if h.len() > 0u64 { h.clone() } else { "~".clone() },
+        .None => "~".clone(),
+    }
+    let resolved_profile: Option<str> = match profile {
+        .Some(p) => .Some(expand_path_env({ name => std.sys.Env.var(name) }, p.clone(), home.clone())),
+        .None => Option.None,
+    }
+    let candidates: Vec<str> = safari_cookie_paths(resolved_profile.clone(), home.clone())
+    let chosen: Option<str> = Option.None
+    for candidate in candidates.clone() {
+        let exists: bool = std.sys.Fs.exists(candidate.clone()) catch { std.sys.IoError { .. } => false }
+        if exists {
+            chosen = .Some(candidate.clone())
+            break
+        }
+    }
+    let path: str = match chosen {
+        .Some(p) => p,
+        .None => {
+            match resolved_profile.clone() {
+                .Some(p) => return .Err("safari cookies database not found: ${p}"),
+                .None => {
+                    let joined: str = std.text.join(candidates.clone(), " or ")
+                    return .Err("could not find safari cookies database: ${joined}")
+                },
+            }
+        },
+    }
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(path.clone())? }
+    let raw: Vec<u8> = match read_res {
+        .Ok(b) => b,
+        .Err(_) => return .Err("unable to read safari cookies database: ${path}"),
+    }
+    let parsed_res: Result<Vec<Cookie>, str> = safari_cookie_parse(raw)
+    let parsed: Vec<Cookie> = match parsed_res {
+        .Ok(c) => c,
+        .Err(detail) => return .Err("invalid safari cookies database: ${path}: ${detail}"),
+    }
+    let jar: YoutubeDLCookieJar = YoutubeDLCookieJar.new()
+    for c in parsed {
+        jar.cookies.push(c.clone())
+    }
+    .Ok(jar)
+}
+
 /// Builds the HTTP client config for this run: `--cookies FILE` loads a Netscape
 /// cookie jar that `HttpClient.Configured` sends on matching-domain requests
 /// (extractor webpages/APIs, subtitle fetches, and media downloads).
@@ -128,7 +175,29 @@ pub fn http_config_from_options(options: Options) -> Result<HttpClientConfig, st
     match options.cookiesfrombrowser_raw.clone() {
         .Some(spec) => {
             if spec.len() > 0u64 {
-                return .Err("--cookies-from-browser is not supported yet (Blood has no SQLite dependency wired; use --cookies FILE)")
+                match parse_cookies_from_browser_spec(spec.clone()) {
+                    .Ok(parsed) => {
+                        if parsed.browser == "safari" {
+                            match load_safari_cookies(parsed.profile.clone()) {
+                                .Ok(jar) => {
+                                    match config.cookie_jar.clone() {
+                                        .Some(existing) => {
+                                            for c in jar.cookies {
+                                                existing.cookies.push(c.clone())
+                                            }
+                                            config.cookie_jar = .Some(existing)
+                                        },
+                                        .None => { config.cookie_jar = .Some(jar) },
+                                    }
+                                },
+                                .Err(msg) => return .Err(msg),
+                            }
+                        } else {
+                            return .Err("--cookies-from-browser is not supported yet (Blood has no SQLite dependency wired; use --cookies FILE)")
+                        }
+                    },
+                    .Err(msg) => return .Err(msg),
+                }
             }
         },
         .None => {},

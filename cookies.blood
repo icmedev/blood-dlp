@@ -949,70 +949,173 @@ pub fn get_linux_desktop_environment(env: Vec<(str, str)>) -> LinuxDesktopEnviro
     .Other
 }
 
-pub fn safari_cookie_parse(raw: Vec<u8>) -> Vec<Cookie> {
+pub struct CookiesFromBrowserSpec {
+    pub browser: str,
+    pub keyring: Option<str> = .None,
+    pub profile: Option<str> = .None,
+    pub container: Option<str> = .None,
+}
+
+priv fn is_supported_browser(name: str) -> bool {
+    match name {
+        "brave" | "chrome" | "chromium" | "edge" | "firefox" | "opera" | "safari" | "vivaldi" | "whale" => true,
+        _ => false,
+    }
+}
+
+priv fn is_supported_keyring(name: str) -> bool {
+    match name {
+        "BASICTEXT" | "GNOMEKEYRING" | "KWALLET" | "KWALLET5" | "KWALLET6" => true,
+        _ => false,
+    }
+}
+
+/// Parses `BROWSER[+KEYRING][:PROFILE][::CONTAINER]` like yt-dlp's
+/// `_parse_browser_specification` plus the option callback. An empty profile
+/// after the colon selects the browser default.
+pub fn parse_cookies_from_browser_spec(spec: str) -> Result<CookiesFromBrowserSpec, str> {
+    let invalid: str = "invalid cookies from browser arguments: ${spec}"
+    let text: str = spec.trim()
+    if text.len() == 0u64 {
+        return .Err(invalid)
+    }
+    let main_part: str = text.clone()
+    let container: Option<str> = Option.None
+    let sep: u64 = std.bytes.find(std.bytes.of_str(text.clone()), 0u64, text.len(), "::")
+    if sep < text.len() {
+        let cont: str = text[sep + 2u64..text.len()].trim()
+        if cont.len() == 0u64 {
+            return .Err(invalid)
+        }
+        container = .Some(cont.clone())
+        main_part = text[0u64..sep].trim()
+    }
+    if main_part.len() == 0u64 {
+        return .Err(invalid)
+    }
+    let browser_part: str = main_part.clone()
+    let profile: Option<str> = Option.None
+    let colon: u64 = std.bytes.find(std.bytes.of_str(main_part.clone()), 0u64, main_part.len(), ":")
+    if colon < main_part.len() {
+        let prof: str = main_part[colon + 1u64..main_part.len()].trim()
+        if prof.len() > 0u64 {
+            profile = .Some(prof.clone())
+        }
+        browser_part = main_part[0u64..colon].trim()
+    }
+    let name_part: str = browser_part.clone()
+    let keyring: Option<str> = Option.None
+    let plus: u64 = std.bytes.find(std.bytes.of_str(browser_part.clone()), 0u64, browser_part.len(), "+")
+    if plus < browser_part.len() {
+        let raw_keyring: str = browser_part[plus + 1u64..browser_part.len()].trim()
+        if raw_keyring.len() == 0u64 {
+            return .Err(invalid)
+        }
+        keyring = .Some(std.text.ascii_upper_str(raw_keyring.clone()))
+        name_part = browser_part[0u64..plus].trim()
+    }
+    let browser: str = std.text.ascii_lower_str(name_part.clone())
+    if browser.len() == 0u64 {
+        return .Err(invalid)
+    }
+    if !is_supported_browser(browser.clone()) {
+        return .Err("unsupported browser specified for cookies: \"${browser}\". Supported browsers are: brave, chrome, chromium, edge, firefox, opera, safari, vivaldi, whale")
+    }
+    match keyring.clone() {
+        .Some(k) => {
+            if !is_supported_keyring(k.clone()) {
+                return .Err("unsupported keyring specified for cookies: \"${k}\". Supported keyrings are: BASICTEXT, GNOMEKEYRING, KWALLET, KWALLET5, KWALLET6")
+            }
+        },
+        .None => {},
+    }
+    .Ok(CookiesFromBrowserSpec { browser: browser, keyring: keyring, profile: profile, container: container })
+}
+
+/// Candidate Safari binarycookies paths: the given profile path, or the two
+/// default macOS locations under `home`.
+pub fn safari_cookie_paths(profile: Option<str>, home: str) -> Vec<str> {
+    match profile {
+        .Some(p) => [p.clone()].to_vec(),
+        .None => [
+            "${home}/Library/Cookies/Cookies.binarycookies",
+            "${home}/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+        ].to_vec(),
+    }
+}
+
+pub fn safari_cookie_parse(raw: Vec<u8>) -> Result<Vec<Cookie>, str> {
     let out: Vec<Cookie> = []
-    if raw.len() < 12 {
-        return out
+    if raw.len() < 8u64 {
+        return .Err("truncated header")
     }
     if raw[0] != 0x63 || raw[1] != 0x6F || raw[2] != 0x6F || raw[3] != 0x6B {
-        return out
+        return .Err("bad database signature")
     }
-    let number_of_pages: u64 = read_u32_be(raw, 4).to_u64()
+    let number_of_pages: u64 = read_u32_be(raw.clone(), 4).to_u64()
     if number_of_pages > 1024 {
-        return out
+        return .Err("too many pages")
     }
     let header_len: u64 = 8 + number_of_pages * 4
     if header_len > raw.len() {
-        return out
+        return .Err("truncated page table")
     }
     let page_sizes: Vec<u64> = []
     for i in 0..number_of_pages {
-        page_sizes.push(read_u32_be(raw, 8 + i * 4).to_u64())
+        page_sizes.push(read_u32_be(raw.clone(), 8 + i * 4).to_u64())
     }
     let offset: u64 = header_len
     for page_size in page_sizes {
         if offset + page_size > raw.len() {
-            return out
+            return .Err("truncated page")
         }
         let page: Vec<u8> = raw[offset..offset + page_size].to_vec()
-        parse_safari_page(page, mut out)
+        match parse_safari_page(page, mut out) {
+            .Ok(_) => {},
+            .Err(msg) => return .Err(msg),
+        }
         offset += page_size
     }
-    out
+    .Ok(out)
 }
 
-priv fn parse_safari_page(page: Vec<u8>, mut out: Vec<Cookie>) {
-    if page.len() < 8 {
-        return
+priv fn parse_safari_page(page: Vec<u8>, mut out: Vec<Cookie>) -> Result<(), str> {
+    if page.len() < 8u64 {
+        return .Err("truncated page header")
     }
     if page[0] != 0 || page[1] != 0 || page[2] != 1 || page[3] != 0 {
-        return
+        return .Err("bad page signature")
     }
-    let number_of_cookies: u64 = read_u32_le(page, 4).to_u64()
+    let number_of_cookies: u64 = read_u32_le(page.clone(), 4).to_u64()
     if number_of_cookies > 65536 {
-        return
+        return .Err("too many cookies in page")
     }
     let offsets_end: u64 = 8 + number_of_cookies * 4
     if offsets_end > page.len() {
-        return
+        return .Err("truncated cookie offsets")
     }
     let record_offsets: Vec<u64> = []
     for i in 0..number_of_cookies {
-        record_offsets.push(read_u32_le(page, 8 + i * 4).to_u64())
+        record_offsets.push(read_u32_le(page.clone(), 8 + i * 4).to_u64())
     }
     if number_of_cookies == 0 {
-        return
+        return .Ok(())
     }
     for ro in record_offsets {
-        if ro >= page.len() {
-            continue
+        if ro < offsets_end || ro + 4u64 > page.len() {
+            return .Err("cookie record offset out of range")
         }
-        let record: Vec<u8> = page[ro..page.len()].to_vec()
+        let record_size: u64 = read_u32_le(page.clone(), ro).to_u64()
+        if record_size < 56u64 || ro + record_size > page.len() {
+            return .Err("truncated cookie record")
+        }
+        let record: Vec<u8> = page[ro..ro + record_size].to_vec()
         match parse_safari_record(record) {
             .Some(c) => out.push(c),
-            .None => {},
+            .None => return .Err("invalid cookie record"),
         }
     }
+    .Ok(())
 }
 
 priv fn parse_safari_record(record: Vec<u8>) -> Option<Cookie> {

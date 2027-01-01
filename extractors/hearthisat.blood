@@ -1,0 +1,131 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="HearThisAt" name="HearThisAt" suitable="hearthisat_suitable" extract="hearthisat_extract" valid_url="https?://(?:www\\.)?hearthis\\.at/(?P<artist>[^/?#]+)/(?P<title>[\\w.-]+)"
+//
+// Port of yt_dlp/extractor/hearthisat.py (HearThisAtIE).
+// Upstream test: https://hearthis.at/moofi/dr-kreep
+// Reads the track JSON from api-v2.hearthis.at (GET, 301 redirect to the trailing-slash URL).
+
+pub const HEARTHISAT_IE_KEY: str = "HearThisAt"
+pub const HEARTHISAT_IE_NAME: str = "HearThisAt"
+pub const HEARTHISAT_VALID_URL: str = "https?://(?:www\\.)?hearthis\\.at/(?P<artist>[^/?#]+)/(?P<title>[\\w.-]+)"
+pub const HEARTHISAT_KNOWN_EXTENSIONS: [str; 42] = ["3g2", "3gp", "aac", "aiff", "alac", "ape", "asf", "avi", "divx", "f4a", "f4b", "f4f", "f4m", "f4v", "flac", "flv", "m3u8", "m4a", "m4b", "m4r", "m4v", "mk3d", "mka", "mkv", "mov", "mp3", "mp4", "mpd", "mpg", "oga", "ogg", "ogv", "ogx", "opus", "smil", "spx", "vorbis", "wav", "weba", "webm", "wma", "wmv"]
+
+pub fn hearthisat_suitable(url: str) -> bool {
+    re_is_match(HEARTHISAT_VALID_URL, url)
+}
+
+pub fn hearthisat_api_url(url: str) -> str {
+    url.replace("www.", "").replace("hearthis.at", "api-v2.hearthis.at")
+}
+
+pub fn hearthisat_known_extension(ext: str) -> bool {
+    for e in HEARTHISAT_KNOWN_EXTENSIONS {
+        if e == ext {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hearthisat_json_text(data: Json, key: str) -> Option<str> {
+    match j_obj_get(data.clone(), key) {
+        .Some(v) => match j_as_str(v.clone()) {
+            .Some(s) => .Some(s),
+            .None => match j_as_i64(v.clone()) {
+                .Some(i) => .Some(std.text.show(i)),
+                .None => match j_as_f64(v) {
+                    .Some(f) => .Some(fmt_f64(f)),
+                    .None => Option.None,
+                },
+            },
+        },
+        .None => Option.None,
+    }
+}
+
+// Pure extraction from the track JSON returned by api-v2.hearthis.at.
+pub fn hearthisat_extract_from_json(url: str, data: Json) -> Info fails { DlpError } {
+    let artist: str = re_text_named(HEARTHISAT_VALID_URL, url.clone(), "artist") ?? ""
+    let slug: str = re_text_named(HEARTHISAT_VALID_URL, url.clone(), "title") ?? ""
+    if artist.len() == 0u64 || slug.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = "$artist - $slug"
+    let track_id: str = hearthisat_json_text(data.clone(), "id") ?? ""
+    let user: Json = match j_obj_get(data.clone(), "user") { .Some(v) => v, .None => Json.Null }
+    let username: str = ec_jget_str(user, "username") ?? ""
+    let raw_title: str = ec_jget_str(data.clone(), "title") ?? ""
+    let title: str = "$username - $raw_title"
+    let genre: Option<str> = ec_jget_str(data.clone(), "genre")
+    let description: Option<str> = ec_jget_str(data.clone(), "description")
+    let artwork: Option<str> = ec_jget_str(data.clone(), "artwork_url")
+    let thumbnail: Option<str> = match artwork {
+        .Some(a) => if a.len() > 0u64 { .Some(a) } else { ec_jget_str(data.clone(), "thumb") },
+        .None => ec_jget_str(data.clone(), "thumb"),
+    }
+    let view_count: Option<i64> = str_to_int(hearthisat_json_text(data.clone(), "playback_count"))
+    let duration: Option<i64> = str_to_int(hearthisat_json_text(data.clone(), "duration"))
+    let timestamp: Option<i64> = match jget_i64(data.clone(), "release_timestamp") {
+        .Some(t) => .Some(t),
+        .None => match hearthisat_json_text(data.clone(), "release_timestamp") {
+            .Some(s) => ec_parse_i64_opt(s),
+            .None => Option.None,
+        },
+    }
+    let formats: Vec<Json> = []
+    match ec_jget_str(data.clone(), "stream_url") {
+        .Some(mp3_url) => if mp3_url.len() > 0u64 {
+            let f: Info = Info.new()
+            f.set("format_id", Json.str("mp3"))
+            f.set("vcodec", Json.str("none"))
+            f.set("acodec", Json.str("mp3"))
+            f.set("url", Json.str(mp3_url))
+            f.set("ext", Json.str("mp3"))
+            formats.push(f.to_json())
+        },
+        .None => {},
+    }
+    match ec_jget_str(data.clone(), "download_url") {
+        .Some(download_url) => if download_url.len() > 0u64 {
+            let ext: str = determine_ext_local(ec_jget_str(data.clone(), "download_filename") ?? "")
+            if hearthisat_known_extension(ext.clone()) {
+                let f: Info = Info.new()
+                f.set("format_id", Json.str(ext.clone()))
+                f.set("vcodec", Json.str("none"))
+                f.set("ext", Json.str(ext.clone()))
+                f.set("url", Json.str(download_url))
+                f.set("acodec", Json.str(ext.clone()))
+                f.set("quality", Json.int(2i64))
+                formats.push(f.to_json())
+            }
+        },
+        .None => {},
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", track_id)
+    info_set_str(mut info, "display_id", display_id)
+    info_set_str(mut info, "title", title)
+    info.set("formats", Json.list(formats))
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_int(mut info, "duration", duration)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info_set_opt_int(mut info, "view_count", view_count)
+    info_set_opt_str(mut info, "genre", genre)
+    info
+}
+
+pub fn hearthisat_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !hearthisat_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(HEARTHISAT_IE_KEY, HEARTHISAT_IE_NAME)
+    let artist: str = re_text_named(HEARTHISAT_VALID_URL, url.clone(), "artist") ?? ""
+    let slug: str = re_text_named(HEARTHISAT_VALID_URL, url.clone(), "title") ?? ""
+    let display_id: str = "$artist - $slug"
+    let api_url0: str = hearthisat_api_url(url.clone())
+    let api_url: str = if api_url0.ends_with("/") { api_url0.clone() } else { "$api_url0/" }
+    let data: Json = ie.download_json(api_url, display_id, "JSON metadata", Option.None)?
+    hearthisat_extract_from_json(url, data)?
+}

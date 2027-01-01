@@ -1,0 +1,97 @@
+namespace bdlp
+
+// Offline tests for the CCMA extractor (fixture: fixtures/extractors/ccma/).
+
+priv const CCMA_URL: str = "https://www.3cat.cat/3cat/lespot-de-la-marato-de-tv3/video/5630208/"
+
+test "ccma: URL matching" {
+    assert ccma_suitable("https://www.3cat.cat/3cat/lespot-de-la-marato-de-tv3/video/5630208/")
+    assert ccma_suitable("https://www.3cat.cat/3cat/el-consell-de-savis-analitza-el-derbi/audio/943685/")
+    assert ccma_suitable("https://www.3cat.cat/3cat/crims-josep-tallada-lespereu-me-part-1/video/6031387/")
+    assert ccma_suitable("https://www.3cat.cat/tv3/sx3/una-mosca-volava-per-la-llum/video/5759227/")
+    assert !ccma_suitable("https://www.3cat.cat/3cat/lespot-de-la-marato-de-tv3/")
+    assert !ccma_suitable("https://example.com/3cat/x/video/5630208/")
+}
+
+test "ccma: extract_from_json against captured fixture" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/ccma") } {
+        let raw: str = std.sys.Fs.read_text("fixtures/extractors/ccma/req-02.json")?
+        let media: Json = parse_json_local(raw, true, true)?
+        let info: Info = ccma_extract_from_json(CCMA_URL, "video", "5630208", media)?
+        assert info.get_str("id") == .Some("5630208")
+        assert info.get_str("title") == .Some("L'espot de La Marató 2016: Ictus i les lesions medul·lars i cerebrals traumàtiques")
+        assert info.get_str("description") == .Some("Un instant pot canviar-ho tot. La Marató 2016 posa el focus en l'ictus i les lesions medul·lars i cerebrals traumàtiques, situacions que poden capgirar una vida de cop i que la recerca busca comprendre i tractar millor.")
+        assert info.get_i64("duration") == .Some(79i64)
+        assert info.get_i64("timestamp") == .Some(1478608140i64)
+        assert info.get_i64("age_limit") == .Some(0i64)
+        assert info.get_str("alt_title") == .Some("EsportMarató2016WEB_PerPublicar")
+        assert info.get_str("series") == .Some("Dedicada a l'ictus i les lesions medul·lars i cerebrals traumàtiques")
+        match info.get("thumbnails") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let th: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert th.get_str("url") == .Some("https://img.3cat.cat/multimedia/jpg/5/5/1790856367955.jpg")
+                assert th.get_i64("width") == .Some(670i64)
+                assert th.get_i64("height") == .Some(378i64)
+            },
+            _ => assert false,
+        }
+        match info.get("categories") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                assert j_as_str(items[0].clone()) == .Some("Divulgació")
+            },
+            _ => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("720p")
+                assert f0.get_i64("height") == .Some(720i64)
+                assert f0.get_str("url") == .Some("https://mp4-down-high-int.3catvideos.cat/0/3/1478536101330.mp4")
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f1.get_str("format_id") == .Some("480p")
+                assert f1.get_i64("height") == .Some(480i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "ccma: audio url string and mpd format branches" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/ccma") } {
+        let raw: str = "{\"media\":{\"url\":\"https://example.com/audio.mp3\"},\"informacio\":{\"titol\":\"Audio\",\"durada\":{\"text\":\"01:21\"},\"codi_etic\":{\"id\":\"CE_13\"}}}"
+        let media: Json = parse_json_local(raw, true, true)?
+        let info: Info = ccma_extract_from_json("https://www.3cat.cat/3cat/x/audio/943685/", "audio", "943685", media)?
+        assert info.get_str("title") == .Some("Audio")
+        assert info.get_i64("duration") == .Some(81i64)
+        assert info.get_i64("age_limit") == .Some(13i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("url") == .Some("https://example.com/audio.mp3")
+                assert f0.get_str("vcodec") == .Some("none")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "ccma: extract via fixture replay layer and registry dispatch" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/ccma") } {
+        let info: Info = ccma_extract(CCMA_URL)?
+        assert info.get_str("id") == .Some("5630208")
+        assert info.get_i64("duration") == .Some(79i64)
+        assert info.get_i64("timestamp") == .Some(1478608140i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 2u64,
+            _ => assert false,
+        }
+        match suitable_extractor(CCMA_URL) {
+            .Some(d) => assert d.ie_key == "CCMA",
+            .None => assert false,
+        }
+    }
+}

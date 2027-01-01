@@ -1,0 +1,135 @@
+namespace bdlp
+
+// Offline tests for the Fifa extractor. The upstream site is unreachable from this
+// network (TLS/transport failure during fixture capture), so these tests use
+// canned page and API responses.
+
+priv const FIFA_URL: str = "https://www.fifa.com/fifaplus/en/watch/7on10qPcnyLajDDU3ntg6y"
+priv const FIFA_PRECONNECT: str = "https://api.fifa.example"
+
+priv fn fifa_page_html() -> str {
+    "<html><head><link rel=\"preconnect\" href=\"https://api.fifa.example\"></head><body></body></html>"
+}
+
+priv fn fifa_details_json() -> str {
+    "{\"title\":\"Italy v France | Final | 2006 FIFA World Cup Germany™ | Full Match Replay\",\"description\":\"Full match replay\",\"duration\":8165,\"dateOfRelease\":\"2006-07-09T00:00:00Z\",\"videoCategory\":\"FIFA Tournaments\",\"videoSubcategory\":\"Highlights\",\"backgroundImage\":{\"src\":\"https://digitalhub.fifa.com/transform/hero\"}}"
+}
+
+priv fn fifa_player_json() -> str {
+    "{\"preplayParameters\":{\"contentId\":\"abc123\",\"queryStr\":\"k=v\",\"signature\":\"sig456\"}}"
+}
+
+priv fn fifa_content_json() -> str {
+    "{\"playURL\":\"https://content.uplynk.com/hls/master.m3u8\"}"
+}
+
+priv fn fifa_m3u8() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720\nhttps://content.uplynk.com/hls/720.m3u8\n"
+}
+
+priv fn fifa_stub_body(url: str) -> str {
+    if url.starts_with("https://www.fifa.com/fifaplus/") {
+        return fifa_page_html()
+    }
+    if url.starts_with("https://api.fifa.example/sections/videoDetails/") {
+        return fifa_details_json()
+    }
+    if url.starts_with("https://api.fifa.example/videoPlayerData/") {
+        return fifa_player_json()
+    }
+    if url.starts_with("https://content.uplynk.com/preplay/abc123/multiple.json") {
+        return fifa_content_json()
+    }
+    if url.starts_with("https://content.uplynk.com/hls/master.m3u8") {
+        return fifa_m3u8()
+    }
+    "{}"
+}
+
+priv fn fifa_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body: Vec<u8> = std.bytes.of_str(fifa_stub_body(req.url.clone()))
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer FifaTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        fifa_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = fifa_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = fifa_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by FifaTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by FifaTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by FifaTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "fifa: URL matching" {
+    assert fifa_suitable(FIFA_URL)
+    assert fifa_suitable("https://www.fifa.com/fifaplus/pt/watch/1cg5r5Qt6Qt12ilkDgb1sV")
+    assert fifa_suitable("https://www.fifa.com/fifaplus/fr/watch/3C6gQH9C2DLwzNx7BMRQdp")
+    assert !fifa_suitable("https://www.fifa.com/fifaplus/en/watch/")
+    assert !fifa_suitable("https://example.com/fifaplus/en/watch/7on10qPcnyLajDDU3ntg6y")
+}
+
+test "fifa: preplay URL and metadata extraction" {
+    let params: Json = parse_json_local("{\"contentId\":\"abc123\",\"queryStr\":\"k=v\",\"signature\":\"sig456\"}", true, true)?
+    assert fifa_preplay_url(params) == "https://content.uplynk.com/preplay/abc123/multiple.json?k=v&sig=sig456"
+    let details: Json = parse_json_local(fifa_details_json(), true, true)?
+    let info: Info = fifa_extract_from_data("7on10qPcnyLajDDU3ntg6y", details, [], Info.new())?
+    assert info.get_str("id") == .Some("7on10qPcnyLajDDU3ntg6y")
+    assert info.get_str("title") == .Some("Italy v France | Final | 2006 FIFA World Cup Germany™ | Full Match Replay")
+    assert info.get_str("description") == .Some("Full match replay")
+    assert info.get_i64("duration") == .Some(8165i64)
+    assert info.get_i64("release_timestamp") == .Some(1152403200i64)
+    assert info.get_str("thumbnail") == .Some("https://digitalhub.fifa.com/transform/hero")
+    match info.get("categories") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            assert j_as_str(items[0].clone()) == .Some("FIFA Tournaments")
+            assert j_as_str(items[1].clone()) == .Some("Highlights")
+        },
+        _ => assert false,
+    }
+}
+
+test "fifa: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), FifaTestHttp } {
+        let info: Info = fifa_extract(FIFA_URL)?
+        assert info.get_str("id") == .Some("7on10qPcnyLajDDU3ntg6y")
+        assert info.get_i64("duration") == .Some(8165i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() >= 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "fifa: registry dispatch" {
+    match suitable_extractor(FIFA_URL) {
+        .Some(d) => assert d.ie_key == "Fifa",
+        .None => assert false,
+    }
+}

@@ -1,0 +1,141 @@
+namespace bdlp
+
+// Offline tests for the ZenPorn extractor. zenporn.com does not resolve from this network
+// (capture failed), so these tests use canned HTTP responses.
+
+priv const ZP_URL: str = "https://zenporn.com/video/15627016/desi-bhabi-ki-chudai"
+priv const ZP_BAD_URL: str = "https://zenporn.com/video/22222222/bad"
+
+priv fn zp_page() -> str {
+    "<html><body><div data-src=\"https://mstn.nv7s.com/embed/9563799/\"></div></body></html>"
+}
+
+priv fn zp_bad_page() -> str {
+    "<html><body><div data-src=\"https://mstn.nv7s.com/embed/1111111/\"></div></body></html>"
+}
+
+priv fn zp_noembed_page() -> str {
+    "<html><body>nothing here</body></html>"
+}
+
+// base64("/contents/videos/9563799/9563799.mp4") with the Cyrillic lookalike translation applied.
+priv fn zp_encoded_url() -> str {
+    "L2NvbnRlbnRzL3ZpZGVvcy85NTYzNzk5Lzk1NjМ3OTkubXА0"
+}
+
+priv fn zp_stub_response(req: HttpRequest) -> HttpResponse {
+    let url: str = req.url.clone()
+    let body_text: str = if url.starts_with("https://zenporn.com/video/15627016") {
+        zp_page()
+    } else if url.starts_with("https://zenporn.com/video/22222222") {
+        zp_bad_page()
+    } else if url.starts_with("https://zenporn.com/video/33333333") {
+        zp_noembed_page()
+    } else if url.starts_with("https://mstn.nv7s.com/api/json/video/86400/9000000/9563000/9563799.json") {
+        "{\"video\":{\"title\":\"Test Title\",\"description\":\"\",\"thumb\":\"https://mstn.nv7s.com/thumb.jpg\",\"post_date\":\"2023-09-25\",\"user\":{\"username\":\"Uploader\"}}}"
+    } else if url.starts_with("https://mstn.nv7s.com/api/json/video/86400/0/0/1111111.json") {
+        "{\"video\":{\"title\":\"Bad\",\"description\":\"\",\"thumb\":\"https://mstn.nv7s.com/thumb.jpg\",\"post_date\":\"2023-09-25\",\"user\":{\"username\":\"Uploader\"}}}"
+    } else if url.starts_with("https://mstn.nv7s.com/api/videofile.php") && url.contains("video_id=1111111") {
+        "[{\"video_url\":\"!!!\",\"format\":\"mp4\"}]"
+    } else if url.starts_with("https://mstn.nv7s.com/api/videofile.php") && url.contains("video_id=9563799") && url.contains("lifetime=8640000") {
+        "[{\"video_url\":\"L2NvbnRlbnRzL3ZpZGVvcy85NTYzNzk5Lzk1NjМ3OTkubXА0\",\"format\":\"mp4\"}]"
+    } else {
+        ""
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn zp_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = zp_stub_response(req)
+    r
+}
+
+layer ZenPornTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        zp_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = zp_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = zp_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by ZenPornTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by ZenPornTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by ZenPornTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "zenporn: URL matching" {
+    assert zenporn_suitable("https://zenporn.com/video/15627016/desi-bhabi-ki-chudai")
+    assert zenporn_suitable("https://www.zenporn.com/video/15570701")
+    assert !zenporn_suitable("https://zenporn.com/videos/15627016")
+    assert !zenporn_suitable("https://example.com/video/15627016")
+}
+
+test "zenporn: URL helpers" {
+    assert zenporn_gen_info_url("mstn.nv7s.com", "9563799", 86400i64) == "https://mstn.nv7s.com/api/json/video/86400/9000000/9563000/9563799.json"
+    assert zenporn_gen_info_url("mstn.nv7s.com", "111585", 86400i64) == "https://mstn.nv7s.com/api/json/video/86400/0/111000/111585.json"
+    assert zenporn_decode_video_url("aGVsbG8~") == .Some("hello")
+    assert zenporn_decode_video_url(zp_encoded_url()) == .Some("/contents/videos/9563799/9563799.mp4")
+    assert zenporn_decode_video_url("!!!") is .None
+    assert zenporn_decode_video_url("aGVsbG8") is .None
+    assert zenporn_decode_video_url("ab=c") is .None
+}
+
+test "zenporn: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), ZenPornTestHttp } {
+        let info: Info = zenporn_extract(ZP_URL)?
+        assert info.get_str("id") == .Some("9563799")
+        assert info.get_str("display_id") == .Some("15627016")
+        assert info.get_str("ext") == .Some("mp4")
+        assert info.get_str("url") == .Some("https://mstn.nv7s.com/contents/videos/9563799/9563799.mp4")
+        assert info.get_i64("age_limit") == .Some(18i64)
+        assert info.get_str("title") == .Some("Test Title")
+        assert info.get_str("description") == .Some("")
+        assert info.get_str("thumbnail") == .Some("https://mstn.nv7s.com/thumb.jpg")
+        assert info.get_str("upload_date") == .Some("20230925")
+        assert info.get_str("uploader") == .Some("Uploader")
+
+        let decode_ok: bool = try {
+            let _ = zenporn_extract(ZP_BAD_URL)?
+            false
+        } catch {
+            DlpError { kind: .Extractor, msg: m } => m == "Unable to decode the video url",
+            DlpError { .. } => false,
+        }
+        assert decode_ok
+
+        let embed_ok: bool = try {
+            let _ = zenporn_extract("https://zenporn.com/video/33333333/noembed")?
+            false
+        } catch {
+            DlpError { kind: .Extractor, msg: m } => m == "Unable to extract embed info",
+            DlpError { .. } => false,
+        }
+        assert embed_ok
+    }
+}
+
+test "zenporn: registry dispatch" {
+    match suitable_extractor(ZP_URL) {
+        .Some(d) => assert d.ie_key == "ZenPorn",
+        .None => assert false,
+    }
+}

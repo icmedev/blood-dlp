@@ -1,0 +1,105 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="BongaCams" name="BongaCams" suitable="bongacams_suitable" extract="bongacams_extract" valid_url="https?://(?P<host>(?:[^/]+\\.)?bongacams\\d*\\.(?:com|net))/(?P<id>[^/?&#]+)"
+//
+// Port of yt_dlp/extractor/bongacams.py (BongaCamsIE).
+// Upstream test: https://de.bongacams.net/claireashton
+// POSTs `getRoomData` to the site's AMF endpoint for the stream server and performer info.
+
+pub const BONGACAMS_IE_KEY: str = "BongaCams"
+pub const BONGACAMS_IE_NAME: str = "BongaCams"
+pub const BONGACAMS_VALID_URL: str = "https?://(?P<host>(?:[^/]+\\.)?bongacams\\d*\\.(?:com|net))/(?P<id>[^/?&#]+)"
+
+pub fn bongacams_suitable(url: str) -> bool {
+    re_is_match(BONGACAMS_VALID_URL, url)
+}
+
+pub fn bongacams_amf_url(host: str) -> str {
+    "https://$host/tools/amf.php"
+}
+
+pub fn bongacams_hls_url(server_url: str, uploader_id: str) -> str {
+    "$server_url/hls/stream_$uploader_id/playlist.m3u8"
+}
+
+priv fn bongacams_amf_json(host: str, channel_id: str) -> Json needs { HttpClient } fails { DlpError } {
+    let url: str = bongacams_amf_url(host)
+    let body: Vec<u8> = urlencode_postdata([
+        ("method", "getRoomData"),
+        ("args[]", channel_id.clone()),
+        ("args[]", "false"),
+    ])
+    let req: HttpRequest = HttpRequest.post(url.clone())
+        .with_header("Content-Type", "application/x-www-form-urlencoded")
+        .with_header("X-Requested-With", "XMLHttpRequest")
+        .with_body(body)
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail DlpError.make(.Download, "Unable to download JSON metadata: HTTP Error ${resp.status}: $url")
+    }
+    let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+    parse_json_local(text, true, true)?
+}
+
+pub fn bongacams_extract_from_amf(channel_id: str, amf: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let local_data: Json = match j_obj_get(amf.clone(), "localData") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let server_url: str = match ec_jget_str(local_data, "videoServerUrl") {
+        .Some(u) => u,
+        .None => fail DlpError.make(.Extractor, "Unable to extract videoServerUrl"),
+    }
+    let performer: Json = match j_obj_get(amf.clone(), "performerData") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let username: Option<str> = match ec_jget_str(performer.clone(), "username") {
+        .Some(u) => if u.len() > 0u64 { .Some(u) } else { Option.None },
+        .None => Option.None,
+    }
+    let uploader_id: str = match username.clone() {
+        .Some(u) => u,
+        .None => channel_id.clone(),
+    }
+    let uploader: Option<str> = ec_jget_str(performer.clone(), "displayName")
+    let like_count: Option<i64> = match j_obj_get(performer, "loversCount") {
+        .Some(v) => json_int_or_none(v),
+        .None => Option.None,
+    }
+    let ie: InfoExtractor = InfoExtractor.new(BONGACAMS_IE_KEY, BONGACAMS_IE_NAME)
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let formats: Vec<Info> = ie.extract_m3u8_formats_opts(bongacams_hls_url(server_url, uploader_id.clone()), channel_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), true, true, no_headers, no_query)?
+    let title: str = match uploader.clone() {
+        .Some(u) => if u.len() > 0u64 { u } else { uploader_id.clone() },
+        .None => uploader_id.clone(),
+    }
+    let fmt_json: Vec<Json> = []
+    for f in formats {
+        fmt_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", channel_id)
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "uploader", uploader)
+    info_set_str(mut info, "uploader_id", uploader_id)
+    info_set_opt_int(mut info, "like_count", like_count)
+    info_set_int(mut info, "age_limit", 18i64)
+    info_set_bool(mut info, "is_live", true)
+    info.set("formats", Json.list(fmt_json))
+    info
+}
+
+pub fn bongacams_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !bongacams_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let host: str = re_text_named(BONGACAMS_VALID_URL, url.clone(), "host") ?? ""
+    let channel_id: str = re_text_named(BONGACAMS_VALID_URL, url.clone(), "id") ?? ""
+    if host.len() == 0u64 || channel_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let amf: Json = bongacams_amf_json(host, channel_id.clone())?
+    bongacams_extract_from_amf(channel_id, amf)?
+}

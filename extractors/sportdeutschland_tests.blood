@@ -1,0 +1,154 @@
+namespace bdlp
+
+// Offline tests for the SportDeutschland (sporteurope) extractor (canned HTTP layer;
+// the stateless assets API answers 404 for the upstream test assets, so no fixture
+// replay dir was captured).
+
+priv const SD_URL: str = "https://sporteurope.tv/rostock-griffins/gfl2-rostock-griffins-vs-elmshorn-fighting-pirates"
+priv const SD_PLAYER_URL: str = "https://player.sporteurope.tv/9e9619c4-7d77-43c4-926d-49fb57dc06dc"
+priv const SD_MULTI_URL: str = "https://sporteurope.tv/rhine-ruhr-2025-fisu-world-university-games/volleyball-w-japan-vs-brasilien-halbfinale-2"
+
+priv fn sd_single_meta() -> str {
+    "{\"id\":\"9f27a97d-1544-4d0b-aa03-48d92d17a03a\",\"title\":\" GFL2: Rostock Griffins vs. Elmshorn Fighting Pirates \",\"description\":\"Video-Livestream des Spiels Rostock Griffins vs. Elmshorn Fighting Pirates\",\"currently_live\":false,\"was_live\":true,\"profile\":{\"id\":\"9635f21c-3f67-4584-9ce4-796e9a47276b\",\"name\":\"Rostock Griffins\",\"slug\":\"rostock-griffins\"},\"videos\":[{\"id\":\"9f27a97d-1544-4d0b-aa03-48d92d17a03a\",\"type\":\"mux_vod\",\"src\":\"playback123\",\"duration\":12287.0,\"created_at\":\"2025-06-14T14:58:37+00:00\"}]}"
+}
+
+priv fn sd_multi_meta() -> str {
+    "{\"uuid\":\"9f63d737-2444-4e3a-a1ea-840df73fd481\",\"name\":\"Volleyball w: Japan vs. Braslien - Halbfinale 2\",\"description\":\"Halbfinale 2\",\"currently_live\":false,\"was_live\":true,\"profile\":{\"id\":\"9f5216be-a49d-470b-9a30-4fe9df993334\",\"name\":\"Rhine-Ruhr 2025 FISU World University Games\",\"slug\":\"rhine-ruhr-2025-fisu-world-university-games\"},\"videos\":[{\"id\":\"9f725a94-d43e-40ff-859d-13da3081bb04\",\"type\":\"mux_vod\",\"src\":\"part1\",\"duration\":14773.0,\"created_at\":\"2025-07-21T06:06:37+00:00\"},{\"id\":\"9f725a94-370e-4477-89ac-1751098e3217\",\"type\":\"mux_vod\",\"src\":\"part2\",\"duration\":14773.0,\"created_at\":\"2025-07-21T18:07:01+00:00\"}]}"
+}
+
+priv fn sd_m3u8() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720\nchunk.m3u8\n"
+}
+
+priv fn sd_stub_response(req: HttpRequest) -> HttpResponse {
+    let url: str = req.url.clone()
+    let body_text: str = if url.starts_with("https://api.sporteurope.tv/api/stateless/frontend/assets/rhine-ruhr-2025-fisu-world-university-games/") {
+        sd_multi_meta()
+    } else if url.starts_with("https://api.sporteurope.tv/api/stateless/frontend/assets/") {
+        sd_single_meta()
+    } else if url.starts_with("https://api.sporteurope.tv/api/web/personal/asset-token/") {
+        "{\"token\":\"tok123\"}"
+    } else if url.starts_with("https://stream.mux.com/") {
+        sd_m3u8()
+    } else {
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [("content-type", "application/json")], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn sd_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = sd_stub_response(req)
+    r
+}
+
+layer SportDeutschlandTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        sd_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = sd_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = sd_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by SportDeutschlandTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by SportDeutschlandTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by SportDeutschlandTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "sportdeutschland: URL matching" {
+    assert sportdeutschland_suitable(SD_URL)
+    assert sportdeutschland_suitable(SD_PLAYER_URL)
+    assert sportdeutschland_suitable(SD_MULTI_URL)
+    assert sportdeutschland_suitable("https://sporteurope.tv/dtb/gymnastik-international-tag-1")
+    assert !sportdeutschland_suitable("https://example.com/rostock-griffins/gfl2")
+    assert !sportdeutschland_suitable("https://sporteurope.tv/")
+}
+
+test "sportdeutschland: meta parser" {
+    let meta: Json = parse_json_local(sd_single_meta(), true, true)?
+    let info: Info = sportdeutschland_meta_info(meta)
+    assert info.get_str("id") == .Some("9f27a97d-1544-4d0b-aa03-48d92d17a03a")
+    assert info.get_str("title") == .Some("GFL2: Rostock Griffins vs. Elmshorn Fighting Pirates")
+    assert info.get_str("channel") == .Some("Rostock Griffins")
+    assert info.get_str("channel_id") == .Some("9635f21c-3f67-4584-9ce4-796e9a47276b")
+    assert info.get_str("channel_url") == .Some("https://sporteurope.tv/rostock-griffins")
+    assert info.get_bool("is_live") == .Some(false)
+    assert info.get_bool("was_live") == .Some(true)
+}
+
+test "sportdeutschland: single-part extraction with canned HTTP" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), SportDeutschlandTestHttp } {
+        let meta: Json = parse_json_local(sd_single_meta(), true, true)?
+        let info: Info = sportdeutschland_extract_from_json(SD_URL, meta)?
+        assert info.get_str("id") == .Some("9f27a97d-1544-4d0b-aa03-48d92d17a03a")
+        assert info.get_str("display_id") == .Some("rostock-griffins/gfl2-rostock-griffins-vs-elmshorn-fighting-pirates")
+        assert info.get_str("title") == .Some("GFL2: Rostock Griffins vs. Elmshorn Fighting Pirates")
+        assert info.get_str("channel") == .Some("Rostock Griffins")
+        assert info.get_f64("duration") == .Some(12287.0)
+        assert info.get_i64("timestamp") == .Some(1749913117i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 1u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "sportdeutschland: multi-part extraction produces multi_video entries" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), SportDeutschlandTestHttp } {
+        let meta: Json = parse_json_local(sd_multi_meta(), true, true)?
+        let info: Info = sportdeutschland_extract_from_json(SD_MULTI_URL, meta)?
+        assert info.get_str("_type") == .Some("multi_video")
+        assert info.get_str("id") == .Some("9f63d737-2444-4e3a-a1ea-840df73fd481")
+        assert info.get_str("title") == .Some("Volleyball w: Japan vs. Braslien - Halbfinale 2")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                let e1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert e0.get_str("id") == .Some("9f725a94-d43e-40ff-859d-13da3081bb04")
+                assert e0.get_str("title") == .Some("Volleyball w: Japan vs. Braslien - Halbfinale 2 Part 1")
+                assert e1.get_str("id") == .Some("9f725a94-370e-4477-89ac-1751098e3217")
+                assert e1.get_str("title") == .Some("Volleyball w: Japan vs. Braslien - Halbfinale 2 Part 2")
+                assert e1.get_str("channel") == .Some("Rhine-Ruhr 2025 FISU World University Games")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "sportdeutschland: extract via canned HTTP layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), SportDeutschlandTestHttp } {
+        let info: Info = sportdeutschland_extract(SD_URL)?
+        assert info.get_str("id") == .Some("9f27a97d-1544-4d0b-aa03-48d92d17a03a")
+        assert info.get_str("title") == .Some("GFL2: Rostock Griffins vs. Elmshorn Fighting Pirates")
+    }
+}
+
+test "sportdeutschland: registry dispatch" {
+    match suitable_extractor(SD_URL) {
+        .Some(d) => assert d.ie_key == "SportDeutschland",
+        .None => assert false,
+    }
+    match suitable_extractor(SD_PLAYER_URL) {
+        .Some(d) => assert d.ie_key == "SportDeutschland",
+        .None => assert false,
+    }
+}

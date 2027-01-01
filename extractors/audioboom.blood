@@ -1,0 +1,125 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="AudioBoom" name="AudioBoom" suitable="audioboom_suitable" extract="audioboom_extract" valid_url="https?://(?:www\\.)?audioboom\\.com/(?:boos|posts)/(?P<id>[0-9]+)"
+//
+// Port of yt_dlp/extractor/audioboom.py (AudioBoomIE).
+// Upstream test: https://audioboom.com/posts/7398103-asim-chaudhry
+// Reads the HTML-escaped `V5DetailPagePlayer` React props JSON and falls back to Open Graph tags.
+
+pub const AUDIOBOOM_IE_KEY: str = "AudioBoom"
+pub const AUDIOBOOM_IE_NAME: str = "AudioBoom"
+pub const AUDIOBOOM_VALID_URL: str = "https?://(?:www\\.)?audioboom\\.com/(?:boos|posts)/(?P<id>[0-9]+)"
+
+pub fn audioboom_suitable(url: str) -> bool {
+    re_is_match(AUDIOBOOM_VALID_URL, url)
+}
+
+// Extracts the player clip store JSON from the HTML-escaped `data-react-props` attribute.
+pub fn audioboom_clip_store(webpage: str) -> Json {
+    let raw: Option<str> = re_first_group("data-react-class=\"V5DetailPagePlayer\"\\s*data-react-props=[\"']([^\"']*)[\"']", webpage.clone())
+    match raw {
+        .Some(v) => {
+            let unescaped: str = unescape_html(v.clone())
+            let parsed: Result<Json, DlpError> = try { parse_json_local(unescaped, true, true)? }
+            match parsed {
+                .Ok(j) => j,
+                .Err(_) => Json.Null,
+            }
+        },
+        .None => Json.Null,
+    }
+}
+
+pub fn audioboom_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(AUDIOBOOM_IE_KEY, AUDIOBOOM_IE_NAME)
+    let video_id: str = re_text_named(AUDIOBOOM_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let clip_store: Json = audioboom_clip_store(webpage.clone())
+    let clip: Json = match j_obj_get(clip_store, "clips") {
+        .Some(v) => match j_as_list(v) {
+            .Some(items) => if items.len() > 0u64 { items[0].clone() } else { Json.Null },
+            .None => Json.Null,
+        },
+        .None => Json.Null,
+    }
+    let clip_url: str = ec_jget_str(clip.clone(), "clipURLPriorToLoading") ?? ""
+    let audio_url: str = if clip_url.len() > 0u64 {
+        clip_url
+    } else {
+        match ie.og_search_property("audio", webpage.clone(), Option.None, true)? {
+            .Some(u) => u,
+            .None => "",
+        }
+    }
+    let clip_title: str = ec_jget_str(clip.clone(), "title") ?? ""
+    let title: str = if clip_title.len() > 0u64 {
+        clip_title
+    } else {
+        let queries: Vec<str> = ["og:title", "og:audio:title", "audio_title"]
+        match ie.html_search_meta_any(queries, webpage.clone(), Option.None, true)? {
+            .Some(t) => t,
+            .None => "",
+        }
+    }
+    let clip_desc: str = ec_jget_str(clip.clone(), "description") ?? ""
+    let formatted_desc: str = ec_jget_str(clip.clone(), "formattedDescription") ?? ""
+    let description: str = if clip_desc.len() > 0u64 {
+        clip_desc
+    } else if formatted_desc.len() > 0u64 {
+        clean_html_local(formatted_desc)
+    } else {
+        match ie.og_search_description(webpage.clone(), Option.None, true)? {
+            .Some(d) => d,
+            .None => "",
+        }
+    }
+    let clip_duration: Option<f64> = jget_f64(clip.clone(), "duration")
+    let duration: Option<f64> = match clip_duration {
+        .Some(d) => if d != 0.0 { .Some(d) } else { audioboom_meta_duration(ie.clone(), webpage.clone())? },
+        .None => audioboom_meta_duration(ie.clone(), webpage.clone())?,
+    }
+    let clip_author: str = ec_jget_str(clip.clone(), "author") ?? ""
+    let uploader: str = if clip_author.len() > 0u64 {
+        clip_author
+    } else {
+        let queries: Vec<str> = ["og:audio:artist", "twitter:audio:artist_name", "audio_artist"]
+        match ie.html_search_meta_any(queries, webpage.clone(), Option.None, true)? {
+            .Some(a) => a,
+            .None => "",
+        }
+    }
+    let clip_author_url: str = ec_jget_str(clip.clone(), "author_url") ?? ""
+    let uploader_url: Option<str> = if clip_author_url.len() > 0u64 {
+        .Some(clip_author_url)
+    } else {
+        ie.html_search_regex("<div class=\"avatar flex-shrink-0\">\\s*<a href=\"(?P<uploader_url>http[^\"]+)\"", webpage.clone(), "uploader url", Option.None, false)?
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "url", audio_url)
+    info_set_str(mut info, "title", title)
+    info_set_str(mut info, "description", description)
+    info_set_opt_f64(mut info, "duration", duration)
+    info_set_str(mut info, "uploader", uploader)
+    info_set_opt_str(mut info, "uploader_url", uploader_url)
+    info
+}
+
+priv fn audioboom_meta_duration(ie: InfoExtractor, webpage: str) -> Option<f64> fails { DlpError } {
+    match ie.html_search_meta("weibo:audio:duration", webpage, Option.None, false)? {
+        .Some(raw) => ec_parse_f64_opt(raw.trim().clone()),
+        .None => Option.None,
+    }
+}
+
+pub fn audioboom_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !audioboom_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(AUDIOBOOM_IE_KEY, AUDIOBOOM_IE_NAME)
+    let video_id: str = re_text_named(AUDIOBOOM_VALID_URL, url.clone(), "id") ?? ""
+    let webpage: str = ie.download_webpage("https://audioboom.com/posts/$video_id", video_id, "webpage")?
+    audioboom_extract_from_html(url, webpage)?
+}

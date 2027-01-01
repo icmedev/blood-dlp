@@ -1,0 +1,151 @@
+namespace bdlp
+
+// Offline tests for the VR SQUARE extractor. livr.jp answers HTTP 503 from this network
+// (capture failed), so these tests use canned HTTP responses.
+
+priv const VRSQ_URL: str = "https://livr.jp/contents/P470896661"
+priv const VRSQ_LOGIN_URL: str = "https://livr.jp/contents/P589523973"
+priv const VRSQ_APPONLY_URL: str = "https://livr.jp/contents/P126481458"
+
+priv fn vrsq_page() -> str {
+    "<html><head><meta property=\"og:title\" content=\"そこ曲がったら、櫻坂？ 前半\"><meta name=\"twitter:title\" content=\"fallback\"><meta name=\"description\" content=\"番組の説明\"><meta property=\"og:image\" content=\"https://media.livr.jp/vod/img/P470896661.jpg\"></head><body><div class=\"layout-product-data-time\">25:15</div><a class=\"search-tag\">櫻坂46</a><span class=\"search-tag\"> バラエティ </span></body></html>"
+}
+
+priv fn vrsq_m3u8() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720\nchunk.m3u8\n"
+}
+
+priv fn vrsq_stub_response(req: HttpRequest) -> HttpResponse {
+    let url: str = req.url.clone()
+    let status: u16 = 200u16
+    let body_text: str = if url.starts_with("https://livr.jp/contents/P470896661") {
+        vrsq_page()
+    } else if url.starts_with("https://livr.jp/contents/P589523973") {
+        "<html><head><title>login</title></head></html>"
+    } else if url.starts_with("https://livr.jp/contents/P126481458") {
+        "<html><head><title>app only</title></head></html>"
+    } else if url.starts_with("https://livr.jp/webApi/contentsStatus/P589523973") {
+        "{\"result_code\":\"40407\"}"
+    } else if url.starts_with("https://livr.jp/webApi/contentsStatus/") {
+        "{\"result_code\":\"00000\"}"
+    } else if url.starts_with("https://livr.jp/webApi/play/url/P126481458") {
+        status = 500u16
+        "error"
+    } else if url.starts_with("https://livr.jp/webApi/play/url/") {
+        "{\"urls\":[{\"url\":\"https://media.livr.jp/vod/P470896661/index.m3u8\"}]}"
+    } else if url.starts_with("https://media.livr.jp/vod/P470896661/index.m3u8") {
+        vrsq_m3u8()
+    } else {
+        ""
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: status, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn vrsq_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = vrsq_stub_response(req)
+    r
+}
+
+layer VrSquareTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        vrsq_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = vrsq_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = vrsq_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by VrSquareTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by VrSquareTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by VrSquareTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "vrsquare: URL matching" {
+    assert vrsquare_suitable("https://livr.jp/contents/P470896661")
+    assert vrsquare_suitable("https://livr.jp/contents/P126481458")
+    assert !vrsquare_suitable("https://livr.jp/channel/H372648599")
+    assert !vrsquare_suitable("https://example.com/contents/P470896661")
+}
+
+test "vrsquare: parser against canned page and API JSON" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), VrSquareTestHttp } {
+        let web_api: Json = parse_json_local("{\"urls\":[{\"url\":\"https://media.livr.jp/vod/P470896661/index.m3u8\"}]}", false, true)?
+        let info: Info = vrsquare_extract_from_html("P470896661", vrsq_page(), web_api)?
+        assert info.get_str("id") == .Some("P470896661")
+        assert info.get_str("title") == .Some("そこ曲がったら、櫻坂？ 前半")
+        assert info.get_str("description") == .Some("番組の説明")
+        assert info.get_str("thumbnail") == .Some("https://media.livr.jp/vod/img/P470896661.jpg")
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 1514.9 && d < 1515.1,
+            .None => assert false,
+        }
+        match info.get("tags") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                assert j_as_str(items[0].clone()) == .Some("櫻坂46")
+                assert j_as_str(items[1].clone()) == .Some("バラエティ")
+            },
+            _ => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_str("url") == .Some("https://media.livr.jp/vod/P470896661/chunk.m3u8")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "vrsquare: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), VrSquareTestHttp } {
+        let info: Info = vrsquare_extract(VRSQ_URL)?
+        assert info.get_str("id") == .Some("P470896661")
+        assert info.get_str("title") == .Some("そこ曲がったら、櫻坂？ 前半")
+
+        let login_ok: bool = try {
+            let _ = vrsquare_extract(VRSQ_LOGIN_URL)?
+            false
+        } catch {
+            DlpError { kind: .Login, .. } => true,
+            DlpError { .. } => false,
+        }
+        assert login_ok
+
+        let apponly_ok: bool = try {
+            let _ = vrsquare_extract(VRSQ_APPONLY_URL)?
+            false
+        } catch {
+            DlpError { kind: .Extractor, msg: m } => m == "VR SQUARE app-only videos are not supported",
+            DlpError { .. } => false,
+        }
+        assert apponly_ok
+    }
+}
+
+test "vrsquare: registry dispatch" {
+    match suitable_extractor(VRSQ_URL) {
+        .Some(d) => assert d.ie_key == "VrSquare",
+        .None => assert false,
+    }
+}

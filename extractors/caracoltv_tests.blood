@@ -1,0 +1,198 @@
+namespace bdlp
+
+// Offline tests for the CaracolTvPlay extractor (canned HTTP layer; the Inmobly gateway
+// host does not resolve from this network so no fixture was captured).
+
+priv const CARACOLTV_URL: str = "https://play.caracoltv.com/videoDetails/series1"
+priv const CARACOLTV_SINGLE_URL: str = "https://play.caracoltv.com/videoDetails/single1"
+priv const CARACOLTV_TEST_HOME: str = "<html><script type=\"text/javascript\" src=\"/app/coreConfig.js?v=1\"></script></html>"
+priv const CARACOLTV_TEST_CONFIG: str = "mediation: {\"live\": {\"key\": \"mykey\", \"secret\": \"mysecret\"}};"
+priv const CARACOLTV_TEST_SERIES_FEED: str = "{\"items\":[{\"id\":\"series1\",\"name\":\"La teoría del promedio\",\"description\":\"Desc\",\"seasons\":[{\"id\":\"s1\",\"order\":1},{\"id\":\"s2\",\"order\":2}]}]}"
+priv const CARACOLTV_TEST_SEASON1_FEED: str = "{\"items\":[{\"id\":\"ep1\",\"name\":\"Episode 1\",\"description\":\"D1\",\"stream_url\":\"https://cdn.example.com/ep1/index.m3u8\",\"extra_thumbs\":[{\"thumb_url\":\"https://img.example.com/ep1.jpg\",\"height\":360,\"width\":640}],\"item_order\":1,\"entry_type\":1}]}"
+priv const CARACOLTV_TEST_SEASON2_FEED: str = "{\"items\":[{\"id\":\"ep2\",\"name\":\"Episode 2\",\"description\":\"D2\",\"stream_url\":\"https://cdn.example.com/ep2/index.m3u8\",\"item_order\":2,\"entry_type\":3}]}"
+priv const CARACOLTV_TEST_SINGLE_FEED: str = "{\"items\":[{\"id\":\"vid9\",\"name\":\"Single\",\"description\":\"DS\",\"stream_url\":\"https://cdn.example.com/single/index.m3u8\",\"item_order\":5,\"entry_type\":1}]}"
+priv const CARACOLTV_TEST_M3U8_MASTER: str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n720p/index.m3u8\n"
+priv const CARACOLTV_TEST_M3U8_MEDIA: str = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+
+priv fn caracoltv_stub_resp(url: str, status: u16, body_text: str) -> HttpResponse {
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: status, headers: [], body: body, url: url.clone(), final_url: url.clone() }
+}
+
+priv fn caracoltv_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let url: str = req.url.clone()
+    if url == "https://play.caracoltv.com/" {
+        return caracoltv_stub_resp(url, 200u16, CARACOLTV_TEST_HOME.clone())
+    }
+    if url == "https://play.caracoltv.com/app/coreConfig.js?v=1" {
+        return caracoltv_stub_resp(url, 200u16, CARACOLTV_TEST_CONFIG.clone())
+    }
+    if url == "https://eu-gateway.inmobly.com/applications/oauth" {
+        let auth: str = HttpRequest.header(req.clone(), "Authorization") ?? ""
+        if auth != "Basic bXlrZXk6bXlzZWNyZXQ=" {
+            fail DlpError.make(.Download, "unexpected oauth Authorization header: $auth")
+        }
+        return caracoltv_stub_resp(url, 200u16, "{\"token\":\"bearer123\"}")
+    }
+    if url == "https://eu-gateway.inmobly.com/user/login" {
+        let auth: str = HttpRequest.header(req.clone(), "Authorization") ?? ""
+        if auth != "Bearer bearer123" {
+            fail DlpError.make(.Download, "unexpected login Authorization header: $auth")
+        }
+        let body_text: str = match req.body.clone() {
+            .Some(b) => std.text.from_utf8_lossy(b.view_of()),
+            .None => "",
+        }
+        if !body_text.contains("\"email\": \"guest@inmobly.com\"") || !body_text.contains("\"password\": \"Test@gus1\"") {
+            fail DlpError.make(.Download, "unexpected login body: $body_text")
+        }
+        return caracoltv_stub_resp(url, 200u16, "{\"user_token\":\"user456\"}")
+    }
+    if url.starts_with("https://eu-gateway.inmobly.com/feed?include_ids=") {
+        let auth: str = HttpRequest.header(req.clone(), "Authorization") ?? ""
+        if auth != "Bearer user456" {
+            fail DlpError.make(.Download, "unexpected feed Authorization header: $auth")
+        }
+        if url.contains("single1") {
+            return caracoltv_stub_resp(url, 200u16, CARACOLTV_TEST_SINGLE_FEED.clone())
+        }
+        return caracoltv_stub_resp(url, 200u16, CARACOLTV_TEST_SERIES_FEED.clone())
+    }
+    if url == "https://eu-gateway.inmobly.com/feed?season_id=s1" {
+        return caracoltv_stub_resp(url, 200u16, CARACOLTV_TEST_SEASON1_FEED.clone())
+    }
+    if url == "https://eu-gateway.inmobly.com/feed?season_id=s2" {
+        return caracoltv_stub_resp(url, 200u16, CARACOLTV_TEST_SEASON2_FEED.clone())
+    }
+    if url.starts_with("https://cdn.example.com/") && url.ends_with("/720p/index.m3u8") {
+        return caracoltv_stub_resp(url, 200u16, CARACOLTV_TEST_M3U8_MEDIA.clone())
+    }
+    if url.starts_with("https://cdn.example.com/") && url.ends_with("/index.m3u8") {
+        return caracoltv_stub_resp(url, 200u16, CARACOLTV_TEST_M3U8_MASTER.clone())
+    }
+    fail DlpError.make(.Download, "unexpected request in CaracolTvPlay test: $url")
+}
+
+layer CaracolTvTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        caracoltv_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = caracoltv_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = caracoltv_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by CaracolTvTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by CaracolTvTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by CaracolTvTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "caracoltv: URL matching" {
+    assert caracoltv_suitable("https://play.caracoltv.com/videoDetails/OTo4NGFmNjUwOWQ2ZmM0NTg2YWRiOWU0MGNhOWViOWJkYQ==")
+    assert caracoltv_suitable("https://play.caracoltv.com/videoDetails/OTo3OWM4ZTliYzQxMmM0MTMxYTk4Mjk2YjdjNGQ4NGRkOQ==/ella?season=0")
+    assert caracoltv_suitable("https://play.caracoltv.com/videoDetails/MzoxX3BwbjRmNjB1")
+    assert !caracoltv_suitable("https://play.caracoltv.com/")
+    assert !caracoltv_suitable("https://example.com/videoDetails/abc")
+}
+
+test "caracoltv: app token and login body helpers" {
+    provide { std.sys.Host } {
+        let default_token: str = caracoltv_app_token(Option.None, Option.None)?
+        let expected_default: str = std.enc.base64_str(std.bytes.of_str("${CARACOLTV_DEFAULT_KEY}:${CARACOLTV_DEFAULT_SECRET}").view_of(), std.enc.Base64.Standard)
+        assert default_token == expected_default
+
+        let config_token: str = caracoltv_app_token(.Some(CARACOLTV_TEST_HOME.clone()), .Some(CARACOLTV_TEST_CONFIG.clone()))?
+        assert config_token == "bXlrZXk6bXlzZWNyZXQ="
+
+        let body: str = caracoltv_login_body("guest@inmobly.com", "Test@gus1", "dev-1")
+        assert body == "{\"device_data\": {\"device_id\": \"dev-1\", \"device_token\": \"\", \"device_type\": \"web\"}, \"login_data\": {\"enabled\": true, \"email\": \"guest@inmobly.com\", \"password\": \"Test@gus1\"}}"
+    }
+}
+
+test "caracoltv: single video extraction via canned HTTP layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), CaracolTvTestHttp } {
+        let info: Info = caracoltv_extract(CARACOLTV_SINGLE_URL)?
+        assert info.get_str("id") == .Some("vid9")
+        assert info.get_str("title") == .Some("Single")
+        assert info.get_str("description") == .Some("DS")
+        assert info.get_i64("episode_number") == .Some(5i64)
+        assert info.get_bool("is_live") == .Some(false)
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() >= 1u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "caracoltv: series playlist extraction via canned HTTP layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), CaracolTvTestHttp } {
+        let info: Info = caracoltv_extract(CARACOLTV_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("series1")
+        assert info.get_str("title") == .Some("La teoría del promedio")
+        assert info.get_str("description") == .Some("Desc")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("id") == .Some("ep1")
+                assert e0.get_str("title") == .Some("Episode 1")
+                assert e0.get_str("series_id") == .Some("series1")
+                assert e0.get_str("season_id") == .Some("s1")
+                assert e0.get_i64("season_number") == .Some(1i64)
+                assert e0.get_i64("episode_number") == .Some(1i64)
+                assert e0.get_bool("is_live") == .Some(false)
+                match e0.get("thumbnails") {
+                    .Some(Json.List { items: ths }) => {
+                        assert ths.len() == 1u64
+                        let th: Info = Info.from_json(ths[0].clone()) ?? Info.new()
+                        assert th.get_str("url") == .Some("https://img.example.com/ep1.jpg")
+                        assert th.get_i64("height") == .Some(360i64)
+                        assert th.get_i64("width") == .Some(640i64)
+                    },
+                    _ => assert false,
+                }
+                let e1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert e1.get_str("id") == .Some("ep2")
+                assert e1.get_str("season_id") == .Some("s2")
+                assert e1.get_i64("season_number") == .Some(2i64)
+                assert e1.get_bool("is_live") == .Some(true)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "caracoltv: registry dispatch and unsupported URL error" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), CaracolTvTestHttp } {
+        match suitable_extractor("https://play.caracoltv.com/videoDetails/OTo4NGFmNjUwOWQ2ZmM0NTg2YWRiOWU0MGNhOWViOWJkYQ==") {
+            .Some(d) => assert d.ie_key == "CaracolTvPlay",
+            .None => assert false,
+        }
+        let failed: bool = try {
+            let _ = caracoltv_extract("https://example.com/videoDetails/abc")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert failed
+    }
+}

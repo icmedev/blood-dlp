@@ -1,0 +1,78 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="CultureUnplugged" name="CultureUnplugged" suitable="cultureunplugged_suitable" extract="cultureunplugged_extract" valid_url="https?://(?:www\\.)?cultureunplugged\\.com/(?:documentary/watch-online/)?play/(?P<id>\\d+)(?:/(?P<display_id>[^/#?]+))?"
+//
+// Port of yt_dlp/extractor/cultureunplugged.py (CultureUnpluggedIE).
+// Upstream test: https://www.cultureunplugged.com/play/2833/Koi-Sunta-Hai--Journeys-with-Kumar---Kabir--Someone-is-Listening-
+
+pub const CULTUREUNPLUGGED_IE_KEY: str = "CultureUnplugged"
+pub const CULTUREUNPLUGGED_IE_NAME: str = "CultureUnplugged"
+pub const CULTUREUNPLUGGED_VALID_URL: str = "https?://(?:www\\.)?cultureunplugged\\.com/(?:documentary/watch-online/)?play/(?P<id>\\d+)(?:/(?P<display_id>[^/#?]+))?"
+
+pub fn cultureunplugged_suitable(url: str) -> bool {
+    re_is_match(CULTUREUNPLUGGED_VALID_URL, url)
+}
+
+pub fn cultureunplugged_extract_from_json(url: str, movie_data: Json) -> Info fails { DlpError } {
+    let video_id: str = re_text_named(CULTUREUNPLUGGED_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let raw_display: str = re_text_named(CULTUREUNPLUGGED_VALID_URL, url.clone(), "display_id") ?? ""
+    let display_id: str = if raw_display.len() > 0u64 { raw_display } else { video_id.clone() }
+    let video_url: str = ec_jget_str(movie_data.clone(), "url") ?? ""
+    if video_url.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract video url")
+    }
+    let title: str = ec_jget_str(movie_data.clone(), "title") ?? ""
+    let description: Option<str> = ec_jget_str(movie_data.clone(), "synopsis")
+    let creator: Option<str> = ec_jget_str(movie_data.clone(), "producer")
+    let duration: Option<i64> = match ec_jget_str(movie_data.clone(), "duration") {
+        .Some(d) => ec_parse_i64_opt(d),
+        .None => Option.None,
+    }
+    let view_count: Option<i64> = match ec_jget_str(movie_data.clone(), "views") {
+        .Some(v) => ec_parse_i64_opt(v),
+        .None => jget_i64(movie_data.clone(), "views"),
+    }
+    let thumbnails: Vec<Json> = []
+    let sizes: Vec<(str, i64)> = [("small", 0i64), ("large", 1i64)]
+    for pair in sizes {
+        let key: str = "${pair.0}_thumb"
+        match ec_jget_str(movie_data.clone(), key) {
+            .Some(u) => {
+                if u.len() > 0u64 {
+                    let th: Info = Info.new()
+                    th.set("url", Json.str(u))
+                    th.set("id", Json.str(pair.0.clone()))
+                    th.set("preference", Json.int(pair.1))
+                    thumbnails.push(th.to_json())
+                }
+            },
+            .None => {},
+        }
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "display_id", display_id)
+    info_set_str(mut info, "url", video_url)
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_str(mut info, "creator", creator)
+    info_set_opt_int(mut info, "duration", duration)
+    info_set_opt_int(mut info, "view_count", view_count)
+    info.set("thumbnails", Json.list(thumbnails))
+    info
+}
+
+pub fn cultureunplugged_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !cultureunplugged_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(CULTUREUNPLUGGED_VALID_URL, url.clone(), "id") ?? ""
+    let raw_display: str = re_text_named(CULTUREUNPLUGGED_VALID_URL, url.clone(), "display_id") ?? ""
+    let display_id: str = if raw_display.len() > 0u64 { raw_display } else { video_id.clone() }
+    let ie: InfoExtractor = InfoExtractor.new(CULTUREUNPLUGGED_IE_KEY, CULTUREUNPLUGGED_IE_NAME)
+    let movie_data: Json = ie.download_json("http://www.cultureunplugged.com/movie-data/cu-$video_id.json", display_id, "JSON metadata", Option.None)?
+    cultureunplugged_extract_from_json(url, movie_data)?
+}

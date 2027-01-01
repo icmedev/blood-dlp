@@ -1,0 +1,151 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="NFHSNetwork" name="NFHSNetwork" suitable="nfhsnetwork_suitable" extract="nfhsnetwork_extract" valid_url="https?://(?:www\\.)?nfhsnetwork\\.com/events/[\\w-]+/(?P<id>(?:gam|evt|dd|)?[\\w\\d]{0,10})"
+//
+// Port of yt_dlp/extractor/nfhsnetwork.py (NFHSNetworkIE).
+// Upstream test: https://www.nfhsnetwork.com/events/wiaa-wi/9aa2f92f82
+// Event metadata comes from the cfunity API; the HLS URL is resolved through the vods or
+// broadcasts endpoint depending on whether the event is on air.
+
+pub const NFHSNETWORK_IE_KEY: str = "NFHSNetwork"
+pub const NFHSNETWORK_IE_NAME: str = "NFHSNetwork"
+pub const NFHSNETWORK_VALID_URL: str = "https?://(?:www\\.)?nfhsnetwork\\.com/events/[\\w-]+/(?P<id>(?:gam|evt|dd|)?[\\w\\d]{0,10})"
+pub const NFHSNETWORK_API_URL: str = "https://cfunity.nfhsnetwork.com/v2/"
+
+pub fn nfhsnetwork_suitable(url: str) -> bool {
+    re_is_match(NFHSNETWORK_VALID_URL, url)
+}
+
+pub fn nfhsnetwork_title_from_html(webpage: str) -> str {
+    let ie: InfoExtractor = InfoExtractor.new(NFHSNETWORK_IE_KEY, NFHSNETWORK_IE_NAME)
+    let title: str = ""
+    match try { ie.og_search_title(webpage.clone(), Option.None, false)? } {
+        .Ok(.Some(t)) => title = t,
+        _ => {},
+    }
+    if title.len() == 0u64 {
+        match try { ie.html_search_regex("<h1 class=\"sr-hidden\">(.*?)</h1>", webpage.clone(), "title", Option.None, true)? } {
+            .Ok(.Some(t)) => title = t,
+            _ => {},
+        }
+    }
+    let parts: Vec<str> = title.split("|")
+    if parts.len() > 0u64 {
+        return parts[0].clone().trim().clone()
+    }
+    title.trim().clone()
+}
+
+pub fn nfhsnetwork_info_from_data(video_id: str, webpage: str, data: Json) -> Info fails { DlpError } {
+    let publishers: Vec<Json> = ec_jget_list(data.clone(), "publishers") ?? []
+    if publishers.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract publisher information")
+    }
+    let publisher: Json = publishers[0].clone()
+    let broadcasts: Vec<Json> = match ec_jget_list(publisher.clone(), "broadcasts") {
+        .Some(v) => v,
+        .None => [],
+    }
+    let vods: Vec<Json> = match ec_jget_list(publisher.clone(), "vods") {
+        .Some(v) => v,
+        .None => [],
+    }
+    let broadcast_list: Vec<Json> = if broadcasts.len() > 0u64 { broadcasts } else { vods }
+    if broadcast_list.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract broadcast information")
+    }
+    let broadcast: Json = broadcast_list[0].clone()
+    let formatted_name: Option<str> = ec_jget_str(publisher.clone(), "formatted_name")
+    let uploader: Option<str> = match formatted_name {
+        .Some(n) => if n.len() > 0u64 { .Some(n) } else { ec_jget_str(publisher.clone(), "name") },
+        .None => ec_jget_str(publisher.clone(), "name"),
+    }
+    let uploader_id: Option<str> = ec_jget_str(publisher.clone(), "publisher_key")
+    let pub_type: str = ec_jget_str(publisher.clone(), "type") ?? ""
+    let uploader_prefix: str = if pub_type == "school" {
+        "schools"
+    } else if pub_type.contains("association") {
+        "associations"
+    } else if pub_type == "publisher" || pub_type == "affiliate" {
+        "affiliates"
+    } else {
+        "schools"
+    }
+    let slug: str = ec_jget_str(publisher.clone(), "slug") ?? ""
+    let uploader_page: str = "https://www.nfhsnetwork.com/$uploader_prefix/$slug"
+    let city: str = ec_jget_str(data.clone(), "city") ?? ""
+    let state_name: str = ec_jget_str(data.clone(), "state_name") ?? ""
+    let location: str = "$city, $state_name"
+    let description: Option<str> = ec_jget_str(broadcast.clone(), "description")
+    let on_air: bool = ec_jget_bool(broadcast.clone(), "on_air") ?? false
+    let status_on_air: bool = (ec_jget_str(broadcast.clone(), "status") ?? "") == "on_air"
+    let is_live: bool = on_air || status_on_air
+    let local_start_time: str = ec_jget_str(data.clone(), "local_start_time") ?? ""
+    let timestamp: Option<i64> = match unified_timestamp(local_start_time.clone()) {
+        .Some(ts) => .Some(ts.to_i64()),
+        .None => Option.None,
+    }
+    let upload_date: Option<str> = unified_strdate(local_start_time)
+    let title: str = nfhsnetwork_title_from_html(webpage)
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info_set_opt_str(mut info, "uploader", uploader)
+    info_set_opt_str(mut info, "uploader_id", uploader_id)
+    info_set_str(mut info, "uploader_url", uploader_page)
+    info_set_str(mut info, "location", location)
+    info_set_opt_str(mut info, "upload_date", upload_date)
+    info_set_bool(mut info, "is_live", is_live)
+    info
+}
+
+priv fn nfhsnetwork_stream_key(data: Json, is_live: bool) -> str {
+    let publishers: Vec<Json> = ec_jget_list(data.clone(), "publishers") ?? []
+    if publishers.len() == 0u64 {
+        return ""
+    }
+    let publisher: Json = publishers[0].clone()
+    if is_live {
+        let broadcasts: Vec<Json> = ec_jget_list(publisher.clone(), "broadcasts") ?? []
+        if broadcasts.len() > 0u64 {
+            return ec_jget_str(broadcasts[0].clone(), "key") ?? ""
+        }
+        return ""
+    }
+    let vods: Vec<Json> = ec_jget_list(publisher.clone(), "vods") ?? []
+    if vods.len() > 0u64 {
+        return ec_jget_str(vods[0].clone(), "key") ?? ""
+    }
+    ""
+}
+
+pub fn nfhsnetwork_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !nfhsnetwork_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(NFHSNETWORK_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(NFHSNETWORK_IE_KEY, NFHSNETWORK_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    let data: Json = ie.download_json("${NFHSNETWORK_API_URL}game_or_event/$video_id", video_id.clone(), "JSON metadata", Option.None)?
+    let info: Info = nfhsnetwork_info_from_data(video_id.clone(), webpage, data.clone())?
+    let is_live: bool = info.get_bool("is_live") ?? false
+    let video_type: str = if is_live { "broadcasts" } else { "vods" }
+    let key: str = nfhsnetwork_stream_key(data.clone(), is_live)
+    let url_json: Json = ie.download_json("${NFHSNETWORK_API_URL}$video_type/$key/url", video_id.clone(), "JSON metadata", Option.None)?
+    let m3u8_url: str = ec_jget_str(url_json.clone(), "video_url") ?? ""
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let formats: Vec<Info> = ie.extract_m3u8_formats_opts(m3u8_url, video_id.clone(), .Some("mp4"), "m3u8_native", Option.None, is_live, true, no_headers, no_query)?
+    let fmt_json: Vec<Json> = []
+    for f in formats {
+        fmt_json.push(f.to_json())
+    }
+    info.set("formats", Json.list(fmt_json))
+    info.set("_format_sort_fields", Json.list([Json.str("res"), Json.str("tbr")]))
+    info
+}

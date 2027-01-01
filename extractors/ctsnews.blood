@@ -1,0 +1,107 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="CtsNews" name="CtsNews" suitable="ctsnews_suitable" extract="ctsnews_extract" valid_url="https?://news\\.cts\\.com\\.tw/[a-z]+/[a-z]+/\\d+/(?P<id>\\d+)\\.html"
+//
+// Port of yt_dlp/extractor/ctsnews.py (CtsNewsIE).
+// Upstream test: http://news.cts.com.tw/cts/international/201501/201501291578109.html
+// Reads the hidden `get_id` input and fetches the mp4 feed; pages without it are
+// returned as url results for the embedded YouTube video.
+
+pub const CTSNEWS_IE_KEY: str = "CtsNews"
+pub const CTSNEWS_IE_NAME: str = "CtsNews"
+pub const CTSNEWS_VALID_URL: str = "https?://news\\.cts\\.com\\.tw/[a-z]+/[a-z]+/\\d+/(?P<id>\\d+)\\.html"
+pub const CTSNEWS_MP4_FEED_URL: str = "http://news.cts.com.tw/action/test_mp4feed.php"
+
+pub fn ctsnews_suitable(url: str) -> bool {
+    re_is_match(CTSNEWS_VALID_URL, url)
+}
+
+pub fn ctsnews_find_youtube_url(page: str) -> Option<str> {
+    let patterns: Vec<str> = [
+        "youtube(?:-nocookie)?\\.com/(?:watch\\?(?:[^#]*&)?v=|embed/|v/|shorts/|live/)([0-9A-Za-z_-]{11})".clone(),
+        "youtu\\.be/([0-9A-Za-z_-]{11})".clone(),
+    ]
+    for pat in patterns {
+        match re_first_group(pat, page.clone()) {
+            .Some(id) => return .Some("https://www.youtube.com/watch?v=$id"),
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+pub fn ctsnews_extract_from_page(url: str, page: str, feed: Option<Json>) -> Info fails { DlpError } {
+    let page_id: str = re_text_named(CTSNEWS_VALID_URL, url.clone(), "id") ?? ""
+    if page_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(CTSNEWS_IE_KEY, CTSNEWS_IE_NAME)
+    let hidden: Vec<(str, str)> = ie.hidden_inputs(page.clone())
+    let get_id: str = ""
+    for pair in hidden {
+        if pair.0 == "get_id" && pair.1.len() > 0u64 {
+            get_id = pair.1.clone()
+        }
+    }
+    if get_id.len() > 0u64 {
+        let feed_json: Json = match feed {
+            .Some(f) => f,
+            .None => fail DlpError.make(.Extractor, "Unable to extract mp4 feed"),
+        }
+        let video_url: str = ec_jget_str(feed_json.clone(), "source_url") ?? ""
+        if video_url.len() == 0u64 {
+            fail DlpError.make(.Extractor, "Unable to extract source_url")
+        }
+        let description: Option<str> = ie.html_search_meta("description", page.clone(), Option.None, false)?
+        let title: str = ie.html_search_meta("title", page.clone(), Option.None, true)? ?? ""
+        let thumbnail: Option<str> = ie.html_search_meta("image", page.clone(), Option.None, false)?
+        let datetime_str: Option<str> = ie.html_search_regex("(\\d{4}/\\d{2}/\\d{2} \\d{2}:\\d{2})", page.clone(), "date and time", Option.None, false)?
+        let timestamp: Option<i64> = match datetime_str {
+            .Some(s) => match unified_timestamp_local(.Some(s)) {
+                .Some(ts) => .Some(ts - 8i64 * 3600i64),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+        let info: Info = Info.new()
+        info_set_str(mut info, "id", get_id)
+        info_set_str(mut info, "url", video_url)
+        info_set_str(mut info, "title", title)
+        info_set_opt_str(mut info, "description", description)
+        info_set_opt_str(mut info, "thumbnail", thumbnail)
+        info_set_opt_int(mut info, "timestamp", timestamp)
+        return info
+    }
+    let youtube_url: str = match ctsnews_find_youtube_url(page.clone()) {
+        .Some(u) => u,
+        .None => fail DlpError.make(.Extractor, "Unable to extract Youtube URL"),
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "_type", "url")
+    info_set_str(mut info, "url", youtube_url)
+    info_set_str(mut info, "ie_key", "Youtube")
+    info
+}
+
+pub fn ctsnews_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !ctsnews_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let page_id: str = re_text_named(CTSNEWS_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(CTSNEWS_IE_KEY, CTSNEWS_IE_NAME)
+    let page: str = ie.download_webpage(url.clone(), page_id.clone(), "webpage")?
+    let hidden: Vec<(str, str)> = ie.hidden_inputs(page.clone())
+    let get_id: str = ""
+    for pair in hidden {
+        if pair.0 == "get_id" && pair.1.len() > 0u64 {
+            get_id = pair.1.clone()
+        }
+    }
+    if get_id.len() > 0u64 {
+        let query: Vec<(str, Option<str>)> = [("news_id", Option.Some(get_id.clone()))].to_vec()
+        let no_headers: Vec<(str, str)> = []
+        let feed: Option<Json> = ie.download_json_full(CTSNEWS_MP4_FEED_URL, get_id.clone(), "Fetching feed", Option.None, true, no_headers, query)?
+        return ctsnews_extract_from_page(url, page, feed)?
+    }
+    ctsnews_extract_from_page(url, page, Option.None)?
+}

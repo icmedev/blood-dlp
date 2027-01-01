@@ -1,0 +1,121 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="VrSquare" name="vrsquare" suitable="vrsquare_suitable" extract="vrsquare_extract" valid_url="https?://livr\\.jp/contents/(?P<id>[\\w-]+)"
+//
+// Port of yt_dlp/extractor/vrsquare.py (VrSquareIE).
+// Upstream test: https://livr.jp/contents/P470896661
+// The page carries the metadata (OpenGraph tags, duration and search tags); the play URL comes
+// from /webApi/play/url/<id> and points at an HLS manifest. /webApi/contentsStatus/<id> signals
+// login-required titles with result_code 40407; app-only titles answer HTTP 500 on the play API.
+
+pub const VRSQUARE_IE_KEY: str = "VrSquare"
+pub const VRSQUARE_IE_NAME: str = "vrsquare"
+pub const VRSQUARE_VALID_URL: str = "https?://livr\\.jp/contents/(?P<id>[\\w-]+)"
+pub const VRSQUARE_BASE_URL: str = "https://livr.jp"
+
+pub fn vrsquare_suitable(url: str) -> bool {
+    re_is_match(VRSQUARE_VALID_URL, url)
+}
+
+// Pure extraction from the page and the play-URL API JSON.
+pub fn vrsquare_extract_from_html(video_id: str, webpage: str, web_api: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(VRSQUARE_IE_KEY, VRSQUARE_IE_NAME)
+
+    let title: str = ie.html_search_meta_any(["og:title".clone(), "twitter:title".clone()], webpage.clone(), Option.None, true)? ?? ""
+    let description: str = ie.html_search_meta("description", webpage.clone(), Option.None, true)? ?? ""
+    let thumbnail: str = ie.html_search_meta("og:image", webpage.clone(), Option.None, true)? ?? ""
+
+    let m3u8_url: str = ""
+    match j_obj_get(web_api.clone(), "urls") {
+        .Some(urls) => match j_as_list(urls) {
+            .Some(items) => {
+                for item in items {
+                    match ec_jget_str(item, "url") {
+                        .Some(u) => {
+                            if u.len() > 0u64 {
+                                m3u8_url = u
+                                break
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    let formats: Vec<Json> = []
+    if m3u8_url.len() > 0u64 {
+        let no_headers: Vec<(str, str)> = []
+        let no_query: Vec<(str, Option<str>)> = []
+        let fmts: Vec<Info> = ie.extract_m3u8_formats_opts(m3u8_url, video_id.clone(), .Some("mp4"), "m3u8_native", Option.None, false, false, no_headers, no_query)?
+        for f in fmts {
+            formats.push(f.to_json())
+        }
+    }
+
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    info_set_str(mut info, "description", description)
+    info_set_str(mut info, "thumbnail", thumbnail)
+    info.set("formats", Json.list(formats))
+
+    match get_element_by_class("layout-product-data-time", webpage.clone()) {
+        .Some(el) => {
+            let text: str = clean_html_local(el)
+            match parse_duration_local(text) {
+                .Some(d) => info_set_f64(mut info, "duration", d),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+
+    let tags: Vec<Json> = []
+    for el in get_elements_by_class("search-tag", webpage.clone()) {
+        let cleaned: str = clean_html_local(el).trim().clone()
+        if cleaned.len() > 0u64 {
+            tags.push(Json.str(cleaned))
+        }
+    }
+    if tags.len() > 0u64 {
+        info.set("tags", Json.list(tags))
+    }
+    info
+}
+
+pub fn vrsquare_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !vrsquare_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(VRSQUARE_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(VRSQUARE_IE_KEY, VRSQUARE_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+
+    let status: Option<Json> = ie.download_json_opts("${VRSQUARE_BASE_URL}/webApi/contentsStatus/$video_id", video_id.clone(), "Checking contents status", Option.None, false)?
+    match status {
+        .Some(s) => {
+            if ec_jget_str(s, "result_code") == .Some("40407") {
+                ie.raise_login_required("Unable to access this video")?
+            }
+        },
+        .None => {},
+    }
+
+    let play_url: str = "${VRSQUARE_BASE_URL}/webApi/play/url/$video_id"
+    let resp: HttpResponse = HttpClient.fetch(HttpRequest.get(play_url.clone()))?
+    if resp.status == 500u16 {
+        fail DlpError.make(.Extractor, "VR SQUARE app-only videos are not supported")
+    }
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: $play_url")
+    }
+    let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+    let web_api: Json = parse_json_local(text, true, true)?
+    vrsquare_extract_from_html(video_id, webpage, web_api)?
+}

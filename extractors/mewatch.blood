@@ -1,0 +1,52 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="MeWatch" name="mewatch" suitable="mewatch_suitable" extract="mewatch_extract" valid_url="https?://(?:(?:www|live)\\.)?mewatch\\.sg/watch/[^/?#&]+-(?P<id>[0-9]+)"
+//
+// Port of yt_dlp/extractor/toggle.py (MeWatchIE).
+// Upstream test: https://www.mewatch.sg/watch/Recipe-Of-Life-E1-179371
+// Reads the item's customId from cdn.mewatch.sg and returns a url_transparent result for
+// ToggleIE (`toggle:<customId>`); ToggleIE is not in this file.
+
+pub const MEWATCH_IE_KEY: str = "MeWatch"
+pub const MEWATCH_IE_NAME: str = "mewatch"
+pub const MEWATCH_VALID_URL: str = "https?://(?:(?:www|live)\\.)?mewatch\\.sg/watch/[^/?#&]+-(?P<id>[0-9]+)"
+pub const MEWATCH_API_URL: str = "https://cdn.mewatch.sg/api/items/"
+
+pub fn mewatch_suitable(url: str) -> bool {
+    re_is_match(MEWATCH_VALID_URL, url)
+}
+
+pub fn mewatch_custom_id(data: Json) -> Option<str> {
+    match ec_jget_str(data, "customId") {
+        .Some(s) => if s.len() > 0u64 { .Some(s) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+pub fn mewatch_extract_from_json(url: str, data: Json) -> Info fails { DlpError } {
+    let item_id: str = re_text_named(MEWATCH_VALID_URL, url.clone(), "id") ?? ""
+    if item_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let custom_id: str = match mewatch_custom_id(data) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract customId"),
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url_transparent"))
+    info_set_str(mut info, "url", "toggle:$custom_id")
+    info.set("ie_key", Json.str("Toggle"))
+    info_set_str(mut info, "id", custom_id)
+    info
+}
+
+pub fn mewatch_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !mewatch_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let item_id: str = re_text_named(MEWATCH_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(MEWATCH_IE_KEY, MEWATCH_IE_NAME)
+    let api_url: str = update_url_query("${MEWATCH_API_URL}${item_id}", [("segments", "all")].to_vec())
+    let data: Json = ie.download_json(api_url, item_id, "JSON metadata", Option.None)?
+    mewatch_extract_from_json(url, data)?
+}

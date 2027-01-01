@@ -1,0 +1,57 @@
+namespace bdlp
+
+// Offline tests for the EpiconSeries extractor (fixture: fixtures/extractors/epicon/).
+
+priv const EPICON_SERIES_URL: str = "https://www.epicon.in/tv-shows/eco-india-english"
+
+test "epicon: URL matching" {
+    assert epicon_series_suitable(EPICON_SERIES_URL)
+    assert epicon_series_suitable("https://www.epicon.in/tv-shows/1-of-something")
+    assert epicon_series_suitable("https://www.epicon.in/tv-shows/s/")
+    assert epicon_series_suitable("https://www.epicon.in/tv-shows/ekaant")
+    assert !epicon_series_suitable("https://www.epicon.in/tv-shows/paapnaashini-ganga/season-1/vardaan")
+    assert !epicon_series_suitable("https://www.epicon.in/documentaries/air-battle-of-srinagar")
+    assert !epicon_series_suitable("https://example.com/tv-shows/ekaant")
+}
+
+test "epicon: series parser builds url entries from tray attributes" {
+    let html: str = "<div ct-tray-url=\"tv-shows/ekaant/ep-1\"></div><div ct-tray-url=\"tv-shows/ekaant/ep-2\"></div><div ct-tray-url=\"tv-shows/other/ep-3\"></div>"
+    let info: Info = epicon_series_extract_from_html("https://www.epicon.in/tv-shows/ekaant", html)?
+    assert info.get_str("_type") == .Some("playlist")
+    assert info.get_str("id") == .Some("ekaant")
+    match info.get("entries") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert e0.get_str("_type") == .Some("url")
+            assert e0.get_str("url") == .Some("https://www.epicon.in/tv-shows/ekaant/ep-1")
+            assert e0.get_str("ie_key") == .Some("Epicon")
+            let e1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+            assert e1.get_str("url") == .Some("https://www.epicon.in/tv-shows/ekaant/ep-2")
+        },
+        _ => assert false,
+    }
+}
+
+test "epicon: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/epicon") } {
+        let info: Info = epicon_series_extract(EPICON_SERIES_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("eco-india-english")
+        match info.get("entries") {
+            .Some(Json.List { items }) => assert items.len() == 0u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "epicon: registry dispatch" {
+    match suitable_extractor(EPICON_SERIES_URL) {
+        .Some(d) => assert d.ie_key == "EpiconSeries",
+        .None => assert false,
+    }
+    match suitable_extractor("https://www.epicon.in/tv-shows/paapnaashini-ganga/season-1/vardaan") {
+        .Some(d) => assert d.ie_key != "EpiconSeries",
+        .None => assert true,
+    }
+}

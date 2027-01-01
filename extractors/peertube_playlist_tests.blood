@@ -1,0 +1,93 @@
+namespace bdlp
+
+// Offline tests for the PeerTube playlist extractor (fixture: fixtures/extractors/peertube_playlist/).
+
+test "peertube_playlist: URL matching" {
+    assert peertube_playlist_suitable("https://peertube.debian.social/w/p/hFdJoTuyhNJVa1cDWd1d12")
+    assert peertube_playlist_suitable("https://peertube2.cpy.re/a/chocobozzz/videos")
+    assert peertube_playlist_suitable("https://framatube.org/c/bf54d359-cfad-4935-9d45-9d6be93f63e8/videos")
+    assert peertube_playlist_suitable("https://peertube2.cpy.re/c/blender_open_movies@video.blender.org/videos")
+    assert !peertube_playlist_suitable("https://peertube.debian.social/videos/watch/9c9de5e8-0a1e-484a-b099-e80766180a6d")
+    assert !peertube_playlist_suitable("https://example.com/a/chocobozzz/videos")
+    assert !peertube_playlist_suitable("https://peertube.debian.social/w/p/")
+    assert peertube_playlist_type_base("a") == .Some("accounts")
+    assert peertube_playlist_type_base("c") == .Some("video-channels")
+    assert peertube_playlist_type_base("w/p") == .Some("video-playlists")
+    assert peertube_playlist_type_base("x") == .None
+}
+
+test "peertube_playlist: metadata and entry parsers against captured fixture" {
+    provide { std.sys.Host } {
+        let info_text: str = std.sys.Fs.read_text("fixtures/extractors/peertube_playlist/req-01.json")?
+        let info_json: Json = parse_json_local(info_text, true, true)?
+        let meta: Info = peertube_playlist_metadata("peertube2.cpy.re", "chocobozzz", info_json)
+        assert meta.get_str("_type") == .Some("playlist")
+        assert meta.get_str("id") == .Some("chocobozzz")
+        assert meta.get_str("title") == .Some("chocobozzz")
+        assert meta.get_str("channel") == .Some("chocobozzz")
+        assert meta.get_str("channel_id") == .Some("37855")
+        assert meta.get_str("thumbnail") == .Some("")
+        assert meta.get_i64("timestamp") == .Some(1553874564i64)
+        let page_text: str = std.sys.Fs.read_text("fixtures/extractors/peertube_playlist/req-02.json")?
+        let page_json: Json = parse_json_local(page_text, true, true)?
+        let videos: Vec<Json> = ec_jget_list(page_json, "data") ?? []
+        assert videos.len() == 8u64
+        match peertube_playlist_entry("peertube2.cpy.re", videos[0].clone()) {
+            .Some(e) => {
+                let ei: Info = Info.from_json(e) ?? Info.new()
+                assert ei.get_str("_type") == .Some("url")
+                assert ei.get_str("ie_key") == .Some("PeerTube")
+                assert ei.get_str("id") == .Some("ghjnHKBEA5fD3iJFp9asjz")
+                assert ei.get_str("title") == .Some("Elephants Dream")
+                assert ei.get_str("url") == .Some("https://peertube2.cpy.re/w/ghjnHKBEA5fD3iJFp9asjz")
+            },
+            .None => assert false,
+        }
+        let nested: Json = parse_json_local("{\"video\":{\"shortUUID\":\"abc123\",\"name\":\"Nested\"}}", true, true)?
+        match peertube_playlist_entry("framatube.org", nested) {
+            .Some(e) => {
+                let ei: Info = Info.from_json(e) ?? Info.new()
+                assert ei.get_str("id") == .Some("abc123")
+                assert ei.get_str("title") == .Some("Nested")
+                assert ei.get_str("url") == .Some("https://framatube.org/w/abc123")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "peertube_playlist: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/peertube_playlist") } {
+        let info: Info = peertube_playlist_extract("https://peertube2.cpy.re/a/chocobozzz/videos")?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("chocobozzz")
+        assert info.get_str("title") == .Some("chocobozzz")
+        assert info.get_str("channel") == .Some("chocobozzz")
+        assert info.get_str("channel_id") == .Some("37855")
+        assert info.get_str("thumbnail") == .Some("")
+        assert info.get_i64("timestamp") == .Some(1553874564i64)
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 8u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("_type") == .Some("url")
+                assert e0.get_str("ie_key") == .Some("PeerTube")
+                assert e0.get_str("id") == .Some("ghjnHKBEA5fD3iJFp9asjz")
+                assert e0.get_str("title") == .Some("Elephants Dream")
+                assert e0.get_str("url") == .Some("https://peertube2.cpy.re/w/ghjnHKBEA5fD3iJFp9asjz")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "peertube_playlist: registry dispatch" {
+    match suitable_extractor("https://peertube2.cpy.re/a/chocobozzz/videos") {
+        .Some(d) => assert d.ie_key == "PeerTubePlaylist",
+        .None => assert false,
+    }
+    match suitable_extractor("https://peertube.debian.social/w/p/hFdJoTuyhNJVa1cDWd1d12") {
+        .Some(d) => assert d.ie_key == "PeerTubePlaylist",
+        .None => assert false,
+    }
+}

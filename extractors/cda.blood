@@ -1,0 +1,77 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="CDAFolder" name="CDAFolder" suitable="cdafolder_suitable" extract="cdafolder_extract" valid_url="https?://(?:(?:www|m)\\.)?cda\\.pl/(?P<channel>[\\w-]+)/folder/(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/cda.py (CDAFolderIE).
+// Upstream test: https://www.cda.pl/domino264/folder/31188385
+// Returns a playlist of CDA video URL entries, paging /<channel>/folder/<id>/vfilm/<n> in blocks of 36.
+
+pub const CDAFOLDER_IE_KEY: str = "CDAFolder"
+pub const CDAFOLDER_IE_NAME: str = "CDAFolder"
+pub const CDAFOLDER_VALID_URL: str = "https?://(?:(?:www|m)\\.)?cda\\.pl/(?P<channel>[\\w-]+)/folder/(?P<id>\\d+)"
+pub const CDAFOLDER_MAX_PAGE_SIZE: u64 = 36u64
+
+pub fn cdafolder_suitable(url: str) -> bool {
+    re_is_match(CDAFOLDER_VALID_URL, url)
+}
+
+pub fn cdafolder_page_url(channel: str, folder_id: str, page: u64) -> str {
+    "https://www.cda.pl/$channel/folder/$folder_id/vfilm/$page"
+}
+
+pub fn cdafolder_parse_page(html: str) -> Vec<str> {
+    re_find_all_group1("<a[^>]+href=\"/video/([0-9a-z]+)\"", html)
+}
+
+pub fn cdafolder_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !cdafolder_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let channel: str = re_text_named(CDAFOLDER_VALID_URL, url.clone(), "channel") ?? ""
+    let folder_id: str = re_text_named(CDAFOLDER_VALID_URL, url.clone(), "id") ?? ""
+    if channel.len() == 0u64 || folder_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(CDAFOLDER_IE_KEY, CDAFOLDER_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), folder_id.clone(), "webpage")?
+    let title: Option<str> = ie.og_search_title(webpage.clone(), Option.None, false)?
+    let entries: Vec<Json> = []
+    let page: u64 = 1u64
+    let stop: bool = false
+    while !stop && page <= 100u64 {
+        let page_url: str = cdafolder_page_url(channel.clone(), folder_id.clone(), page)
+        let page_html_opt: Option<str> = ie.download_webpage_full(page_url, folder_id.clone(), "Downloading page $page", .Some(404u16), false, [], [])?
+        match page_html_opt {
+            .Some(page_html) => {
+                let items: Vec<str> = cdafolder_parse_page(page_html)
+                if items.len() == 0u64 {
+                    stop = true
+                } else {
+                    for vid in items.clone() {
+                        let e: Info = Info.new()
+                        e.set("_type", Json.str("url"))
+                        e.set("url", Json.str("https://www.cda.pl/video/$vid"))
+                        e.set("ie_key", Json.str("CDA"))
+                        e.set("id", Json.str(vid))
+                        entries.push(e.to_json())
+                    }
+                    if items.len() < CDAFOLDER_MAX_PAGE_SIZE {
+                        stop = true
+                    } else {
+                        page = page + 1u64
+                    }
+                }
+            },
+            .None => stop = true,
+        }
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", folder_id)
+    match title {
+        .Some(t) => if t.len() > 0u64 { info_set_str(mut info, "title", t) },
+        .None => {},
+    }
+    info.set("entries", Json.list(entries))
+    info
+}

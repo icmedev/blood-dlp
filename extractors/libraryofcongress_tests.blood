@@ -1,0 +1,105 @@
+namespace bdlp
+
+// Offline tests for the LibraryOfCongress extractor (canned HTTP responses).
+
+priv const LOC_URL: str = "http://loc.gov/item/90716351/"
+
+test "loc: URL matching" {
+    assert loc_suitable(LOC_URL)
+    assert loc_suitable("https://www.loc.gov/today/cyberlc/feature_wdesc.php?rec=5578")
+    assert loc_suitable("https://www.loc.gov/item/78710669/")
+    assert loc_suitable("https://www.loc.gov/item/ihas.200197114/")
+    assert loc_suitable("https://www.loc.gov/item/afc1981005_afs20503/")
+    assert !loc_suitable("https://example.com/item/90716351/")
+    assert !loc_suitable("https://www.loc.gov/collections/something/")
+}
+
+test "loc: media id and URL helpers" {
+    assert loc_http_url("https://cdn.loc.gov/vod/mp4:file.mp4") == "https://cdn.loc.gov/file.mp4"
+    assert loc_http_url("https://cdn.loc.gov/a/b/mp3:file.mp3") == "https://cdn.loc.gov/file.mp3"
+    assert loc_http_url("https://cdn.loc.gov/file.mp4") == "https://cdn.loc.gov/file.mp4"
+
+    let links: Vec<(str, str, Option<str>)> = loc_download_links("<option value=\"https://cdn.loc.gov/a.mp4\" data-file-download=\"1\">MP4 (12.5 MB)</option><option value=\"https://cdn.loc.gov/b.gif\" data-file-download=\"1\">GIF</option><option value=\"https://cdn.loc.gov/c.mp3\" data-file-download=\"1\">MP3</option>")
+    assert links.len() == 3u64
+    assert links[0].0 == "https://cdn.loc.gov/a.mp4"
+    assert links[0].1 == "MP4"
+    assert links[0].2 == .Some("12.5 MB")
+    assert links[1].1 == "GIF"
+    assert links[2].2 == .None
+}
+
+test "loc: extract from canned page and API JSON" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestHttpClient } {
+        let page: str = "<html><head><meta property=\"og:title\" content=\"Pa's trip to Mars\"><meta property=\"og:image\" content=\"https://cdn.loc.gov/thumb.jpg\"></head><body><div id=\"media-player-mp-12345\"></div><select><option value=\"https://cdn.loc.gov/download/file.mp4\" data-file-download=\"1\">MP4 (12.5 MB)</option><option value=\"https://cdn.loc.gov/download/thumb.gif\" data-file-download=\"1\">GIF</option><option value=\"https://cdn.loc.gov/download/file.mp3\" data-file-download=\"1\">MP3 (5 MB)</option><option value=\"https://cdn.loc.gov/download/file.mp4\" data-file-download=\"1\">Duplicate</option></select></body></html>"
+        let api: str = "{\"mediaObject\":{\"derivatives\":[{\"derivativeUrl\":\"rtmp://cdn.loc.gov/vod/mp4:file.mp4\",\"shortName\":\"Pa's trip to Mars\"}],\"mediaType\":\"v\",\"duration\":0,\"viewCount\":1234,\"ccUrl\":\"https://cdn.loc.gov/cc.ttml\"}}"
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/item/90716351/" }, 200u16, page)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Prefix { prefix: "/services/v1/media" }, 200u16, api)
+        let info: Info = loc_extract(LOC_URL)?
+        assert info.get_str("id") == .Some("90716351")
+        assert info.get_str("title") == .Some("Pa's trip to Mars")
+        assert info.get_str("thumbnail") == .Some("https://cdn.loc.gov/thumb.jpg")
+        assert info.get_i64("view_count") == .Some(1234i64)
+        match info.get_f64("duration") {
+            .Some(d) => assert d == 0.0,
+            .None => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 4u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("hls")
+                assert f0.get_str("url") == .Some("https://cdn.loc.gov/hls-vod/media/file.mp4.m3u8")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_str("ext") == .Some("mp4")
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f1.get_str("format_id") == .Some("http")
+                assert f1.get_str("url") == .Some("https://cdn.loc.gov/file.mp4")
+                let f2: Info = Info.from_json(items[2].clone()) ?? Info.new()
+                assert f2.get_str("format_id") == .Some("mp4")
+                match f2.get_f64("filesize_approx") {
+                    .Some(fs) => assert fs > 12499999.0 && fs < 12500001.0,
+                    .None => assert false,
+                }
+                let f3: Info = Info.from_json(items[3].clone()) ?? Info.new()
+                assert f3.get_str("format_id") == .Some("mp3")
+            },
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, .. }) => {
+                assert keys.len() == 1u64
+                assert keys[0] == "en"
+            },
+            _ => assert false,
+        }
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+    }
+}
+
+test "loc: audio derivative marks http format as audio-only" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestHttpClient } {
+        let page: str = "<html><head><meta property=\"og:title\" content=\"Audio item\"></head><body><video data-uuid=\"mp-audio\"></video></body></html>"
+        let api: str = "{\"mediaObject\":{\"derivatives\":[{\"derivativeUrl\":\"https://cdn.loc.gov/vod/mp3:file.mp3\"}],\"mediaType\":\"s\",\"shortName\":\"Audio item\"}}"
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/item/90716351/" }, 200u16, page)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Prefix { prefix: "/services/v1/media" }, 200u16, api)
+        let info: Info = loc_extract(LOC_URL)?
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("http")
+                assert f0.get_str("vcodec") == .Some("none")
+                assert f0.get_str("url") == .Some("https://cdn.loc.gov/file.mp3")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "loc: registry dispatch" {
+    match suitable_extractor(LOC_URL) {
+        .Some(d) => assert d.ie_key == "LibraryOfCongress",
+        .None => assert false,
+    }
+}

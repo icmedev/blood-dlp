@@ -1,0 +1,213 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Spiegel" name="Spiegel" suitable="spiegel_suitable" extract="spiegel_extract" valid_url="https?://(?:www\\.)?(?:spiegel|manager-magazin)\\.de(?:/[^/]+)+/[^/]*-(?P<id>[0-9]+|[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12})(?:-embed|-iframe)?(?:\\.html)?(?:$|[#?])"
+//
+// Port of yt_dlp/extractor/spiegel.py (SpiegelIE).
+// Upstream test: http://www.spiegel.de/video/vulkan-tungurahua-in-ecuador-ist-wieder-aktiv-video-1259285.html
+// The article page embeds a JWPlatform media id; the JWPlatform extraction is resolved inline
+// (cdn.jwplayer.com/v2/media JSON + source list) so the result matches the yt-dlp reference.
+
+pub const SPIEGEL_IE_KEY: str = "Spiegel"
+pub const SPIEGEL_IE_NAME: str = "Spiegel"
+pub const SPIEGEL_VALID_URL: str = "https?://(?:www\\.)?(?:spiegel|manager-magazin)\\.de(?:/[^/]+)+/[^/]*-(?P<id>[0-9]+|[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12})(?:-embed|-iframe)?(?:\\.html)?(?:$|[#?])"
+
+pub fn spiegel_suitable(url: str) -> bool {
+    re_is_match(SPIEGEL_VALID_URL, url)
+}
+
+priv fn spiegel_floor_div1000(b: i64) -> i64 {
+    if b < 0i64 { (b - 999i64) / 1000i64 } else { b / 1000i64 }
+}
+
+priv fn spiegel_proto_relative(url: str) -> str {
+    if url.starts_with("//") { "https:$url" } else { url.clone() }
+}
+
+priv fn spiegel_jwplayer_formats(ie: InfoExtractor, sources: Vec<Json>, video_id: str) -> Vec<Json> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let urls: Vec<str> = []
+    let formats: Vec<Json> = []
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    for source in sources {
+        if j_as_object(source.clone()) is .None {
+            continue
+        }
+        let source_url: str = ec_jget_str(source.clone(), "file") ?? ""
+        if source_url.len() == 0u64 || urls.contains(source_url.clone()) {
+            continue
+        }
+        urls.push(source_url.clone())
+        let source_type: str = ec_jget_str(source.clone(), "type") ?? ""
+        let det: str = determine_ext_local(source_url.clone())
+        let ext: str = if det == "unknown_video" {
+            match mimetype2ext_local(source_type.clone()) {
+                .Some(e) => e,
+                .None => det.clone(),
+            }
+        } else {
+            det.clone()
+        }
+        if source_type == "hls" || ext == "m3u8" || source_url.contains("format=m3u8-aapl") {
+            let fmts: Vec<Info> = ie.extract_m3u8_formats_opts(source_url.clone(), video_id.clone(), .Some("mp4"), "m3u8_native", Option.None, false, false, no_headers.clone(), no_query.clone())?
+            for f in fmts {
+                formats.push(f.to_json())
+            }
+        } else if source_type == "dash" || ext == "mpd" || source_url.contains("format=mpd-time-csf") {
+            let fmts: Vec<Info> = ie.extract_mpd_formats_opts(source_url.clone(), video_id.clone(), Option.None, false, no_headers.clone(), no_query.clone())?
+            for f in fmts {
+                formats.push(f.to_json())
+            }
+        } else if source_type.starts_with("audio") || ext == "oga" || ext == "aac" || ext == "mp3" || ext == "mpeg" || ext == "vorbis" {
+            let f: Info = Info.new()
+            f.set("url", Json.str(source_url.clone()))
+            f.set("vcodec", Json.str("none"))
+            f.set("ext", Json.str(ext.clone()))
+            formats.push(f.to_json())
+        } else {
+            let label: Option<str> = ec_jget_str(source.clone(), "label")
+            let format_id: Option<str> = match label.clone() {
+                .Some(l) => if l.len() > 0u64 { .Some(l) } else { Option.None },
+                .None => Option.None,
+            }
+            let height_opt: Option<i64> = match jget_i64(source.clone(), "height") {
+                .Some(h) => .Some(h),
+                .None => match format_id.clone() {
+                    .Some(fid) => {
+                        let res: Info = parse_resolution_local(fid)
+                        res.get_i64("height")
+                    },
+                    .None => Option.None,
+                },
+            }
+            let tbr: Option<i64> = match jget_i64(source.clone(), "bitrate") {
+                .Some(b) => .Some(spiegel_floor_div1000(b)),
+                .None => Option.None,
+            }
+            let f: Info = Info.new()
+            f.set("url", Json.str(source_url.clone()))
+            info_set_opt_int(mut f, "width", jget_i64(source.clone(), "width"))
+            info_set_opt_int(mut f, "height", height_opt)
+            info_set_opt_int(mut f, "tbr", tbr)
+            info_set_opt_int(mut f, "filesize", jget_i64(source.clone(), "filesize"))
+            f.set("ext", Json.str(ext.clone()))
+            match format_id {
+                .Some(fid) => f.set("format_id", Json.str(fid)),
+                .None => {},
+            }
+            formats.push(f.to_json())
+        }
+    }
+    formats
+}
+
+pub fn spiegel_jwplayer_extract(ie: InfoExtractor, media_id: str, data: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let playlist_items: Vec<Json> = match ec_jget_list(data.clone(), "playlist") {
+        .Some(l) => l,
+        .None => [data.clone()].to_vec(),
+    }
+    let entries: Vec<Info> = []
+    for video_data in playlist_items {
+        if j_as_object(video_data.clone()) is .None {
+            continue
+        }
+        let sources: Vec<Json> = match ec_jget_list(video_data.clone(), "sources") {
+            .Some(s) => s,
+            .None => [video_data.clone()].to_vec(),
+        }
+        let formats: Vec<Json> = spiegel_jwplayer_formats(ie.clone(), sources, media_id.clone())?
+        let title_raw: str = ec_jget_str(video_data.clone(), "title") ?? ""
+        let entry: Info = Info.new()
+        info_set_str(mut entry, "id", media_id.clone())
+        info_set_str(mut entry, "title", unescape_html(title_raw))
+        match ec_jget_str(video_data.clone(), "description") {
+            .Some(d) => info_set_str(mut entry, "description", clean_html_local(d)),
+            .None => {},
+        }
+        match ec_jget_str(video_data.clone(), "image") {
+            .Some(img) => if img.len() > 0u64 {
+                info_set_str(mut entry, "thumbnail", spiegel_proto_relative(img))
+            },
+            .None => {},
+        }
+        match jget_i64(video_data.clone(), "pubdate") {
+            .Some(p) => info_set_int(mut entry, "timestamp", p),
+            .None => {},
+        }
+        let duration: Option<f64> = match jget_f64(data.clone(), "duration") {
+            .Some(d) => if d != 0.0 { .Some(d) } else { jget_f64(video_data.clone(), "duration") },
+            .None => jget_f64(video_data.clone(), "duration"),
+        }
+        info_set_opt_f64(mut entry, "duration", duration)
+        let subtitles: Info = Info.new()
+        let tracks: Vec<Json> = ec_jget_list(video_data.clone(), "tracks") ?? []
+        for track in tracks {
+            if j_as_object(track.clone()) is .None {
+                continue
+            }
+            let kind: str = std.text.ascii_lower_str(ec_jget_str(track.clone(), "kind") ?? "")
+            if kind != "captions" && kind != "subtitles" {
+                continue
+            }
+            let track_url: str = ec_jget_str(track.clone(), "file") ?? ""
+            if track_url.len() == 0u64 {
+                continue
+            }
+            let lang: str = match ec_jget_str(track.clone(), "label") {
+                .Some(l) => if l.len() > 0u64 { l } else { "en".clone() },
+                .None => "en".clone(),
+            }
+            let sub: Info = Info.new()
+            sub.set("url", Json.str(track_url.clone()))
+            let existing: Vec<Json> = match subtitles.get(lang.clone()) {
+                .Some(Json.List { items }) => items.clone(),
+                _ => [],
+            }
+            existing.push(sub.to_json())
+            subtitles.set(lang.clone(), Json.list(existing))
+        }
+        entry.set("subtitles", subtitles.to_json())
+        entry.set("formats", Json.list(formats))
+        entries.push(entry)
+    }
+    if entries.len() == 1u64 {
+        return entries[0].clone()
+    }
+    let playlist: Info = Info.new()
+    playlist.set("_type", Json.str("playlist"))
+    let out_entries: Vec<Json> = []
+    for e in entries {
+        out_entries.push(e.to_json())
+    }
+    playlist.set("entries", Json.list(out_entries))
+    playlist
+}
+
+pub fn spiegel_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !spiegel_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(SPIEGEL_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(SPIEGEL_IE_KEY, SPIEGEL_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    let media_pat: str = "(?:&#34;|[\"'])mediaId(?:&#34;|[\"'])\\s*:\\s*(?:&#34;|[\"'])(?P<id>[^&\"'<>]+)"
+    let media_id: str = ie.search_regex_group(media_pat, webpage.clone(), "media id", Option.None, true, "id")? ?? ""
+    if media_id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract media id")
+    }
+    let jw_url: str = "https://cdn.jwplayer.com/v2/media/$media_id"
+    let data: Json = ie.download_json(jw_url, media_id.clone(), "JSON metadata", Option.None)?
+    let inner: Info = spiegel_jwplayer_extract(ie.clone(), media_id.clone(), data)?
+    let out: Info = inner
+    info_set_str(mut out, "id", media_id)
+    info_set_str(mut out, "display_id", video_id.clone())
+    match ie.og_search_title(webpage.clone(), Option.None, false)? {
+        .Some(t) => if t.len() > 0u64 {
+            info_set_str(mut out, "title", t)
+        },
+        .None => {},
+    }
+    out
+}

@@ -1,0 +1,65 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Mux" name="Mux" suitable="mux_suitable" extract="mux_extract" valid_url="https?://(?:stream\\.new/v|player\\.mux\\.com)/(?P<id>[A-Za-z0-9-]+)"
+//
+// Port of yt_dlp/extractor/mux.py (MuxIE).
+// Upstream test: https://player.mux.com/OCtRWZiZqKvLbnZ32WSEYiGNvHdAmB01j
+// Fetches the stream.mux.com HLS master playlist and parses it with the shared m3u8 parser.
+
+pub const MUX_IE_KEY: str = "Mux"
+pub const MUX_IE_NAME: str = "Mux"
+pub const MUX_VALID_URL: str = "https?://(?:stream\\.new/v|player\\.mux\\.com)/(?P<id>[A-Za-z0-9-]+)"
+
+pub fn mux_suitable(url: str) -> bool {
+    re_is_match(MUX_VALID_URL, url)
+}
+
+pub fn mux_playback_token(url: str) -> Option<str> {
+    let qs: Vec<(str, Vec<str>)> = parse_qs(url.clone())
+    for pair in qs {
+        if pair.0 == "playback-token" && pair.1.len() > 0u64 {
+            return .Some(pair.1[pair.1.len() - 1u64].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn mux_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !mux_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let unsmuggled: (str, Option<Json>) = unsmuggle_url(url.clone())
+    let clean_url: str = unsmuggled.0
+    let smuggled: Option<Json> = unsmuggled.1
+    let video_id: str = re_text_named(MUX_VALID_URL, clean_url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let token: Option<str> = mux_playback_token(clean_url.clone())
+    let query: Vec<(str, Option<str>)> = []
+    match token {
+        .Some(t) => query.push(("token", .Some(t))),
+        .None => {},
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MUX_IE_KEY, MUX_IE_NAME)
+    let m3u8_url: str = "https://stream.mux.com/$video_id.m3u8"
+    let (formats, subtitles) = ie.extract_m3u8_formats_and_subtitles_opts(m3u8_url, video_id.clone(), .Some("mp4"), "m3u8_native", Option.None, false, true, [], query)?
+    let smuggled_title: Option<str> = match smuggled {
+        .Some(data) => ec_jget_str(data, "title"),
+        .None => Option.None,
+    }
+    let title: str = match smuggled_title {
+        .Some(t) => if t.len() > 0u64 { t } else { video_id.clone() },
+        .None => video_id.clone(),
+    }
+    let fmt_json: Vec<Json> = []
+    for f in formats {
+        fmt_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    info.set("formats", Json.list(fmt_json))
+    info.set("subtitles", subtitles.to_json())
+    info
+}

@@ -1,0 +1,263 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Duoplay" name="Duoplay" suitable="duoplay_suitable" extract="duoplay_extract" valid_url="https?://duoplay\\.ee/(?P<id>\\d+)(?:[/?#]|$)"
+//
+// Port of yt_dlp/extractor/duoplay.py (DuoplayIE).
+// Upstream test: https://duoplay.ee/7573/estonia-27-aastat-vastamata-kusimusi
+// Registers a session token at sts.euddn.net and parses the m3u8 manifest from the page's
+// <video-player> tag; episode metadata comes from its :episode JSON attribute.
+
+pub const DUOPLAY_IE_KEY: str = "Duoplay"
+pub const DUOPLAY_IE_NAME: str = "Duoplay"
+pub const DUOPLAY_VALID_URL: str = "https?://duoplay\\.ee/(?P<id>\\d+)(?:[/?#]|$)"
+pub const DUOPLAY_SESSION_URL: str = "https://sts.euddn.net/session/register"
+
+pub fn duoplay_suitable(url: str) -> bool {
+    re_is_match(DUOPLAY_VALID_URL, url)
+}
+
+priv fn duoplay_attr(attrs: Vec<(str, Option<str>)>, name: str) -> Option<str> {
+    for a in attrs {
+        if a.0 == name {
+            return match a.1 {
+                .Some(v) => .Some(v.clone()),
+                .None => Option.None,
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn duoplay_str_or_none(v: Json) -> Option<str> {
+    match v {
+        Json.Str { v } => .Some(v.clone()),
+        Json.Num { text, .. } => .Some(text.clone()),
+        Json.Bool { v } => if v { .Some("True") } else { .Some("False") },
+        _ => Option.None,
+    }
+}
+
+priv fn duoplay_int_or_none(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { text, is_int } => {
+            if is_int {
+                ec_parse_i64_opt(text)
+            } else {
+                match ec_parse_f64_opt(text) {
+                    .Some(f) => .Some(trunc_i64(f)),
+                    .None => Option.None,
+                }
+            }
+        },
+        Json.Str { v } => ec_parse_i64_opt(v),
+        _ => Option.None,
+    }
+}
+
+priv fn duoplay_query_episode(url: str) -> Option<str> {
+    let pairs: Vec<(str, Vec<str>)> = parse_qs(url)
+    for pair in pairs {
+        if pair.0 == "ep" && pair.1.len() > 0u64 {
+            let raw: str = pair.1[0].clone()
+            match ec_parse_i64_opt(raw) {
+                .Some(v) => return .Some(std.text.show(v)),
+                .None => return Option.None,
+            }
+        }
+    }
+    Option.None
+}
+
+// Pure extraction from the page HTML and the registered session token.
+pub fn duoplay_extract_from_html(url: str, webpage: str, session_token: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let telecast_id: str = re_text_named(DUOPLAY_VALID_URL, url.clone(), "id") ?? ""
+    if telecast_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let episode: Option<str> = duoplay_query_episode(url.clone())
+    let video_id: str = ec_join_nonempty([.Some(telecast_id.clone()), episode.clone()], "_")
+    let tag: str = match get_element_text_and_html_by_tag("video-player", webpage.clone()) {
+        .Ok(pair) => pair.1.clone(),
+        .Err(_) => "",
+    }
+    let attrs: Vec<(str, Option<str>)> = extract_attributes(tag)
+    let manifest_opt: Option<str> = duoplay_attr(attrs.clone(), "manifest-url")
+    let manifest_url: str = match manifest_opt {
+        .Some(m) => if m.len() > 0u64 { m } else { fail DlpError.make(.Extractor, "No video found") },
+        .None => fail DlpError.make(.Extractor, "No video found"),
+    }
+    let episode_raw: Option<str> = duoplay_attr(attrs, ":episode")
+    let episode_attr: Json = match episode_raw {
+        .Some(raw) => {
+            if raw.len() == 0u64 {
+                Json.Object { keys: [], values: [] }
+            } else {
+                let parsed: Result<Json, DlpError> = try { parse_json_local(raw, true, true)? }
+                match parsed {
+                    .Ok(v) => v,
+                    .Err(_) => Json.Object { keys: [], values: [] },
+                }
+            }
+        },
+        .None => Json.Object { keys: [], values: [] },
+    }
+    let ie: InfoExtractor = InfoExtractor.new(DUOPLAY_IE_KEY, DUOPLAY_IE_NAME)
+    let query: Vec<(str, Option<str>)> = [("s", .Some(session_token.clone()))]
+    let raw_formats: Vec<Info> = ie.extract_m3u8_formats_opts(manifest_url.clone(), video_id.clone(), .Some("mp4"), "m3u8_native", Option.None, false, true, [], query)?
+    let formats: Vec<Info> = []
+    for f in mut raw_formats {
+        match f.get_str("vcodec") {
+            .Some(vc) => if vc == "none" {
+                let fid: str = f.get_str("format_id") ?? ""
+                let head: str = fid.split("-")[0].clone()
+                match ec_parse_i64_opt(head) {
+                    .Some(q) => f.set("quality", Json.int(q)),
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        let f_url: str = f.get_str("url") ?? ""
+        let has_acodec: bool = match f.get("acodec") {
+            .Some(v) => !j_is_null(v.clone()),
+            .None => false,
+        }
+        if f_url.contains("_vo.m3u8") && !has_acodec {
+            f.set("acodec", Json.str("none"))
+        }
+        formats.push(f.clone())
+    }
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    let title0: Option<str> = ec_jget_str(episode_attr.clone(), "title")
+    let description: Option<str> = ec_jget_str(episode_attr.clone(), "synopsis")
+    let thumbnail: Option<str> = match j_obj_get(episode_attr.clone(), "images") {
+        .Some(images) => match ec_jget_str(images, "original") {
+            .Some(orig) => {
+                if orig.starts_with("//") {
+                    .Some("http:$orig")
+                } else {
+                    .Some(orig)
+                }
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let timestamp: Option<i64> = match ec_jget_str(episode_attr.clone(), "airtime") {
+        .Some(airtime) => unified_timestamp_local(.Some("$airtime +0200")),
+        .None => Option.None,
+    }
+    let cast: Vec<str> = match ec_jget_str(episode_attr.clone(), "cast") {
+        .Some(raw_cast) => if raw_cast.len() > 0u64 { raw_cast.split(", ") } else { [] },
+        .None => [],
+    }
+    let release_year: Option<i64> = match j_obj_get(episode_attr.clone(), "year") {
+        .Some(v) => duoplay_int_or_none(v),
+        .None => Option.None,
+    }
+    let category: str = ec_jget_str(episode_attr.clone(), "category") ?? ""
+    let subtitle: Option<str> = ec_jget_str(episode_attr.clone(), "subtitle")
+    let is_movie: bool = category == "movies"
+    let title: Option<str> = if is_movie {
+        title0
+    } else {
+        match subtitle.clone() {
+            .Some(sub) => if sub.len() > 0u64 {
+                .Some(sub)
+            } else {
+                match episode.clone() {
+                    .Some(ep) => .Some("Episode $ep"),
+                    .None => Option.None,
+                }
+            },
+            .None => match episode.clone() {
+                .Some(ep) => .Some("Episode $ep"),
+                .None => Option.None,
+            },
+        }
+    }
+    let title_final: Option<str> = match title {
+        .Some(t) => .Some(t),
+        .None => title0,
+    }
+    let series: Option<str> = ec_jget_str(episode_attr.clone(), "title")
+    let series_id: Option<str> = match j_obj_get(episode_attr.clone(), "telecast_id") {
+        .Some(v) => duoplay_str_or_none(v),
+        .None => Option.None,
+    }
+    let season_number: Option<i64> = match j_obj_get(episode_attr.clone(), "season_id") {
+        .Some(v) => duoplay_int_or_none(v),
+        .None => Option.None,
+    }
+    let episode_field: Option<str> = match subtitle.clone() {
+        .Some(sub) => if sub.len() > 0u64 { .Some(sub) } else { Option.None },
+        .None => Option.None,
+    }
+    let episode_number: Option<i64> = match j_obj_get(episode_attr.clone(), "episode_nr") {
+        .Some(v) => duoplay_int_or_none(v),
+        .None => Option.None,
+    }
+    let episode_id: Option<str> = match j_obj_get(episode_attr.clone(), "episode_id") {
+        .Some(v) => duoplay_str_or_none(v),
+        .None => Option.None,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info.set("formats", Json.list(formats_json))
+    info_set_opt_str(mut info, "title", title_final)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    if cast.len() > 0u64 {
+        let cast_json: Vec<Json> = []
+        for c in cast {
+            cast_json.push(Json.str(c))
+        }
+        info.set("cast", Json.list(cast_json))
+    }
+    info_set_opt_int(mut info, "release_year", release_year)
+    if !is_movie {
+        info_set_opt_str(mut info, "series", series)
+        info_set_opt_str(mut info, "series_id", series_id)
+        info_set_opt_int(mut info, "season_number", season_number)
+        info_set_opt_str(mut info, "episode", episode_field)
+        info_set_opt_int(mut info, "episode_number", episode_number)
+        info_set_opt_str(mut info, "episode_id", episode_id)
+    }
+    info
+}
+
+pub fn duoplay_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !duoplay_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let telecast_id: str = re_text_named(DUOPLAY_VALID_URL, url.clone(), "id") ?? ""
+    let episode: Option<str> = duoplay_query_episode(url.clone())
+    let video_id: str = ec_join_nonempty([.Some(telecast_id), episode], "_")
+    let ie: InfoExtractor = InfoExtractor.new(DUOPLAY_IE_KEY, DUOPLAY_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    let tag: str = match get_element_text_and_html_by_tag("video-player", webpage.clone()) {
+        .Ok(pair) => pair.1.clone(),
+        .Err(_) => fail DlpError.make(.Extractor, "No video found"),
+    }
+    let attrs: Vec<(str, Option<str>)> = extract_attributes(tag)
+    let manifest_url: str = match duoplay_attr(attrs, "manifest-url") {
+        .Some(m) => if m.len() > 0u64 { m } else { fail DlpError.make(.Extractor, "No video found") },
+        .None => fail DlpError.make(.Extractor, "No video found"),
+    }
+    let headers: Vec<(str, str)> = [("Accept", "application/json"), ("X-Original-URI", manifest_url.clone())]
+    let no_query: Vec<(str, Option<str>)> = []
+    let session_json: Option<Json> = ie.download_json_full(DUOPLAY_SESSION_URL, video_id.clone(), "Registering session", Option.None, true, headers, no_query)?
+    let session_obj: Json = match session_json {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to register session"),
+    }
+    let session_token: str = match ec_jget_str(session_obj, "session") {
+        .Some(s) => s,
+        .None => fail DlpError.make(.Extractor, "Unable to register session"),
+    }
+    duoplay_extract_from_html(url, webpage, session_token)?
+}

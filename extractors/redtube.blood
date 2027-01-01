@@ -1,0 +1,235 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="RedTube" name="RedTube" suitable="redtube_suitable" extract="redtube_extract" valid_url="https?://(?:(?:\\w+\\.)?redtube\\.com(?:\\.br)?/|embed\\.redtube\\.com/\\?.*?\\bid=)(?P<id>[0-9]+)"
+//
+// Port of yt_dlp/extractor/redtube.py (RedTubeIE).
+// Upstream test: https://www.redtube.com/38864951
+// The host does not resolve from this network; covered by canned-HTTP tests.
+// Regex notes: the title pattern's heading-level backreference `</h\1>` and the negative
+// lookahead `(?:(?!\1).)+` became `[^<]+` / `[^"']+`.
+
+pub const REDTUBE_IE_KEY: str = "RedTube"
+pub const REDTUBE_IE_NAME: str = "RedTube"
+pub const REDTUBE_VALID_URL: str = "https?://(?:(?:\\w+\\.)?redtube\\.com(?:\\.br)?/|embed\\.redtube\\.com/\\?.*?\\bid=)(?P<id>[0-9]+)"
+
+pub fn redtube_suitable(url: str) -> bool {
+    re_is_match(REDTUBE_VALID_URL, url)
+}
+
+priv fn redtube_parse_json_opt(text: str) -> Option<Json> {
+    let r: Result<Json, DlpError> = try { parse_json_local(text, true, true)? }
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn redtube_scalar_str(v: Json) -> Option<str> {
+    match v {
+        Json.Str { v } => .Some(v.clone()),
+        Json.Num { text, .. } => .Some(text.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn redtube_jget_scalar_str(v: Json, key: str) -> Option<str> {
+    match j_obj_get(v, key) {
+        .Some(x) => redtube_scalar_str(x),
+        .None => Option.None,
+    }
+}
+
+priv fn redtube_title_from_html(ie: InfoExtractor, webpage: str) -> Option<str> fails { DlpError } {
+    let pat1: str = "<h\\d[^>]+class=\"(?:video_title_text|videoTitle|video_title)[^\"]*\">([^<]+)</h\\d>"
+    match ie.html_search_regex(pat1, webpage.clone(), "title", Option.None, false)? {
+        .Some(t) => return .Some(t),
+        .None => {},
+    }
+    let pat2: str = "(?:videoTitle|title)\\s*:\\s*[\"']([^\"']+)[\"']"
+    match ie.html_search_regex(pat2, webpage.clone(), "title", Option.None, false)? {
+        .Some(t) => return .Some(t),
+        .None => {},
+    }
+    ie.og_search_title(webpage, Option.None, false)?
+}
+
+// Pure extraction from the video page; `redtube_extract` fetches it.
+pub fn redtube_extract_from_html(url: str, webpage: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(REDTUBE_IE_KEY, REDTUBE_IE_NAME)
+    let video_id: str = re_text_named(REDTUBE_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    if webpage.contains("video-deleted-info") || webpage.contains(">This video has been removed") {
+        fail DlpError.make(.Extractor, "Video $video_id has been removed")
+    }
+    if webpage.contains("private_video_text") || webpage.contains(">This video is private") || webpage.contains(">Send a friend request to its owner to be able to view it") {
+        fail DlpError.make(.Extractor, "Video $video_id is private")
+    }
+    let ld: Json = ie.search_json_ld_opts(webpage.clone(), video_id.clone(), Option.None, false)?
+    let info: Info = match j_as_object(ld) {
+        .Some(o) => o,
+        .None => Info.new(),
+    }
+    let existing_title: Option<str> = info.get_str("title")
+    let has_title: bool = match existing_title {
+        .Some(t) => t.len() > 0u64,
+        .None => false,
+    }
+    if !has_title {
+        info_set_opt_str(mut info, "title", redtube_title_from_html(ie, webpage.clone())?)
+    }
+    let formats: Vec<Json> = []
+    let sources_text: str = match ie.search_regex("sources\\s*:\\s*(\\{.+?\\})", webpage.clone(), "source", Option.Some("{}"), false)? {
+        .Some(v) => v,
+        .None => "{}",
+    }
+    match redtube_parse_json_opt(sources_text) {
+        .Some(Json.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                match j_as_str(values[i].clone()) {
+                    .Some(format_url) => {
+                        if format_url.len() > 0u64 {
+                            let f: Info = Info.new()
+                            f.set("url", Json.str(format_url))
+                            info_set_str(mut f, "format_id", keys[i].clone())
+                            info_set_opt_int(mut f, "height", int_or_none_s(.Some(keys[i].clone())))
+                            formats.push(f.to_json())
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    let medias_text: str = match ie.search_regex("mediaDefinition[\"']?\\s*:\\s*(\\[.+?}\\s*\\])", webpage.clone(), "media definitions", Option.Some("{}"), false)? {
+        .Some(v) => v,
+        .None => "{}",
+    }
+    let medias: Vec<Json> = match redtube_parse_json_opt(medias_text) {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    for media in medias {
+        let video_url_opt: Option<str> = ec_jget_str(media.clone(), "videoUrl")
+        let joined: Option<str> = match video_url_opt {
+            .Some(vu) => {
+                if vu.len() == 0u64 {
+                    Option.None
+                } else if vu.starts_with("http://") || vu.starts_with("https://") {
+                    .Some(vu)
+                } else {
+                    .Some(urljoin_local("https://www.redtube.com", vu))
+                }
+            },
+            .None => Option.None,
+        }
+        let format_url: str = match joined {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let format_id: Option<str> = redtube_jget_scalar_str(media.clone(), "format")
+        let quality_truthy: bool = match j_obj_get(media.clone(), "quality") {
+            .Some(q) => ec_json_truthy(q),
+            .None => false,
+        }
+        let more_media_json: Json = if format_id == .Some("hls") || (format_id == .Some("mp4") && !quality_truthy) {
+            match ie.download_json_opts(format_url, video_id.clone(), "media definitions", Option.None, false)? {
+                .Some(v) => v,
+                .None => Json.Null,
+            }
+        } else {
+            let single: Vec<Json> = [media.clone()]
+            Json.list(single)
+        }
+        let more_media: Vec<Json> = j_as_list(more_media_json) ?? []
+        for m in more_media {
+            let m_url: str = match url_or_none_local(ec_jget_str(m.clone(), "videoUrl")) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let m_format_id: Option<str> = redtube_jget_scalar_str(m.clone(), "format")
+            if m_format_id == .Some("hls") || determine_ext_local(m_url.clone()) == "m3u8" {
+                let m3u8_id: str = match m_format_id {
+                    .Some(fid) => {
+                        if fid.len() > 0u64 { fid } else { "hls" }
+                    },
+                    .None => "hls",
+                }
+                let m3u8: Vec<Info> = ie.extract_m3u8_formats_opts(m_url, video_id.clone(), .Some("mp4"), "m3u8_native", .Some(m3u8_id), false, false, no_headers.clone(), no_query.clone())?
+                for f in m3u8 {
+                    formats.push(f.to_json())
+                }
+                continue
+            }
+            let quality: Option<str> = redtube_jget_scalar_str(m, "quality")
+            let f: Info = Info.new()
+            f.set("url", Json.str(m_url))
+            f.set("ext", Json.str("mp4"))
+            info_set_opt_str(mut f, "format_id", quality.clone())
+            info_set_opt_int(mut f, "height", int_or_none_s(quality))
+            formats.push(f.to_json())
+        }
+    }
+    if formats.len() == 0u64 {
+        let video_url: str = match ie.html_search_regex("<source src=\"(.+?)\" type=\"video/mp4\">", webpage.clone(), "video URL", Option.None, true)? {
+            .Some(v) => v,
+            .None => fail DlpError.make(.Extractor, "Unable to extract video URL"),
+        }
+        let f: Info = Info.new()
+        f.set("url", Json.str(video_url))
+        f.set("ext", Json.str("mp4"))
+        formats.push(f.to_json())
+    }
+    let thumbnail: Option<str> = ie.og_search_thumbnail(webpage.clone(), Option.None, false)?
+    let upload_date: Option<str> = match ie.search_regex("<span[^>]+>(?:ADDED|Published on) ([^<]+)<", webpage.clone(), "upload date", Option.None, false)? {
+        .Some(d) => unified_strdate(d),
+        .None => Option.None,
+    }
+    let duration_raw: Option<str> = match ie.og_search_property("video:duration", webpage.clone(), Option.None, false)? {
+        .Some(d) => .Some(d),
+        .None => ie.search_regex("videoDuration\\s*:\\s*(\\d+)", webpage.clone(), "duration", Option.None, false)?,
+    }
+    let duration: Option<i64> = int_or_none_s(duration_raw)
+    let mut_view: Option<str> = Option.None
+    let view_pats: Vec<str> = [
+        "<div[^>]*>Views</div>\\s*<div[^>]*>\\s*([\\d,.]+)",
+        "<span[^>]*>VIEWS</span>\\s*</td>\\s*<td>\\s*([\\d,.]+)",
+        "<span[^>]+\\bclass=[\"']video_view_count[^>]*>\\s*([\\d,.]+)",
+    ]
+    for pat in view_pats {
+        if mut_view.is_none() {
+            match ie.search_regex(pat, webpage.clone(), "view count", Option.None, false)? {
+                .Some(v) => mut_view = .Some(v),
+                .None => {},
+            }
+        }
+    }
+    let view_count: Option<i64> = match mut_view {
+        .Some(v) => str_to_int_local(v),
+        .None => Option.None,
+    }
+    let extra: Info = Info.new()
+    info_set_str(mut extra, "id", video_id)
+    info_set_str(mut extra, "ext", "mp4")
+    info_set_opt_str(mut extra, "thumbnail", thumbnail)
+    info_set_opt_str(mut extra, "upload_date", upload_date)
+    info_set_opt_int(mut extra, "duration", duration)
+    info_set_opt_int(mut extra, "view_count", view_count)
+    info_set_int(mut extra, "age_limit", 18i64)
+    extra.set("formats", Json.list(formats))
+    merge_dicts_ytdlp([info, extra])
+}
+
+pub fn redtube_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !redtube_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(REDTUBE_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(REDTUBE_IE_KEY, REDTUBE_IE_NAME)
+    let webpage: str = ie.download_webpage("https://www.redtube.com/${video_id}", video_id, "webpage")?
+    redtube_extract_from_html(url, webpage)?
+}

@@ -1,0 +1,143 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="MedalTV" name="MedalTV" suitable="medaltv_suitable" extract="medaltv_extract" valid_url="https?://(?:www\\.)?medal\\.tv/games/[^/?#&]+/clips/(?P<id>[^/?#&]+)"
+//
+// Port of yt_dlp/extractor/medaltv.py (MedalTVIE).
+// Upstream test: https://medal.tv/games/valorant/clips/jTBFnLKdLy15K
+// Clip metadata comes from the public content API; HLS renditions are read from contentUrlHls
+// and a direct mp4 from contentUrl. When the API yields no usable formats, the extractor falls
+// back to the social video URL endpoint.
+
+pub const MEDALTV_IE_KEY: str = "MedalTV"
+pub const MEDALTV_IE_NAME: str = "MedalTV"
+pub const MEDALTV_VALID_URL: str = "https?://(?:www\\.)?medal\\.tv/games/[^/?#&]+/clips/(?P<id>[^/?#&]+)"
+pub const MEDALTV_API_URL: str = "https://medal.tv/api/content/"
+
+pub fn medaltv_suitable(url: str) -> bool {
+    re_is_match(MEDALTV_VALID_URL, url)
+}
+
+pub fn medaltv_metadata_from_json(video_id: str, data: Json) -> Info {
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_opt_str(mut info, "title", ec_jget_str(data.clone(), "contentTitle"))
+    info_set_opt_str(mut info, "description", ec_jget_str(data.clone(), "contentDescription"))
+    match jget_i64(data.clone(), "created") {
+        .Some(ms) => info_set_opt_int(mut info, "timestamp", .Some(ms / 1000i64)),
+        .None => {},
+    }
+    info_set_opt_int(mut info, "duration", jget_i64(data.clone(), "videoLengthSeconds"))
+    info_set_opt_int(mut info, "view_count", jget_i64(data.clone(), "views"))
+    info_set_opt_int(mut info, "like_count", jget_i64(data.clone(), "likes"))
+    info_set_opt_int(mut info, "comment_count", jget_i64(data.clone(), "comments"))
+    match j_obj_get(data.clone(), "poster") {
+        .Some(poster) => {
+            info_set_opt_str(mut info, "uploader", ec_jget_str(poster.clone(), "displayName"))
+            let uid: Option<str> = ec_jget_str(poster.clone(), "userId")
+            info_set_opt_str(mut info, "uploader_id", uid.clone())
+            match uid {
+                .Some(u) => if u.len() > 0u64 {
+                    info_set_str(mut info, "uploader_url", "https://medal.tv/users/$u")
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match ec_jget_list(data.clone(), "tags") {
+        .Some(items) => {
+            let tags: Vec<Json> = []
+            for t in items {
+                match j_as_str(t) {
+                    .Some(s) => tags.push(Json.str(s)),
+                    .None => {},
+                }
+            }
+            info.set("tags", Json.list(tags))
+        },
+        .None => {},
+    }
+    match ec_jget_str(data.clone(), "thumbnailUrl") {
+        .Some(raw) => match url_or_none_local(.Some(raw)) {
+            .Some(u) => info_set_str(mut info, "thumbnail", u),
+            .None => {},
+        },
+        .None => {},
+    }
+    info
+}
+
+pub fn medaltv_formats_from_json(video_id: str, data: Json) -> Vec<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(MEDALTV_IE_KEY, MEDALTV_IE_NAME)
+    let formats: Vec<Info> = []
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    match url_or_none_local(ec_jget_str(data.clone(), "contentUrlHls")) {
+        .Some(hls_url) => {
+            let fmts: Vec<Info> = ie.extract_m3u8_formats_opts(hls_url, video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, true, no_headers.clone(), no_query.clone())?
+            for f in fmts {
+                formats.push(f.clone())
+            }
+        },
+        .None => {},
+    }
+    match url_or_none_local(ec_jget_str(data.clone(), "contentUrl")) {
+        .Some(http_url) => {
+            let f: Info = Info.new()
+            f.set("url", Json.str(http_url))
+            f.set("format_id", Json.str("http-source"))
+            f.set("ext", Json.str("mp4"))
+            f.set("quality", Json.int(1i64))
+            formats.push(f)
+        },
+        .None => {},
+    }
+    let filtered: Vec<Info> = []
+    for f in formats {
+        let keep: bool = match f.get_str("url") {
+            .Some(u) => !u.contains("video/privacy-protected-guest"),
+            .None => true,
+        }
+        if keep {
+            filtered.push(f.clone())
+        }
+    }
+    if filtered.len() == 0u64 {
+        ie.report_warning("Video formats are not available through API, falling back to social video URL")
+        let social_url: str = "${MEDALTV_API_URL}${video_id}/socialVideoUrl"
+        let resp: HttpResponse = HttpClient.fetch(HttpRequest.get(social_url.clone()))?
+        let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { resp.url.clone() }
+        let f: Info = Info.new()
+        f.set("url", Json.str(final_url))
+        f.set("format_id", Json.str("social-video"))
+        f.set("ext", Json.str("mp4"))
+        f.set("quality", Json.int(-1i64))
+        filtered.push(f)
+    }
+    filtered
+}
+
+pub fn medaltv_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !medaltv_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(MEDALTV_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MEDALTV_IE_KEY, MEDALTV_IE_NAME)
+    let headers: Vec<(str, str)> = [("Accept", "application/json")].to_vec()
+    let no_query: Vec<(str, Option<str>)> = []
+    let data: Json = match ie.download_json_full("${MEDALTV_API_URL}${video_id}", video_id.clone(), "JSON metadata", Option.None, true, headers, no_query)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download JSON metadata"),
+    }
+    let formats: Vec<Info> = medaltv_formats_from_json(video_id.clone(), data.clone())?
+    let info: Info = medaltv_metadata_from_json(video_id.clone(), data)
+    let fmt_json: Vec<Json> = []
+    for f in formats {
+        fmt_json.push(f.to_json())
+    }
+    info.set("formats", Json.list(fmt_json))
+    info
+}

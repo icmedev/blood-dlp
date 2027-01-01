@@ -1,0 +1,126 @@
+namespace bdlp
+
+// Offline tests for the Viqeo extractor. The embed page no longer carries the SLOT_DATA blob
+// upstream expects (capture failed with "Unable to extract slot data"), so these tests use
+// canned HTTP responses.
+
+priv const VIQEO_TEST_URL: str = "https://cdn.viqeo.tv/embed/?vid=cde96f09d25f39bee837"
+
+priv fn viqeo_page() -> str {
+    "<html><body><script>var SLOT_DATA = {\"duration\":76,\"mediaFiles\":[{\"url\":\"https://cdn.viqeo.tv/v/720.mp4\",\"type\":\"video/mp4\",\"quality\":\"720p\",\"width\":1280,\"height\":720,\"fps\":25},{\"url\":\"https://cdn.viqeo.tv/a/128.mp3\",\"type\":\"audio/mpeg\",\"quality\":128},{\"url\":\"https://cdn.viqeo.tv/t/thumb.jpg\",\"type\":\"image/jpeg\",\"quality\":\"thumb\",\"width\":320,\"height\":180},{\"url\":\"not-a-url\",\"type\":\"video/mp4\"},{\"url\":\"https://cdn.viqeo.tv/x.mp4\",\"type\":\"text/plain\"}]};</script></body></html>"
+}
+
+priv fn viqeo_stub_response(req: HttpRequest) -> HttpResponse {
+    let body_text: str = if req.url.starts_with("https://cdn.viqeo.tv/embed/") {
+        viqeo_page()
+    } else {
+        ""
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn viqeo_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = viqeo_stub_response(req)
+    r
+}
+
+layer ViqeoTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        viqeo_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = viqeo_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = viqeo_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by ViqeoTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by ViqeoTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by ViqeoTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "viqeo: URL matching" {
+    assert viqeo_suitable("https://cdn.viqeo.tv/embed/?vid=cde96f09d25f39bee837")
+    assert viqeo_suitable("viqeo:cde96f09d25f39bee837")
+    assert viqeo_suitable("https://api.viqeo.tv/v1/data/startup?video%5B%5D=71bbec412ade45c3216c&profile=112")
+    assert viqeo_suitable("https://api.viqeo.tv/v2/data/startup?video[]=71bbec412ade45c3216c")
+    assert !viqeo_suitable("https://viqeo.tv/watch/abc")
+    assert !viqeo_suitable("https://example.com/embed/?vid=cde96f09d25f39bee837")
+}
+
+test "viqeo: parser against canned page" {
+    let info: Info = viqeo_extract_from_html("cde96f09d25f39bee837", viqeo_page())?
+    assert info.get_str("id") == .Some("cde96f09d25f39bee837")
+    assert info.get_str("title") == .Some("cde96f09d25f39bee837")
+    assert info.get_i64("duration") == .Some(76i64)
+    match info.get("formats") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+            assert f0.get_str("url") == .Some("https://cdn.viqeo.tv/v/720.mp4")
+            assert f0.get_str("format_id") == .Some("720p")
+            assert f0.get_i64("width") == .Some(1280i64)
+            assert f0.get_i64("height") == .Some(720i64)
+            assert f0.get_i64("fps") == .Some(25i64)
+            assert f1.get_str("url") == .Some("https://cdn.viqeo.tv/a/128.mp3")
+            assert f1.get_str("format_id") == .Some("audio")
+            assert f1.get_str("vcodec") == .Some("none")
+        },
+        _ => assert false,
+    }
+    match info.get("thumbnails") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 1u64
+            let t0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert t0.get_str("id") == .Some("thumb")
+            assert t0.get_str("url") == .Some("https://cdn.viqeo.tv/t/thumb.jpg")
+        },
+        _ => assert false,
+    }
+
+    let missing: bool = try {
+        let _ = viqeo_extract_from_html("abc", "<html><body>no slot data here</body></html>")?
+        false
+    } catch {
+        DlpError { kind: .Extractor, msg: m } => m == "Unable to extract slot data",
+        DlpError { .. } => false,
+    }
+    assert missing
+}
+
+test "viqeo: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), ViqeoTestHttp } {
+        let info: Info = viqeo_extract(VIQEO_TEST_URL)?
+        assert info.get_str("id") == .Some("cde96f09d25f39bee837")
+        assert info.get_i64("duration") == .Some(76i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 2u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "viqeo: registry dispatch" {
+    match suitable_extractor(VIQEO_TEST_URL) {
+        .Some(d) => assert d.ie_key == "Viqeo",
+        .None => assert false,
+    }
+}

@@ -1,0 +1,70 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="PlyrEmbed" name="PlyrEmbed" suitable="plyr_suitable" extract="plyr_extract" valid_url="a^"
+//
+// Port of yt_dlp/extractor/plyr.py (PlyrEmbedIE).
+// Upstream test (webpage): https://www.profile.nl
+// Upstream leaves _VALID_URL = False: PlyrEmbedIE only implements _extract_embed_urls, which
+// GenericIE calls while scanning a page for embeds. blood-dlp's Generic does not consult
+// registry embed hooks, so `plyr_suitable` never matches, `plyr_extract_embed_urls` exposes the
+// embed discovery parser, and `plyr_extract` runs that scan on a page URL when called by key.
+
+pub const PLYR_IE_KEY: str = "PlyrEmbed"
+pub const PLYR_IE_NAME: str = "PlyrEmbed"
+pub const PLYR_VALID_URL: str = "a^"
+pub const PLYR_DIV_TAG_RE: str = "<div[^>]*>"
+pub const PLYR_ID_ATTR_RE: str = "data-plyr-embed-id=\"([^\"]+)\""
+pub const PLYR_PROVIDER_ATTR_RE: str = "data-plyr-provider=\"([^\"]+)\""
+
+pub fn plyr_suitable(url: str) -> bool {
+    let _ = url
+    false
+}
+
+pub fn plyr_extract_embed_urls(url: str, webpage: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tag in re_find_all_group0(PLYR_DIV_TAG_RE, webpage.clone()) {
+        let id_raw: Option<str> = re_text_idx(PLYR_ID_ATTR_RE, tag.clone(), 1u64)
+        let provider_raw: Option<str> = re_text_idx(PLYR_PROVIDER_ATTR_RE, tag.clone(), 1u64)
+        if id_raw is .None || provider_raw is .None {
+            continue
+        }
+        let embed_id: str = id_raw ?? ""
+        let provider: str = provider_raw ?? ""
+        if provider == "vimeo" {
+            if !re_is_match("https?://", embed_id.clone()) {
+                embed_id = "https://player.vimeo.com/video/$embed_id"
+            }
+            let data_obj: Json = Json.Object { keys: ["referer".clone()], values: [Json.str(url.clone())] }
+            out.push(smuggle_url(embed_id, json_compact(data_obj)))
+        } else if provider == "youtube" {
+            if !re_is_match("https?://", embed_id.clone()) {
+                embed_id = "https://youtube.com/watch?v=$embed_id"
+            }
+            out.push(embed_id)
+        }
+    }
+    out
+}
+
+pub fn plyr_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(PLYR_IE_KEY, PLYR_IE_NAME)
+    let display_id: str = url_basename(url.clone())
+    let webpage: str = ie.download_webpage(url.clone(), display_id.clone(), "webpage")?
+    let embeds: Vec<str> = plyr_extract_embed_urls(url.clone(), webpage)
+    if embeds.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "No plyr embeds found: $url")
+    }
+    let entries: Vec<Json> = []
+    for e in embeds {
+        let entry: Info = Info.new()
+        entry.set("_type", Json.str("url"))
+        entry.set("url", Json.str(e))
+        entries.push(entry.to_json())
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", display_id)
+    info.set("entries", Json.list(entries))
+    info
+}

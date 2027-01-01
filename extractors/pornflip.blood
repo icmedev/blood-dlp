@@ -1,0 +1,83 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="PornFlip" name="PornFlip" suitable="pornflip_suitable" extract="pornflip_extract" valid_url="https?://(?:www\\.)?pornflip\\.com/(?:(embed|sv|v)/)?(?P<id>[^/]+)"
+//
+// Port of yt_dlp/extractor/pornflip.py (PornFlipIE).
+// Upstream test: https://www.pornflip.com/dzv9Mtw1qj2/sv/brazzers-double-dare-two-couples-fucked-jenna-reid-maya-bijou
+// The site resolves to a placeholder certificate from this network; covered by canned-HTTP tests.
+
+pub const PORNFLIP_IE_KEY: str = "PornFlip"
+pub const PORNFLIP_IE_NAME: str = "PornFlip"
+pub const PORNFLIP_VALID_URL: str = "https?://(?:www\\.)?pornflip\\.com/(?:(embed|sv|v)/)?(?P<id>[^/]+)"
+pub const PORNFLIP_HOST: str = "www.pornflip.com"
+
+pub fn pornflip_suitable(url: str) -> bool {
+    re_is_match(PORNFLIP_VALID_URL, url)
+}
+
+// Pure extraction from the player page; `pornflip_extract` fetches it.
+pub fn pornflip_extract_from_html(url: str, webpage: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(PORNFLIP_IE_KEY, PORNFLIP_IE_NAME)
+    let video_id: str = re_text_named(PORNFLIP_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let description: Option<str> = ie.html_search_regex("&p\\[summary\\]=(.*?)\\s*&p", webpage.clone(), "description", Option.None, false)?
+    let duration_raw: Option<str> = ie.search_regex("\"duration\":\\s*\"([^\"]+)\",", webpage.clone(), "duration", Option.None, false)?
+    let view_count_raw: Option<str> = ie.search_regex("\"interactionCount\":\\s*\"([^\"]+)\"", webpage.clone(), "view_count", Option.None, false)?
+    let title: Option<str> = ie.html_search_regex("id=\"mediaPlayerTitleLink\"[^>]*>(.+)</a>", webpage.clone(), "title", Option.None, false)?
+    let uploader: Option<str> = ie.html_search_regex("class=\"title-chanel\"[^>]*>[^<]*<a[^>]*>([^<]+)<", webpage.clone(), "uploader", Option.None, false)?
+    let upload_date: Option<str> = ie.search_regex("\"uploadDate\":\\s*\"([^\"]+)\",", webpage.clone(), "upload_date", Option.None, false)?
+    let likes: Option<str> = ie.html_search_regex("class=\"btn btn-up-rating[^>]*>[^<]*<i[^>]*>[^<]*</i>[^>]*<span[^>]*>[^0-9]*([0-9]+)[^<0-9]*<", webpage.clone(), "like_count", Option.None, false)?
+    let dislikes: Option<str> = ie.html_search_regex("class=\"btn btn-down-rating[^>]*>[^<]*<i[^>]*>[^<]*</i>[^>]*<span[^>]*>[^0-9]*([0-9]+)[^<0-9]*<", webpage.clone(), "dislike_count", Option.None, false)?
+    let mpd_raw: str = match ie.search_regex("\"([^\"]+userscontent.net/dash/[0-9]+/manifest.mpd[^\"]*)\"", webpage.clone(), "mpd_url", Option.None, true)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract mpd_url"),
+    }
+    let mpd_url: str = mpd_raw.replace("&amp;", "&")
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let formats: Vec<Info> = ie.extract_mpd_formats_opts(mpd_url, video_id.clone(), .Some("dash"), true, no_headers, no_query)?
+    let fmt_json: Vec<Json> = []
+    for f in formats {
+        fmt_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_int(mut info, "age_limit", 18i64)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_int(mut info, "dislike_count", int_or_none_s(dislikes))
+    let duration: Option<f64> = match duration_raw {
+        .Some(d) => parse_duration_local(d),
+        .None => Option.None,
+    }
+    info_set_opt_f64(mut info, "duration", duration)
+    info_set_str(mut info, "id", video_id)
+    info_set_opt_int(mut info, "like_count", int_or_none_s(likes))
+    let timestamp: Option<i64> = match upload_date {
+        .Some(d) => parse_iso8601_local(d),
+        .None => Option.None,
+    }
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info_set_opt_str(mut info, "thumbnail", ie.og_search_thumbnail(webpage.clone(), Option.None, false)?)
+    info_set_opt_str(mut info, "title", title)
+    info_set_opt_str(mut info, "uploader", uploader)
+    info_set_opt_int(mut info, "view_count", int_or_none_s(view_count_raw))
+    info.set("formats", Json.list(fmt_json))
+    info
+}
+
+pub fn pornflip_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !pornflip_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(PORNFLIP_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(PORNFLIP_IE_KEY, PORNFLIP_IE_NAME)
+    let fetch_url: str = "https://${PORNFLIP_HOST}/sv/${video_id}"
+    let headers: Vec<(str, str)> = [("host", PORNFLIP_HOST)]
+    let no_query: Vec<(str, Option<str>)> = []
+    let webpage: str = match ie.download_webpage_full(fetch_url, video_id, "webpage", Option.None, true, headers, no_query)? {
+        .Some(w) => w,
+        .None => fail DlpError.make(.Download, "Unable to download webpage"),
+    }
+    pornflip_extract_from_html(url, webpage)?
+}

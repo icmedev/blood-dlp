@@ -1,0 +1,108 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Fifa" name="Fifa" suitable="fifa_suitable" extract="fifa_extract" valid_url="https?://www\\.fifa\\.com/fifaplus/\\w{2}/watch/([^#?]+/)?(?P<id>\\w+)"
+//
+// Port of yt_dlp/extractor/fifa.py (FifaIE).
+// Upstream test: https://www.fifa.com/fifaplus/en/watch/7on10qPcnyLajDDU3ntg6y
+// Reads the page's preconnect link, fetches video details and player data from
+// that origin, then resolves the Uplynk preplay JSON to the HLS manifest.
+
+pub const FIFA_IE_KEY: str = "Fifa"
+pub const FIFA_IE_NAME: str = "Fifa"
+pub const FIFA_VALID_URL: str = "https?://www\\.fifa\\.com/fifaplus/\\w{2}/watch/([^#?]+/)?(?P<id>\\w+)"
+pub const FIFA_PRECONNECT_RE: str = "<link\\b[^>]+\\brel\\s*=\\s*\"preconnect\"[^>]+href\\s*=\\s*\"([^\"]+)\""
+
+pub fn fifa_suitable(url: str) -> bool {
+    re_is_match(FIFA_VALID_URL, url)
+}
+
+pub fn fifa_json_int_or_none(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { .. } => j_as_i64(v),
+        Json.Str { v: s } => ec_parse_i64_opt(s),
+        _ => Option.None,
+    }
+}
+
+pub fn fifa_preplay_url(params: Json) -> str {
+    let content_id: str = ec_jget_str(params.clone(), "contentId") ?? ""
+    let query_str: str = ec_jget_str(params.clone(), "queryStr") ?? ""
+    let signature: str = ec_jget_str(params, "signature") ?? ""
+    "https://content.uplynk.com/preplay/$content_id/multiple.json?$query_str&sig=$signature"
+}
+
+pub fn fifa_extract_from_data(video_id: str, video_details: Json, formats: Vec<Info>, subtitles: Info) -> Info fails { DlpError } {
+    let title: Option<str> = ec_jget_str(video_details.clone(), "title")
+    let description: Option<str> = ec_jget_str(video_details.clone(), "description")
+    let duration: Option<i64> = match j_obj_get(video_details.clone(), "duration") {
+        .Some(v) => fifa_json_int_or_none(v),
+        .None => Option.None,
+    }
+    let release_timestamp: Option<i64> = match ec_jget_str(video_details.clone(), "dateOfRelease") {
+        .Some(s) => unified_timestamp_local(.Some(s)),
+        .None => Option.None,
+    }
+    let categories: Vec<Json> = []
+    let category_keys: Vec<str> = ["videoCategory".clone(), "videoSubcategory".clone()]
+    for key in category_keys {
+        match ec_jget_str(video_details.clone(), key) {
+            .Some(c) => categories.push(Json.str(c)),
+            .None => {},
+        }
+    }
+    let thumbnail: Option<str> = match j_obj_get(video_details.clone(), "backgroundImage") {
+        .Some(img) => ec_jget_str(img, "src"),
+        .None => Option.None,
+    }
+    let fmt_json: Vec<Json> = []
+    for f in formats {
+        fmt_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_opt_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_int(mut info, "duration", duration)
+    info_set_opt_int(mut info, "release_timestamp", release_timestamp)
+    if categories.len() > 0u64 {
+        info.set("categories", Json.list(categories))
+    }
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info.set("formats", Json.list(fmt_json))
+    info.set("subtitles", subtitles.to_json())
+    info
+}
+
+pub fn fifa_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !fifa_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(FIFA_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(FIFA_IE_KEY, FIFA_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    let preconnect_link: str = ie.search_regex(FIFA_PRECONNECT_RE, webpage, "Preconnect Link", Option.None, true)? ?? ""
+    if preconnect_link.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract Preconnect Link")
+    }
+    let details_opt: Option<Json> = ie.download_json_opts("$preconnect_link/sections/videoDetails/$video_id", video_id.clone(), "Downloading Video Details", Option.None, false)?
+    let video_details: Json = match details_opt {
+        .Some(d) => d,
+        .None => Info.new().to_json(),
+    }
+    let player_data: Json = ie.download_json("$preconnect_link/videoPlayerData/$video_id", video_id.clone(), "Downloading Preplay Parameters", Option.None)?
+    let preplay_parameters: Json = match j_obj_get(player_data, "preplayParameters") {
+        .Some(p) => p,
+        .None => fail DlpError.make(.Extractor, "Unable to extract preplayParameters"),
+    }
+    let preplay_url: str = fifa_preplay_url(preplay_parameters)
+    let content_data: Json = ie.download_json(preplay_url, video_id.clone(), "Downloading Content Data", Option.None)?
+    let play_url: str = ec_jget_str(content_data, "playURL") ?? ""
+    if play_url.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract playURL")
+    }
+    let pair: (Vec<Info>, Info) = ie.extract_m3u8_formats_and_subtitles(play_url, video_id.clone())?
+    fifa_extract_from_data(video_id, video_details, pair.0, pair.1)?
+}

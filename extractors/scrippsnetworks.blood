@@ -1,0 +1,366 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="ScrippsNetworks" name="ScrippsNetworks" suitable="scrippsnetworks_suitable" extract="scrippsnetworks_extract" valid_url="https?://(?:www\\.)?(?P<site>cookingchanneltv|discovery|(?:diy|food)network|hgtv|travelchannel)\\.com/videos/[0-9a-z-]+-(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/scrippsnetworks.py (ScrippsNetworksIE).
+// Upstream test: https://www.cookingchanneltv.com/videos/the-best-of-the-best-0260338
+// Upstream returns a url_transparent to ThePlatform (link.theplatform.com SMIL + preview
+// metadata). The ThePlatform extraction is resolved inline so the result matches yt-dlp.
+
+pub const SCRIPPSNETWORKS_IE_KEY: str = "ScrippsNetworks"
+pub const SCRIPPSNETWORKS_IE_NAME: str = "ScrippsNetworks"
+pub const SCRIPPSNETWORKS_VALID_URL: str = "https?://(?:www\\.)?(?P<site>cookingchanneltv|discovery|(?:diy|food)network|hgtv|travelchannel)\\.com/videos/[0-9a-z-]+-(?P<id>\\d+)"
+pub const SCRIPPSNETWORKS_TP_PROVIDER: str = "ip77QC"
+
+pub fn scrippsnetworks_suitable(url: str) -> bool {
+    re_is_match(SCRIPPSNETWORKS_VALID_URL, url)
+}
+
+pub fn scrippsnetworks_account(site: str) -> Option<i64> {
+    match site {
+        "cookingchanneltv" => .Some(2433005105i64),
+        "discovery" => .Some(2706091867i64),
+        "diynetwork" => .Some(2433004575i64),
+        "foodnetwork" => .Some(2433005105i64),
+        "hgtv" => .Some(2433004575i64),
+        "travelchannel" => .Some(2433005739i64),
+        _ => Option.None,
+    }
+}
+
+pub fn scrippsnetworks_tp_url(site: str, guid: str) -> Option<str> {
+    match scrippsnetworks_account(site) {
+        .Some(acct) => .Some("https://link.theplatform.com/s/$SCRIPPSNETWORKS_TP_PROVIDER/media/guid/$acct/$guid?mbr=true"),
+        .None => Option.None,
+    }
+}
+
+priv fn scripps_collect_nodes(node: EcXmlNode, tag: str, mut out: Vec<EcXmlNode>) {
+    for c in node.children.clone() {
+        if c.tag == tag {
+            out.push(c.clone())
+        }
+        scripps_collect_nodes(c, tag.clone(), mut out)
+    }
+}
+
+priv fn scripps_xml_int(node: EcXmlNode, names: Vec<str>) -> Option<i64> {
+    for name in names {
+        match xml_attr(node.clone(), name) {
+            .Some(v) => match ec_parse_i64_opt(v) {
+                .Some(n) => return .Some(n),
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+priv fn scripps_xml_bitrate(node: EcXmlNode) -> Option<f64> {
+    let names: Vec<str> = ["system-bitrate", "systemBitrate"].to_vec()
+    for name in names {
+        match xml_attr(node.clone(), name) {
+            .Some(v) => match ec_parse_f64_opt(v) {
+                .Some(b) => return .Some(b / 1000.0),
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+priv fn scripps_add_subtitle(mut subtitles: Info, lang: str, url: str, ext: Option<str>) {
+    let sub: Info = Info.new()
+    sub.set("url", Json.str(url.clone()))
+    match ext {
+        .Some(e) => sub.set("ext", Json.str(e)),
+        .None => sub.set("ext", Json.Null),
+    }
+    let existing: Vec<Json> = match subtitles.get(lang.clone()) {
+        .Some(Json.List { items }) => items.clone(),
+        _ => [],
+    }
+    existing.push(sub.to_json())
+    subtitles.set(lang.clone(), Json.list(existing))
+}
+
+priv fn scripps_json_obj_to_info(v: Option<Json>) -> Info {
+    let s: Info = Info.new()
+    match v {
+        .Some(Json.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                s.set(keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => {},
+    }
+    s
+}
+
+priv fn scripps_parse_smil(ie: InfoExtractor, root: EcXmlNode, video_id: str) -> (Vec<Json>, Info) needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let formats: Vec<Json> = []
+    let subtitles: Info = Info.new()
+    let srcs: Vec<str> = []
+    let http_count: u64 = 0u64
+    let media_nodes: Vec<EcXmlNode> = []
+    scripps_collect_nodes(root.clone(), "video", mut media_nodes)
+    scripps_collect_nodes(root.clone(), "audio", mut media_nodes)
+    scripps_collect_nodes(root.clone(), "media", mut media_nodes)
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    for medium in media_nodes {
+        let src: str = match xml_attr(medium.clone(), "src") {
+            .Some(s) => s,
+            .None => continue,
+        }
+        if src.len() == 0u64 || srcs.contains(src.clone()) {
+            continue
+        }
+        srcs.push(src.clone())
+        let bitrate: Option<f64> = scripps_xml_bitrate(medium.clone())
+        let filesize: Option<i64> = scripps_xml_int(medium.clone(), ["size", "fileSize"].to_vec())
+        let width: Option<i64> = scripps_xml_int(medium.clone(), ["width"].to_vec())
+        let height: Option<i64> = scripps_xml_int(medium.clone(), ["height"].to_vec())
+        let ext_attr: Option<str> = xml_attr(medium.clone(), "ext")
+        let det: str = determine_ext_local(src.clone())
+        let src_ext: Option<str> = if det == "unknown_video" { Option.None } else { .Some(det.clone()) }
+        let ext: str = match ext_attr {
+            .Some(e) => e,
+            .None => match src_ext.clone() {
+                .Some(e) => e,
+                .None => "flv".clone(),
+            },
+        }
+        let is_m3u8: bool = match src_ext.clone() {
+            .Some(e) => e == "m3u8",
+            .None => false,
+        }
+        if is_m3u8 {
+            let pair: (Vec<Info>, Info) = ie.extract_m3u8_formats_and_subtitles_opts(src.clone(), video_id.clone(), Option.None, "m3u8_native", .Some("hls"), false, false, no_headers.clone(), no_query.clone())?
+            for f in pair.0 {
+                formats.push(f.to_json())
+            }
+            continue
+        }
+        if src.starts_with("http") {
+            http_count += 1u64
+            let fid: str = match bitrate {
+                .Some(b) => if b != 0.0 { "http-${b.to_i64()}" } else { "http-$http_count" },
+                .None => "http-$http_count",
+            }
+            let f: Info = Info.new()
+            f.set("url", Json.str(src.clone()))
+            f.set("ext", Json.str(ext.clone()))
+            f.set("format_id", Json.str(fid))
+            match bitrate {
+                .Some(b) => info_set_f64(mut f, "tbr", b),
+                .None => info_set_null(mut f, "tbr"),
+            }
+            info_set_opt_int(mut f, "filesize", filesize)
+            info_set_opt_int(mut f, "width", width)
+            info_set_opt_int(mut f, "height", height)
+            formats.push(f.to_json())
+        }
+    }
+    let text_nodes: Vec<EcXmlNode> = []
+    scripps_collect_nodes(root.clone(), "textstream", mut text_nodes)
+    for ts in text_nodes {
+        let src: str = match xml_attr(ts.clone(), "src") {
+            .Some(s) => s,
+            .None => continue,
+        }
+        if src.len() == 0u64 {
+            continue
+        }
+        let ext: Option<str> = match xml_attr(ts.clone(), "ext") {
+            .Some(e) => .Some(e),
+            .None => match xml_attr(ts.clone(), "type") {
+                .Some(t) => match mimetype2ext_local(t) {
+                    .Some(e) => .Some(e),
+                    .None => .Some(determine_ext_local(src.clone())),
+                },
+                .None => .Some(determine_ext_local(src.clone())),
+            },
+        }
+        let lang: str = match xml_attr(ts.clone(), "systemLanguage") {
+            .Some(l) => l,
+            .None => match xml_attr(ts.clone(), "systemLanguageName") {
+                .Some(l) => l,
+                .None => match xml_attr(ts.clone(), "lang") {
+                    .Some(l) => l,
+                    .None => "en".clone(),
+                },
+            },
+        }
+        scripps_add_subtitle(mut subtitles, lang, src, ext)
+    }
+    (formats, subtitles)
+}
+
+priv fn scripps_parse_metadata(meta: Json) -> Info {
+    let info: Info = Info.new()
+    let title: Option<str> = ec_jget_str(meta.clone(), "title")
+    match title.clone() {
+        .Some(t) => {
+            info_set_str(mut info, "title", t.clone())
+            info_set_str(mut info, "episode", t)
+        },
+        .None => {},
+    }
+    match ec_jget_str(meta.clone(), "description") {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => {},
+    }
+    match url_or_none_local(ec_jget_str(meta.clone(), "defaultThumbnailUrl")) {
+        .Some(t) => info_set_str(mut info, "thumbnail", t),
+        .None => {},
+    }
+    match jget_f64(meta.clone(), "duration") {
+        .Some(d) => info_set_f64(mut info, "duration", d / 1000.0),
+        .None => {},
+    }
+    match jget_f64(meta.clone(), "pubDate") {
+        .Some(p) => info_set_f64(mut info, "timestamp", p / 1000.0),
+        .None => {},
+    }
+    match ec_jget_str(meta.clone(), "billingCode") {
+        .Some(b) => info_set_str(mut info, "uploader", b),
+        .None => {},
+    }
+    match ec_jget_str(meta.clone(), "keywords") {
+        .Some(kw) => {
+            let parts: Vec<str> = re_split("[;,]\\s?", kw.clone())
+            let tags: Vec<Json> = []
+            for part in parts {
+                if part.len() > 0u64 {
+                    tags.push(Json.str(part.clone()))
+                }
+            }
+            info.set("tags", Json.list(tags))
+        },
+        .None => {},
+    }
+    let ratings: Vec<Json> = ec_jget_list(meta.clone(), "ratings") ?? []
+    let age_limit: Option<i64> = Option.None
+    for rating_obj in ratings {
+        if j_as_object(rating_obj.clone()) is .None {
+            continue
+        }
+        match ec_jget_str(rating_obj.clone(), "rating") {
+            .Some(r) => match parse_age_limit(.Some(r)) {
+                .Some(age) => {
+                    age_limit = .Some(age.to_i64())
+                    break
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+    }
+    info_set_opt_int(mut info, "age_limit", age_limit)
+    let subtitles: Info = Info.new()
+    let captions: Vec<Json> = ec_jget_list(meta.clone(), "captions") ?? []
+    for caption in captions {
+        if j_as_object(caption.clone()) is .None {
+            continue
+        }
+        match url_or_none_local(ec_jget_str(caption.clone(), "src")) {
+            .Some(src) => {
+                let lang: str = ec_jget_str(caption.clone(), "lang") ?? "en"
+                let ext: Option<str> = match ec_jget_str(caption.clone(), "type") {
+                    .Some(t) => mimetype2ext_local(t),
+                    .None => Option.None,
+                }
+                scripps_add_subtitle(mut subtitles, lang, src, ext)
+            },
+            .None => {},
+        }
+    }
+    info.set("subtitles", subtitles.to_json())
+    info
+}
+
+pub fn scrippsnetworks_extract_from_url(url: str, site: str, guid: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(SCRIPPSNETWORKS_IE_KEY, SCRIPPSNETWORKS_IE_NAME)
+    let tp_url: str = match scrippsnetworks_tp_url(site.clone(), guid.clone()) {
+        .Some(u) => u,
+        .None => fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url"),
+    }
+    let no_headers: Vec<(str, str)> = []
+    let smil_query: Vec<(str, Option<str>)> = [("format", Option.Some("SMIL"))].to_vec()
+    let smil_text: str = match ie.download_webpage_full(tp_url.clone(), guid.clone(), "Downloading SMIL data", Option.None, true, no_headers.clone(), smil_query)? {
+        .Some(t) => t,
+        .None => fail DlpError.make(.Download, "Unable to download SMIL data"),
+    }
+    let smil_root: EcXmlNode = match parse_xml_doc(smil_text) {
+        .Some(r) => r,
+        .None => fail DlpError.make(.Extractor, "Unable to parse SMIL data"),
+    }
+    let smil_pair: (Vec<Json>, Info) = scripps_parse_smil(ie.clone(), smil_root, guid.clone())?
+    let formats: Vec<Json> = smil_pair.0
+    let smil_subs: Info = smil_pair.1
+    let has_hls: bool = false
+    for f in formats.clone() {
+        match ec_jget_str(f.clone(), "format_id") {
+            .Some(fid) => if fid.starts_with("hls") {
+                has_hls = true
+            },
+            .None => {},
+        }
+    }
+    let extra_formats: Vec<Json> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let m3u8_url: str = update_url_query(tp_url.clone(), [("mbr", "true"), ("manifest", "m3u")].to_vec())
+    if !has_hls {
+        let fetched: Option<HttpResponse> = try { .Some(HttpClient.fetch(HttpRequest.head(m3u8_url.clone()))?) } catch { DlpError { .. } => Option.None }
+        match fetched {
+            .Some(resp) => {
+                if resp.status >= 200u16 && resp.status <= 299u16 {
+                    let ct: str = std.text.ascii_lower_str(HttpResponse.header(resp.clone(), "content-type") ?? "")
+                    let looks_m3u8: bool = ct.contains("mpegurl") || determine_ext_local(m3u8_url.clone()) == "m3u8"
+                    if looks_m3u8 {
+                        let pair: (Vec<Info>, Info) = ie.extract_m3u8_formats_and_subtitles_opts(m3u8_url.clone(), guid.clone(), Option.None, "m3u8_native", .Some("hls"), false, false, no_headers.clone(), no_query.clone())?
+                        for f in pair.0 {
+                            extra_formats.push(f.to_json())
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    let acct: i64 = scrippsnetworks_account(site.clone()) ?? 0i64
+    let path: str = "$SCRIPPSNETWORKS_TP_PROVIDER/media/guid/$acct/$guid"
+    let meta_url: str = "https://link.theplatform.com/s/$path"
+    let meta_query: Vec<(str, Option<str>)> = [("format", Option.Some("preview"))].to_vec()
+    let meta: Json = match ie.download_json_full(meta_url, guid.clone(), "JSON metadata", Option.None, true, no_headers.clone(), meta_query)? {
+        .Some(v) => v,
+        .None => Info.new().to_json(),
+    }
+    let meta_info: Info = scripps_parse_metadata(meta.clone())
+    let meta_subs: Info = scripps_json_obj_to_info(meta_info.get("subtitles"))
+    let combined_subtitles: Info = merge_subtitles(meta_subs, smil_subs.clone())
+    for f in extra_formats {
+        formats.push(f.clone())
+    }
+    let out: Info = meta_info
+    info_set_str(mut out, "id", guid.clone())
+    info_set_str(mut out, "webpage_url", "$tp_url#__youtubedl_smuggle=%7B%22force_smil_url%22%3A+true%7D")
+    out.set("formats", Json.list(formats))
+    out.set("subtitles", combined_subtitles.to_json())
+    out
+}
+
+pub fn scrippsnetworks_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !scrippsnetworks_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let site: str = re_text_named(SCRIPPSNETWORKS_VALID_URL, url.clone(), "site") ?? ""
+    let guid: str = re_text_named(SCRIPPSNETWORKS_VALID_URL, url.clone(), "id") ?? ""
+    if site.len() == 0u64 || guid.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    scrippsnetworks_extract_from_url(url, site, guid)?
+}

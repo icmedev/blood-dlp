@@ -1,0 +1,71 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Moviepilot" name="moviepilot" suitable="moviepilot_suitable" extract="moviepilot_extract" valid_url="https?://(?:www\\.)?moviepilot\\.de/movies/(?P<id>[^/]+)"
+//
+// Port of yt_dlp/extractor/moviepilot.py (MoviepilotIE).
+// Upstream test: https://www.moviepilot.de/movies/interstellar-2/
+// Reads the trailer page's Next.js data and returns a url_transparent result for Dailymotion.
+
+pub const MOVIEPILOT_IE_KEY: str = "Moviepilot"
+pub const MOVIEPILOT_IE_NAME: str = "moviepilot"
+pub const MOVIEPILOT_VALID_URL: str = "https?://(?:www\\.)?moviepilot\\.de/movies/(?P<id>[^/]+)"
+
+pub fn moviepilot_suitable(url: str) -> bool {
+    re_is_match(MOVIEPILOT_VALID_URL, url)
+}
+
+pub fn moviepilot_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let video_id: str = re_text_named(MOVIEPILOT_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MOVIEPILOT_IE_KEY, MOVIEPILOT_IE_NAME)
+    let next_data: Json = ie.search_nextjs_data(webpage, video_id.clone())?
+    let props: Json = match j_obj_get(next_data.clone(), "props") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let initial_props: Json = match j_obj_get(props.clone(), "initialProps") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let page_props: Json = match j_obj_get(initial_props.clone(), "pageProps") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract pageProps"),
+    }
+    let video: Json = match j_obj_get(page_props.clone(), "video") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let remote_id: str = ec_jget_str(video.clone(), "remoteId") ?? ""
+    if remote_id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract remoteId")
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url_transparent"))
+    info.set("ie_key", Json.str("Dailymotion"))
+    info_set_str(mut info, "display_id", video_id)
+    match ec_jget_str(page_props.clone(), "title") {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    info_set_str(mut info, "url", "https://www.dailymotion.com/video/$remote_id")
+    match ec_jget_str(page_props.clone(), "summary") {
+        .Some(s) => info_set_str(mut info, "description", s),
+        .None => {},
+    }
+    info
+}
+
+pub fn moviepilot_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !moviepilot_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(MOVIEPILOT_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MOVIEPILOT_IE_KEY, MOVIEPILOT_IE_NAME)
+    let webpage: str = ie.download_webpage("https://www.moviepilot.de/movies/$video_id/trailer", video_id, "webpage")?
+    moviepilot_extract_from_html(url, webpage)?
+}

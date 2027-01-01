@@ -1,0 +1,149 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="UDNEmbed" name="UDNEmbed" suitable="udn_embed_suitable" extract="udn_embed_extract" valid_url="https?://video\\.udn\\.com/(?:embed|play)/news/(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/udn.py (UDNEmbedIE).
+// Upstream test: https://video.udn.com/embed/news/300040 (upstream marks the first test
+// "Invalid URL"; the embed page is now an empty stub), so no fixture was captured.
+
+pub const UDN_EMBED_IE_KEY: str = "UDNEmbed"
+pub const UDN_EMBED_IE_NAME: str = "UDNEmbed"
+pub const UDN_EMBED_VALID_URL: str = "https?://video\\.udn\\.com/(?:embed|play)/news/(?P<id>\\d+)"
+
+pub fn udn_embed_suitable(url: str) -> bool {
+    re_is_match(UDN_EMBED_VALID_URL, url)
+}
+
+// Parses the `var options = ...;` block of an embed page. Returns an Info holding the
+// `video_urls` object and the `title` / `poster` fields, or a url result for Youtube when
+// the video dict points at a YouTube video.
+pub fn udn_parse_page(page: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(UDN_EMBED_IE_KEY, UDN_EMBED_IE_NAME)
+    let options_str: str = match ie.html_search_regex("var\\s+options\\s*=\\s*([^;]+);", page.clone(), "options", Option.None, true)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract options"),
+    }
+    let trans_options_str: str = js_to_json_local(options_str.clone())
+    let parsed_opt: Option<Json> = ie.parse_json_lenient(trans_options_str.clone(), true, true)
+    let options: Json = match parsed_opt {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let options_truthy: bool = match options.clone() {
+        Json.Object { keys, .. } => keys.len() > 0u64,
+        _ => false,
+    }
+    let video_urls: Json = Json.Null
+    let title: Option<str> = Option.None
+    let poster: Option<str> = Option.None
+    if options_truthy {
+        video_urls = match j_obj_get(options.clone(), "video") {
+            .Some(v) => v,
+            .None => fail DlpError.make(.Extractor, "Unable to extract video"),
+        }
+        title = ec_jget_str(options.clone(), "title")
+        poster = ec_jget_str(options, "poster")
+    } else {
+        let vurls_str: str = match ie.html_search_regex("\"video\"\\s*:\\s*(\\{.+?\\})\\s*,", trans_options_str.clone(), "video urls", Option.None, true)? {
+            .Some(v) => v,
+            .None => fail DlpError.make(.Extractor, "Unable to extract video urls"),
+        }
+        video_urls = ie.parse_json(vurls_str)?
+        title = ie.html_search_regex("title\\s*:\\s*'(.+?)'\\s*,", options_str.clone(), "title", Option.None, true)?
+        poster = ie.html_search_regex("poster\\s*:\\s*'(.+?)'\\s*,", options_str, "poster", Option.None, false)?
+    }
+    let info: Info = Info.new()
+    match j_obj_get(video_urls.clone(), "youtube") {
+        .Some(Json.Str { v }) => if v.len() > 0u64 {
+            info.set("_type", Json.str("url"))
+            info_set_str(mut info, "url", v.clone())
+            info.set("ie_key", Json.str("Youtube"))
+            return info
+        },
+        _ => {},
+    }
+    info.set("video_urls", video_urls)
+    match title {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    match poster {
+        .Some(p) => info_set_str(mut info, "poster", p),
+        .None => {},
+    }
+    info
+}
+
+pub fn udn_embed_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !udn_embed_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(UDN_EMBED_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(UDN_EMBED_IE_KEY, UDN_EMBED_IE_NAME)
+    let page: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    let parsed: Info = udn_parse_page(page)?
+    if parsed.get_str("_type") == .Some("url") {
+        return parsed
+    }
+    let title: str = parsed.get_str("title") ?? ""
+    let poster: Option<str> = parsed.get_str("poster")
+    let video_urls: Json = parsed.get("video_urls") ?? Json.Null
+    let formats: Vec<Json> = []
+    match video_urls {
+        Json.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let video_type: str = keys[i].clone()
+                let api_url: str = match j_as_str(values[i].clone()) {
+                    .Some(u) => u,
+                    .None => continue,
+                }
+                if api_url.len() == 0u64 {
+                    continue
+                }
+                let target: str = urljoin_local(url.clone(), api_url)
+                let video_url: str = ie.download_webpage(target, video_id.clone(), "retrieve url for $video_type video")?
+                let ext: str = determine_ext_local(video_url.clone())
+                if ext == "m3u8" {
+                    let no_headers: Vec<(str, str)> = []
+                    let no_query: Vec<(str, Option<str>)> = []
+                    let fmts: Vec<Info> = ie.extract_m3u8_formats_opts(video_url, video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, true, no_headers, no_query)?
+                    for f in fmts {
+                        formats.push(f.to_json())
+                    }
+                } else if ext == "f4m" {
+                    let fmts: Vec<Info> = ie.extract_f4m_formats_opts(video_url, video_id.clone(), .Some("hds"), true)?
+                    for f in fmts {
+                        formats.push(f.to_json())
+                    }
+                } else {
+                    let a_format: Info = Info.new()
+                    a_format.set("url", Json.str(video_url.clone()))
+                    a_format.set("format_id", Json.str("http-${video_type}"))
+                    let pat: str = "_(?P<height>\\d+)p_(?P<tbr>\\d+)\\.mp4"
+                    match re_text_named(pat, video_url.clone(), "height") {
+                        .Some(h) => info_set_opt_int(mut a_format, "height", ec_parse_i64_opt(h)),
+                        .None => {},
+                    }
+                    match re_text_named(pat, video_url, "tbr") {
+                        .Some(t) => info_set_opt_int(mut a_format, "tbr", ec_parse_i64_opt(t)),
+                        .None => {},
+                    }
+                    formats.push(a_format.to_json())
+                }
+            }
+        },
+        _ => {},
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info.set("formats", Json.list(formats))
+    info_set_str(mut info, "title", title)
+    match poster {
+        .Some(p) => info_set_str(mut info, "thumbnail", p),
+        .None => {},
+    }
+    info
+}

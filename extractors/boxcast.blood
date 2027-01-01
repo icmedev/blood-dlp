@@ -1,0 +1,164 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="BoxCastVideo" name="BoxCastVideo" suitable="boxcast_suitable" extract="boxcast_extract" valid_url="https?://boxcast\\.tv/(?:view-embed/|channel/\\w+\\?(?:[^#]+&)?b=|video-portal/(?:\\w+/){2})(?P<id>[\\w-]+)"
+//
+// Port of yt_dlp/extractor/boxcast.py (BoxCastVideoIE).
+// Upstream test: https://boxcast.tv/view-embed/in-the-midst-of-darkness-light-prevails-an-interdisciplinary-symposium-ozmq5eclj50ujl4bmpwx
+// Reads the BOXCAST_PRELOAD object from the page (falling back to the public broadcast API),
+// then parses the recorded broadcast's HLS playlist.
+
+pub const BOXCAST_IE_KEY: str = "BoxCastVideo"
+pub const BOXCAST_IE_NAME: str = "BoxCastVideo"
+pub const BOXCAST_VALID_URL: str = "https?://boxcast\\.tv/(?:view-embed/|channel/\\w+\\?(?:[^#]+&)?b=|video-portal/(?:\\w+/){2})(?P<id>[\\w-]+)"
+
+pub fn boxcast_suitable(url: str) -> bool {
+    re_is_match(BOXCAST_VALID_URL, url)
+}
+
+pub fn boxcast_empty_object() -> Json {
+    Json.Object { keys: [], values: [] }
+}
+
+// Extracts the `var BOXCAST_PRELOAD = {...}` literal and converts it from JS to JSON.
+pub fn boxcast_parse_preload(webpage: str) -> Json {
+    let empty: Json = boxcast_empty_object()
+    let matcher = match re_compile_opt("var\\s*BOXCAST_PRELOAD\\s*=") {
+        .Some(m) => m,
+        .None => return empty,
+    }
+    let caps = match matcher.captures(webpage.clone()) {
+        .Some(c) => c,
+        .None => return empty,
+    }
+    let hi: u64 = match caps.group(0u64) {
+        .Some((_lo, h)) => h,
+        .None => return empty,
+    }
+    let rest: str = sslice(webpage.clone(), hi, webpage.len())
+    let rel: u64 = match find_opt(rest, "{") {
+        .Some(r) => r,
+        .None => return empty,
+    }
+    let start: u64 = hi + rel
+    let js: str = match extract_balanced_local(webpage, start, 123u8, 125u8) {
+        .Some(s) => s,
+        .None => return empty,
+    }
+    let converted: str = js_to_json_local(js)
+    let parsed: Result<Json, DlpError> = try { parse_json_local(converted, true, true)? }
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => empty,
+    }
+}
+
+priv fn boxcast_section_data(root: Json, section: str) -> Option<Json> {
+    match j_obj_get(root, section) {
+        .Some(s) => match j_obj_get(s, "data") {
+            .Some(d) => match d.clone() {
+                Json.Null => Option.None,
+                Json.Object { keys, values } => if keys.len() == 0u64 { Option.None } else { .Some(d) },
+                _ => .Some(d),
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn boxcast_broadcast_id(broadcast: Json) -> str {
+    match j_obj_get(broadcast, "id") {
+        .Some(Json.Str { v }) => v,
+        .Some(Json.Num { text, .. }) => text,
+        _ => "",
+    }
+}
+
+pub fn boxcast_extract_from_parts(display_id: str, webpage: str, broadcast: Json, view: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(BOXCAST_IE_KEY, BOXCAST_IE_NAME)
+    let formats: Vec<Json> = []
+    let subtitles: Info = Info.new()
+    if (ec_jget_str(view.clone(), "status") ?? "") == "recorded" {
+        let playlist: str = ec_jget_str(view.clone(), "playlist") ?? ""
+        let no_headers: Vec<(str, str)> = []
+        let no_query: Vec<(str, Option<str>)> = []
+        let (m3u8_formats, m3u8_subs) = ie.extract_m3u8_formats_and_subtitles_opts(playlist, display_id.clone(), .None, "m3u8_native", .None, false, true, no_headers, no_query)?
+        for f in m3u8_formats {
+            formats.push(f.to_json())
+        }
+        let subs_json: Json = m3u8_subs.to_json()
+        match subs_json {
+            Json.Object { keys, values } => {
+                for i in 0..keys.len() {
+                    subtitles.set(keys[i].clone(), values[i].clone())
+                }
+            },
+            _ => {},
+        }
+    }
+    let broadcast_id: str = boxcast_broadcast_id(broadcast.clone())
+    if broadcast_id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract broadcast data")
+    }
+    let name_opt: Option<str> = match ec_jget_str(broadcast.clone(), "name") {
+        .Some(n) => if n.len() > 0u64 { .Some(n) } else { Option.None },
+        .None => Option.None,
+    }
+    let title: str = match name_opt {
+        .Some(t) => t,
+        .None => ie.html_search_meta_any(["og:title", "twitter:title"].to_vec(), webpage.clone(), .None, true)? ?? "",
+    }
+    let description_opt: Option<str> = match ec_jget_str(broadcast.clone(), "description") {
+        .Some(d) => if d.len() > 0u64 { .Some(d) } else { Option.None },
+        .None => Option.None,
+    }
+    let description: Option<str> = match description_opt {
+        .Some(d) => .Some(d),
+        .None => ie.html_search_meta_any(["og:description", "twitter:description"].to_vec(), webpage.clone(), .None, false)?,
+    }
+    let thumbnail_opt: Option<str> = match ec_jget_str(broadcast.clone(), "preview") {
+        .Some(p) => if p.len() > 0u64 { .Some(p) } else { Option.None },
+        .None => Option.None,
+    }
+    let thumbnail: Option<str> = match thumbnail_opt {
+        .Some(p) => .Some(p),
+        .None => ie.html_search_meta_any(["og:image", "twitter:image"].to_vec(), webpage.clone(), .None, false)?,
+    }
+    let release_timestamp: Option<i64> = unified_timestamp_local(ec_jget_str(broadcast.clone(), "streamed_at"))
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", broadcast_id)
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info.set("formats", Json.list(formats))
+    info.set("subtitles", subtitles.to_json())
+    info_set_opt_int(mut info, "release_timestamp", release_timestamp)
+    info_set_opt_str(mut info, "uploader", ec_jget_str(broadcast.clone(), "account_name"))
+    info_set_opt_str(mut info, "uploader_id", ec_jget_str(broadcast.clone(), "account_id"))
+    info
+}
+
+pub fn boxcast_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !boxcast_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(BOXCAST_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(BOXCAST_IE_KEY, BOXCAST_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id.clone(), "webpage")?
+    let preload: Json = boxcast_parse_preload(webpage.clone())
+    let broadcast: Json = match boxcast_section_data(preload.clone(), "broadcast") {
+        .Some(b) => b,
+        .None => ie.download_json("https://api.boxcast.com/broadcasts/$display_id", display_id.clone(), "JSON metadata", Option.None)?,
+    }
+    let view: Json = match boxcast_section_data(preload.clone(), "view") {
+        .Some(v) => v,
+        .None => match ie.download_json_opts("https://api.boxcast.com/broadcasts/$display_id/view", display_id.clone(), "view JSON metadata", Option.None, false)? {
+            .Some(v) => v,
+            .None => boxcast_empty_object(),
+        },
+    }
+    boxcast_extract_from_parts(display_id, webpage, broadcast, view)?
+}

@@ -1,0 +1,188 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="AitubeKZVideo" name="AitubeKZVideo" suitable="aitube_kz_video_suitable" extract="aitube_kz_video_extract" valid_url="https?://aitube\\.kz/(?:video|embed/)\\?(?:[^\\?]+)?id=(?P<id>[\\w-]+)"
+//
+// Port of yt_dlp/extractor/aitube.py (AitubeKZVideoIE).
+// Upstream test: https://aitube.kz/video?id=9291d29b-c038-49a1-ad42-3da2051d353c
+// Metadata comes from the Next.js `__NEXT_DATA__` blob (props.pageProps.videoInfo) and the
+// page's JSON-LD; the HLS manifest is served from the api-http.aitube.kz staticaccess path.
+
+pub const AITUBE_KZ_VIDEO_IE_KEY: str = "AitubeKZVideo"
+pub const AITUBE_KZ_VIDEO_IE_NAME: str = "AitubeKZVideo"
+pub const AITUBE_KZ_VIDEO_VALID_URL: str = "https?://aitube\\.kz/(?:video|embed/)\\?(?:[^\\?]+)?id=(?P<id>[\\w-]+)"
+pub const AITUBE_KZ_M3U8_URL: str = "https://api-http.aitube.kz/kz.aitudala.aitube.staticaccess/video/"
+
+pub fn aitube_kz_video_suitable(url: str) -> bool {
+    re_is_match(AITUBE_KZ_VIDEO_VALID_URL, url)
+}
+
+priv fn aitube_json_int_or_none(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { .. } => j_as_i64(v),
+        Json.Str { v: s } => match ec_parse_i64_opt(s.trim()) {
+            .Some(n) => .Some(n),
+            .None => match ec_parse_f64_opt(s.trim()) {
+                .Some(f) => .Some(trunc_i64(f)),
+                .None => Option.None,
+            },
+        },
+        _ => Option.None,
+    }
+}
+
+// Mirrors yt_dlp.utils.merge_dicts: fills keys missing from `info` and replaces empty strings.
+pub fn aitube_merge_json_ld(mut info: Info, extra: Json) {
+    match extra {
+        Json.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k: str = keys[i].clone()
+                let v: Json = values[i].clone()
+                if j_is_null(v.clone()) {
+                    continue
+                }
+                let v_is_str: bool = match v {
+                    Json.Str { .. } => true,
+                    _ => false,
+                }
+                match info.get(k.clone()) {
+                    .Some(existing) => {
+                        let is_empty_str: bool = match existing {
+                            Json.Str { v: s } => s.len() == 0u64,
+                            _ => false,
+                        }
+                        if is_empty_str && v_is_str {
+                            info.set(k.clone(), v.clone())
+                        }
+                    },
+                    .None => info.set(k.clone(), v.clone()),
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn aitube_kz_video_extract_from_html(url: str, webpage: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(AITUBE_KZ_VIDEO_IE_KEY, AITUBE_KZ_VIDEO_IE_NAME)
+    let video_id: str = re_text_named(AITUBE_KZ_VIDEO_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+
+    let nextjs: Json = ie.search_nextjs_data(webpage.clone(), video_id.clone())?
+    let props: Json = match j_obj_get(nextjs, "props") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video info"),
+    }
+    let page_props: Json = match j_obj_get(props, "pageProps") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video info"),
+    }
+    let video_info: Json = match j_obj_get(page_props, "videoInfo") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video info"),
+    }
+
+    let json_ld_data: Json = ie.search_json_ld(webpage.clone(), video_id.clone())
+
+    let m3u8_url: str = "${AITUBE_KZ_M3U8_URL}$video_id/video"
+    let (format_infos, subtitles) = ie.extract_m3u8_formats_and_subtitles(m3u8_url, video_id.clone())?
+    let formats: Vec<Json> = []
+    for f in format_infos {
+        formats.push(f.to_json())
+    }
+
+    let title: str = ""
+    match ec_jget_str(video_info.clone(), "title") {
+        .Some(t) => {
+            if t.len() > 0u64 {
+                title = t
+            } else {
+                title = ie.html_search_meta_any(["name".clone(), "og:title".clone()], webpage.clone(), Option.None, true)? ?? ""
+            }
+        },
+        .None => {
+            title = ie.html_search_meta_any(["name".clone(), "og:title".clone()], webpage.clone(), Option.None, true)? ?? ""
+        },
+    }
+
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    match ec_jget_str(video_info.clone(), "description") {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => {},
+    }
+    info.set("formats", Json.list(formats))
+    info.set("subtitles", subtitles.to_json())
+
+    let view_count: Option<i64> = Option.None
+    match j_obj_get(video_info.clone(), "viewCount") {
+        .Some(v) => {
+            if !j_is_null(v.clone()) {
+                view_count = aitube_json_int_or_none(v)
+            }
+        },
+        .None => {},
+    }
+    match view_count {
+        .Some(v) => info_set_int(mut info, "view_count", v),
+        .None => match ie.html_search_meta("ya:ovs:views_total", webpage.clone(), Option.None, false)? {
+            .Some(raw) => match aitube_json_int_or_none(Json.str(raw)) {
+                .Some(v) => info_set_int(mut info, "view_count", v),
+                .None => {},
+            },
+            .None => {},
+        },
+    }
+
+    match j_obj_get(video_info.clone(), "likeCount") {
+        .Some(v) => match aitube_json_int_or_none(v) {
+            .Some(n) => info_set_int(mut info, "like_count", n),
+            .None => {},
+        },
+        .None => {},
+    }
+    match ec_jget_str(video_info.clone(), "channelTitle") {
+        .Some(c) => info_set_str(mut info, "channel", c),
+        .None => {},
+    }
+    match ec_jget_str(video_info.clone(), "channelId") {
+        .Some(c) => info_set_str(mut info, "channel_id", c),
+        .None => {},
+    }
+    match ec_jget_str(video_info.clone(), "coverUrl") {
+        .Some(c) => info_set_str(mut info, "thumbnail", c),
+        .None => {},
+    }
+    match j_obj_get(video_info.clone(), "commentCount") {
+        .Some(v) => match aitube_json_int_or_none(v) {
+            .Some(n) => info_set_int(mut info, "comment_count", n),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(video_info.clone(), "channelSubscriberCount") {
+        .Some(v) => match aitube_json_int_or_none(v) {
+            .Some(n) => info_set_int(mut info, "channel_follower_count", n),
+            .None => {},
+        },
+        .None => {},
+    }
+
+    aitube_merge_json_ld(mut info, json_ld_data)
+    info
+}
+
+pub fn aitube_kz_video_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !aitube_kz_video_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(AITUBE_KZ_VIDEO_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(AITUBE_KZ_VIDEO_IE_KEY, AITUBE_KZ_VIDEO_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    aitube_kz_video_extract_from_html(url, webpage)?
+}

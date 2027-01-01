@@ -1,0 +1,74 @@
+namespace bdlp
+
+// Offline tests for the PhilharmonieDeParis extractor (fixture: fixtures/extractors/philharmoniedeparis/).
+
+priv const PHILHARMONIE_URL: str = "https://philharmoniedeparis.fr/fr/live/concert/1129666-danses-symphoniques"
+
+test "philharmoniedeparis: URL matching" {
+    assert philharmoniedeparis_suitable(PHILHARMONIE_URL)
+    assert philharmoniedeparis_suitable("https://philharmoniedeparis.fr/fr/live/concert/1032066-akademie-fur-alte-musik-berlin-rias-kammerchor-rene-jacobs-passion-selon-saint-jean-de-johann")
+    assert philharmoniedeparis_suitable("http://live.philharmoniedeparis.fr/misc/Playlist.ashx?id=1030324&track=&lang=fr")
+    assert philharmoniedeparis_suitable("https://live.philharmoniedeparis.fr/embedapp/1098406/berlioz-fantastique-lelio-les-siecles-national-youth-choir-of.html?lang=fr-FR")
+    assert philharmoniedeparis_suitable("https://otoplayer.philharmoniedeparis.fr/fr/embed/1098406?lang=fr-FR")
+    assert philharmoniedeparis_suitable("https://pad.philharmoniedeparis.fr/doc/CIMU/1098406")
+    assert !philharmoniedeparis_suitable("https://example.com/fr/live/concert/1129666-danses-symphoniques")
+    assert !philharmoniedeparis_suitable("https://philharmoniedeparis.fr/fr/live/concert/abc")
+}
+
+test "philharmoniedeparis: extract_from_json against captured config" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/philharmoniedeparis") } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/philharmoniedeparis/req-01.txt")?
+        let config: Json = parse_json_local(text, true, true)?
+        let info: Info = philharmoniedeparis_extract_from_json("1129666", config)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("1129666")
+        assert info.get_str("title") == .Some("Danses symphoniques. Orchestre symphonique Divertimento - Zahia Ziouani. Bizet, de Falla, Stravinski, Moussorgski, Saint-Saëns")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 5u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("id") == .Some("1129666-1")
+                assert e0.get_str("title") == .Some("Le Tricorne : Jota (danse finale) , Manuel de Falla")
+                match e0.get("formats") {
+                    .Some(Json.List { items }) => {
+                        assert items.len() == 3u64
+                        let found_lq: bool = false
+                        for item in items {
+                            let f: Info = Info.from_json(item.clone()) ?? Info.new()
+                            if f.get_str("format_id") == .Some("hls-288p") {
+                                found_lq = true
+                                assert f.get_str("protocol") == .Some("m3u8_native")
+                                assert f.get_str("url") == .Some("https://cdn.philharmoniedeparis.fr/vod/PPVI/PPVI000304900/PPVI000304901_01_e_LQ.m3u8")
+                            }
+                        }
+                        assert found_lq
+                    },
+                    _ => assert false,
+                }
+                let e4: Info = Info.from_json(items[4].clone()) ?? Info.new()
+                assert e4.get_str("id") == .Some("1129666-5")
+                assert e4.get_str("title") == .Some("L'Arlésienne (suite no 2) : farandole , Georges Bizet, Ernest Guiraud")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "philharmoniedeparis: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/philharmoniedeparis") } {
+        let info: Info = philharmoniedeparis_extract(PHILHARMONIE_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("1129666")
+        match info.get("entries") {
+            .Some(Json.List { items }) => assert items.len() == 5u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "philharmoniedeparis: registry dispatch" {
+    match suitable_extractor(PHILHARMONIE_URL) {
+        .Some(d) => assert d.ie_key == "PhilharmonieDeParis",
+        .None => assert false,
+    }
+}

@@ -1,0 +1,159 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="MediaKlikk" name="MediaKlikk" suitable="mediaklikk_suitable" extract="mediaklikk_extract" valid_url="https?://(?:www\\.)?(?:mediaklikk|m4sport|hirado)\\.hu/.*?(?:videok?|cikk)/(?:(?P<year>[0-9]{4})/(?P<month>[0-9]{1,2})/(?P<day>[0-9]{1,2})/)?(?P<id>[^/#?_]+)"
+//
+// Port of yt_dlp/extractor/mediaklikk.py (MediaKlikkIE).
+// Upstream test: https://mediaklikk.hu/ajanlo/video/2025/08/04/heviz-dzsungel-a-viz-alatt-ajanlo-08-10/
+// Reads the loadPlayer(...) JSON, requests the mediaklikk player page and parses the HLS playlist from pl.setup(...).
+
+pub const MEDIAKLIKK_IE_KEY: str = "MediaKlikk"
+pub const MEDIAKLIKK_IE_NAME: str = "MediaKlikk"
+pub const MEDIAKLIKK_VALID_URL: str = "https?://(?:www\\.)?(?:mediaklikk|m4sport|hirado)\\.hu/.*?(?:videok?|cikk)/(?:(?P<year>[0-9]{4})/(?P<month>[0-9]{1,2})/(?P<day>[0-9]{1,2})/)?(?P<id>[^/#?_]+)"
+
+pub fn mediaklikk_suitable(url: str) -> bool {
+    re_is_match(MEDIAKLIKK_VALID_URL, url)
+}
+
+priv fn mediaklikk_json_scalar(v: Json) -> Option<str> {
+    match v {
+        Json.Str { v } => .Some(v.clone()),
+        Json.Num { text, .. } => .Some(text.clone()),
+        Json.Bool { v } => .Some(if v { "true".clone() } else { "false".clone() }),
+        Json.Null => .Some("".clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn mediaklikk_playlist_url(player_json: Json) -> Option<str> {
+    let playlist: Vec<Json> = match j_obj_get(player_json, "playlist") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    for item in playlist {
+        let t: str = ec_jget_str(item.clone(), "type") ?? ""
+        if t == "hls" {
+            match url_or_none_local(ec_jget_str(item.clone(), "file")) {
+                .Some(u) => return .Some(u),
+                .None => {},
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn mediaklikk_title_fallback(ie: InfoExtractor, webpage: str) -> str fails { DlpError } {
+    match ie.og_search_title(webpage.clone(), Option.None, false)? {
+        .Some(t) => if t.len() > 0u64 { return t },
+        .None => {},
+    }
+    ie.html_search_regex("<h\\d+\\b[^>]+\\bclass=\"article_title\">([^<]+)<", webpage, "title", Option.None, true)? ?? ""
+}
+
+pub fn mediaklikk_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !mediaklikk_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(MEDIAKLIKK_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MEDIAKLIKK_IE_KEY, MEDIAKLIKK_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id.clone(), "webpage")?
+    let pd_raw: Json = ie.search_json(webpage.clone(), "loadPlayer\\((?:\\s*[\"'][^\"']+[\"']\\s*,)?", .Some(Json.Null), false)?
+    if j_as_object(pd_raw.clone()) is .None {
+        fail DlpError.make(.Extractor, "Unable to extract player data")
+    }
+    let player_data: Json = pd_raw
+    let video_id: str = match j_obj_get(player_data.clone(), "contentId") {
+        .Some(v) => match mediaklikk_json_scalar(v) {
+            .Some(s) => s,
+            .None => "",
+        },
+        .None => "",
+    }
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract contentId")
+    }
+    let title: str = match ec_jget_str(player_data.clone(), "title") {
+        .Some(t) => if t.len() > 0u64 { t } else { mediaklikk_title_fallback(ie.clone(), webpage.clone())? },
+        .None => mediaklikk_title_fallback(ie.clone(), webpage.clone())?,
+    }
+    let year: Option<str> = re_text_named(MEDIAKLIKK_VALID_URL, url.clone(), "year")
+    let month: Option<str> = re_text_named(MEDIAKLIKK_VALID_URL, url.clone(), "month")
+    let day: Option<str> = re_text_named(MEDIAKLIKK_VALID_URL, url.clone(), "day")
+    let mut_date: Option<str> = Option.None
+    match year {
+        .Some(y) => match month {
+            .Some(m) => match day {
+                .Some(d) => {
+                    mut_date = unified_strdate("$y-$m-$d")
+                },
+                .None => {},
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    let upload_date: Option<str> = match mut_date {
+        .Some(d) => .Some(d),
+        .None => {
+            let raw: Option<str> = ie.html_search_regex("<p+\\b[^>]+\\bclass=\"article_date\">([^<]+)<", webpage.clone(), "upload date", Option.None, false)?
+            match raw {
+                .Some(s) => unified_strdate(s),
+                .None => Option.None,
+            }
+        },
+    }
+    let token_raw: Option<str> = ec_jget_str(player_data.clone(), "token")
+    let video_param: str = match token_raw {
+        .Some(t) => url_percent_decode(t, false),
+        .None => "",
+    }
+    let pd_obj: Info = j_as_object(player_data.clone()) ?? Info.new()
+    let query: Vec<(str, Option<str>)> = []
+    for e in pd_obj.entries() {
+        if e.0 == "token" {
+            continue
+        }
+        match mediaklikk_json_scalar(e.1.clone()) {
+            .Some(s) => query.push((e.0.clone(), .Some(s))),
+            .None => {},
+        }
+    }
+    query.push(("video", .Some(video_param)))
+    let player_url: str = "https://player.mediaklikk.hu/playernew/player.php"
+    let headers: Vec<(str, str)> = [("Referer", url.clone())]
+    let player_page_opt: Option<str> = ie.download_webpage_full(player_url, video_id.clone(), "player page", Option.None, true, headers, query)?
+    let player_page: str = match player_page_opt {
+        .Some(p) => p,
+        .None => fail DlpError.make(.Download, "Unable to download player page"),
+    }
+    let pj_raw: Json = ie.search_json(player_page.clone(), "\\bpl\\.setup\\s*\\(", .Some(Json.Null), false)?
+    if j_as_object(pj_raw.clone()) is .None {
+        fail DlpError.make(.Extractor, "Unable to extract player json")
+    }
+    let player_json: Json = pj_raw
+    let playlist_url: str = match mediaklikk_playlist_url(player_json.clone()) {
+        .Some(u) => u,
+        .None => fail DlpError.make(.Extractor, "Unable to extract playlist url"),
+    }
+    let (formats, subtitles) = ie.extract_m3u8_formats_and_subtitles(playlist_url, video_id.clone())?
+    let bg_image: Option<str> = ec_jget_str(player_data.clone(), "bgImage")
+    let thumbnail: Option<str> = match bg_image {
+        .Some(t) => if t.len() > 0u64 { .Some(t) } else { ie.og_search_thumbnail(webpage.clone(), Option.None, false)? },
+        .None => ie.og_search_thumbnail(webpage.clone(), Option.None, false)?,
+    }
+    let fmt_json: Vec<Json> = []
+    for f in formats {
+        fmt_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    info_set_str(mut info, "display_id", display_id)
+    info.set("formats", Json.list(fmt_json))
+    info.set("subtitles", subtitles.to_json())
+    info_set_opt_str(mut info, "upload_date", upload_date)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info
+}

@@ -1,0 +1,159 @@
+namespace bdlp
+
+// Offline tests for the OlympicsReplay extractor.
+// olympics.com rejects requests from this network (HTTP 403 / connection failures), so the
+// Next.js payload, legacy page markup, token generator and HLS responses below are canned.
+
+priv const OLYMPICS_NEXTJS_URL: str = "https://olympics.com/fr/video/men-s-109kg-group-a-weightlifting-tokyo-2020-replays"
+priv const OLYMPICS_LEGACY_URL: str = "https://olympics.com/en/paris-2024/videos/dnp-suni-lee-i-have-goals-and-i-have-expectations-for-myself-but-i-also-am-trying-to-give-myself-grace"
+priv const OLYMPICS_MASTER_M3U8: str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n720p.m3u8\n"
+priv const OLYMPICS_MEDIA_M3U8: str = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+
+priv fn olympics_nextjs_payload() -> str {
+    "{\"props\":{\"pageProps\":{\"page\":{\"items\":[{\"name\":\"hero\"},{\"name\":\"videoPlaylist\",\"data\":{\"currentVideo\":{\"videoID\":\"f6a0753c-8e6f-4b7d-a435-027054a4f8e9\",\"title\":\"+109kg (H) Groupe A - Haltérophilie | Replay de Tokyo 2020\",\"contentDate\":\"2021-08-01T02:00:00Z\",\"streamingStatus\":\"ENDED\",\"videoUrl\":\"https://ott.olympics.com/video/1/master.m3u8?token=abc&quality=high\",\"jwtToken\":\"jwt-token-123\",\"countries\":[\"RU\",\"BR\"],\"geoRestrictedVideo\":false}}}]}}}}"
+}
+
+priv fn olympics_nextjs_html() -> str {
+    let payload: str = olympics_nextjs_payload()
+    "<html><head><title>Olympics</title></head><body><script id=\"__NEXT_DATA__\" type=\"application/json\">${payload}</script></body></html>"
+}
+
+priv fn olympics_legacy_html() -> str {
+    "<html><head><meta property=\"og:title\" content=\"Legacy Title\"><meta name=\"episode_uid\" content=\"a42f37ab-8a74-41d0-a7d9-af27b7b02a90\"><meta name=\"video_url\" content=\"https://ott.olympics.com/legacy/master.m3u8\"><script type=\"application/ld+json\">{\"@type\":\"VideoObject\",\"name\":\"Legacy Title\",\"description\":\"Legacy description\",\"uploadDate\":\"2024-07-29T12:00:00Z\"}</script><script>window.__DATA__ = {\"image\": \"https://img.olympics.com/images/image/private/t_1-1_1280/primary/nua4o7zwyaznoaejpbk2\"};</script></head><body></body></html>"
+}
+
+priv fn olympics_stub_response(req: HttpRequest) -> HttpResponse {
+    let url: str = req.url.clone()
+    let body_text: str = if url == OLYMPICS_NEXTJS_URL {
+        olympics_nextjs_html()
+    } else if url == OLYMPICS_LEGACY_URL {
+        olympics_legacy_html()
+    } else if url.starts_with("https://metering.olympics.com/tokengenerator") {
+        "{\"data\":{\"url\":\"https://ott.olympics.com/video/1/tokenized.m3u8\"}}"
+    } else if url.starts_with("https://olympics.com/tokenGenerator") {
+        "\"https://ott.olympics.com/legacy/tokenized.m3u8\""
+    } else if url == "https://ott.olympics.com/video/1/tokenized.m3u8" || url == "https://ott.olympics.com/legacy/tokenized.m3u8" {
+        OLYMPICS_MASTER_M3U8.clone()
+    } else if url == "https://ott.olympics.com/video/1/720p.m3u8" || url == "https://ott.olympics.com/legacy/720p.m3u8" {
+        OLYMPICS_MEDIA_M3U8.clone()
+    } else {
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn olympics_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = olympics_stub_response(req)
+    r
+}
+
+layer OlympicsTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        olympics_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = olympics_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = olympics_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by OlympicsTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by OlympicsTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by OlympicsTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "olympics: URL matching" {
+    assert olympics_suitable(OLYMPICS_NEXTJS_URL)
+    assert olympics_suitable(OLYMPICS_LEGACY_URL)
+    assert olympics_suitable("https://olympics.com/en/paris-2024/videos/men-s-preliminaries-gbr-esp-ned-rsa-hockey-olympic-games-paris-2024")
+    assert olympics_suitable("https://www.olympics.com/en/replay/some-replay")
+    assert !olympics_suitable("https://olympics.com/en/")
+    assert !olympics_suitable("https://example.com/en/video/men-s-109kg")
+}
+
+test "olympics: Next.js payload parser" {
+    provide { std.sys.Host } {
+        let payload: str = olympics_nextjs_payload()
+        let nextjs: Json = parse_json_local(payload, true, true)?
+        match olympics_find_current_video(nextjs.clone()) {
+            .Some(cv) => {
+                assert ec_jget_str(cv.clone(), "videoID") == .Some("f6a0753c-8e6f-4b7d-a435-027054a4f8e9")
+                assert ec_jget_str(cv.clone(), "jwtToken") == .Some("jwt-token-123")
+            },
+            .None => assert false,
+        }
+        let empty: Json = parse_json_local("{\"props\":{\"pageProps\":{}}}", true, true)?
+        assert olympics_find_current_video(empty).is_none()
+        let stripped: str = olympics_strip_query("https://ott.olympics.com/video/1/master.m3u8?token=abc&quality=high")
+        assert stripped == "https://ott.olympics.com/video/1/master.m3u8"
+    }
+}
+
+test "olympics: extract Next.js page via canned HTTP" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), OlympicsTestHttp } {
+        let info: Info = olympics_extract(OLYMPICS_NEXTJS_URL)?
+        assert info.get_str("id") == .Some("f6a0753c-8e6f-4b7d-a435-027054a4f8e9")
+        assert info.get_str("title") == .Some("+109kg (H) Groupe A - Haltérophilie | Replay de Tokyo 2020")
+        assert info.get_i64("timestamp") == .Some(1627783200i64)
+        assert info.get_bool("is_live") == .Some(false)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("url") == .Some("https://ott.olympics.com/video/1/720p.m3u8")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "olympics: extract legacy page via canned HTTP" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), OlympicsTestHttp } {
+        let info: Info = olympics_extract(OLYMPICS_LEGACY_URL)?
+        assert info.get_str("id") == .Some("a42f37ab-8a74-41d0-a7d9-af27b7b02a90")
+        assert info.get_str("title") == .Some("Legacy Title")
+        match info.get("thumbnails") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let t0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert t0.get_str("url") == .Some("https://img.olympics.com/images/image/private/t_1-1_1280/primary/nua4o7zwyaznoaejpbk2")
+                assert t0.get_i64("width") == .Some(1280i64)
+                assert t0.get_i64("height") == .Some(1280i64)
+            },
+            _ => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("url") == .Some("https://ott.olympics.com/legacy/720p.m3u8")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "olympics: registry dispatch" {
+    match suitable_extractor(OLYMPICS_NEXTJS_URL) {
+        .Some(d) => assert d.ie_key == "OlympicsReplay",
+        .None => assert false,
+    }
+}

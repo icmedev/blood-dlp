@@ -1,0 +1,83 @@
+namespace bdlp
+
+// Offline tests for the YahooJapanNews extractor (fixture: fixtures/extractors/yahoo_japannews/).
+
+test "yahoo:japannews: URL matching" {
+    assert yahoo_japannews_suitable("https://news.yahoo.co.jp/articles/d82f48450dafc8496a62c13dab907b7a9431d7e0")
+    assert yahoo_japannews_suitable("https://news.yahoo.co.jp/articles/a70fe3a064f1cfec937e2252c7fc6c1ba3201c0e")
+    assert yahoo_japannews_suitable("https://news.yahoo.co.jp/feature/1356")
+    assert !yahoo_japannews_suitable("https://news.yahoo.co.jp/")
+    assert !yahoo_japannews_suitable("https://news.yahoo.co.jp/topics/top-picks")
+    assert !yahoo_japannews_suitable("https://example.com/articles/abc123")
+}
+
+test "yahoo:japannews: preloaded state parsing against captured page" {
+    provide { std.sys.Host } {
+        let html: str = std.sys.Fs.read_text("fixtures/extractors/yahoo_japannews/req-01.html")?
+        let ie: InfoExtractor = InfoExtractor.new(YAHOO_JAPANNEWS_IE_KEY, YAHOO_JAPANNEWS_IE_NAME)
+        let state: Json = ie.search_json(html.clone(), "__PRELOADED_STATE__\\s*=", Option.None, false)?
+        assert !j_is_null(state.clone())
+        assert yahoo_japannews_content_id(state.clone()) == .Some(29385843i64)
+        assert yahoo_japannews_space_id(state.clone()) == .None
+        assert yahoo_japannews_ak(yahoo_japannews_space_id(state.clone())) == ""
+        assert yahoo_japannews_title(state.clone(), html.clone())? == .Some("【動画】1日の天気 - 関東中心に初日の出チャンス大　日本海側は大雪・猛ふぶきによる交通障害に警戒（31日18時更新）")
+        assert yahoo_japannews_description(state.clone(), html.clone())? == .Some("2027年元旦は、関東や東海を中心に晴れて初日の出を拝むことができそうです。元日の昼間は太平洋側を中心に日ざしが届き、初晴れの所が多くなるでしょう。ただ、新春寒波が押し寄せて、日本海側では市街地も含")
+        assert yahoo_japannews_thumbnail(state.clone(), html.clone())? == .Some("https://newsatcl-pctr.c.yimg.jp/t/amd-img/20261231-00015002-wmapv-000-2-thumb.jpg?exp=10800")
+    }
+}
+
+test "yahoo:japannews: api key hash" {
+    assert yahoo_japannews_ak(.Some("abc")) == "ca256c5fdc63b12e4fc189ed408d0992"
+    assert yahoo_japannews_ak(.Some("s123")) == "b41efb12c9ec2d437b769730ebb3a5f7"
+    assert yahoo_japannews_ak(.None) == ""
+}
+
+test "yahoo:japannews: formats from captured api json" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/yahoo_japannews") } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/yahoo_japannews/req-02.json")?
+        let json_data: Json = parse_json_local(text, true, true)?
+        let ie: InfoExtractor = InfoExtractor.new(YAHOO_JAPANNEWS_IE_KEY, YAHOO_JAPANNEWS_IE_NAME)
+        let formats: Vec<Info> = yahoo_japannews_extract_formats(ie, json_data, "d82f48450dafc8496a62c13dab907b7a9431d7e0")?
+        assert formats.len() == 6u64
+        assert formats[0].get_str("format_id") == .Some("hls-2142")
+        assert formats[0].get_i64("width") == .Some(640i64)
+        assert formats[0].get_i64("height") == .Some(360i64)
+        assert formats[0].get_f64("tbr") == .Some(2142.0)
+        assert formats[0].get_str("protocol") == .Some("m3u8_native")
+        assert formats[1].get_str("format_id") == .Some("hls-8691")
+        assert formats[1].get_i64("width") == .Some(1280i64)
+        assert formats[1].get_i64("height") == .Some(720i64)
+        assert formats[1].get_f64("tbr") == .Some(8691.0)
+        assert formats[2].get_str("format_id") == .Some("hls-1177")
+        assert formats[2].get_i64("width") == .Some(426i64)
+        assert formats[2].get_i64("height") == .Some(240i64)
+        assert formats[2].get_f64("tbr") == .Some(1177.0)
+        assert formats[3].get_str("format_id") == .Some("hls")
+        assert formats[3].get_str("url") == .Some("https://gw-yvpub.yahoo.co.jp/v1/hls/e202b10f71ee9b2b6c324919d82b33ec/video.m3u8?https=1&bw=1177&expire=1798901999&token=c24e76d0f8021e6f15d629747f8030e0759163b8729076e168bed89be0b41465")
+        assert formats[4].get_str("format_id") == .Some("hls")
+        assert formats[5].get_str("format_id") == .Some("hls")
+        assert formats[5].get_str("url") == .Some("https://gw-yvpub.yahoo.co.jp/v1/hls/e202b10f71ee9b2b6c324919d82b33ec/video.m3u8?https=1&bw=8691&expire=1798901999&token=f5c36954fb6dcfacb369d6d2aeb50c5a9e4ca5eb3995b23cb0d53a9e65fd645e")
+    }
+}
+
+test "yahoo:japannews: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/yahoo_japannews") } {
+        let info: Info = yahoo_japannews_extract("https://news.yahoo.co.jp/articles/d82f48450dafc8496a62c13dab907b7a9431d7e0")?
+        assert info.get_str("id") == .Some("d82f48450dafc8496a62c13dab907b7a9431d7e0")
+        assert info.get_str("title") == .Some("【動画】1日の天気 - 関東中心に初日の出チャンス大　日本海側は大雪・猛ふぶきによる交通障害に警戒（31日18時更新）")
+        assert info.get_str("thumbnail") == .Some("https://newsatcl-pctr.c.yimg.jp/t/amd-img/20261231-00015002-wmapv-000-2-thumb.jpg?exp=10800")
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 6u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "yahoo:japannews: registry dispatch" {
+    match suitable_extractor("https://news.yahoo.co.jp/articles/d82f48450dafc8496a62c13dab907b7a9431d7e0") {
+        .Some(d) => assert d.ie_key == "YahooJapanNews",
+        .None => assert false,
+    }
+    assert registry_suitable("YahooJapanNews", "https://news.yahoo.co.jp/feature/1356")
+    assert !registry_suitable("YahooJapanNews", "https://example.com/nope")
+}

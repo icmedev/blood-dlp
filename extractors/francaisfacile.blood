@@ -1,0 +1,95 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="FrancaisFacile" name="FrancaisFacile" suitable="francaisfacile_suitable" extract="francaisfacile_extract" valid_url="https?://francaisfacile\\.rfi\\.fr/[a-z]{2}/(?:actualit%C3%A9|podcasts/[^/#?]+)/(?P<id>[^/#?]+)"
+//
+// Port of yt_dlp/extractor/francaisfacile.py (FrancaisFacileIE).
+// Upstream test: https://francaisfacile.rfi.fr/fr/actualit%C3%A9/20250305-r%C3%A9concilier-les-jeunes-avec-la-lecture-gr%C3%A2ce-aux-r%C3%A9seaux-sociaux
+
+pub const FRANCAISFACILE_IE_KEY: str = "FrancaisFacile"
+pub const FRANCAISFACILE_IE_NAME: str = "FrancaisFacile"
+pub const FRANCAISFACILE_VALID_URL: str = "https?://francaisfacile\\.rfi\\.fr/[a-z]{2}/(?:actualit%C3%A9|podcasts/[^/#?]+)/(?P<id>[^/#?]+)"
+pub const FRANCAISFACILE_MEDIA_SCRIPT: str = "<script[^>]+\\bdata-media-id=[^>]+\\btype=\"application/json\"[^>]*>"
+
+pub fn francaisfacile_suitable(url: str) -> bool {
+    re_is_match(FRANCAISFACILE_VALID_URL, url)
+}
+
+// Pure extraction from a captured page; `francaisfacile_extract` wraps it with the HTTP fetch.
+pub fn francaisfacile_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let raw_display: str = re_text_named(FRANCAISFACILE_VALID_URL, url.clone(), "id") ?? ""
+    if raw_display.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = url_percent_decode(raw_display, false)
+    let ie: InfoExtractor = InfoExtractor.new(FRANCAISFACILE_IE_KEY, FRANCAISFACILE_IE_NAME)
+    // `search_json` evaluates its fatal fallback before searching, so pass a null default
+    // and validate the result here instead of relying on fatal=true.
+    let data: Json = ie.search_json(webpage.clone(), FRANCAISFACILE_MEDIA_SCRIPT, .Some(Json.Null), false)?
+    let media_id: str = ec_jget_str(data.clone(), "mediaId") ?? ""
+    if media_id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract audio data")
+    }
+    let ld_json: Json = ie.search_json_ld_opts(webpage.clone(), display_id.clone(), Option.None, false)?
+    let page_title: Option<str> = ie.html_extract_title(webpage.clone())
+    let data_title: Option<str> = ec_jget_str(data.clone(), "title")
+    let ld_title: Option<str> = ec_jget_str(ld_json.clone(), "title")
+    let title: str = match data_title {
+        .Some(t) => t,
+        .None => match page_title {
+            .Some(t) => t,
+            .None => ld_title ?? "",
+        },
+    }
+    let sources: Vec<Json> = match j_obj_get(data.clone(), "sources") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    let media_url: Option<str> = Option.None
+    let duration: Option<f64> = Option.None
+    for src in sources {
+        if j_as_object(src.clone()) is .None {
+            continue
+        }
+        if media_url is .None {
+            match url_or_none_local(ec_jget_str(src.clone(), "url")) {
+                .Some(u) => media_url = .Some(u),
+                .None => {},
+            }
+        }
+        if duration is .None {
+            match j_obj_get(src.clone(), "duration") {
+                .Some(v) => match parse_float_or_none(v) {
+                    .Some(d) => duration = .Some(d),
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+    }
+    let description: Option<str> = ec_jget_str(ld_json.clone(), "description")
+    let timestamp: Option<i64> = match j_obj_get(ld_json.clone(), "timestamp") {
+        .Some(v) => j_as_i64(v),
+        .None => Option.None,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", media_id)
+    info_set_str(mut info, "display_id", display_id)
+    info_set_str(mut info, "vcodec", "none")
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_str(mut info, "url", media_url)
+    info_set_opt_f64(mut info, "duration", duration)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info
+}
+
+pub fn francaisfacile_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !francaisfacile_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let raw_display: str = re_text_named(FRANCAISFACILE_VALID_URL, url.clone(), "id") ?? ""
+    let display_id: str = url_percent_decode(raw_display, false)
+    let ie: InfoExtractor = InfoExtractor.new(FRANCAISFACILE_IE_KEY, FRANCAISFACILE_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id, "webpage")?
+    francaisfacile_extract_from_html(url, webpage)?
+}

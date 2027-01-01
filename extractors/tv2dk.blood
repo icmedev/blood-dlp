@@ -1,0 +1,78 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="TV2DK" name="TV2DK" suitable="tv2dk_suitable" extract="tv2dk_extract" valid_url="(?x)https?://(?:www\\.)?(?:tvsyd|tv2ostjylland|tvmidtvest|tv2fyn|tv2east|tv2lorry|tv2nord|tv2kosmopol)\\.dk/(?:[^/?#]+/)*(?P<id>[^/?#&]+)"
+//
+// Port of yt_dlp/extractor/tv2dk.py (TV2DKIE).
+// Upstream test: https://www.tvmidtvest.dk/nyheder/27-10-2019/1930/1930-27-okt-2019
+// Collects JW Platform media ids from the player component's `x-data` attribute and emits
+// `jwplatform:<id>` url entries.
+
+pub const TV2DK_IE_KEY: str = "TV2DK"
+pub const TV2DK_IE_NAME: str = "TV2DK"
+pub const TV2DK_VALID_URL: str = "(?x)https?://(?:www\\.)?(?:tvsyd|tv2ostjylland|tvmidtvest|tv2fyn|tv2east|tv2lorry|tv2nord|tv2kosmopol)\\.dk/(?:[^/?#]+/)*(?P<id>[^/?#&]+)"
+pub const TV2DK_PLAYER_RE: str = "x-data=\"(?:video_player|simple_player)\\((\\{[^\"]+\\})"
+
+pub fn tv2dk_suitable(url: str) -> bool {
+    re_is_match(TV2DK_VALID_URL, url)
+}
+
+// First `<article>` element's outer HTML, or the whole page when there is none.
+pub fn tv2dk_search_space(webpage: str) -> str {
+    match get_element_text_and_html_by_tag("article", webpage.clone()) {
+        .Ok(pair) => pair.1,
+        .Err(_) => webpage,
+    }
+}
+
+pub fn tv2dk_player_ids_from_html(webpage: str) -> Vec<str> {
+    let search_space: str = tv2dk_search_space(webpage)
+    let ids: Vec<str> = []
+    for raw in re_find_all_group1(TV2DK_PLAYER_RE, search_space) {
+        let parsed: Result<Json, DlpError> = try { parse_json_local(js_to_json_local(raw.clone()), true, true)? }
+        let obj: Json = match parsed {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let media_id: Option<str> = match ec_jget_str(obj.clone(), "jwpMediaId") {
+            .Some(v) => .Some(v),
+            .None => match ec_jget_str(obj, "videoId") {
+                .Some(v) => .Some(v),
+                .None => Option.None,
+            },
+        }
+        match media_id {
+            .Some(v) => ids.push(v),
+            .None => {},
+        }
+    }
+    ordered_set(ids)
+}
+
+pub fn tv2dk_extract_from_html(video_id: str, webpage: str) -> Info {
+    let entries: Vec<Json> = []
+    for media_id in tv2dk_player_ids_from_html(webpage) {
+        let entry: Info = Info.new()
+        entry.set("_type", Json.str("url"))
+        entry.set("url", Json.str("jwplatform:$media_id"))
+        entry.set("ie_key", Json.str("JWPlatform"))
+        entries.push(entry.to_json())
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", video_id.clone())
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn tv2dk_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !tv2dk_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(TV2DK_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(TV2DK_IE_KEY, TV2DK_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    tv2dk_extract_from_html(video_id, webpage)
+}

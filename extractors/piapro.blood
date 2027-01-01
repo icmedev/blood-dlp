@@ -1,0 +1,101 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Piapro" name="Piapro" suitable="piapro_suitable" extract="piapro_extract" valid_url="https?://piapro\\.jp/(?:t|content)/(?P<id>[\\w-]+)/?"
+//
+// Port of yt_dlp/extractor/piapro.py (PiaproIE).
+// Upstream test: https://piapro.jp/t/NXYR
+// Audio pages expose metadata in the page markup; only categories 1, 2, 21-25 carry audio.
+
+pub const PIAPRO_IE_KEY: str = "Piapro"
+pub const PIAPRO_IE_NAME: str = "Piapro"
+pub const PIAPRO_VALID_URL: str = "https?://piapro\\.jp/(?:t|content)/(?P<id>[\\w-]+)/?"
+pub const PIAPRO_CATEGORY_RE: str = "categoryId=(.+)\">"
+pub const PIAPRO_AUDIO_CATEGORIES: [str; 7] = ["1", "2", "21", "22", "23", "24", "25"]
+
+pub fn piapro_suitable(url: str) -> bool {
+    re_is_match(PIAPRO_VALID_URL, url)
+}
+
+priv fn piapro_extract_info(webpage: str, name: str) -> Option<str> {
+    let pattern: str = "${name}[：:]\\s*([\\d\\s,:/]+)\\s*</p>"
+    re_text_idx(pattern, webpage.clone(), 1u64)
+}
+
+pub fn piapro_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(PIAPRO_IE_KEY, PIAPRO_IE_NAME)
+    let video_id: str = re_text_named(PIAPRO_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let category_id: str = match ie.search_regex(PIAPRO_CATEGORY_RE, webpage.clone(), "category ID", Option.None, true)? {
+        .Some(v) => v,
+        .None => "",
+    }
+    let is_audio: bool = false
+    for c in PIAPRO_AUDIO_CATEGORIES {
+        if c == category_id {
+            is_audio = true
+        }
+    }
+    if !is_audio {
+        fail DlpError.make(.Extractor, "The URL does not contain audio.")
+    }
+    let title: str = clean_html_local(get_element_by_class("contents_title", webpage.clone()) ?? "")
+    let description: str = clean_html_local(get_element_by_class("contents_description", webpage.clone()) ?? "")
+    let uploader: str = clean_html_local(get_element_by_class("contents_creator_txt", webpage.clone()) ?? "")
+    let creator_html: str = get_element_by_class("contents_creator", webpage.clone()) ?? ""
+    let uploader_id: Option<str> = ie.search_regex("<a\\s+href=\"/([^\"]+)\"", creator_html, "uploader id", Option.None, false)?
+    let timestamp: Option<i64> = match piapro_extract_info(webpage.clone(), "投稿日") {
+        .Some(s) => match unified_timestamp_df(s, false) {
+            .Some(ts) => .Some(ts.to_i64()),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let duration: Option<f64> = match piapro_extract_info(webpage.clone(), "長さ") {
+        .Some(s) => parse_duration_local(s),
+        .None => Option.None,
+    }
+    let view_count: Option<i64> = match piapro_extract_info(webpage.clone(), "閲覧数") {
+        .Some(s) => str_to_int(.Some(s)),
+        .None => Option.None,
+    }
+    let size_raw: str = match piapro_extract_info(webpage.clone(), "サイズ") {
+        .Some(s) => s.replace(",", ""),
+        .None => "",
+    }
+    let filesize_approx: Option<f64> = parse_filesize(.Some(size_raw))
+    let thumbnail: Option<str> = ie.html_search_meta("twitter:image", webpage.clone(), Option.None, true)?
+    let audio_url: str = match ie.search_regex("\"url\":\\s*\"(.*?)\"", webpage.clone(), "url", Option.None, true)? {
+        .Some(v) => v,
+        .None => "",
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_str(mut info, "title", title)
+    info_set_str(mut info, "description", description)
+    info_set_str(mut info, "uploader", uploader)
+    info_set_opt_str(mut info, "uploader_id", uploader_id)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info_set_opt_f64(mut info, "duration", duration)
+    info_set_opt_int(mut info, "view_count", view_count)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info_set_opt_f64(mut info, "filesize_approx", filesize_approx)
+    info_set_str(mut info, "url", audio_url)
+    info_set_str(mut info, "ext", "mp3")
+    info_set_str(mut info, "vcodec", "none")
+    info
+}
+
+pub fn piapro_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !piapro_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(PIAPRO_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(PIAPRO_IE_KEY, PIAPRO_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id, "webpage")?
+    piapro_extract_from_html(url, webpage)?
+}

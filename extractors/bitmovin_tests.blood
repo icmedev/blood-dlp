@@ -1,0 +1,58 @@
+namespace bdlp
+
+// Offline tests for the Bitmovin extractor (fixture: fixtures/extractors/bitmovin/).
+
+priv const BITMOVIN_URL: str = "https://streams.bitmovin.com/cqkl1t5giv3lrce7pjbg/embed"
+
+test "bitmovin: URL matching" {
+    assert bitmovin_suitable(BITMOVIN_URL)
+    assert bitmovin_suitable("https://streams.bitmovin.com/cgl9rh94uvs51rqc8jhg/share")
+    assert bitmovin_suitable("https://streams.bitmovin.com/cuiumeil6g115lc4li3g")
+    assert !bitmovin_suitable("https://example.com/cqkl1t5giv3lrce7pjbg/embed")
+    assert !bitmovin_suitable("https://streams.bitmovin.com/")
+}
+
+test "bitmovin: extract_from_config" {
+    provide { std.sys.Host } {
+        let config: Json = parse_json_local("{\"title\":\"Developing Osteopathic Residents as Faculty\",\"poster\":\"https://streams.bitmovin.com/cqkl1t5giv3lrce7pjbg/poster\",\"hls\":\"https://streams.bitmovin.com/cqkl1t5giv3lrce7pjbg/manifest.m3u8\"}", true, true)?
+        let info: Info = bitmovin_extract_from_config(BITMOVIN_URL, "cqkl1t5giv3lrce7pjbg", config)
+        assert info.get_str("id") == .Some("cqkl1t5giv3lrce7pjbg")
+        assert info.get_str("title") == .Some("Developing Osteopathic Residents as Faculty")
+        assert info.get_str("thumbnail") == .Some("https://streams.bitmovin.com/cqkl1t5giv3lrce7pjbg/poster")
+    }
+}
+
+test "bitmovin: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/bitmovin") } {
+        let info: Info = bitmovin_extract(BITMOVIN_URL)?
+        assert info.get_str("id") == .Some("cqkl1t5giv3lrce7pjbg")
+        assert info.get_str("title") == .Some("Developing Osteopathic Residents as Faculty")
+        assert info.get_str("thumbnail") == .Some("https://streams.bitmovin.com/cqkl1t5giv3lrce7pjbg/poster")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 4u64
+                let ids: Vec<str> = []
+                for item in items {
+                    let f: Info = Info.from_json(item) ?? Info.new()
+                    ids.push(f.get_str("format_id") ?? "")
+                }
+                assert ids.contains("AUDIO-audio_0.m3u8")
+                assert ids.contains("382")
+                assert ids.contains("612")
+                assert ids.contains("996")
+            },
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, values }) => assert keys.len() == 0u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "bitmovin: registry dispatch" {
+    match suitable_extractor(BITMOVIN_URL) {
+        .Some(d) => assert d.ie_key == "Bitmovin",
+        .None => assert false,
+    }
+}

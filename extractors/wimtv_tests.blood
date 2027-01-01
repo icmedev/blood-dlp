@@ -1,0 +1,170 @@
+namespace bdlp
+
+// Offline tests for the WimTV extractor.
+// The upstream test streams return HTTP 404 from the play API (upstream marks them
+// `skip: Invalid URL`), so there is no captured fixture; these tests run the extractor
+// against a canned HTTP layer built from the platform's request/response shapes.
+
+priv const WIMTV_VOD_URL: str = "https://platform.wim.tv/embed/?vod=db29fb32-bade-47b6-a3a6-cb69fe80267a"
+priv const WIMTV_LIVE_URL: str = "https://platform.wim.tv/embed/?live=28e22c22-49db-40f3-8c37-8cbb0ff44556&autostart=true"
+
+priv const WIMTV_REST_JS: str = "var wimtv = {\n  appAuth = \"dGVzdDp0ZXN0\"\n};"
+priv const WIMTV_ENDPOINT_JS: str = "var PRODUCTION_HOSTNAME_THUMB = \"https://thumbs.example.com\";\nvar PRODUCTION_HOSTNAME_THUMB = PRODUCTION_HOSTNAME_THUMB + \"/media\";"
+priv const WIMTV_TOKEN_JSON: str = "{\"access_token\":\"tok-abc123\",\"token_type\":\"bearer\"}"
+priv const WIMTV_VOD_PLAY_JSON: str = "{\"srcs\":[{\"mimeType\":\"application/x-mpegurl\",\"uniqueStreamer\":\"https://cdn.example.com/wim/vod/master.m3u8\"},{\"mimeType\":\"video/flash\",\"uniqueStreamer\":\"rtmp://flash.example.com/vod/stream\"}],\"resource\":{\"title\":\"AMA SUPERCROSS 2020 - R2 ST. LOUIS\",\"duration\":\"01:48:01\",\"thumbnailId\":\"thumb-1\"}}"
+priv const WIMTV_LIVE_PLAY_JSON: str = "{\"srcs\":[{\"mimeType\":\"application/x-mpegurl\",\"uniqueStreamer\":\"https://cdn.example.com/wim/live/master.m3u8\"},{\"mimeType\":\"video/flash\",\"uniqueStreamer\":\"rtmp://flash.example.com/live/stream\"}],\"resource\":{\"name\":\"Streaming MSmotorTV\",\"duration\":\"\",\"thumbnailId\":\"\"}}"
+priv const WIMTV_VOD_M3U8: str = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n720p.m3u8\n"
+priv const WIMTV_LIVE_M3U8: str = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=960x540,CODECS=\"avc1.64001f,mp4a.40.2\"\n540p.m3u8\n"
+
+priv fn wimtv_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let method: str = ascii_upper_str(req.method.clone())
+    if method == "POST" && req.url.contains("wimtv-server/oauth/token") {
+        let body: Vec<u8> = std.bytes.of_str(WIMTV_TOKEN_JSON.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    if method == "POST" && req.url.contains("api/public/vod/db29fb32-bade-47b6-a3a6-cb69fe80267a/play") {
+        let body: Vec<u8> = std.bytes.of_str(WIMTV_VOD_PLAY_JSON.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    if method == "POST" && req.url.contains("api/public/live/channel/28e22c22-49db-40f3-8c37-8cbb0ff44556/play") {
+        let body: Vec<u8> = std.bytes.of_str(WIMTV_LIVE_PLAY_JSON.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    if req.url.contains("platform.wim.tv/common/libs/player/wimtv/wim-rest.js") {
+        let body: Vec<u8> = std.bytes.of_str(WIMTV_REST_JS.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    if req.url.contains("platform.wim.tv/common/config/endpointconfig.js") {
+        let body: Vec<u8> = std.bytes.of_str(WIMTV_ENDPOINT_JS.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    if req.url.contains("cdn.example.com/wim/vod/master.m3u8") {
+        let body: Vec<u8> = std.bytes.of_str(WIMTV_VOD_M3U8.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    if req.url.contains("cdn.example.com/wim/live/master.m3u8") {
+        let body: Vec<u8> = std.bytes.of_str(WIMTV_LIVE_M3U8.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    fail DlpError.make(.Download, "unexpected request in WimTV test: $method ${req.url}")
+}
+
+layer WimtvTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        wimtv_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = wimtv_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = wimtv_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by WimtvTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by WimtvTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by WimtvTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "wimtv: URL matching" {
+    assert wimtv_suitable(WIMTV_VOD_URL)
+    assert wimtv_suitable(WIMTV_LIVE_URL)
+    assert wimtv_suitable("https://platform.wim.tv/#/webtv/automotornews/vod/422492b6-539e-474d-9c6b-68c9d5893365")
+    assert wimtv_suitable("https://platform.wim.tv/#/webtv/renzoarborechannel/cast/f47e0d15-5b45-455e-bf0d-dba8ffa96365")
+    assert !wimtv_suitable("https://example.com/embed/?vod=db29fb32-bade-47b6-a3a6-cb69fe80267a")
+    assert !wimtv_suitable("https://platform.wim.tv/embed/?vod=not-a-uuid")
+}
+
+test "wimtv: player config parsing" {
+    assert wimtv_parse_app_auth(WIMTV_REST_JS.clone()) == .Some("dGVzdDp0ZXN0")
+    assert wimtv_parse_thumb_server(WIMTV_ENDPOINT_JS.clone()) == .Some("https://thumbs.example.com")
+    assert wimtv_parse_thumb_server_path(WIMTV_ENDPOINT_JS.clone()) == .Some("/media")
+    assert wimtv_parse_app_auth("no auth here") is .None
+}
+
+test "wimtv: thumbnail URL builder" {
+    assert wimtv_generate_thumbnail(.Some("thumb-1"), .Some("https://thumbs.example.com"), .Some("/media"), "720") == .Some("https://thumbs.example.com/media/asset/thumbnail/thumb-1/720")
+    assert wimtv_generate_thumbnail(.Some("thumb-1"), .Some("https://thumbs.example.com"), .None, "720") == .Some("https://thumbs.example.com/asset/thumbnail/thumb-1/720")
+    assert wimtv_generate_thumbnail(.None, .Some("https://thumbs.example.com"), .Some("/media"), "720") is .None
+    assert wimtv_generate_thumbnail(.Some(""), .Some("https://thumbs.example.com"), .Some("/media"), "720") is .None
+    assert wimtv_generate_thumbnail(.Some("thumb-1"), .None, .Some("/media"), "720") is .None
+}
+
+test "wimtv: extract vod via canned HTTP layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), WimtvTestHttp } {
+        let info: Info = wimtv_extract(WIMTV_VOD_URL)?
+        assert info.get_str("id") == .Some("db29fb32-bade-47b6-a3a6-cb69fe80267a")
+        assert info.get_str("title") == .Some("AMA SUPERCROSS 2020 - R2 ST. LOUIS")
+        assert info.get_str("thumbnail") == .Some("https://thumbs.example.com/media/asset/thumbnail/thumb-1/720")
+        assert info.get_bool("is_live") == .Some(false)
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 6480.9 && d < 6481.1,
+            .None => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let ids: Vec<str> = []
+                let rtmp: Info = Info.new()
+                for item in items {
+                    let f: Info = Info.from_json(item) ?? Info.new()
+                    ids.push(f.get_str("format_id") ?? "")
+                    if f.get_str("format_id") == .Some("rtmp") {
+                        rtmp = f.clone()
+                    }
+                }
+                assert rtmp.get_str("url") == .Some("rtmp://flash.example.com/vod/stream")
+                assert rtmp.get_str("ext") == .Some("flv")
+                assert rtmp.get_bool("rtmp_live") == .Some(false)
+                assert ids.len() == 2u64
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "wimtv: extract live via canned HTTP layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), WimtvTestHttp } {
+        let info: Info = wimtv_extract(WIMTV_LIVE_URL)?
+        assert info.get_str("id") == .Some("28e22c22-49db-40f3-8c37-8cbb0ff44556")
+        assert info.get_str("title") == .Some("Streaming MSmotorTV")
+        assert info.get_bool("is_live") == .Some(true)
+        assert info.get_str("thumbnail") is .None
+        assert info.get_f64("duration") is .None
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let rtmp: Info = Info.new()
+                for item in items {
+                    let f: Info = Info.from_json(item) ?? Info.new()
+                    if f.get_str("format_id") == .Some("rtmp") {
+                        rtmp = f.clone()
+                    }
+                }
+                assert rtmp.get_bool("rtmp_live") == .Some(true)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "wimtv: registry dispatch" {
+    match suitable_extractor(WIMTV_VOD_URL) {
+        .Some(d) => assert d.ie_key == "WimTV",
+        .None => assert false,
+    }
+}

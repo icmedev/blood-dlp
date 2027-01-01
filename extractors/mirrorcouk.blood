@@ -1,0 +1,60 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="MirrorCoUK" name="MirrorCoUK" suitable="mirrorcouk_suitable" extract="mirrorcouk_extract" valid_url="https?://(?:www\\.)?mirror\\.co\\.uk/[/+\\[\\w-]+-(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/mirrorcouk.py (MirrorCoUKIE).
+// Upstream test: https://www.mirror.co.uk/tv/tv-news/love-island-fans-baffled-after-27163139
+// Reads the video data JSON from the `json-placeholder` div and returns a url_transparent
+// result for JWPlatform (jwplatform:<videoId>).
+
+pub const MIRRORCOUK_IE_KEY: str = "MirrorCoUK"
+pub const MIRRORCOUK_IE_NAME: str = "MirrorCoUK"
+pub const MIRRORCOUK_VALID_URL: str = "https?://(?:www\\.)?mirror\\.co\\.uk/[/+\\[\\w-]+-(?P<id>\\d+)"
+
+pub fn mirrorcouk_suitable(url: str) -> bool {
+    re_is_match(MIRRORCOUK_VALID_URL, url)
+}
+
+pub fn mirrorcouk_json_placeholder(webpage: str) -> Option<str> {
+    re_text_named("div\\s+class=\"json-placeholder\"\\s+data-json=\"(?P<raw>[^\"]*)\"", webpage, "raw")
+}
+
+pub fn mirrorcouk_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let display_id: str = re_text_named(MIRRORCOUK_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let raw: str = match mirrorcouk_json_placeholder(webpage.clone()) {
+        .Some(r) => r,
+        .None => fail DlpError.make(.Extractor, "Unable to extract data"),
+    }
+    let decoded: str = html_decode_entities(raw)
+    let data: Json = parse_json_local(decoded, true, true)?
+    let video_data: Json = match j_obj_get(data.clone(), "videoData") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract videoData"),
+    }
+    let video_id: str = ec_jget_str(video_data.clone(), "videoId") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract videoId")
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url_transparent"))
+    info_set_str(mut info, "url", "jwplatform:$video_id")
+    info.set("ie_key", Json.str("JWPlatform"))
+    info_set_str(mut info, "display_id", display_id)
+    info
+}
+
+pub fn mirrorcouk_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !mirrorcouk_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(MIRRORCOUK_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MIRRORCOUK_IE_KEY, MIRRORCOUK_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id, "webpage")?
+    mirrorcouk_extract_from_html(url, webpage)?
+}

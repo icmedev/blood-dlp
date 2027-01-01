@@ -1,0 +1,43 @@
+namespace bdlp
+
+// Offline tests for the OnetPl extractor (no fixture: the test pages answer 404 to yt-dlp).
+// Canned-HTML tests cover the mvp id and pulsembed fallback parsing.
+
+test "onet: URL matching" {
+    assert onetpl_suitable("http://eurosport.onet.pl/zimowe/skoki-narciarskie/ziobro-wygral-kwalifikacje-w-pjongczangu/9ckrly")
+    assert onetpl_suitable("http://film.onet.pl/pensjonat-nad-rozlewiskiem-relacja-z-planu-serialu/y428n0")
+    assert onetpl_suitable("http://film.onet.pl/zwiastuny/ghost-in-the-shell-drugi-zwiastun-pl/5q6yl3")
+    assert onetpl_suitable("http://moto.onet.pl/jak-wybierane-sa-miejsca-na-fotoradary/6rs04e")
+    assert onetpl_suitable("http://businessinsider.com.pl/wideo/scenariusz-na-koniec-swiata-wedlug-nasa/dwnqptk")
+    assert onetpl_suitable("http://plejada.pl/weronika-rosati-o-swoim-domniemanym-slubie/n2bq89")
+    assert !onetpl_suitable("https://example.com/wideo/foo/abc123")
+    assert !onetpl_suitable("https://onet.pl/")
+}
+
+test "onet: mvp id parsing" {
+    assert onetpl_search_mvp_id("<div data-mvp=\"1561707.1685479\"></div>") == .Some("1561707.1685479")
+    assert onetpl_search_mvp_id("<div data-params-mvp='501235.965429946'></div>") == .Some("501235.965429946")
+    assert onetpl_search_mvp_id("<div data-mvp=\"nope\"></div>") is .None
+    assert onetpl_search_mvp_id("<html><body></body></html>") is .None
+}
+
+test "onet: pulsembed fallback parsing" {
+    assert onetpl_pulsembed_url("<iframe data-src=\"//pulsembed.eu/embed/abc123\"></iframe>") == .Some("//pulsembed.eu/embed/abc123")
+    assert onetpl_pulsembed_url("<iframe data-src='https://pulsembed.eu/embed/def456?x=1'></iframe>") == .Some("https://pulsembed.eu/embed/def456?x=1")
+    assert onetpl_pulsembed_url("<html><body></body></html>") is .None
+}
+
+test "onet: url result for OnetMVP" {
+    let info: Info = onetpl_result("1561707.1685479")
+    assert info.get_str("_type") == .Some("url")
+    assert info.get_str("url") == .Some("onetmvp:1561707.1685479")
+    assert info.get_str("ie_key") == .Some("OnetMVP")
+    assert info.get_str("id") == .Some("1561707.1685479")
+}
+
+test "onet: registry dispatch" {
+    match suitable_extractor("http://film.onet.pl/zwiastuny/ghost-in-the-shell-drugi-zwiastun-pl/5q6yl3") {
+        .Some(d) => assert d.ie_key == "OnetPl",
+        .None => assert false,
+    }
+}

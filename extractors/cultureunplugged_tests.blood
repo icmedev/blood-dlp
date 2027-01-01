@@ -1,0 +1,57 @@
+namespace bdlp
+
+// Offline tests for the CultureUnplugged extractor (fixture: fixtures/extractors/cultureunplugged/).
+
+priv const CU_URL: str = "https://www.cultureunplugged.com/play/2833/Koi-Sunta-Hai--Journeys-with-Kumar---Kabir--Someone-is-Listening-"
+
+priv fn cu_fixture_json() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/cultureunplugged/req-02.json")?
+}
+
+test "cultureunplugged: URL matching" {
+    assert cultureunplugged_suitable(CU_URL)
+    assert cultureunplugged_suitable("http://www.cultureunplugged.com/documentary/watch-online/play/53662/The-Next--Best-West")
+    assert cultureunplugged_suitable("http://www.cultureunplugged.com/documentary/watch-online/play/53662")
+    assert !cultureunplugged_suitable("https://www.cultureunplugged.com/documentary/watch-online/play/")
+    assert !cultureunplugged_suitable("https://example.com/play/2833/foo")
+}
+
+test "cultureunplugged: extract_from_json against captured fixture" {
+    provide { std.sys.Host } {
+        let text: str = cu_fixture_json()?
+        let data: Json = parse_json_local(text, true, true)?
+        let info: Info = cultureunplugged_extract_from_json(CU_URL, data)?
+        assert info.get_str("id") == .Some("2833")
+        assert info.get_str("display_id") == .Some("Koi-Sunta-Hai--Journeys-with-Kumar---Kabir--Someone-is-Listening-")
+        assert info.get_str("title") == .Some("Koi Sunta Hai: Journeys with Kumar & Kabir (Someone is Listening)")
+        assert info.get_str("url") == .Some("https://s3.amazonaws.com/cdn.cultureunplugged.com/lg/KOI_SUNTA_HAI_2833.mp4")
+        assert info.get_i64("view_count") == .Some(22256i64)
+        assert info.get("duration") is .Some(Json.Null)
+        assert info.get_str("creator") == .Some("Srishti")
+        match info.get("thumbnails") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let t0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                let t1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert t0.get_str("id") == .Some("small")
+                assert t0.get_str("url") == .Some("https://s3.amazonaws.com/cdn.cultureunplugged.com/thumbnails_16_9/sm/2833.jpg")
+                assert t1.get_str("id") == .Some("large")
+                assert t1.get_i64("preference") == .Some(1i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "cultureunplugged: extract via fixture replay layer (follows redirect) and registry dispatch" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/cultureunplugged") } {
+        let info: Info = cultureunplugged_extract(CU_URL)?
+        assert info.get_str("id") == .Some("2833")
+        assert info.get_str("title") == .Some("Koi Sunta Hai: Journeys with Kumar & Kabir (Someone is Listening)")
+        assert info.get_i64("view_count") == .Some(22256i64)
+        match suitable_extractor(CU_URL) {
+            .Some(d) => assert d.ie_key == "CultureUnplugged",
+            .None => assert false,
+        }
+    }
+}

@@ -1,0 +1,163 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Mzaalo" name="Mzaalo" suitable="mzaalo_suitable" extract="mzaalo_extract" valid_url="(?i)https?://(?:www\\.)?mzaalo\\.com/(?:play|watch)/(?P<type>movie|original|clip)/(?P<id>[a-f0-9-]+)/[\\w-]+"
+//
+// Port of yt_dlp/extractor/mzaalo.py (MzaaloIE).
+// Upstream test: https://www.mzaalo.com/play/movie/c0958d9f-f90e-4503-a755-44358758921d/Jamun
+// Player metadata comes from the production.mzaalo.com platform API; movies and originals use
+// the v2 player details endpoint and clips use the partner streamurl endpoint.
+
+pub const MZAALO_IE_KEY: str = "Mzaalo"
+pub const MZAALO_IE_NAME: str = "Mzaalo"
+pub const MZAALO_VALID_URL: str = "(?i)https?://(?:www\\.)?mzaalo\\.com/(?:play|watch)/(?P<type>movie|original|clip)/(?P<id>[a-f0-9-]+)/[\\w-]+"
+pub const MZAALO_PLATFORM_URL: str = "https://production.mzaalo.com/platform/"
+pub const MZAALO_API_KEY: str = "1d0caac2702049b89a305929fdf4cbae"
+
+pub fn mzaalo_suitable(url: str) -> bool {
+    re_is_match(MZAALO_VALID_URL, url)
+}
+
+pub fn mzaalo_api_path(video_id: str, asset_type: str) -> str {
+    if asset_type == "clip" {
+        "partner/streamurl?&assetId=${video_id}&getClipDetails=YES"
+    } else {
+        let upper: str = std.text.ascii_upper_str(asset_type)
+        "api/v2/player/details?assetType=${upper}&assetId=${video_id}"
+    }
+}
+
+priv fn mzaalo_parse_duration_json(v: Json) -> Option<f64> {
+    match v {
+        Json.Num { text, .. } => ec_parse_f64_opt(text),
+        Json.Str { v } => parse_duration_local(v),
+        _ => Option.None,
+    }
+}
+
+pub fn mzaalo_metadata_from_data(video_id: str, data: Json) -> Info {
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_opt_str(mut info, "title", ec_jget_str(data.clone(), "title"))
+    info_set_opt_str(mut info, "description", ec_jget_str(data.clone(), "description"))
+    match j_obj_get(data.clone(), "duration") {
+        .Some(d) => info_set_opt_f64(mut info, "duration", mzaalo_parse_duration_json(d)),
+        .None => {},
+    }
+    match ec_jget_str(data.clone(), "maturity_rating") {
+        .Some(raw) => match parse_age_limit(.Some(raw)) {
+            .Some(age) => info_set_int(mut info, "age_limit", age.to_i64()),
+            .None => {},
+        },
+        .None => {},
+    }
+    let thumbnails: Vec<Json> = []
+    match ec_jget_list(data.clone(), "images") {
+        .Some(images) => {
+            for img in images {
+                let url_raw: Option<str> = match img.clone() {
+                    Json.Str { v } => .Some(v.clone()),
+                    _ => ec_jget_str(img.clone(), "url"),
+                }
+                match url_or_none_local(url_raw) {
+                    .Some(u) => {
+                        let th: Info = Info.new()
+                        th.set("url", Json.str(u))
+                        thumbnails.push(th.to_json())
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    if thumbnails.len() > 0u64 {
+        info.set("thumbnails", Json.list(thumbnails))
+    }
+    let categories: Vec<Json> = []
+    match ec_jget_list(data.clone(), "genre") {
+        .Some(genres) => {
+            for g in genres {
+                match j_as_str(g) {
+                    .Some(s) => categories.push(Json.str(s)),
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    if categories.len() > 0u64 {
+        info.set("categories", Json.list(categories))
+    }
+    let subtitles: Info = Info.new()
+    match j_obj_get(data.clone(), "subtitles") {
+        .Some(subs) => match j_as_object(subs) {
+            .Some(obj) => {
+                for e in obj.entries() {
+                    let raw_url: Option<str> = match e.1.clone() {
+                        Json.Str { v } => .Some(v.clone()),
+                        _ => Option.None,
+                    }
+                    match url_or_none_local(raw_url) {
+                        .Some(u) => {
+                            let entry: Info = Info.new()
+                            entry.set("url", Json.str(u))
+                            entry.set("ext", Json.str("vtt"))
+                            subtitles.set(e.0.clone(), Json.list([entry.to_json()].to_vec()))
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    info.set("subtitles", subtitles.to_json())
+    info
+}
+
+pub fn mzaalo_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !mzaalo_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(MZAALO_VALID_URL, url.clone(), "id") ?? ""
+    let asset_type: str = re_text_named(MZAALO_VALID_URL, url.clone(), "type") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MZAALO_IE_KEY, MZAALO_IE_NAME)
+    let path: str = mzaalo_api_path(video_id.clone(), asset_type)
+    let api_url: str = "${MZAALO_PLATFORM_URL}${path}"
+    let headers: Vec<(str, str)> = [("Ocp-Apim-Subscription-Key", MZAALO_API_KEY)]
+    let no_query: Vec<(str, Option<str>)> = []
+    let resp: Json = match ie.download_json_full(api_url, video_id.clone(), "JSON metadata", Option.None, true, headers, no_query)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download JSON metadata"),
+    }
+    let data: Json = match j_obj_get(resp.clone(), "data") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract player data"),
+    }
+    let stream_url: str = ec_jget_str(data.clone(), "streamURL") ?? ""
+    if stream_url.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract stream URL")
+    }
+    let no_headers: Vec<(str, str)> = []
+    let formats: Vec<Info> = ie.extract_m3u8_formats_opts(stream_url, video_id.clone(), Option.None, "m3u8_native", Option.None, false, true, no_headers, no_query)?
+    let lang: Option<str> = match ec_jget_str(data.clone(), "language") {
+        .Some(l) => .Some(std.text.ascii_lower_str(l)),
+        .None => Option.None,
+    }
+    let info: Info = mzaalo_metadata_from_data(video_id.clone(), data)
+    let fmt_json: Vec<Json> = []
+    for f in formats {
+        let owned: Info = f.clone()
+        match lang.clone() {
+            .Some(l) => owned.set("language", Json.str(l)),
+            .None => {},
+        }
+        fmt_json.push(owned.to_json())
+    }
+    info.set("formats", Json.list(fmt_json))
+    info
+}

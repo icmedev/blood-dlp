@@ -1,0 +1,78 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Elonet" name="Elonet" suitable="elonet_suitable" extract="elonet_extract" valid_url="https?://elonet\\.finna\\.fi/Record/kavi\\.elonet_elokuva_(?P<id>[0-9]+)"
+//
+// Port of yt_dlp/extractor/elonet.py (ElonetIE).
+// Upstream test: https://elonet.finna.fi/Record/kavi.elonet_elokuva_107867
+// Reads the `video-data` element's JSON sources attribute and parses the first
+// source as HLS or DASH.
+
+pub const ELONET_IE_KEY: str = "Elonet"
+pub const ELONET_IE_NAME: str = "Elonet"
+pub const ELONET_VALID_URL: str = "https?://elonet\\.finna\\.fi/Record/kavi\\.elonet_elokuva_(?P<id>[0-9]+)"
+
+pub fn elonet_suitable(url: str) -> bool {
+    re_is_match(ELONET_VALID_URL, url)
+}
+
+pub fn elonet_parse_sources(webpage: str) -> Json fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(ELONET_IE_KEY, ELONET_IE_NAME)
+    let raw: str = ie.html_search_regex("id='video-data'[^>]+data-video-sources=\"([^\"]+)\"", webpage, "json", Option.None, true)? ?? ""
+    parse_json_local(raw, true, true)?
+}
+
+pub fn elonet_extract_from_html(url: str, webpage: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let video_id: str = re_text_named(ELONET_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ELONET_IE_KEY, ELONET_IE_NAME)
+    let sources: Json = elonet_parse_sources(webpage.clone())?
+    let src: str = ec_jget_str(j_at(sources, 0u64), "src") ?? ""
+    if src.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract video source")
+    }
+    let ext: str = determine_ext_local(src.clone())
+    let formats: Vec<Info> = []
+    let subtitles: Info = Info.new()
+    if ext == "m3u8" {
+        let no_headers: Vec<(str, str)> = []
+        let no_query: Vec<(str, Option<str>)> = []
+        let pair: (Vec<Info>, Info) = ie.extract_m3u8_formats_and_subtitles_opts(src.clone(), video_id.clone(), Option.None, "m3u8_native", Option.None, false, false, no_headers, no_query)?
+        formats = pair.0
+        subtitles = pair.1
+    } else if ext == "mpd" {
+        let no_headers: Vec<(str, str)> = []
+        let no_query: Vec<(str, Option<str>)> = []
+        let pair: (Vec<Info>, Info) = ie.extract_mpd_formats_and_subtitles_opts(src.clone(), video_id.clone(), Option.None, false, no_headers, no_query)?
+        formats = pair.0
+        subtitles = pair.1
+    } else {
+        ie.raise_no_formats(Info.new(), "Unknown streaming format $ext")?
+    }
+    let title: str = ie.og_search_title(webpage.clone(), Option.None, true)? ?? ""
+    let description: Option<str> = ie.og_search_description(webpage.clone(), Option.None, true)?
+    let thumbnail: Option<str> = ie.og_search_thumbnail(webpage.clone(), Option.None, true)?
+    let fmt_json: Vec<Json> = []
+    for f in formats {
+        fmt_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info.set("formats", Json.list(fmt_json))
+    info.set("subtitles", subtitles.to_json())
+    info
+}
+
+pub fn elonet_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !elonet_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(ELONET_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(ELONET_IE_KEY, ELONET_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id, "webpage")?
+    elonet_extract_from_html(url, webpage)?
+}

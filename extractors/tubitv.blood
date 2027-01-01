@@ -1,0 +1,178 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="TubiTvShow" name="tubitv:series" suitable="tubitv_show_suitable" extract="tubitv_show_extract" valid_url="https?://(?:www\\.)?tubitv\\.com/series/\\d+/(?P<show_name>[^/?#]+)(?:/season-(?P<season>\\d+))?"
+//
+// Port of yt_dlp/extractor/tubitv.py (TubiTvShowIE).
+// Upstream test: https://tubitv.com/series/300000435/the-saddle-club/season-1
+// Reads `window.__REACT_QUERY_STATE__` and returns a playlist of url results for TubiTv
+// (TubiTvIE is not in this file). tubitv.com serves a geo-block page from this region, so
+// no fixture was captured.
+
+pub const TUBITV_SHOW_IE_KEY: str = "TubiTvShow"
+pub const TUBITV_SHOW_IE_NAME: str = "tubitv:series"
+pub const TUBITV_SHOW_VALID_URL: str = "https?://(?:www\\.)?tubitv\\.com/series/\\d+/(?P<show_name>[^/?#]+)(?:/season-(?P<season>\\d+))?"
+
+pub fn tubitv_show_suitable(url: str) -> bool {
+    re_is_match(TUBITV_SHOW_VALID_URL, url)
+}
+
+pub fn tubitv_search_react_query_state(webpage: str) -> Json fails { DlpError } {
+    let matcher = match re_compile_opt("window\\.__REACT_QUERY_STATE__\\s*=") {
+        .Some(m) => m,
+        .None => fail DlpError.make(.Extractor, "Unable to extract react query state"),
+    }
+    let hi: u64 = match matcher.captures(webpage.clone()) {
+        .Some(caps) => match caps.group(0u64) {
+            .Some((_lo, hi)) => hi,
+            .None => fail DlpError.make(.Extractor, "Unable to extract react query state"),
+        },
+        .None => fail DlpError.make(.Extractor, "Unable to extract react query state"),
+    }
+    let rest: str = sslice(webpage.clone(), hi, webpage.len())
+    let rel: u64 = match find_opt(rest, "{") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract react query state"),
+    }
+    let js: str = match extract_balanced_local(webpage, hi + rel, 123u8, 125u8) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract react query state"),
+    }
+    let converted: str = js_to_json_local(js)
+    parse_json_local(converted, true, true)?
+}
+
+priv fn tubitv_json_scalar_str(v: Json) -> Option<str> {
+    match v {
+        Json.Str { v } => .Some(v.clone()),
+        Json.Num { text, .. } => .Some(text.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn tubitv_json_int(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { text, is_int } => if is_int { ec_parse_i64_opt(text) } else { match ec_parse_f64_opt(text) { .Some(f) => .Some(f.to_i64()), .None => Option.None } },
+        Json.Str { v } => ec_parse_i64_opt(v.clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn tubitv_show_entries_from_state(state: Json, selected_season: Option<str>) -> Vec<Json> {
+    let entries: Vec<Json> = []
+    let queries: Vec<Json> = match j_obj_get(state, "queries") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    let season_data: Json = Json.Null
+    let found: bool = false
+    for q in queries {
+        if found {
+            continue
+        }
+        let q_state: Json = match j_obj_get(q, "state") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let data: Json = match j_obj_get(q_state, "data") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let seasons_check: Vec<Json> = match j_obj_get(data.clone(), "seasons") {
+            .Some(v) => j_as_list(v) ?? [],
+            .None => continue,
+        }
+        if seasons_check.len() == 0u64 || !ec_json_truthy(seasons_check[0].clone()) {
+            continue
+        }
+        season_data = data
+        found = true
+    }
+    if !found {
+        return entries
+    }
+    let seasons: Vec<Json> = match j_obj_get(season_data, "seasons") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    for season in seasons {
+        let season_obj: Info = match j_as_object(season.clone()) {
+            .Some(o) => o,
+            .None => continue,
+        }
+        match selected_season.clone() {
+            .Some(sel) => {
+                let number_str: str = match season_obj.get("number") {
+                    .Some(v) => tubitv_json_scalar_str(v) ?? "",
+                    .None => "",
+                }
+                if number_str != sel {
+                    continue
+                }
+            },
+            .None => {},
+        }
+        let season_number: Option<i64> = match season_obj.get("number") {
+            .Some(v) => tubitv_json_int(v),
+            .None => Option.None,
+        }
+        let episodes: Vec<Json> = match season_obj.get("episodes") {
+            .Some(Json.List { items }) => items,
+            _ => [],
+        }
+        for episode in episodes {
+            let raw_id: Json = match j_obj_get(episode.clone(), "id") {
+                .Some(v) => v,
+                .None => continue,
+            }
+            if !ec_json_truthy(raw_id.clone()) {
+                continue
+            }
+            let episode_id: str = match tubitv_json_scalar_str(raw_id) {
+                .Some(s) => s,
+                .None => continue,
+            }
+            let e: Info = Info.new()
+            e.set("_type", Json.str("url"))
+            e.set("url", Json.str("https://tubitv.com/tv-shows/${episode_id}/"))
+            e.set("ie_key", Json.str("TubiTv"))
+            e.set("id", Json.str(episode_id))
+            match season_number {
+                .Some(n) => e.set("season_number", Json.int(n)),
+                .None => {},
+            }
+            match j_obj_get(episode, "num") {
+                .Some(v) => match tubitv_json_int(v) {
+                    .Some(n) => e.set("episode_number", Json.int(n)),
+                    .None => {},
+                },
+                .None => {},
+            }
+            entries.push(e.to_json())
+        }
+    }
+    entries
+}
+
+pub fn tubitv_show_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !tubitv_show_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let show_name: str = re_text_named(TUBITV_SHOW_VALID_URL, url.clone(), "show_name") ?? ""
+    if show_name.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let selected_season: Option<str> = re_text_named(TUBITV_SHOW_VALID_URL, url.clone(), "season")
+    let playlist_id: str = match selected_season.clone() {
+        .Some(s) => "${show_name}-season-${s}",
+        .None => show_name.clone(),
+    }
+    let ie: InfoExtractor = InfoExtractor.new(TUBITV_SHOW_IE_KEY, TUBITV_SHOW_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), playlist_id.clone(), "webpage")?
+    let state: Json = tubitv_search_react_query_state(webpage)?
+    let entries: Vec<Json> = tubitv_show_entries_from_state(state, selected_season)
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", playlist_id)
+    info.set("entries", Json.list(entries))
+    info
+}

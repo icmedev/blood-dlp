@@ -1,0 +1,63 @@
+namespace bdlp
+
+// Offline tests for the Piapro extractor (fixture: fixtures/extractors/piapro/).
+
+test "piapro: URL matching" {
+    assert piapro_suitable("https://piapro.jp/t/NXYR")
+    assert piapro_suitable("https://piapro.jp/t/9cSd")
+    assert piapro_suitable("https://piapro.jp/t/-SO-")
+    assert piapro_suitable("https://piapro.jp/content/hcw0z3a169wtemz6")
+    assert !piapro_suitable("https://piapro.jp/")
+    assert !piapro_suitable("https://example.com/t/NXYR")
+}
+
+test "piapro: parser against captured fixture" {
+    provide { std.sys.Host } {
+        let webpage: str = std.sys.Fs.read_text("fixtures/extractors/piapro/req-01.html")?
+        let info: Info = piapro_extract_from_html("https://piapro.jp/t/NXYR", webpage)?
+        assert info.get_str("id") == .Some("NXYR")
+        assert info.get_str("title") == .Some("裏表ラバーズ")
+        assert info.get_str("description") == .Some("http://www.nicovideo.jp/watch/sm8082467")
+        assert info.get_str("uploader") == .Some("wowaka")
+        assert info.get_str("uploader_id") == .Some("wowaka")
+        assert info.get_i64("timestamp") == .Some(1251785475i64)
+        assert info.get_f64("duration") == .Some(189.0)
+        assert info.get_i64("view_count") == .Some(167881i64)
+        assert info.get_str("thumbnail") == .Some("https://cdn.piapro.jp/thumb_i/pi/pizmoc6g8tegs3mf_20091003201029_0250_0250.jpg")
+        assert info.get_str("url") == .Some("https://cdn.piapro.jp/mp3_a/dw/dwdg8p4rcwn11lvm_20090901061115_audition.mp3")
+        assert info.get_str("ext") == .Some("mp3")
+        assert info.get_str("vcodec") == .Some("none")
+        assert info.get_f64("filesize_approx") == .None
+    }
+}
+
+test "piapro: non-audio category is rejected" {
+    let page: str = "<a href=\"x\" categoryId=9\">x</a>"
+    let ok: bool = try {
+        let _ = piapro_extract_from_html("https://piapro.jp/t/NXYR", page)?
+        false
+    } catch {
+        DlpError { kind: .Extractor, msg: m } => m == "The URL does not contain audio.",
+        DlpError { .. } => false,
+    }
+    assert ok
+}
+
+test "piapro: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/piapro") } {
+        let info: Info = piapro_extract("https://piapro.jp/t/NXYR")?
+        assert info.get_str("id") == .Some("NXYR")
+        assert info.get_str("title") == .Some("裏表ラバーズ")
+        assert info.get_str("uploader") == .Some("wowaka")
+        assert info.get_i64("view_count") == .Some(167881i64)
+        assert info.get_f64("duration") == .Some(189.0)
+        assert info.get_str("ext") == .Some("mp3")
+    }
+}
+
+test "piapro: registry dispatch" {
+    match suitable_extractor("https://piapro.jp/t/NXYR") {
+        .Some(d) => assert d.ie_key == "Piapro",
+        .None => assert false,
+    }
+}

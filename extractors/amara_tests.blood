@@ -1,0 +1,139 @@
+namespace bdlp
+
+// Offline tests for the Amara extractor (pure JSON parser and a canned HTTP layer;
+// the direct-link upstream test video returns HTTP 404 from the API and the other two
+// upstream tests hand off to YouTube/Vimeo, so no fixture replay dir was captured).
+
+priv const AMARA_DIRECT_URL: str = "https://amara.org/en/videos/s8KL7I3jLmh6/info/the-danger-of-a-single-story/"
+
+priv fn amara_direct_json() -> str {
+    "{\"title\":\"The danger of a single story\",\"all_urls\":[\"https://cdn.amara.org/s8KL7I3jLmh6/video.mp4\"],\"description\":\"A talk about single stories\",\"thumbnail\":\"https://cdn.amara.org/s8KL7I3jLmh6/thumb.jpg\",\"duration\":1105,\"created\":\"2009-10-07T19:08:31Z\",\"languages\":[{\"code\":\"en\",\"published\":true,\"subtitles_uri\":\"https://amara.org/api/subtitles/abc/\"},{\"code\":\"fr\",\"published\":false,\"subtitles_uri\":\"https://amara.org/api/subtitles/def/\"},{\"published\":true,\"subtitles_uri\":\"https://amara.org/api/subtitles/ghi/\"}]}"
+}
+
+priv fn amara_youtube_json() -> str {
+    "{\"title\":\"Why jury trials are becoming less common\",\"all_urls\":[\"https://www.youtube.com/watch?v=h6ZuVdvYnfE\"],\"languages\":[]}"
+}
+
+priv fn amara_vimeo_json() -> str {
+    "{\"title\":\"Vimeo at CES 2011!\",\"all_urls\":[\"https://vimeo.com/18622084\"],\"languages\":[]}"
+}
+
+priv fn amara_stub_body(url: str) -> str {
+    if url.contains("/api/videos/s8KL7I3jLmh6/") {
+        return amara_direct_json()
+    }
+    if url.contains("/api/videos/jVx79ZKGK1ky/") {
+        return amara_youtube_json()
+    }
+    if url.contains("/api/videos/kYkK1VUTWW5I/") {
+        return amara_vimeo_json()
+    }
+    "{}"
+}
+
+priv fn amara_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body: Vec<u8> = std.bytes.of_str(amara_stub_body(req.url.clone()))
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer AmaraTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        amara_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = amara_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = amara_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by AmaraTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by AmaraTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by AmaraTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "amara: URL matching" {
+    assert amara_suitable(AMARA_DIRECT_URL)
+    assert amara_suitable("https://amara.org/en/videos/jVx79ZKGK1ky/info/why-jury-trials-are-becoming-less-common/?tab=video")
+    assert amara_suitable("https://www.amara.org/videos/kYkK1VUTWW5I/")
+    assert !amara_suitable("https://amara.org/en/teams/example/")
+    assert !amara_suitable("https://example.com/en/videos/abc")
+    assert amara_vimeo_suitable("https://vimeo.com/18622084")
+    assert amara_vimeo_suitable("https://player.vimeo.com/video/18622084")
+    assert !amara_vimeo_suitable("https://example.com/18622084")
+}
+
+test "amara: JSON parser (direct link)" {
+    let meta: Json = parse_json_local(amara_direct_json(), true, true)?
+    let info: Info = amara_extract_from_json("s8KL7I3jLmh6", meta)?
+    assert info.get_str("_type") is .None
+    assert info.get_str("id") == .Some("s8KL7I3jLmh6")
+    assert info.get_str("title") == .Some("The danger of a single story")
+    assert info.get_str("url") == .Some("https://cdn.amara.org/s8KL7I3jLmh6/video.mp4")
+    assert info.get_str("description") == .Some("A talk about single stories")
+    assert info.get_str("thumbnail") == .Some("https://cdn.amara.org/s8KL7I3jLmh6/thumb.jpg")
+    assert info.get_i64("duration") == .Some(1105i64)
+    assert info.get_i64("timestamp") == .Some(1254942511i64)
+    match info.get("subtitles") {
+        .Some(Json.Object { keys, .. }) => {
+            assert keys.len() == 1u64
+            assert keys.contains("en")
+        },
+        _ => assert false,
+    }
+    let en: Vec<Json> = ec_jget_list(info.get("subtitles") ?? Json.Null, "en") ?? []
+    assert en.len() == 6u64
+    let s0: Info = Info.from_json(en[0].clone()) ?? Info.new()
+    assert s0.get_str("ext") == .Some("json")
+    assert s0.get_str("url") == .Some("https://amara.org/api/subtitles/abc/?format=json")
+    let s5: Info = Info.from_json(en[5].clone()) ?? Info.new()
+    assert s5.get_str("ext") == .Some("vtt")
+    assert s5.get_str("url") == .Some("https://amara.org/api/subtitles/ghi/?format=vtt")
+}
+
+test "amara: JSON parser (YouTube and Vimeo handoff)" {
+    let yt_meta: Json = parse_json_local(amara_youtube_json(), true, true)?
+    let yt: Info = amara_extract_from_json("jVx79ZKGK1ky", yt_meta)?
+    assert yt.get_str("_type") == .Some("url_transparent")
+    assert yt.get_str("ie_key") == .Some("Youtube")
+    assert yt.get_str("url") == .Some("https://www.youtube.com/watch?v=h6ZuVdvYnfE")
+    let vimeo_meta: Json = parse_json_local(amara_vimeo_json(), true, true)?
+    let vimeo: Info = amara_extract_from_json("kYkK1VUTWW5I", vimeo_meta)?
+    assert vimeo.get_str("_type") == .Some("url_transparent")
+    assert vimeo.get_str("ie_key") == .Some("Vimeo")
+    assert vimeo.get_str("url") == .Some("https://vimeo.com/18622084")
+}
+
+test "amara: extract via canned HTTP responses" {
+    provide { http.Client.Stub(.empty()), AmaraTestHttp } {
+        let info: Info = amara_extract(AMARA_DIRECT_URL)?
+        assert info.get_str("id") == .Some("s8KL7I3jLmh6")
+        assert info.get_str("title") == .Some("The danger of a single story")
+        let yt: Info = amara_extract("https://amara.org/en/videos/jVx79ZKGK1ky/info/why-jury-trials-are-becoming-less-common/?tab=video")?
+        assert yt.get_str("ie_key") == .Some("Youtube")
+    }
+}
+
+test "amara: registry dispatch" {
+    match suitable_extractor(AMARA_DIRECT_URL) {
+        .Some(d) => assert d.ie_key == "Amara",
+        .None => assert false,
+    }
+    assert registry_suitable("Amara", "https://www.amara.org/videos/kYkK1VUTWW5I/")
+    assert !registry_suitable("Amara", "https://example.com/videos/abc")
+}

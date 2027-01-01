@@ -1,0 +1,162 @@
+namespace bdlp
+
+// Offline tests for the Allocine extractor.
+// The upstream test pages changed shape (`videos[0]` no longer has a `sources` key), so there
+// is no captured fixture; these tests exercise both extraction branches with canned payloads.
+
+priv const ALLOCINE_ARTICLE_URL: str = "http://www.allocine.fr/article/fichearticle_gen_carticle=18635087.html"
+priv const ALLOCINE_VIDEO_URL: str = "http://www.allocine.fr/video/video-19550147/"
+
+priv const ALLOCINE_MODEL_HTML: str = "<html><head><meta property=\"og:description\" content=\"Regardez la bande annonce du film Planes 2.\" /><meta property=\"og:image\" content=\"http://img.example.com/planes2.jpg\" /></head><body><div data-model=\"{&quot;videos&quot;:[{&quot;title&quot;:&quot;Planes 2 Bande-annonce VF&quot;,&quot;duration&quot;:69,&quot;view_count&quot;:1234,&quot;added_at&quot;:{&quot;date&quot;:&quot;2013-11-28T10:50:00Z&quot;},&quot;sources&quot;:{&quot;ld&quot;:&quot;http://cdn.example.com/video/19540403_ld.mp4&quot;,&quot;md&quot;:&quot;http://cdn.example.com/video/19540403_md.mp4&quot;,&quot;hd&quot;:&quot;http://cdn.example.com/video/19540403_hd.mp4&quot;}}]}\"></div></body></html>"
+
+priv const ALLOCINE_MODEL_JSON: str = "{\"videos\":[{\"title\":\"Planes 2 Bande-annonce VF\",\"duration\":69,\"view_count\":1234,\"added_at\":{\"date\":\"2013-11-28T10:50:00Z\"},\"sources\":{\"ld\":\"http://cdn.example.com/video/19540403_ld.mp4\",\"md\":\"http://cdn.example.com/video/19540403_md.mp4\",\"hd\":\"http://cdn.example.com/video/19540403_hd.mp4\"}}]}"
+
+priv const ALLOCINE_MEDIA_HTML: str = "<html><head><title>Faux Raccord N°123 - Les gaffes de Cliffhanger - AlloCiné</title><meta property=\"og:description\" content=\"Les gaffes de Cliffhanger.\" /><meta property=\"og:image\" content=\"http://img.example.com/faux.jpg\" /></head><body>no model here</body></html>"
+
+priv const ALLOCINE_MEDIA_JSON: str = "{\"video\":{\"ldPath\":\"http://cdn.example.com/v/19550147_ld.mp4\",\"hdPath\":\"http://cdn.example.com/v/19550147_hd.mp4\",\"title\":\"ignored\"}}"
+
+priv fn allocine_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    if req.url.contains("allocine.fr/ws/AcVisiondataV5.ashx?media=19550147") {
+        let body: Vec<u8> = std.bytes.of_str(ALLOCINE_MEDIA_JSON.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    if req.url.contains("allocine.fr/article/fichearticle_gen_carticle=18635087.html") {
+        let body: Vec<u8> = std.bytes.of_str(ALLOCINE_MODEL_HTML.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    if req.url.contains("allocine.fr/video/video-19550147/") {
+        let body: Vec<u8> = std.bytes.of_str(ALLOCINE_MEDIA_HTML.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    if req.url.contains("allocine.fr/video/player_gen_cmedia=19540403") {
+        let body: Vec<u8> = std.bytes.of_str(ALLOCINE_MODEL_HTML.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    fail DlpError.make(.Download, "unexpected request in Allocine test: ${req.url}")
+}
+
+layer AllocineTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        allocine_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = allocine_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = allocine_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by AllocineTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by AllocineTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by AllocineTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "allocine: URL matching" {
+    assert allocine_suitable(ALLOCINE_ARTICLE_URL)
+    assert allocine_suitable("http://www.allocine.fr/video/player_gen_cmedia=19540403&cfilm=222257.html")
+    assert allocine_suitable("http://www.allocine.fr/video/player_gen_cmedia=19544709&cfilm=181290.html")
+    assert allocine_suitable(ALLOCINE_VIDEO_URL)
+    assert allocine_suitable("https://www.allocine.fr/film/fichefilm_gen_cfilm=222257.html")
+    assert !allocine_suitable("https://example.com/article/fichearticle_gen_carticle=18635087.html")
+    assert !allocine_suitable("https://www.allocine.fr/video/")
+}
+
+test "allocine: source ids and quality ordering" {
+    let ids: (str, str) = allocine_source_ids("http://cdn.example.com/video/19540403_hd.mp4")
+    assert ids.0 == "19540403"
+    assert ids.1 == "hd.mp4"
+    assert allocine_quality("ld") == 0i64
+    assert allocine_quality("md") == 1i64
+    assert allocine_quality("hd") == 2i64
+    assert allocine_quality("sd") == -1i64
+    assert allocine_quality("hd.mp4") == -1i64
+}
+
+test "allocine: data-model extraction" {
+    provide { std.sys.Host } {
+        let data: Json = parse_json_local(ALLOCINE_MODEL_JSON.clone(), true, true)?
+        let info: Info = allocine_extract_from_model("http://www.allocine.fr/video/player_gen_cmedia=19540403&cfilm=222257.html", ALLOCINE_MODEL_HTML.clone(), data)?
+        assert info.get_str("id") == .Some("19540403")
+        assert info.get_str("display_id") == .Some("19540403")
+        assert info.get_str("title") == .Some("Planes 2 Bande-annonce VF")
+        assert info.get_str("description") == .Some("Regardez la bande annonce du film Planes 2.")
+        assert info.get_str("thumbnail") == .Some("http://img.example.com/planes2.jpg")
+        assert info.get_i64("duration") == .Some(69i64)
+        assert info.get_i64("view_count") == .Some(1234i64)
+        assert info.get_i64("timestamp") == .Some(1385635800i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("ld.mp4")
+                assert f0.get_i64("quality") == .Some(-1i64)
+                assert f0.get_str("url") == .Some("http://cdn.example.com/video/19540403_ld.mp4")
+                let f2: Info = Info.from_json(items[2].clone()) ?? Info.new()
+                assert f2.get_str("format_id") == .Some("hd.mp4")
+                assert f2.get_i64("quality") == .Some(-1i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "allocine: media JSON extraction" {
+    provide { std.sys.Host } {
+        let media: Json = parse_json_local(ALLOCINE_MEDIA_JSON.clone(), true, true)?
+        let info: Info = allocine_extract_from_media(ALLOCINE_VIDEO_URL, ALLOCINE_MEDIA_HTML.clone(), media)?
+        assert info.get_str("id") == .Some("19550147")
+        assert info.get_str("display_id") == .Some("19550147")
+        assert info.get_str("title") == .Some("Faux Raccord N°123 - Les gaffes de Cliffhanger")
+        assert info.get_str("description") == .Some("Les gaffes de Cliffhanger.")
+        assert info.get_str("thumbnail") == .Some("http://img.example.com/faux.jpg")
+        assert info.get_i64("duration") is .None
+        assert info.get_i64("timestamp") is .None
+        assert info.get_i64("view_count") is .None
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("ld")
+                assert f0.get_i64("quality") == .Some(0i64)
+                assert f0.get_str("url") == .Some("http://cdn.example.com/v/19550147_ld.mp4")
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f1.get_str("format_id") == .Some("hd")
+                assert f1.get_i64("quality") == .Some(2i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "allocine: extract via canned HTTP layer (model and media branches)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), AllocineTestHttp } {
+        let model_info: Info = allocine_extract("http://www.allocine.fr/video/player_gen_cmedia=19540403&cfilm=222257.html")?
+        assert model_info.get_str("id") == .Some("19540403")
+        assert model_info.get_str("title") == .Some("Planes 2 Bande-annonce VF")
+        let media_info: Info = allocine_extract(ALLOCINE_VIDEO_URL)?
+        assert media_info.get_str("id") == .Some("19550147")
+        assert media_info.get_str("title") == .Some("Faux Raccord N°123 - Les gaffes de Cliffhanger")
+    }
+}
+
+test "allocine: registry dispatch" {
+    match suitable_extractor(ALLOCINE_ARTICLE_URL) {
+        .Some(d) => assert d.ie_key == "Allocine",
+        .None => assert false,
+    }
+}

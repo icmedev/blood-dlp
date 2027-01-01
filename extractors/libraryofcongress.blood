@@ -1,0 +1,230 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="LibraryOfCongress" name="loc" suitable="loc_suitable" extract="loc_extract" valid_url="https?://(?:www\\.)?loc\\.gov/(?:item/|today/cyberlc/feature_wdesc\\.php\\?.*\\brec=)(?P<id>[0-9a-z_.]+)"
+//
+// Port of yt_dlp/extractor/libraryofcongress.py (LibraryOfCongressIE).
+// Upstream test: http://loc.gov/item/90716351/
+// Scrapes the media object id from the page, queries media.loc.gov and builds HLS/HTTP/download formats.
+
+pub const LOC_IE_KEY: str = "LibraryOfCongress"
+pub const LOC_IE_NAME: str = "loc"
+pub const LOC_VALID_URL: str = "https?://(?:www\\.)?loc\\.gov/(?:item/|today/cyberlc/feature_wdesc\\.php\\?.*\\brec=)(?P<id>[0-9a-z_.]+)"
+
+pub fn loc_suitable(url: str) -> bool {
+    re_is_match(LOC_VALID_URL, url)
+}
+
+pub fn loc_media_id_patterns() -> Vec<str> {
+    [
+        "id=[\"']media-player-(?P<id>.+?)[\"']",
+        "<video[^>]+id=[\"']uuid-(?P<id>.+?)[\"']",
+        "<video[^>]+data-uuid=[\"'](?P<id>.+?)[\"']",
+        "mediaObjectId\\s*:\\s*[\"'](?P<id>.+?)[\"']",
+        "data-tab=\"share-media-(?P<id>[0-9A-F]{32})\"",
+    ]
+}
+
+// re.sub(r'(://[^/]+/)(?:[^/]+/)*(?:mp4|mp3):', r'\1', media_url) without group expansion.
+pub fn loc_http_url(media_url: str) -> str {
+    let pat: str = "(://[^/]+/)(?:[^/]+/)*(?:mp4|mp3):"
+    match re_compile_opt(pat) {
+        .Some(m) => match m.captures(media_url.clone()) {
+            .Some(caps) => match caps.group(0u64) {
+                .Some((lo, hi)) => {
+                    let prefix: str = caps.text(media_url.clone(), 1u64) ?? ""
+                    if lo <= hi && hi <= media_url.len() {
+                        return "${sslice(media_url.clone(), 0u64, lo)}${prefix}${sslice(media_url.clone(), hi, media_url.len())}"
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    media_url.clone()
+}
+
+// <option value="..." data-file-download ...>Label (size)</option> entries: (url, label, size).
+pub fn loc_download_links(webpage: str) -> Vec<(str, str, Option<str>)> {
+    let out: Vec<(str, str, Option<str>)> = []
+    let pat: str = "<option[^>]+value=[\"'](?P<url>.+?)[\"'][^>]+data-file-download=[^>]+>\\s*(?P<id>.+?)(?:(?:&nbsp;|\\s+)\\((?P<size>.+?)\\))?\\s*<"
+    match re_compile_opt(pat) {
+        .Some(m) => {
+            let idx_url: Option<u64> = m.capture_index("url")
+            let idx_id: Option<u64> = m.capture_index("id")
+            let idx_size: Option<u64> = m.capture_index("size")
+            for caps in m.captures_all(webpage.clone()) {
+                let u: str = match idx_url {
+                    .Some(i) => caps.text(webpage.clone(), i) ?? "",
+                    .None => "",
+                }
+                let label: str = match idx_id {
+                    .Some(i) => caps.text(webpage.clone(), i) ?? "",
+                    .None => "",
+                }
+                let sz: Option<str> = match idx_size {
+                    .Some(i) => caps.text(webpage.clone(), i),
+                    .None => Option.None,
+                }
+                if u.len() > 0u64 {
+                    out.push((u, label, sz))
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn loc_json_f64(v: Option<Json>) -> Option<f64> {
+    match v {
+        .Some(x) => match x {
+            Json.Num { .. } => j_as_f64(x.clone()),
+            Json.Str { .. } => ec_parse_f64_opt(j_as_str(x.clone()) ?? ""),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn loc_json_i64(v: Option<Json>) -> Option<i64> {
+    match v {
+        .Some(x) => match x {
+            Json.Num { .. } => j_as_i64(x.clone()),
+            Json.Str { .. } => ec_parse_i64_opt(j_as_str(x.clone()) ?? ""),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn loc_nonempty(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => if s.len() > 0u64 { .Some(s.clone()) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+pub fn loc_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !loc_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(LOC_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(LOC_IE_KEY, LOC_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    let mut_media_id: str = ""
+    for pat in loc_media_id_patterns() {
+        match re_text_named(pat, webpage.clone(), "id") {
+            .Some(v) => {
+                mut_media_id = v
+                break
+            },
+            .None => {},
+        }
+    }
+    if mut_media_id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract media id")
+    }
+    let media_id: str = mut_media_id
+    let api_url: str = "https://media.loc.gov/services/v1/media?id=$media_id&context=json"
+    let api_json: Json = ie.download_json(api_url, media_id.clone(), "media metadata", Option.None)?
+    let data: Json = match j_obj_get(api_json, "mediaObject") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract mediaObject"),
+    }
+    let derivs: Vec<Json> = match j_obj_get(data.clone(), "derivatives") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    if derivs.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract derivative")
+    }
+    let derivative: Json = derivs[0].clone()
+    let media_url0: str = ec_jget_str(derivative.clone(), "derivativeUrl") ?? ""
+    if media_url0.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract derivativeUrl")
+    }
+    let title: Option<str> = match loc_nonempty(ec_jget_str(derivative.clone(), "shortName")) {
+        .Some(t) => .Some(t),
+        .None => match loc_nonempty(ec_jget_str(data.clone(), "shortName")) {
+            .Some(t) => .Some(t),
+            .None => ie.og_search_title(webpage.clone(), Option.None, false)?,
+        },
+    }
+    let media_url: str = media_url0.replace("rtmp", "https")
+    let media_type: str = ec_jget_str(data.clone(), "mediaType") ?? "v".clone()
+    let is_video: bool = std.text.ascii_lower_str(media_type) == "v"
+    let ext: str = determine_ext_local(media_url.clone())
+    let final_media_url: str = if ext == "mp4" || ext == "mp3" {
+        media_url.clone()
+    } else if is_video {
+        "$media_url.mp4"
+    } else {
+        "$media_url.mp3"
+    }
+    let formats: Vec<Json> = []
+    if final_media_url.contains("/vod/mp4:") {
+        let hls: Info = Info.new()
+        hls.set("url", Json.str("${final_media_url.replace("/vod/mp4:", "/hls-vod/media/")}.m3u8"))
+        hls.set("format_id", Json.str("hls"))
+        hls.set("ext", Json.str("mp4"))
+        hls.set("protocol", Json.str("m3u8_native"))
+        hls.set("quality", Json.int(1i64))
+        formats.push(hls.to_json())
+    }
+    let http_format: Info = Info.new()
+    http_format.set("url", Json.str(loc_http_url(final_media_url.clone())))
+    http_format.set("format_id", Json.str("http"))
+    http_format.set("quality", Json.int(1i64))
+    if !is_video {
+        http_format.set("vcodec", Json.str("none"))
+    }
+    formats.push(http_format.to_json())
+    let seen: Vec<str> = []
+    for item in loc_download_links(webpage.clone()) {
+        let format_id: str = std.text.ascii_lower_str(item.1.clone())
+        if format_id == "gif" || format_id == "jpeg" {
+            continue
+        }
+        if seen.contains(item.0.clone()) {
+            continue
+        }
+        seen.push(item.0.clone())
+        let f: Info = Info.new()
+        f.set("url", Json.str(item.0.clone()))
+        f.set("format_id", Json.str(format_id))
+        match parse_filesize(item.2.clone()) {
+            .Some(fs) => f.set("filesize_approx", jf64(fs)),
+            .None => {},
+        }
+        formats.push(f.to_json())
+    }
+    let duration: Option<f64> = loc_json_f64(j_obj_get(data.clone(), "duration"))
+    let view_count: Option<i64> = loc_json_i64(j_obj_get(data.clone(), "viewCount"))
+    let subtitles: Info = Info.new()
+    match ec_jget_str(data.clone(), "ccUrl") {
+        .Some(cc) => {
+            if cc.len() > 0u64 {
+                let sub: Info = Info.new()
+                sub.set("url", Json.str(cc))
+                sub.set("ext", Json.str("ttml"))
+                subtitles.set("en", Json.list([sub.to_json()]))
+            }
+        },
+        .None => {},
+    }
+    let thumbnail: Option<str> = ie.og_search_thumbnail(webpage.clone(), Option.None, false)?
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_opt_str(mut info, "title", title)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info_set_opt_f64(mut info, "duration", duration)
+    info_set_opt_int(mut info, "view_count", view_count)
+    info.set("formats", Json.list(formats))
+    info.set("subtitles", subtitles.to_json())
+    info
+}

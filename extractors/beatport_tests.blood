@@ -1,0 +1,124 @@
+namespace bdlp
+
+// Offline tests for the Beatport extractor (pure HTML parser and a canned HTTP layer;
+// beatport.com returned HTTP 403 Forbidden during fixture capture, so no fixture replay dir).
+
+priv const BEATPORT_TRACK_URL: str = "https://beatport.com/track/synesthesia-original-mix/5379371"
+
+priv fn beatport_page_html() -> str {
+    "<html><head></head><body><script>window.Playables = {\"tracks\":[{\"id\":5379371,\"name\":\"Synesthesia\",\"mix\":\"Original Mix\",\"slug\":\"synesthesia-original-mix\",\"artists\":[{\"name\":\"Froxic\"}],\"preview\":{\"mp3\":{\"url\":\"https://geo-samples.beatport.com/track/5379371.mp3\"},\"mp4\":{\"url\":null}},\"images\":{\"dynamic\":{\"url\":\"https://geo-samples.beatport.com/dynamic.jpg\"},\"large\":{\"url\":\"https://geo-samples.beatport.com/large.jpg\",\"height\":500,\"width\":500}}}]};</script></body></html>"
+}
+
+priv fn beatport_page_no_mix_html() -> str {
+    "<html><script>window.Playables = {\"tracks\":[{\"id\":42,\"name\":\"Birds\",\"mix\":\"\",\"slug\":\"birds\",\"artists\":[{\"name\":\"Tos\"},{\"name\":\"Middle Milk\"}],\"preview\":{\"mp4\":{\"url\":\"https://geo-samples.beatport.com/track/42.mp4\"}},\"images\":{}}]};</script></html>"
+}
+
+priv fn beatport_stub_body(url: str) -> str {
+    if url.contains("/track/no-mix/42") {
+        return beatport_page_no_mix_html()
+    }
+    beatport_page_html()
+}
+
+priv fn beatport_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body: Vec<u8> = std.bytes.of_str(beatport_stub_body(req.url.clone()))
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer BeatportTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        beatport_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = beatport_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = beatport_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by BeatportTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by BeatportTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by BeatportTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "beatport: URL matching" {
+    assert beatport_suitable(BEATPORT_TRACK_URL)
+    assert beatport_suitable("https://www.beatport.com/track/love-and-war-original-mix/3756896")
+    assert beatport_suitable("https://pro.beatport.com/track/birds-original-mix/4991738")
+    assert !beatport_suitable("https://beatport.com/release/something/123")
+    assert !beatport_suitable("https://example.com/track/x/1")
+}
+
+test "beatport: HTML parser" {
+    let info: Info = beatport_extract_from_html(BEATPORT_TRACK_URL, beatport_page_html())?
+    assert info.get_str("id") == .Some("5379371")
+    assert info.get_str("display_id") == .Some("synesthesia-original-mix")
+    assert info.get_str("title") == .Some("Froxic - Synesthesia (Original Mix)")
+    match info.get("formats") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 1u64
+            let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert f0.get_str("format_id") == .Some("mp3")
+            assert f0.get_str("ext") == .Some("mp3")
+            assert f0.get_str("vcodec") == .Some("none")
+            assert f0.get_str("acodec") == .Some("mp3")
+            assert f0.get_i64("abr") == .Some(96i64)
+            assert f0.get_i64("asr") == .Some(44100i64)
+            assert f0.get_str("url") == .Some("https://geo-samples.beatport.com/track/5379371.mp3")
+        },
+        _ => assert false,
+    }
+    match info.get("thumbnails") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 1u64
+            let t0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert t0.get_str("id") == .Some("large")
+            assert t0.get_i64("height") == .Some(500i64)
+            assert t0.get_i64("width") == .Some(500i64)
+        },
+        _ => assert false,
+    }
+    let no_mix: Info = beatport_extract_from_html("https://beatport.com/track/no-mix/42", beatport_page_no_mix_html())?
+    assert no_mix.get_str("title") == .Some("Tos, Middle Milk - Birds")
+    match no_mix.get("formats") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 1u64
+            let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert f0.get_str("ext") == .Some("mp4")
+            assert f0.get_str("acodec") == .Some("aac")
+        },
+        _ => assert false,
+    }
+}
+
+test "beatport: extract via canned HTTP responses" {
+    provide { http.Client.Stub(.empty()), BeatportTestHttp } {
+        let info: Info = beatport_extract(BEATPORT_TRACK_URL)?
+        assert info.get_str("id") == .Some("5379371")
+        assert info.get_str("title") == .Some("Froxic - Synesthesia (Original Mix)")
+    }
+}
+
+test "beatport: registry dispatch" {
+    match suitable_extractor(BEATPORT_TRACK_URL) {
+        .Some(d) => assert d.ie_key == "Beatport",
+        .None => assert false,
+    }
+    assert registry_suitable("Beatport", "https://www.beatport.com/track/love-and-war-original-mix/3756896")
+    assert !registry_suitable("Beatport", "https://example.com/track/x/1")
+}

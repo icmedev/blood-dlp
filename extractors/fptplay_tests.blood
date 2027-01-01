@@ -1,0 +1,124 @@
+namespace bdlp
+
+// Offline tests for the Fptplay extractor (canned HTTP layer; the live API answered HTTP 403
+// during capture, so no fixture replay dir was captured). Token vectors were computed with
+// yt-dlp's Python implementation for fixed timestamps.
+
+priv const FPTPLAY_URL: str = "https://fptplay.vn/xem-video/nhan-duyen-dai-nhan-xin-dung-buoc-621a123016f369ebbde55945"
+priv const FPTPLAY_EPISODE_URL: str = "https://fptplay.vn/xem-video/ma-toi-la-dai-gia-61f3aa8a6b3b1d2e73c60eb5/tap-3"
+
+priv fn fptplay_page_html() -> str {
+    "<html><head><meta property=\"og:title\" content=\"Meta Title\"></head><body><h4 class=\"mb-1 text-2xl text-white\" id=\"t\">Nhan Duyen</h4><p title=\"Tap 1A\" class=\"epi-title active\">x</p><p class=\"overflow-hidden\" id=\"d\">Mo ta phim</p></body></html>"
+}
+
+priv fn fptplay_api_json() -> str {
+    "{\"data\":{\"url\":\"https://cdn.example.test/stream/master.m3u8\"}}"
+}
+
+priv fn fptplay_m3u8() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n720.m3u8\n"
+}
+
+priv fn fptplay_stub_body(url: str) -> str {
+    if url.starts_with("https://api.fptplay.net/api/v6.2_w/stream/vod/") {
+        return fptplay_api_json()
+    }
+    if url.starts_with("https://cdn.example.test/stream/") {
+        return fptplay_m3u8()
+    }
+    if url.contains("fptplay.vn/xem-video/") {
+        return fptplay_page_html()
+    }
+    ""
+}
+
+priv fn fptplay_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body: Vec<u8> = std.bytes.of_str(fptplay_stub_body(req.url.clone()))
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer FptplayTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        fptplay_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = fptplay_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = fptplay_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by FptplayTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by FptplayTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by FptplayTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "fptplay: URL matching" {
+    assert fptplay_suitable(FPTPLAY_URL)
+    assert fptplay_suitable(FPTPLAY_EPISODE_URL)
+    assert fptplay_suitable("https://fptplay.vn/xem-video/lap-toi-do-giam-under-the-skin-6222d9684ec7230fa6e627a2/tap-4")
+    assert fptplay_suitable("https://fptplay.vn/xem-video/nha-co-chuyen-hi-alls-well-ends-well-1997-6218995f6af792ee370459f0")
+    assert !fptplay_suitable("https://example.com/xem-video/abc-123")
+    assert !fptplay_suitable("https://fptplay.vn/")
+}
+
+test "fptplay: signed API token and URL" {
+    let path0: str = fptplay_api_path("621a123016f369ebbde55945", 0i64)
+    assert path0 == "/api/v6.2_w/stream/vod/621a123016f369ebbde55945/0/auto_vip"
+    assert fptplay_st_token(path0.clone(), 1798753671i64) == "t-lEp_kURut6ERp-oRICRA"
+    let path2: str = fptplay_api_path("621a123016f369ebbde55945", 2i64)
+    assert fptplay_st_token(path2, 1798753671i64) == "t-io_ZNO_M1d8wUqTLLodA"
+    assert fptplay_st_token(fptplay_api_path("61f3aa8a6b3b1d2e73c60eb5", 1i64), 1700000000i64) == "v79Uz6YuNxh1FhLAT22BDg"
+    assert fptplay_api_url_at("621a123016f369ebbde55945", 0i64, 1798753671i64) == "https://api.fptplay.net/api/v6.2_w/stream/vod/621a123016f369ebbde55945/0/auto_vip?st=t-lEp_kURut6ERp-oRICRA&e=1798753671"
+}
+
+test "fptplay: page parser" {
+    let info: Info = fptplay_parse_page(FPTPLAY_URL, fptplay_page_html())?
+    assert info.get_str("id") == .Some("621a123016f369ebbde55945")
+    assert info.get_str("title") == .Some("Nhan Duyen - Tap 1A")
+    assert info.get_str("description") == .Some("Mo ta phim")
+    assert info.get_i64("_episode_index") == .Some(0i64)
+    let ep_info: Info = fptplay_parse_page(FPTPLAY_EPISODE_URL, fptplay_page_html())?
+    assert ep_info.get_i64("_episode_index") == .Some(2i64)
+}
+
+test "fptplay: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), FptplayTestHttp } {
+        let info: Info = fptplay_extract(FPTPLAY_URL)?
+        assert info.get_str("id") == .Some("621a123016f369ebbde55945")
+        assert info.get_str("title") == .Some("Nhan Duyen - Tap 1A")
+        assert info.get_str("description") == .Some("Mo ta phim")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("1000")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_i64("height") == .Some(720i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "fptplay: registry dispatch" {
+    match suitable_extractor(FPTPLAY_URL) {
+        .Some(d) => assert d.ie_key == "Fptplay",
+        .None => assert false,
+    }
+}

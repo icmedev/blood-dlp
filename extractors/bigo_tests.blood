@@ -1,0 +1,156 @@
+namespace bdlp
+
+// Offline tests for the Bigo extractor (pure JSON parser and a canned HTTP layer;
+// the upstream livestream test channel is offline (`UserNotLive`) during capture, so no fixture replay dir).
+
+priv const BIGO_URL: str = "https://www.bigo.tv/ja/221338632"
+priv const BIGO_NOTLIVE_URL: str = "https://www.bigo.tv/th/Tarlerm1304"
+priv const BIGO_CODE_ERR_URL: str = "https://bigo.tv/115976881"
+
+priv fn bigo_m3u8() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\nhttps://live.bigo.tv/live/123.m3u8\n"
+}
+
+priv fn bigo_live_json() -> str {
+    "{\"code\":0,\"data\":{\"alive\":1,\"hls_src\":\"https://live.bigo.tv/live/123.m3u8\",\"roomId\":6576287577575737440,\"roomTopic\":\"REST room\",\"nick_name\":\"Shin\",\"snapshot\":\"https://img.bigo.tv/1.jpg\"}}"
+}
+
+priv fn bigo_stub_body(url: str, body_text: str) -> str {
+    if url.starts_with("https://ta.bigo.tv/official_website/studio/getInternalStudioInfo") {
+        if body_text.contains("siteId=Tarlerm1304") {
+            return "{\"code\":0,\"data\":{\"alive\":0}}"
+        }
+        if body_text.contains("siteId=115976881") {
+            return "{\"code\":100,\"msg\":\"bad user\"}"
+        }
+        return bigo_live_json()
+    }
+    if url.contains(".m3u8") {
+        return bigo_m3u8()
+    }
+    "{}"
+}
+
+priv fn bigo_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body_text: str = match req.body.clone() {
+        .Some(b) => std.text.from_utf8_lossy(b.view_of()),
+        .None => "",
+    }
+    let body: Vec<u8> = std.bytes.of_str(bigo_stub_body(req.url.clone(), body_text))
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer BigoTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        bigo_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = bigo_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = bigo_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by BigoTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by BigoTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by BigoTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "bigo: URL matching" {
+    assert bigo_suitable(BIGO_URL)
+    assert bigo_suitable("https://www.bigo.tv/th/Tarlerm1304")
+    assert bigo_suitable("https://bigo.tv/115976881")
+    assert !bigo_suitable("https://example.com/221338632")
+}
+
+test "bigo: JSON parser and error paths" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), BigoTestHttp } {
+    let info_raw: Json = parse_json_local(bigo_live_json(), true, true)?
+    let info: Info = bigo_extract_from_json("221338632", info_raw)?
+    assert info.get_str("id") == .Some("6576287577575737440")
+    assert info.get_str("title") == .Some("REST room")
+    assert info.get_str("uploader") == .Some("Shin")
+    assert info.get_str("uploader_id") == .Some("221338632")
+    assert info.get_str("thumbnail") == .Some("https://img.bigo.tv/1.jpg")
+    assert info.get_bool("is_live") == .Some(true)
+    let not_live_ok: bool = try {
+        let raw: Json = parse_json_local("{\"code\":0,\"data\":{\"alive\":0}}", true, true)?
+        let _ = bigo_extract_from_json("221338632", raw)?
+        false
+    } catch {
+        DlpError { kind: .Extractor, msg: m } => m == "The channel is not currently live",
+        DlpError { .. } => false,
+    }
+    assert not_live_ok
+    let code_ok: bool = try {
+        let raw: Json = parse_json_local("{\"code\":100,\"msg\":\"bad user\"}", true, true)?
+        let _ = bigo_extract_from_json("115976881", raw)?
+        false
+    } catch {
+        DlpError { kind: .Extractor, msg: m } => m == "Bigo says: bad user (code 100)",
+        DlpError { .. } => false,
+    }
+    assert code_ok
+    let invalid_ok: bool = try {
+        let raw: Json = parse_json_local("[]", true, true)?
+        let _ = bigo_extract_from_json("1", raw)?
+        false
+    } catch {
+        DlpError { kind: .Extractor, msg: m } => m == "Received invalid JSON data",
+        DlpError { .. } => false,
+    }
+    assert invalid_ok
+    }
+}
+
+test "bigo: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), BigoTestHttp } {
+        let info: Info = bigo_extract(BIGO_URL)?
+        assert info.get_str("id") == .Some("6576287577575737440")
+        assert info.get_str("title") == .Some("REST room")
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() >= 1u64,
+            _ => assert false,
+        }
+        let not_live: bool = try {
+            let _ = bigo_extract(BIGO_NOTLIVE_URL)?
+            false
+        } catch {
+            DlpError { kind: .Extractor, msg: m } => m == "The channel is not currently live",
+            DlpError { .. } => false,
+        }
+        assert not_live
+        let code_err: bool = try {
+            let _ = bigo_extract(BIGO_CODE_ERR_URL)?
+            false
+        } catch {
+            DlpError { kind: .Extractor, msg: m } => m == "Bigo says: bad user (code 100)",
+            DlpError { .. } => false,
+        }
+        assert code_err
+    }
+}
+
+test "bigo: registry dispatch" {
+    match suitable_extractor(BIGO_URL) {
+        .Some(d) => assert d.ie_key == "Bigo",
+        .None => assert false,
+    }
+    assert registry_suitable("Bigo", "https://bigo.tv/115976881")
+    assert !registry_suitable("Bigo", "https://example.com/1")
+}

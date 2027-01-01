@@ -1,0 +1,242 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="SportDeutschland" name="sporteurope" suitable="sportdeutschland_suitable" extract="sportdeutschland_extract" valid_url="https?://(?:player\\.)?sporteurope\\.tv/(?P<id>(?:[^/?#]+/)?[^?#/&]+)"
+//
+// Port of yt_dlp/extractor/sportdeutschland.py (SportDeutschlandIE).
+// Upstream tests: https://sporteurope.tv/rostock-griffins/gfl2-rostock-griffins-vs-elmshorn-fighting-pirates
+//                 https://player.sporteurope.tv/9e9619c4-7d77-43c4-926d-49fb57dc06dc
+// The stateless assets API answers 404 {"message":"not found"} for the upstream test assets;
+// covered by canned-HTTP tests. Streams are Mux HLS with an asset-token query parameter.
+
+pub const SPORTDEUTSCHLAND_IE_KEY: str = "SportDeutschland"
+pub const SPORTDEUTSCHLAND_IE_NAME: str = "sporteurope"
+pub const SPORTDEUTSCHLAND_VALID_URL: str = "https?://(?:player\\.)?sporteurope\\.tv/(?P<id>(?:[^/?#]+/)?[^?#/&]+)"
+pub const SPORTDEUTSCHLAND_API: str = "https://api.sporteurope.tv/api/stateless/frontend/assets"
+pub const SPORTDEUTSCHLAND_TOKEN_API: str = "https://api.sporteurope.tv/api/web/personal/asset-token"
+
+pub fn sportdeutschland_suitable(url: str) -> bool {
+    re_is_match(SPORTDEUTSCHLAND_VALID_URL, url)
+}
+
+priv fn sportdeutschland_scalar_str(v: Json) -> Option<str> {
+    match v {
+        Json.Str { v } => .Some(v.clone()),
+        Json.Num { text, .. } => .Some(text.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn sportdeutschland_jget_scalar_str(v: Json, key: str) -> Option<str> {
+    match j_obj_get(v, key) {
+        .Some(x) => sportdeutschland_scalar_str(x),
+        .None => Option.None,
+    }
+}
+
+priv fn sportdeutschland_first_str(v: Json, keys: Vec<str>) -> Option<str> {
+    for k in keys {
+        match sportdeutschland_jget_scalar_str(v.clone(), k.clone()) {
+            .Some(x) => {
+                if x.len() > 0u64 {
+                    return .Some(x)
+                }
+            },
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+pub fn sportdeutschland_meta_info(meta: Json) -> Info {
+    let info: Info = Info.new()
+    info_set_opt_str(mut info, "id", sportdeutschland_first_str(meta.clone(), ["id", "uuid"]))
+    let title_raw: Option<str> = sportdeutschland_first_str(meta.clone(), ["title", "name"])
+    info_set_opt_str(mut info, "title", strip_or_none(title_raw))
+    info_set_opt_str(mut info, "description", ec_jget_str(meta.clone(), "description"))
+    let profile: Json = match j_obj_get(meta.clone(), "profile") {
+        .Some(p) => p,
+        .None => Json.Null,
+    }
+    info_set_opt_str(mut info, "channel", ec_jget_str(profile.clone(), "name"))
+    info_set_opt_str(mut info, "channel_id", ec_jget_str(profile.clone(), "id"))
+    match ec_jget_str(profile, "slug") {
+        .Some(slug) => {
+            if slug.len() > 0u64 {
+                info_set_str(mut info, "channel_url", "https://sporteurope.tv/${slug}")
+            }
+        },
+        .None => {},
+    }
+    match ec_jget_bool(meta.clone(), "currently_live") {
+        .Some(b) => info_set_bool(mut info, "is_live", b),
+        .None => {},
+    }
+    match ec_jget_bool(meta, "was_live") {
+        .Some(b) => info_set_bool(mut info, "was_live", b),
+        .None => {},
+    }
+    info
+}
+
+pub fn sportdeutschland_parts(meta: Json) -> Vec<Json> {
+    let out: Vec<Json> = []
+    match j_obj_get(meta.clone(), "livestream") {
+        .Some(v) => {
+            if !j_is_null(v.clone()) {
+                out.push(v)
+            }
+        },
+        .None => {},
+    }
+    for video in ec_jget_list(meta, "videos") ?? [] {
+        out.push(video.clone())
+    }
+    out
+}
+
+// Fetches the asset token and parses the Mux HLS manifest for one video part.
+pub fn sportdeutschland_process_video(asset_id: str, video: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(SPORTDEUTSCHLAND_IE_KEY, SPORTDEUTSCHLAND_IE_NAME)
+    let video_id: str = match ec_jget_str(video.clone(), "id") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video id"),
+    }
+    let video_type: str = match ec_jget_str(video.clone(), "type") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video type"),
+    }
+    let video_src: str = match ec_jget_str(video.clone(), "src") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video src"),
+    }
+    let is_live: bool = video_type == "mux_live"
+    let token_url: str = "${SPORTDEUTSCHLAND_TOKEN_API}/${asset_id}"
+    let headers: Vec<(str, str)> = [("Referer", "https://sporteurope.tv/")]
+    let query: Vec<(str, Option<str>)> = [
+        ("type", .Some(video_type.clone())),
+        ("playback_id", .Some(video_src.clone())),
+    ]
+    let token_payload: Json = match ie.download_json_full(token_url, video_id.clone(), "asset token", Option.None, true, headers, query)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download asset token"),
+    }
+    let token: str = match ec_jget_str(token_payload, "token") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract asset token"),
+    }
+    let m3u8_url: str = "https://stream.mux.com/${video_src}.m3u8?token=${token}"
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let pair: (Vec<Info>, Info) = ie.extract_m3u8_formats_and_subtitles_opts(m3u8_url, video_id.clone(), Option.None, "m3u8_native", Option.None, is_live, true, no_headers, no_query)?
+    let formats: Vec<Info> = pair.0
+    let subtitles: Info = pair.1
+    let fmt_json: Vec<Json> = []
+    for f in formats {
+        fmt_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_bool(mut info, "is_live", is_live)
+    info.set("formats", Json.list(fmt_json))
+    info.set("subtitles", subtitles.to_json())
+    info_set_str(mut info, "id", video_id)
+    let duration: Option<f64> = match j_obj_get(video.clone(), "duration") {
+        .Some(Json.Str { v }) => ec_parse_f64_opt(v),
+        .Some(Json.Num { .. }) => j_as_f64(j_obj_get(video.clone(), "duration") ?? Json.Null),
+        .Some(_) => Option.None,
+        .None => Option.None,
+    }
+    let duration_ok: Option<f64> = match duration {
+        .Some(d) => {
+            if d > 0.0 { .Some(d) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+    info_set_opt_f64(mut info, "duration", duration_ok)
+    let timestamp: Option<i64> = match ec_jget_str(video, "created_at") {
+        .Some(s) => unified_timestamp_local(.Some(s)),
+        .None => Option.None,
+    }
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info
+}
+
+// Pure extraction from the stateless assets payload; `sportdeutschland_extract` fetches it.
+pub fn sportdeutschland_extract_from_json(url: str, meta: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let display_id: str = re_text_named(SPORTDEUTSCHLAND_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let info: Info = sportdeutschland_meta_info(meta.clone())
+    info_set_str(mut info, "display_id", display_id)
+    let asset_id: str = info.get_str("id") ?? ""
+    let parts: Vec<Json> = sportdeutschland_parts(meta)
+    if parts.len() == 0u64 {
+        fail DlpError.make(.NoFormats, "No video parts found for $display_id")
+    }
+    let entries: Vec<Info> = []
+    for i in 0..parts.len() {
+        let video: Json = parts[i].clone()
+        let entry: Info = sportdeutschland_process_video(asset_id.clone(), video)?
+        let part_label: str = "Part ${i + 1u64}"
+        let title: str = ec_join_nonempty([info.get_str("title"), .Some(part_label)], " ")
+        info_set_str(mut entry, "title", title)
+        match info.get_str("channel") {
+            .Some(v) => info_set_str(mut entry, "channel", v),
+            .None => {},
+        }
+        match info.get_str("channel_id") {
+            .Some(v) => info_set_str(mut entry, "channel_id", v),
+            .None => {},
+        }
+        match info.get_str("channel_url") {
+            .Some(v) => info_set_str(mut entry, "channel_url", v),
+            .None => {},
+        }
+        match info.get_bool("was_live") {
+            .Some(v) => info_set_bool(mut entry, "was_live", v),
+            .None => {},
+        }
+        entries.push(entry)
+    }
+    if entries.len() > 1u64 {
+        let result: Info = info.clone()
+        result.set("_type", Json.str("multi_video"))
+        let entry_jsons: Vec<Json> = []
+        for e in entries {
+            entry_jsons.push(e.to_json())
+        }
+        result.set("entries", Json.list(entry_jsons))
+        return result
+    }
+    let result: Info = info.clone()
+    for pair in entries[0].entries() {
+        let k: str = pair.0.clone()
+        if k == "title" {
+            continue
+        }
+        result.set(k, pair.1.clone())
+    }
+    match info.get_str("title") {
+        .Some(t) => info_set_str(mut result, "title", t),
+        .None => {
+            result = info_remove(result, "title")
+        },
+    }
+    result
+}
+
+pub fn sportdeutschland_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !sportdeutschland_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(SPORTDEUTSCHLAND_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(SPORTDEUTSCHLAND_IE_KEY, SPORTDEUTSCHLAND_IE_NAME)
+    let api_url: str = "${SPORTDEUTSCHLAND_API}/${display_id}"
+    let no_headers: Vec<(str, str)> = []
+    let query: Vec<(str, Option<str>)> = [("access_token", .Some("true"))]
+    let meta: Json = match ie.download_json_full(api_url, display_id, "JSON metadata", Option.None, true, no_headers, query)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download JSON metadata"),
+    }
+    sportdeutschland_extract_from_json(url, meta)?
+}

@@ -1,0 +1,181 @@
+namespace bdlp
+
+// Offline tests for the NOSNLArticle extractor.
+// The live site no longer exposes pageProps.data (the upstream extractor fails with
+// KeyError('data')), so the Next.js payload and HLS responses below are canned fixtures.
+
+priv const NOSNL_ARTICLE_URL: str = "https://nos.nl/artikel/2440409-vannacht-sliepen-weer-enkele-honderden-asielzoekers-in-ter-apel-buiten"
+priv const NOSNL_VIDEO_URL: str = "https://nos.nl/video/2452718-xi-en-trudeau-botsen-voor-de-camera-op-g20-top-je-hebt-gelekt"
+priv const NOSNL_MASTER_M3U8: str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n720p.m3u8\n"
+priv const NOSNL_MEDIA_M3U8: str = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+
+priv fn nosnl_next_data_json() -> str {
+    "{\"props\":{\"pageProps\":{\"data\":{\"id\":2440409,\"title\":\"Vannacht sliepen weer enkele honderden asielzoekers in Ter Apel buiten\",\"description\":\"Artikelbeschrijving\",\"keywords\":[\"aanmeldcentrum\",\"Ter Apel\"],\"modifiedAt\":\"2022-08-14T10:12:53Z\",\"shareImageSrc\":\"https://cdn.nos.nl/image/2022/07/18/880346/1024x576a.jpg\",\"publishedAt\":\"2022-08-13T18:36:24Z\",\"categories\":[{\"label\":\"Regionaal nieuws\"},{\"label\":\"Binnenland\"}],\"items\":[{\"type\":\"video\",\"id\":2440401,\"title\":\"Video bij artikel\",\"description\":\"Videobeschrijving\",\"source\":{\"url\":\"https://cdn.nos.nl/video/2440401/master.m3u8\"},\"duration\":\"PT1M35S\",\"imagesByRatio\":[[{\"url\":{\"16x9\":\"https://cdn.nos.nl/image/2022/08/13/1.jpg\"},\"width\":1024,\"height\":576}]]},{\"type\":\"audio\",\"id\":2440402,\"title\":\"Audio bij artikel\",\"media\":{\"src\":\"https://cdn.nos.nl/audio/2440402.mp3\"}}]}}}}"
+}
+
+priv fn nosnl_page_html() -> str {
+    let payload: str = nosnl_next_data_json()
+    "<html><head><title>NOS</title><meta property=\"og:image\" content=\"https://cdn.nos.nl/image/og.jpg\"></head><body><script id=\"__NEXT_DATA__\" type=\"application/json\">${payload}</script></body></html>"
+}
+
+priv fn nosnl_video_data_json() -> str {
+    "{\"props\":{\"pageProps\":{\"data\":{\"id\":2452718,\"title\":\"Xi en Trudeau botsen voor de camera op G20-top: 'Je hebt gelekt'\",\"description\":\"Videobeschrijving\",\"keywords\":[\"Xi\",\"Trudeau\"],\"modifiedAt\":\"2022-11-17T08:16:28Z\",\"shareImageSrc\":\"https://cdn.nos.nl/image/2022/11/17/916155/1024x576a.jpg\",\"publishedAt\":\"2022-11-17T08:16:28Z\",\"categories\":[{\"label\":\"Buitenland\"}],\"video\":{\"type\":\"video\",\"id\":2452718,\"title\":\"Xi en Trudeau botsen voor de camera\",\"description\":\"Videobeschrijving\",\"source\":{\"url\":\"https://cdn.nos.nl/video/2452718/master.m3u8\"},\"duration\":\"01:35\",\"imagesByRatio\":[[{\"url\":\"https://cdn.nos.nl/image/2022/11/17/916155.jpg\",\"width\":1024,\"height\":576}]]}}}}}"
+}
+
+priv fn nosnl_stub_response(req: HttpRequest) -> HttpResponse {
+    let url: str = req.url.clone()
+    let body_text: str = if url.starts_with("https://nos.nl/artikel/2440409") {
+        nosnl_page_html()
+    } else if url.starts_with("https://nos.nl/video/2452718") {
+        let payload: str = nosnl_video_data_json()
+        "<html><body><script id=\"__NEXT_DATA__\" type=\"application/json\">${payload}</script></body></html>"
+    } else if url == "https://cdn.nos.nl/video/2440401/master.m3u8" || url == "https://cdn.nos.nl/video/2452718/master.m3u8" {
+        NOSNL_MASTER_M3U8.clone()
+    } else if url == "https://cdn.nos.nl/video/2440401/720p.m3u8" || url == "https://cdn.nos.nl/video/2452718/720p.m3u8" {
+        NOSNL_MEDIA_M3U8.clone()
+    } else {
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn nosnl_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = nosnl_stub_response(req)
+    r
+}
+
+layer NosnlTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        nosnl_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = nosnl_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = nosnl_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by NosnlTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by NosnlTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by NosnlTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "nosnl: URL matching" {
+    assert nosnl_suitable(NOSNL_ARTICLE_URL)
+    assert nosnl_suitable("https://nos.nl/nieuwsuur/artikel/2440353-verzakking-door-droogte-dreigt-tot-een-miljoen-kwetsbare-huizen")
+    assert nosnl_suitable(NOSNL_VIDEO_URL)
+    assert !nosnl_suitable("https://nos.nl/")
+    assert !nosnl_suitable("https://example.com/artikel/2440409-vannacht")
+}
+
+test "nosnl: metadata parser against canned payload" {
+    provide { std.sys.Host } {
+        let data: Json = parse_json_local(nosnl_next_data_json(), true, true)?
+        let props: Json = j_obj_get(data, "props") ?? Json.Null
+        let page_props: Json = j_obj_get(props, "pageProps") ?? Json.Null
+        let page_data: Json = j_obj_get(page_props, "data") ?? Json.Null
+        let info: Info = nosnl_info_from_data(page_data, nosnl_page_html())?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("2440409")
+        assert info.get_str("title") == .Some("Vannacht sliepen weer enkele honderden asielzoekers in Ter Apel buiten")
+        assert info.get_str("description") == .Some("Artikelbeschrijving")
+        assert info.get_i64("timestamp") == .Some(1660415784i64)
+        assert info.get_i64("modified_timestamp") == .Some(1660471973i64)
+        assert info.get_str("thumbnail") == .Some("https://cdn.nos.nl/image/2022/07/18/880346/1024x576a.jpg")
+        match info.get("tags") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                assert j_as_str(items[1].clone()) == .Some("Ter Apel")
+            },
+            _ => assert false,
+        }
+        match info.get("categories") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                assert j_as_str(items[0].clone()) == .Some("Regionaal nieuws")
+                assert j_as_str(items[1].clone()) == .Some("Binnenland")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "nosnl: extract article and video pages via canned HTTP" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), NosnlTestHttp } {
+        let info: Info = nosnl_extract(NOSNL_ARTICLE_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("2440409")
+        assert info.get_str("title") == .Some("Vannacht sliepen weer enkele honderden asielzoekers in Ter Apel buiten")
+        assert info.get_i64("timestamp") == .Some(1660415784i64)
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let v: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert v.get_str("_type") == .Some("video")
+                assert v.get_str("id") == .Some("2440401")
+                assert v.get_str("title") == .Some("Video bij artikel")
+                assert v.get_f64("duration") == .Some(95.0)
+                let fmt_list: Vec<Json> = match v.get("formats") {
+                    .Some(Json.List { items }) => items.clone(),
+                    _ => [],
+                }
+                assert fmt_list.len() == 1u64
+                let f0: Info = Info.from_json(fmt_list[0].clone()) ?? Info.new()
+                assert f0.get_str("url") == .Some("https://cdn.nos.nl/video/2440401/720p.m3u8")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                let thumb_list: Vec<Json> = match v.get("thumbnails") {
+                    .Some(Json.List { items }) => items.clone(),
+                    _ => [],
+                }
+                assert thumb_list.len() == 1u64
+                let t0: Info = Info.from_json(thumb_list[0].clone()) ?? Info.new()
+                assert t0.get_str("url") == .Some("https://cdn.nos.nl/image/2022/08/13/1.jpg")
+                assert t0.get_i64("width") == .Some(1024i64)
+                assert t0.get_i64("height") == .Some(576i64)
+                let a: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert a.get_str("_type") == .Some("video")
+                assert a.get_str("id") == .Some("2440402")
+                assert a.get_str("url") == .Some("https://cdn.nos.nl/audio/2440402.mp3")
+                assert a.get_str("ext") == .Some("mp3")
+            },
+            _ => assert false,
+        }
+
+        let video_info: Info = nosnl_extract(NOSNL_VIDEO_URL)?
+        assert video_info.get_str("_type") == .Some("playlist")
+        assert video_info.get_str("id") == .Some("2452718")
+        match video_info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let v: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert v.get_str("id") == .Some("2452718")
+                assert v.get_f64("duration") == .Some(95.0)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "nosnl: registry dispatch" {
+    match suitable_extractor(NOSNL_ARTICLE_URL) {
+        .Some(d) => assert d.ie_key == "NOSNLArticle",
+        .None => assert false,
+    }
+}
+

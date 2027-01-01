@@ -1,0 +1,122 @@
+namespace bdlp
+
+// Offline tests for the Alura extractor (pure helpers and a canned HTTP layer;
+// the upstream task URL returns HTTP 404 without an account, so no fixture replay dir).
+
+priv const ALURA_TASK_URL: str = "https://cursos.alura.com.br/course/clojure-mutabilidade-com-atoms-e-refs/task/60095"
+
+priv fn alura_task_html() -> str {
+    "<html><body><span class=\"task-body-header-title-text\">Referências, ref-set e alter</span></body></html>"
+}
+
+priv fn alura_video_json() -> str {
+    "[{\"mp4\":\"https://cdn.alura.com.br/videos/60095-hd.mp4\"},{\"mp4\":\"https://cdn.alura.com.br/videos/60095-sd.mp4\"}]"
+}
+
+priv fn alura_m3u8_hd() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nhttps://cdn.alura.com.br/videos/60095-hd.mp4\n"
+}
+
+priv fn alura_m3u8_sd() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=640x360\nhttps://cdn.alura.com.br/videos/60095-sd.mp4\n"
+}
+
+priv fn alura_stub_body(url: str) -> str {
+    if url.contains("/task/60095/video") {
+        return alura_video_json()
+    }
+    if url.ends_with("-hd.mp4") {
+        return alura_m3u8_hd()
+    }
+    if url.ends_with("-sd.mp4") {
+        return alura_m3u8_sd()
+    }
+    if url.starts_with("https://cursos.alura.com.br/course/") {
+        return alura_task_html()
+    }
+    ""
+}
+
+priv fn alura_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body: Vec<u8> = std.bytes.of_str(alura_stub_body(req.url.clone()))
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer AluraTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        alura_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = alura_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = alura_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by AluraTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by AluraTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by AluraTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "alura: URL matching" {
+    assert alura_suitable(ALURA_TASK_URL)
+    assert alura_suitable("https://cursos.alura.com.br/course/clojure-mutabilidade-com-atoms-e-refs/task/60098")
+    assert alura_suitable("https://alura.com.br/course/fundamentos-market-digital/task/55219")
+    assert !alura_suitable("https://cursos.alura.com.br/course/clojure-mutabilidade-com-atoms-e-refs")
+    assert !alura_suitable("https://example.com/course/x/task/1")
+}
+
+test "alura: pure parser helpers" {
+    assert alura_video_url("clojure-mutabilidade-com-atoms-e-refs", "60095") == "https://cursos.alura.com.br/course/clojure-mutabilidade-com-atoms-e-refs/task/60095/video"
+    assert alura_video_title(alura_task_html()) == .Some("Referências, ref-set e alter")
+    assert alura_video_title("<html></html>") == .None
+    assert alura_format_height("https://cdn.alura.com.br/videos/60095-hd.mp4", Option.None) == .Some(720i64)
+    assert alura_format_height("https://cdn.alura.com.br/videos/60095-sd.mp4", Option.None) == .Some(480i64)
+    assert alura_format_height("https://cdn.alura.com.br/videos/60095-hd.mp4", .Some(360i64)) == .Some(360i64)
+    assert alura_format_height("https://cdn.alura.com.br/videos/plain", Option.None) == .None
+    let video_dict: Json = parse_json_local(alura_video_json(), true, true)?
+    assert alura_json_truthy(video_dict)
+    assert !alura_json_truthy(parse_json_local("[]", true, true)?)
+}
+
+test "alura: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), AluraTestHttp } {
+        let info: Info = alura_extract(ALURA_TASK_URL)?
+        assert info.get_str("id") == .Some("60095")
+        assert info.get_str("title") == .Some("Referências, ref-set e alter")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_i64("height") == .Some(720i64)
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f1.get_i64("height") == .Some(360i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "alura: registry dispatch" {
+    match suitable_extractor(ALURA_TASK_URL) {
+        .Some(d) => assert d.ie_key == "Alura",
+        .None => assert false,
+    }
+    assert registry_suitable("Alura", "https://cursos.alura.com.br/course/fundamentos-market-digital/task/55219")
+    assert !registry_suitable("Alura", "https://example.com/course/x/task/1")
+}

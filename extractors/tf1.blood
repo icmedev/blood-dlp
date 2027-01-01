@@ -1,0 +1,137 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="TF1" name="TF1" suitable="tf1_suitable" extract="tf1_extract" valid_url="https?://(?:www\\.)?tf1\\.fr/[^/]+/(?P<program_slug>[^/]+)/videos/(?P<id>[^/?&#]+)\\.html"
+//
+// Port of yt_dlp/extractor/tf1.py (TF1IE).
+// Upstream tests: https://www.tf1.fr/tmc/quotidien-avec-yann-barthes/videos/quotidien-premiere-partie-11-juin-2019.html
+//                 https://www.tf1.fr/tmc/burger-quiz/videos/burger-quiz-du-19-aout-2023-s03-episode-21-85585666.html
+// www.tf1.fr answers HTTP 501 from this network; covered by canned-HTTP tests.
+// The result is a url_transparent entry for the `wat:<streamId>` extractor (WatIE is not
+// ported in this repository, so the transparent entry is returned unresolved).
+
+pub const TF1_IE_KEY: str = "TF1"
+pub const TF1_IE_NAME: str = "TF1"
+pub const TF1_VALID_URL: str = "https?://(?:www\\.)?tf1\\.fr/[^/]+/(?P<program_slug>[^/]+)/videos/(?P<id>[^/?&#]+)\\.html"
+pub const TF1_GRAPHQL_URL: str = "https://www.tf1.fr/graphql/web"
+pub const TF1_GRAPHQL_ID: str = "9b80783950b85247541dd1d851f9cc7fa36574af015621f853ab111a679ce26f"
+
+pub fn tf1_suitable(url: str) -> bool {
+    re_is_match(TF1_VALID_URL, url)
+}
+
+pub fn tf1_graphql_variables(program_slug: str, slug: str) -> str {
+    "{\"programSlug\": \"${program_slug}\", \"slug\": \"${slug}\"}"
+}
+
+priv fn tf1_json_int_opt(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { .. } => j_as_i64(v),
+        Json.Str { v } => ec_parse_i64_opt(v),
+        _ => Option.None,
+    }
+}
+
+priv fn tf1_jget_int(v: Json, key: str) -> Option<i64> {
+    match j_obj_get(v, key) {
+        .Some(x) => tf1_json_int_opt(x),
+        .None => Option.None,
+    }
+}
+
+// Pure extraction from the GraphQL `data.videoBySlug` payload; `tf1_extract` fetches it.
+pub fn tf1_extract_from_json(url: str, video: Json) -> Info fails { DlpError } {
+    let program_slug: str = re_text_named(TF1_VALID_URL, url.clone(), "program_slug") ?? ""
+    let slug: str = re_text_named(TF1_VALID_URL, url.clone(), "id") ?? ""
+    if program_slug.len() == 0u64 || slug.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let wat_id: str = match ec_jget_str(video.clone(), "streamId") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract streamId"),
+    }
+    let tags: Vec<Json> = []
+    for tag in ec_jget_list(video.clone(), "tags") ?? [] {
+        match ec_jget_str(tag, "label") {
+            .Some(label) => {
+                if label.len() > 0u64 {
+                    tags.push(Json.str(label))
+                }
+            },
+            .None => {},
+        }
+    }
+    let decoration: Json = match j_obj_get(video.clone(), "decoration") {
+        .Some(d) => {
+            if j_is_null(d.clone()) { Json.Null } else { d }
+        },
+        .None => Json.Null,
+    }
+    let thumbnails: Vec<Json> = []
+    let image: Json = match j_obj_get(decoration.clone(), "image") {
+        .Some(i) => i,
+        .None => Json.Null,
+    }
+    for source in ec_jget_list(image, "sources") ?? [] {
+        match ec_jget_str(source.clone(), "url") {
+            .Some(source_url) => {
+                if source_url.len() > 0u64 {
+                    let t: Info = Info.new()
+                    t.set("url", Json.str(source_url))
+                    info_set_opt_int(mut t, "width", tf1_jget_int(source, "width"))
+                    thumbnails.push(t.to_json())
+                }
+            },
+            .None => {},
+        }
+    }
+    let playing: Json = match j_obj_get(video.clone(), "publicPlayingInfos") {
+        .Some(p) => p,
+        .None => Json.Null,
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url_transparent"))
+    info_set_str(mut info, "id", wat_id.clone())
+    info_set_str(mut info, "url", "wat:${wat_id}")
+    info_set_opt_str(mut info, "title", ec_jget_str(video.clone(), "title"))
+    info.set("thumbnails", Json.list(thumbnails))
+    info_set_opt_str(mut info, "description", ec_jget_str(decoration.clone(), "description"))
+    let date: Option<str> = ec_jget_str(video.clone(), "date")
+    let timestamp: Option<i64> = match date {
+        .Some(d) => parse_iso8601_local(d),
+        .None => Option.None,
+    }
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info_set_opt_int(mut info, "duration", tf1_jget_int(playing, "duration"))
+    info.set("tags", Json.list(tags))
+    info_set_opt_str(mut info, "series", ec_jget_str(decoration, "programLabel"))
+    info_set_opt_int(mut info, "season_number", tf1_jget_int(video.clone(), "season"))
+    info_set_opt_int(mut info, "episode_number", tf1_jget_int(video, "episode"))
+    info
+}
+
+pub fn tf1_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !tf1_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let program_slug: str = re_text_named(TF1_VALID_URL, url.clone(), "program_slug") ?? ""
+    let slug: str = re_text_named(TF1_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(TF1_IE_KEY, TF1_IE_NAME)
+    let no_headers: Vec<(str, str)> = []
+    let query: Vec<(str, Option<str>)> = [
+        ("id", .Some(TF1_GRAPHQL_ID)),
+        ("variables", .Some(tf1_graphql_variables(program_slug, slug.clone()))),
+    ]
+    let payload: Json = match ie.download_json_full(TF1_GRAPHQL_URL, slug.clone(), "JSON metadata", Option.None, true, no_headers, query)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download JSON metadata"),
+    }
+    let data: Json = match j_obj_get(payload, "data") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video from GraphQL response"),
+    }
+    let video: Json = match j_obj_get(data, "videoBySlug") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video from GraphQL response"),
+    }
+    tf1_extract_from_json(url, video)?
+}

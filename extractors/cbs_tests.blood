@@ -1,0 +1,129 @@
+namespace bdlp
+
+// Offline tests for the ParamountPressExpress extractor (canned pages; the live site
+// redirects non-US requests to /location-not-allowed so no fixture was captured).
+
+priv const PPX_URL: str = "https://www.paramountpressexpress.com/cbs-entertainment/shows/survivor/video/?watch=pnzew7e2hx"
+priv const PPX_YT_URL: str = "https://www.paramountpressexpress.com/paramount-plus/yt-video/?watch=OX9wJWOcqck"
+priv const PPX_HTML: str = "<html><body><div id=\"vcbrightcoveplayer\" class=\"video-player\" data-account=\"6055873637001\" data-player=\"OtLKgXlO9F\" data-embed=\"default\"></div><script>var video_id = \"6322981580112\", token = \"abc.def-123\";</script></body></html>"
+
+priv fn ppx_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    if req.url.contains("watch=pnzew7e2hx") {
+        let body: Vec<u8> = std.bytes.of_str(PPX_HTML.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    fail DlpError.make(.Download, "unexpected request in ParamountPressExpress test: ${req.url}")
+}
+
+layer PPXTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        ppx_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = ppx_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = ppx_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by PPXTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by PPXTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by PPXTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "cbs: URL matching" {
+    assert paramount_press_express_suitable(PPX_URL)
+    assert paramount_press_express_suitable("https://www.paramountpressexpress.com/cbs-entertainment/video/?watch=2s5eh8kppc")
+    assert paramount_press_express_suitable(PPX_YT_URL)
+    assert paramount_press_express_suitable("https://www.paramountpressexpress.com/showtime/yt-video/?watch=_ljssSoDLkw")
+    assert !paramount_press_express_suitable("https://www.paramountpressexpress.com/cbs-entertainment/shows/survivor/")
+    assert !paramount_press_express_suitable("https://example.com/video/?watch=pnzew7e2hx")
+}
+
+test "cbs: extract_from_html returns smuggled BrightcoveNew url result" {
+    provide { std.sys.Host } {
+        let info: Info = paramount_press_express_extract_from_html(PPX_URL, PPX_HTML)?
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("ie_key") == .Some("BrightcoveNew")
+        let raw_url: str = info.get_str("url") ?? ""
+        let parts: (str, Option<Json>) = unsmuggle_url(raw_url)
+        assert parts.0 == "https://players.brightcove.net/6055873637001/OtLKgXlO9F_default/index.html?videoId=6322981580112"
+        match parts.1 {
+            .Some(data) => assert ec_jget_str(data, "token") == .Some("abc.def-123"),
+            .None => assert false,
+        }
+    }
+}
+
+test "cbs: player attributes override the defaults" {
+    provide { std.sys.Host } {
+        let html: str = "<div id=\"vcbrightcoveplayer\" data-account=\"111\" data-player=\"MyPlayer\" data-embed=\"stage\"></div><script>var video_id = \"6323036027112\", token = \"tok_1\";</script>"
+        let info: Info = paramount_press_express_extract_from_html("https://www.paramountpressexpress.com/cbs-entertainment/video/?watch=2s5eh8kppc", html)?
+        let parts: (str, Option<Json>) = unsmuggle_url(info.get_str("url") ?? "")
+        assert parts.0 == "https://players.brightcove.net/111/MyPlayer_stage/index.html?videoId=6323036027112"
+
+        let html_defaults: str = "<html><script>var video_id = \"6323036027112\", token = \"tok_2\";</script></html>"
+        let info2: Info = paramount_press_express_extract_from_html("https://www.paramountpressexpress.com/cbs-entertainment/video/?watch=2s5eh8kppc", html_defaults)?
+        let parts2: (str, Option<Json>) = unsmuggle_url(info2.get_str("url") ?? "")
+        assert parts2.0 == "https://players.brightcove.net/6055873637001/OtLKgXlO9F_default/index.html?videoId=6323036027112"
+    }
+}
+
+test "cbs: yt-video urls return a Youtube url result" {
+    provide { std.sys.Host } {
+        let info: Info = paramount_press_express_extract_from_html(PPX_YT_URL, "<html></html>")?
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("ie_key") == .Some("Youtube")
+        assert info.get_str("url") == .Some("OX9wJWOcqck")
+    }
+}
+
+test "cbs: missing video id or token fails with extractor error" {
+    provide { std.sys.Host } {
+        let no_id: bool = try {
+            let _ = paramount_press_express_extract_from_html(PPX_URL, "<html><script>token = \"x\";</script></html>")?
+            false
+        } catch {
+            DlpError { kind: .Extractor, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert no_id
+        let no_token: bool = try {
+            let _ = paramount_press_express_extract_from_html(PPX_URL, "<html><script>var video_id = \"123\",</script></html>")?
+            false
+        } catch {
+            DlpError { kind: .Extractor, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert no_token
+    }
+}
+
+test "cbs: extract via canned HTTP layer and registry dispatch" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), PPXTestHttp } {
+        let info: Info = paramount_press_express_extract(PPX_URL)?
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("ie_key") == .Some("BrightcoveNew")
+        let parts: (str, Option<Json>) = unsmuggle_url(info.get_str("url") ?? "")
+        assert parts.0 == "https://players.brightcove.net/6055873637001/OtLKgXlO9F_default/index.html?videoId=6322981580112"
+        match suitable_extractor(PPX_URL) {
+            .Some(d) => assert d.ie_key == "ParamountPressExpress",
+            .None => assert false,
+        }
+    }
+}

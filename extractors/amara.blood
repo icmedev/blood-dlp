@@ -1,0 +1,114 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Amara" name="Amara" suitable="amara_suitable" extract="amara_extract" valid_url="https?://(?:www\\.)?amara\\.org/(?:\\w+/)?videos/(?P<id>\\w+)"
+//
+// Port of yt_dlp/extractor/amara.py (AmaraIE).
+// Upstream test: https://amara.org/en/videos/s8KL7I3jLmh6/info/the-danger-of-a-single-story/
+// The Amara API returns the subtitle languages and the first URL in `all_urls`; when that URL
+// is a YouTube or Vimeo link the result is a `url_transparent` handoff to that extractor.
+
+pub const AMARA_IE_KEY: str = "Amara"
+pub const AMARA_IE_NAME: str = "Amara"
+pub const AMARA_VALID_URL: str = "https?://(?:www\\.)?amara\\.org/(?:\\w+/)?videos/(?P<id>\\w+)"
+pub const AMARA_VIMEO_VALID_URL: str = "https?://(?:(?:www|player)\\.)?vimeo\\.com/(?:[^?#]*/)?(?P<id>\\d+)(?:[?#].*)?$"
+
+pub fn amara_suitable(url: str) -> bool {
+    re_is_match(AMARA_VALID_URL, url)
+}
+
+pub fn amara_vimeo_suitable(url: str) -> bool {
+    re_is_match(AMARA_VIMEO_VALID_URL, url)
+}
+
+pub fn amara_subtitles_url(subtitles_uri: str, format: str) -> str {
+    update_url_query(subtitles_uri, [("format", format.clone())])
+}
+
+pub fn amara_extract_from_json(video_id: str, meta: Json) -> Info fails { DlpError } {
+    let title: str = match ec_jget_str(meta.clone(), "title") {
+        .Some(t) => t,
+        .None => fail DlpError.make(.Extractor, "Unable to extract title"),
+    }
+    let all_urls: Vec<Json> = ec_jget_list(meta.clone(), "all_urls") ?? []
+    if all_urls.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract video URL")
+    }
+    let video_url: str = match j_as_str(all_urls[0].clone()) {
+        .Some(u) => u,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video URL"),
+    }
+    let subtitles: Info = Info.new()
+    let languages: Vec<Json> = ec_jget_list(meta.clone(), "languages") ?? []
+    for language in languages {
+        let subtitles_uri: str = ec_jget_str(language.clone(), "subtitles_uri") ?? ""
+        let published: bool = match j_obj_get(language.clone(), "published") {
+            .Some(v) => ec_json_truthy(v),
+            .None => false,
+        }
+        if subtitles_uri.len() == 0u64 || !published {
+            continue
+        }
+        let code: str = match ec_jget_str(language, "code") {
+            .Some(c) => if c.len() > 0u64 { c } else { "en" },
+            .None => "en",
+        }
+        let existing: Vec<Json> = match subtitles.get(code.clone()) {
+            .Some(Json.List { items }) => items,
+            _ => [],
+        }
+        for fmt in ["json", "srt", "vtt"] {
+            let sub: Info = Info.new()
+            sub.set("ext", Json.str(fmt.clone()))
+            sub.set("url", Json.str(amara_subtitles_url(subtitles_uri.clone(), fmt.clone())))
+            existing.push(sub.to_json())
+        }
+        subtitles.set(code, Json.list(existing))
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "url", video_url.clone())
+    info_set_str(mut info, "id", video_id)
+    info.set("subtitles", subtitles.to_json())
+    info_set_str(mut info, "title", title)
+    match ec_jget_str(meta.clone(), "description") {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => info_set_null(mut info, "description"),
+    }
+    match ec_jget_str(meta.clone(), "thumbnail") {
+        .Some(t) => info_set_str(mut info, "thumbnail", t),
+        .None => info_set_null(mut info, "thumbnail"),
+    }
+    match j_obj_get(meta.clone(), "duration") {
+        .Some(v) => info_set_opt_int(mut info, "duration", json_int_or_none(v)),
+        .None => info_set_null(mut info, "duration"),
+    }
+    match ec_jget_str(meta.clone(), "created") {
+        .Some(created) => info_set_opt_int(mut info, "timestamp", parse_iso8601_local(created)),
+        .None => info_set_null(mut info, "timestamp"),
+    }
+    if youtube_ie_suitable(video_url.clone()) {
+        info.set("_type", Json.str("url_transparent"))
+        info.set("ie_key", Json.str("Youtube"))
+    } else if amara_vimeo_suitable(video_url.clone()) {
+        info.set("_type", Json.str("url_transparent"))
+        info.set("ie_key", Json.str("Vimeo"))
+    }
+    info
+}
+
+pub fn amara_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !amara_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(AMARA_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(AMARA_IE_KEY, AMARA_IE_NAME)
+    let no_headers: Vec<(str, str)> = []
+    let query: Vec<(str, Option<str>)> = [("format", .Some("json"))]
+    let meta: Json = match ie.download_json_full("https://amara.org/api/videos/$video_id/", video_id.clone(), "JSON metadata", Option.None, true, no_headers, query)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download JSON metadata"),
+    }
+    amara_extract_from_json(video_id, meta)?
+}

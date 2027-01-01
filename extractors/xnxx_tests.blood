@@ -1,0 +1,135 @@
+namespace bdlp
+
+// Offline tests for the XNXX extractor. www.xnxx.com does not resolve from this network
+// (capture failed), so these tests use canned HTTP responses.
+
+priv const XNXX_URL: str = "http://www.xnxx.com/video-55awb78/skyrim_test_video"
+
+priv fn xnxx_page() -> str {
+    "<html><head><meta property=\"og:title\" content=\"Skyrim Test Video\"><meta property=\"og:image\" content=\"https://img.xnxx.com/thumb.jpg\"><meta property=\"og:duration\" content=\"469\"></head><body><span id=\"nb-views-number\">1,234,567</span><script>setVideoUrlLow('https://cdn.xnxx.com/video-low.mp4');setVideoUrlHigh('https://cdn.xnxx.com/video-high.mp4');setVideoHLS('https://cdn.xnxx.com/hls.m3u8');</script></body></html>"
+}
+
+priv fn xnxx_fallback_page() -> str {
+    "<html><head><meta property=\"og:duration\" content=\"120\"></head><body><script>setVideoTitle(\"Fallback Title\");setThumbUrl('https://img.xnxx.com/fallback.jpg');setVideoUrlHigh(\"https://cdn.xnxx.com/only.mp4\");</script></body></html>"
+}
+
+priv fn xnxx_m3u8() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720\nchunk.m3u8\n"
+}
+
+priv fn xnxx_stub_response(req: HttpRequest) -> HttpResponse {
+    let url: str = req.url.clone()
+    let body_text: str = if url.starts_with("https://cdn.xnxx.com/hls.m3u8") {
+        xnxx_m3u8()
+    } else if url.starts_with("http://www.xnxx.com/video-55awb78") {
+        xnxx_page()
+    } else if url.starts_with("http://www.xnxx.com/video-fallback") {
+        xnxx_fallback_page()
+    } else {
+        ""
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn xnxx_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = xnxx_stub_response(req)
+    r
+}
+
+layer XnxxTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        xnxx_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = xnxx_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = xnxx_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by XnxxTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by XnxxTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by XnxxTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "xnxx: URL matching" {
+    assert xnxx_suitable("http://www.xnxx.com/video-55awb78/skyrim_test_video")
+    assert xnxx_suitable("http://video.xnxx.com/video1135332/lida_naked_funny_actress_5_")
+    assert xnxx_suitable("http://www.xnxx.com/video-55awb78/")
+    assert xnxx_suitable("http://www.xnxx3.com/video-55awb78/")
+    assert !xnxx_suitable("https://example.com/video-55awb78/")
+    assert !xnxx_suitable("https://www.xnxx.com/")
+}
+
+test "xnxx: parser against canned page" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), XnxxTestHttp } {
+        let info: Info = xnxx_extract_from_html(XNXX_URL, xnxx_page())?
+        assert info.get_str("id") == .Some("55awb78")
+        assert info.get_str("title") == .Some("Skyrim Test Video")
+        assert info.get_str("thumbnail") == .Some("https://img.xnxx.com/thumb.jpg")
+        assert info.get_i64("duration") == .Some(469i64)
+        assert info.get_i64("view_count") == .Some(1234567i64)
+        assert info.get_i64("age_limit") == .Some(18i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                let f2: Info = Info.from_json(items[2].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("low")
+                assert f0.get_i64("quality") == .Some(-1i64)
+                assert f1.get_str("format_id") == .Some("high")
+                assert f1.get_i64("quality") == .Some(0i64)
+                assert f2.get_str("protocol") == .Some("m3u8_native")
+                assert f2.get_i64("quality") == .Some(1i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "xnxx: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), XnxxTestHttp } {
+        let info: Info = xnxx_extract(XNXX_URL)?
+        assert info.get_str("title") == .Some("Skyrim Test Video")
+        assert info.get_i64("view_count") == .Some(1234567i64)
+
+        let fb: Info = xnxx_extract("http://www.xnxx.com/video-fallback/")?
+        assert fb.get_str("id") == .Some("fallback")
+        assert fb.get_str("title") == .Some("Fallback Title")
+        assert fb.get_str("thumbnail") == .Some("https://img.xnxx.com/fallback.jpg")
+        assert fb.get_i64("duration") == .Some(120i64)
+        match fb.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("url") == .Some("https://cdn.xnxx.com/only.mp4")
+                assert f0.get_str("format_id") == .Some("high")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "xnxx: registry dispatch" {
+    match suitable_extractor(XNXX_URL) {
+        .Some(d) => assert d.ie_key == "XNXX",
+        .None => assert false,
+    }
+}

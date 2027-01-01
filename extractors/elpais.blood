@@ -1,0 +1,129 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="ElPais" name="ElPais" suitable="elpais_suitable" extract="elpais_extract" valid_url="https?://(?:[^.]+\\.)?elpais\\.com/.*/(?P<id>[^/#?]+)\\.html(?:$|[?#])"
+//
+// Port of yt_dlp/extractor/elpais.py (ElPaisIE).
+// Upstream tests: http://elpais.com/elpais/2017/01/26/ciencia/1485456786_417876.html and the
+// video-article variants. The legacy pages no longer carry `var url_cache`, so this port is
+// covered by canned-HTML unit tests rather than a captured fixture.
+
+pub const ELPAIS_IE_KEY: str = "ElPais"
+pub const ELPAIS_IE_NAME: str = "ElPais"
+pub const ELPAIS_VALID_URL: str = "https?://(?:[^.]+\\.)?elpais\\.com/.*/(?P<id>[^/#?]+)\\.html(?:$|[?#])"
+
+pub fn elpais_suitable(url: str) -> bool {
+    re_is_match(ELPAIS_VALID_URL, url)
+}
+
+priv fn elpais_trim_or_none(s: str) -> Option<str> {
+    let t: str = s.trim().clone()
+    if t.len() > 0u64 { .Some(t) } else { Option.None }
+}
+
+// Pure extraction of the fields shared by both article layouts.
+pub fn elpais_build_info(url: str, webpage: str, prefix: str, video_suffix: str) -> Info fails { DlpError } {
+    let video_id: str = re_text_named(ELPAIS_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ELPAIS_IE_KEY, ELPAIS_IE_NAME)
+    let video_url: str = "$prefix$video_suffix"
+    let thumbnail_suffix: Option<str> = ie.search_regex("(?:URLMediaStill|urlFotogramaFijo_\\d+)\\s*=\\s*url_cache\\s*\\+\\s*'([^']+)'", webpage.clone(), "thumbnail URL", Option.None, false)?
+    let thumbnail: Option<str> = match thumbnail_suffix {
+        .Some(suffix) => {
+            let joined: str = "$prefix$suffix"
+            if joined.len() > 0u64 { .Some(joined) } else { ie.og_search_thumbnail(webpage.clone(), Option.None, false)? }
+        },
+        .None => ie.og_search_thumbnail(webpage.clone(), Option.None, false)?,
+    }
+    let title_patterns: Vec<str> = [
+        "tituloVideo\\s*=\\s*'([^']+)'",
+        "<h2 class=\"entry-header entry-title.*?>(.*?)</h2>",
+        "<h1[^>]+class=\"titulo\"[^>]*>([^<]+)",
+    ]
+    let title_found: Option<str> = Option.None
+    for pat in title_patterns {
+        if title_found is .Some(_) {
+            continue
+        }
+        match ie.html_search_regex(pat.clone(), webpage.clone(), "title", Option.None, false)? {
+            .Some(t) => if t.len() > 0u64 { title_found = .Some(t) },
+            .None => {},
+        }
+    }
+    let title: Option<str> = match title_found {
+        .Some(t) => .Some(t),
+        .None => ie.og_search_title(webpage.clone(), Option.None, false)?,
+    }
+    let date_regex: Option<str> = ie.search_regex("<p class=\"date-header date-int updated\"\\s+title=\"([^\"]+)\">", webpage.clone(), "upload date", Option.None, false)?
+    let date_raw: Option<str> = match date_regex {
+        .Some(d) => if d.len() > 0u64 { .Some(d) } else { ie.html_search_meta("datePublished", webpage.clone(), Option.None, true)? },
+        .None => ie.html_search_meta("datePublished", webpage.clone(), Option.None, true)?,
+    }
+    let upload_date: Option<str> = match date_raw {
+        .Some(d) => unified_strdate(d),
+        .None => Option.None,
+    }
+    let description: Option<str> = ie.og_search_description(webpage.clone(), Option.None, false)?
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "url", video_url)
+    info_set_opt_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info_set_opt_str(mut info, "upload_date", upload_date)
+    info
+}
+
+// Pure extraction for the layout that embeds the video suffix directly in the page.
+pub fn elpais_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(ELPAIS_IE_KEY, ELPAIS_IE_NAME)
+    let prefix: str = match ie.html_search_regex("var\\s+url_cache\\s*=\\s*\"([^\"]+)\";", webpage.clone(), "URL prefix", Option.None, true)? {
+        .Some(p) => p,
+        .None => fail DlpError.make(.Extractor, "Unable to extract URL prefix"),
+    }
+    let video_suffix: str = match ie.search_regex("(?:URLMediaFile|urlVideo_\\d+)\\s*=\\s*url_cache\\s*\\+\\s*'([^']+)'", webpage.clone(), "video URL", Option.None, true)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video URL"),
+    }
+    elpais_build_info(url, webpage, prefix, video_suffix)?
+}
+
+pub fn elpais_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !elpais_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(ELPAIS_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(ELPAIS_IE_KEY, ELPAIS_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    let prefix: str = match ie.html_search_regex("var\\s+url_cache\\s*=\\s*\"([^\"]+)\";", webpage.clone(), "URL prefix", Option.None, true)? {
+        .Some(p) => p,
+        .None => fail DlpError.make(.Extractor, "Unable to extract URL prefix"),
+    }
+    let id_multimedia: Option<str> = ie.search_regex("id_multimedia\\s*=\\s*'([^']+)'", webpage.clone(), "ID multimedia", Option.None, false)?
+    match id_multimedia {
+        .Some(idm) => {
+            if idm.len() == 0u64 {
+                let video_suffix: str = match ie.search_regex("(?:URLMediaFile|urlVideo_\\d+)\\s*=\\s*url_cache\\s*\\+\\s*'([^']+)'", webpage.clone(), "video URL", Option.None, true)? {
+                    .Some(v) => v,
+                    .None => fail DlpError.make(.Extractor, "Unable to extract video URL"),
+                }
+                return elpais_build_info(url, webpage, prefix, video_suffix)?
+            }
+            let json_url: str = "http://elpais.com/vdpep/1/?pepid=$idm"
+            let url_info: Json = ie.download_json(json_url, video_id, "JSON metadata", .Some("strip_jsonp"))?
+            let video_suffix: str = match ec_jget_str(url_info, "mp4") {
+                .Some(v) => v,
+                .None => fail DlpError.make(.Extractor, "Unable to extract video URL"),
+            }
+            elpais_build_info(url, webpage, prefix, video_suffix)?
+        },
+        .None => {
+            let video_suffix: str = match ie.search_regex("(?:URLMediaFile|urlVideo_\\d+)\\s*=\\s*url_cache\\s*\\+\\s*'([^']+)'", webpage.clone(), "video URL", Option.None, true)? {
+                .Some(v) => v,
+                .None => fail DlpError.make(.Extractor, "Unable to extract video URL"),
+            }
+            elpais_build_info(url, webpage, prefix, video_suffix)?
+        },
+    }
+}

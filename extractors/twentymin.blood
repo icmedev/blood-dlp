@@ -1,0 +1,71 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="TwentyMinuten" name="20min" suitable="twentymin_suitable" extract="twentymin_extract" valid_url="https?://(?:www\\.)?20min\\.ch/(?:videotv/*\\?.*?\\bvid=|videoplayer/videoplayer\\.html\\?.*?\\bvideoId@)(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/twentymin.py (TwentyMinutenIE; upstream marks it _WORKING = False).
+// Upstream test: http://www.20min.ch/videotv/?vid=469148&cid=2
+// api.20min.ch answers 404, so no fixture was captured.
+
+pub const TWENTYMIN_IE_KEY: str = "TwentyMinuten"
+pub const TWENTYMIN_IE_NAME: str = "20min"
+pub const TWENTYMIN_VALID_URL: str = "https?://(?:www\\.)?20min\\.ch/(?:videotv/*\\?.*?\\bvid=|videoplayer/videoplayer\\.html\\?.*?\\bvideoId@)(?P<id>\\d+)"
+
+pub fn twentymin_suitable(url: str) -> bool {
+    re_is_match(TWENTYMIN_VALID_URL, url)
+}
+
+pub fn twentymin_extract_from_json(url: str, data: Json) -> Info fails { DlpError } {
+    let video_id: str = re_text_named(TWENTYMIN_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video: Json = match j_obj_get(data, "content") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract content"),
+    }
+    let title: str = match ec_jget_str(video.clone(), "title") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract title"),
+    }
+    let formats: Vec<Json> = []
+    let sd: Info = Info.new()
+    sd.set("format_id", Json.str("sd"))
+    sd.set("url", Json.str("http://podcast.20min-tv.ch/podcast/20min/${video_id}.mp4"))
+    sd.set("quality", Json.int(0i64))
+    formats.push(sd.to_json())
+    let hd: Info = Info.new()
+    hd.set("format_id", Json.str("hd"))
+    hd.set("url", Json.str("http://podcast.20min-tv.ch/podcast/20min/${video_id}h.mp4"))
+    hd.set("quality", Json.int(1i64))
+    formats.push(hd.to_json())
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    match ec_jget_str(video.clone(), "lead") {
+        .Some(v) => info_set_str(mut info, "description", v),
+        .None => {},
+    }
+    match ec_jget_str(video.clone(), "thumbnail") {
+        .Some(v) => info_set_str(mut info, "thumbnail", v),
+        .None => {},
+    }
+    match j_obj_get(video, "communityobject") {
+        .Some(co) => {
+            info_set_opt_int(mut info, "like_count", jget_i64(co.clone(), "thumbs_up"))
+            info_set_opt_int(mut info, "dislike_count", jget_i64(co, "thumbs_down"))
+        },
+        .None => {},
+    }
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn twentymin_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !twentymin_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(TWENTYMIN_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(TWENTYMIN_IE_KEY, TWENTYMIN_IE_NAME)
+    let data: Json = ie.download_json("http://api.20min.ch/video/${video_id}/show", video_id, "JSON metadata", Option.None)?
+    twentymin_extract_from_json(url, data)?
+}

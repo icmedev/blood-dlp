@@ -1,0 +1,66 @@
+namespace bdlp
+
+// Offline tests for the Mux extractor (fixture: fixtures/extractors/mux/).
+
+priv const MUX_URL: str = "https://player.mux.com/OCtRWZiZqKvLbnZ32WSEYiGNvHdAmB01j"
+
+test "mux: URL matching" {
+    assert mux_suitable(MUX_URL)
+    assert mux_suitable("https://stream.new/v/OCtRWZiZqKvLbnZ32WSEYiGNvHdAmB01j/embed")
+    assert mux_suitable("https://player.mux.com/abc123?playback-token=xyz")
+    assert !mux_suitable("https://example.com/v/abc123")
+    assert !mux_suitable("https://stream.mux.com/OCtRWZiZqKvLbnZ32WSEYiGNvHdAmB01j.m3u8")
+}
+
+test "mux: playback token extraction" {
+    assert mux_playback_token("https://player.mux.com/abc123?playback-token=tok123") == .Some("tok123")
+    assert mux_playback_token("https://player.mux.com/abc123?foo=1&playback-token=tok123&bar=2") == .Some("tok123")
+    assert mux_playback_token("https://player.mux.com/abc123") == .None
+}
+
+test "mux: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/mux") } {
+        let info: Info = mux_extract(MUX_URL)?
+        assert info.get_str("id") == .Some("OCtRWZiZqKvLbnZ32WSEYiGNvHdAmB01j")
+        assert info.get_str("title") == .Some("OCtRWZiZqKvLbnZ32WSEYiGNvHdAmB01j")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 4u64
+                let ids: Vec<str> = []
+                let found_270: bool = false
+                let found_1080: bool = false
+                for item in items {
+                    let f: Info = Info.from_json(item.clone()) ?? Info.new()
+                    let fid: str = f.get_str("format_id") ?? ""
+                    ids.push(fid.clone())
+                    if fid == "595" {
+                        assert f.get_i64("height") == .Some(270i64)
+                        assert f.get_str("protocol") == .Some("m3u8_native")
+                        found_270 = true
+                    }
+                    if fid == "4259" {
+                        assert f.get_i64("height") == .Some(1080i64)
+                        assert f.get_i64("width") == .Some(1920i64)
+                        found_1080 = true
+                    }
+                }
+                assert found_270
+                assert found_1080
+                assert ids.contains("1152")
+                assert ids.contains("2340")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "mux: registry dispatch" {
+    match suitable_extractor(MUX_URL) {
+        .Some(d) => assert d.ie_key == "Mux",
+        .None => assert false,
+    }
+    match suitable_extractor("https://example.com/v/abc123") {
+        .Some(d) => assert d.ie_key != "Mux",
+        .None => assert true,
+    }
+}

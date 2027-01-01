@@ -1,0 +1,91 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="GameSpot" name="GameSpot" suitable="gamespot_suitable" extract="gamespot_extract" valid_url="https?://(?:www\\.)?gamespot\\.com/(?:video|article|review)s/(?:[^/]+/\\d+-|embed/)(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/gamespot.py (GameSpotIE).
+// Upstream test: http://www.gamespot.com/videos/the-witcher-3-wild-hunt-xbox-one-now-playing/2300-6424837/
+// Parses the data-video attribute JSON and builds HLS + HTTP formats from adaptive_stream, plus DASH from adaptive_dash.
+
+pub const GAMESPOT_IE_KEY: str = "GameSpot"
+pub const GAMESPOT_IE_NAME: str = "GameSpot"
+pub const GAMESPOT_VALID_URL: str = "https?://(?:www\\.)?gamespot\\.com/(?:video|article|review)s/(?:[^/]+/\\d+-|embed/)(?P<id>\\d+)"
+
+pub fn gamespot_suitable(url: str) -> bool {
+    re_is_match(GAMESPOT_VALID_URL, url)
+}
+
+pub fn gamespot_extract_from_html(url: str, webpage: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(GAMESPOT_IE_KEY, GAMESPOT_IE_NAME)
+    let page_id: str = re_text_named(GAMESPOT_VALID_URL, url.clone(), "id") ?? ""
+    let data_raw: str = ie.html_search_regex("data-video=[\"'](\\{.*?\\})[\"']", webpage.clone(), "video data", Option.None, true)? ?? ""
+    let data_video: Json = parse_json_local(data_raw, true, true)?
+    let title: str = url_percent_decode(ec_jget_str(data_video.clone(), "title") ?? "", false)
+    let streams: Json = match j_obj_get(data_video.clone(), "videoStreams") {
+        .Some(s) => s,
+        .None => Json.Null,
+    }
+    let formats: Vec<Json> = []
+    match ec_jget_str(streams.clone(), "adaptive_stream") {
+        .Some(m3u8_url) => {
+            if m3u8_url.len() > 0u64 {
+                let m3u8_formats: Vec<Info> = ie.extract_m3u8_formats_opts(m3u8_url.clone(), page_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, false, [], [])?
+                for f in m3u8_formats {
+                    formats.push(f.to_json())
+                    let http_f: Info = info_remove(f.clone(), "manifest_url")
+                    let fid: str = f.get_str("format_id") ?? ""
+                    let furl: str = f.get_str("url") ?? ""
+                    http_f.set("format_id", Json.str(fid.replace("hls-", "http-")))
+                    http_f.set("protocol", Json.str("http"))
+                    http_f.set("url", Json.str(furl.replace(".m3u8", ".mp4")))
+                    formats.push(http_f.to_json())
+                }
+            }
+        },
+        .None => {},
+    }
+    match ec_jget_str(streams.clone(), "adaptive_dash") {
+        .Some(mpd_url) => {
+            if mpd_url.len() > 0u64 {
+                let mpd_formats: Vec<Info> = ie.extract_mpd_formats_opts(mpd_url.clone(), page_id.clone(), .Some("dash"), false, [], [])?
+                for f in mpd_formats {
+                    formats.push(f.to_json())
+                }
+            }
+        },
+        .None => {},
+    }
+    let guid: Option<str> = ec_jget_str(data_video.clone(), "guid")
+    let out_id: str = match guid {
+        .Some(g) => if g.len() > 0u64 { g } else { page_id.clone() },
+        .None => page_id.clone(),
+    }
+    let description: Option<str> = ie.html_search_meta("description", webpage.clone(), Option.None, false)?
+    let thumbnail: Option<str> = ie.og_search_thumbnail(webpage.clone(), Option.None, false)?
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", out_id)
+    info_set_str(mut info, "display_id", page_id)
+    info_set_str(mut info, "title", title)
+    info.set("formats", Json.list(formats))
+    match description {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => {},
+    }
+    match thumbnail {
+        .Some(t) => info_set_str(mut info, "thumbnail", t),
+        .None => {},
+    }
+    info
+}
+
+pub fn gamespot_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !gamespot_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let page_id: str = re_text_named(GAMESPOT_VALID_URL, url.clone(), "id") ?? ""
+    if page_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(GAMESPOT_IE_KEY, GAMESPOT_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), page_id, "webpage")?
+    gamespot_extract_from_html(url, webpage)?
+}

@@ -1,0 +1,294 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="YahooJapanNews" name="yahoo:japannews" suitable="yahoo_japannews_suitable" extract="yahoo_japannews_extract" valid_url="https?://news\\.yahoo\\.co\\.jp/(?:articles|feature)/(?P<id>[a-zA-Z0-9]+)"
+//
+// Port of yt_dlp/extractor/yahoo.py (YahooJapanNewsIE).
+// Upstream test: https://news.yahoo.co.jp/articles/d82f48450dafc8496a62c13dab907b7a9431d7e0
+// Reads `__PRELOADED_STATE__` from the article page, fetches the video metadata from
+// feapi-yvpub.yahooapis.jp and expands the HLS manifests in the response.
+
+pub const YAHOO_JAPANNEWS_IE_KEY: str = "YahooJapanNews"
+pub const YAHOO_JAPANNEWS_IE_NAME: str = "yahoo:japannews"
+pub const YAHOO_JAPANNEWS_VALID_URL: str = "https?://news\\.yahoo\\.co\\.jp/(?:articles|feature)/(?P<id>[a-zA-Z0-9]+)"
+pub const YAHOO_JAPANNEWS_HOST: str = "news.yahoo.co.jp"
+pub const YAHOO_JAPANNEWS_APPID: str = "dj0zaiZpPVZMTVFJR0FwZWpiMyZzPWNvbnN1bWVyc2VjcmV0Jng9YjU-"
+
+pub fn yahoo_japannews_suitable(url: str) -> bool {
+    re_is_match(YAHOO_JAPANNEWS_VALID_URL, url)
+}
+
+priv fn yj_nonempty(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => if s.len() > 0u64 { .Some(s.clone()) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+// First integer `vid` found in `articleDetail.paragraphs[].objectItems[].video`.
+pub fn yahoo_japannews_content_id(state: Json) -> Option<i64> {
+    match j_obj_get(state.clone(), "articleDetail") {
+        .Some(article) => match ec_jget_list(article.clone(), "paragraphs") {
+            .Some(paragraphs) => {
+                for paragraph in paragraphs {
+                    match ec_jget_list(paragraph.clone(), "objectItems") {
+                        .Some(items) => {
+                            for item in items {
+                                match j_obj_get(item.clone(), "video") {
+                                    .Some(video) => match jget_i64(video, "vid") {
+                                        .Some(vid) => return .Some(vid),
+                                        .None => {},
+                                    },
+                                    .None => {},
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                Option.None
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn yahoo_japannews_space_id(state: Json) -> Option<str> {
+    match j_obj_get(state.clone(), "pageData") {
+        .Some(page_data) => yj_nonempty(ec_jget_str(page_data, "spaceId")),
+        .None => Option.None,
+    }
+}
+
+pub fn yahoo_japannews_ak(space_id: Option<str>) -> str {
+    match space_id {
+        .Some(s) => std.enc.hex_str(std.crypto.md5("${s}_${YAHOO_JAPANNEWS_HOST}")),
+        .None => "",
+    }
+}
+
+pub fn yahoo_japannews_title(state: Json, webpage: str) -> Option<str> fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(YAHOO_JAPANNEWS_IE_KEY, YAHOO_JAPANNEWS_IE_NAME)
+    let headline: Option<str> = match j_obj_get(state.clone(), "articleDetail") {
+        .Some(article) => yj_nonempty(ec_jget_str(article, "headline")),
+        .None => Option.None,
+    }
+    match headline {
+        .Some(t) => return .Some(t),
+        .None => {},
+    }
+    let page_title: Option<str> = match j_obj_get(state.clone(), "pageData") {
+        .Some(page_data) => match j_obj_get(page_data, "pageParam") {
+            .Some(page_param) => yj_nonempty(ec_jget_str(page_param, "title")),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    match page_title {
+        .Some(t) => return .Some(t),
+        .None => {},
+    }
+    let meta: Option<str> = ie.html_search_meta_any(["og:title".clone(), "twitter:title".clone()], webpage.clone(), Option.None, false)?
+    match yj_nonempty(meta) {
+        .Some(t) => .Some(t),
+        .None => yj_nonempty(ie.html_extract_title(webpage)),
+    }
+}
+
+pub fn yahoo_japannews_description(state: Json, webpage: str) -> Option<str> fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(YAHOO_JAPANNEWS_IE_KEY, YAHOO_JAPANNEWS_IE_NAME)
+    let from_state: Option<str> = match j_obj_get(state.clone(), "pageData") {
+        .Some(page_data) => yj_nonempty(ec_jget_str(page_data, "description")),
+        .None => Option.None,
+    }
+    match from_state {
+        .Some(d) => .Some(d),
+        .None => {
+            let meta: Option<str> = ie.html_search_meta_any(["og:description".clone(), "description".clone(), "twitter:description".clone()], webpage, Option.None, false)?
+            yj_nonempty(meta)
+        },
+    }
+}
+
+pub fn yahoo_japannews_thumbnail(state: Json, webpage: str) -> Option<str> fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(YAHOO_JAPANNEWS_IE_KEY, YAHOO_JAPANNEWS_IE_NAME)
+    let from_state: Option<str> = match j_obj_get(state.clone(), "pageData") {
+        .Some(page_data) => yj_nonempty(ec_jget_str(page_data, "ogpImage")),
+        .None => Option.None,
+    }
+    match from_state {
+        .Some(t) => .Some(t),
+        .None => {
+            let og: Option<str> = ie.og_search_thumbnail(webpage.clone(), Option.None, false)?
+            match yj_nonempty(og) {
+                .Some(t) => .Some(t),
+                .None => {
+                    let meta: Option<str> = ie.html_search_meta("twitter:image", webpage, Option.None, false)?
+                    yj_nonempty(meta)
+                },
+            }
+        },
+    }
+}
+
+// Mirrors `traverse_obj(..., ...)`: accepts either a list of objects or a single object.
+priv fn yj_items(v: Json) -> Vec<Json> {
+    match j_as_list(v.clone()) {
+        .Some(items) => items,
+        .None => match j_as_object(v) {
+            .Some(_) => [v.clone()].to_vec(),
+            .None => [],
+        },
+    }
+}
+
+// `_extract_m3u8_formats(..., fatal=False)` with yt-dlp's DRM criterion: only FairPlay and
+// PlayReady KEYFORMAT count as DRM; AES-128 HLS encryption is playable and stays has_drm=false.
+// The shared m3u8 parser flags any non-NONE EXT-X-KEY as DRM, which drops these formats in the
+// core's DRM filter, so the manifest is fetched here and the flag is set from the yt-dlp rule.
+pub fn yahoo_japannews_m3u8_formats(ie: InfoExtractor, m3u8_url: str, video_id: str) -> Vec<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let out: Vec<Info> = []
+    if m3u8_url.len() == 0u64 {
+        return out
+    }
+    let fetched: Option<(str, HttpResponse)> = ie.download_webpage_handle_opts(m3u8_url.clone(), video_id.clone(), "Downloading m3u8 information", .None, false)?
+    let (content, resp) = match fetched {
+        .Some(pair) => pair,
+        .None => return out,
+    }
+    if !content.starts_with("#EXTM3U") {
+        return out
+    }
+    let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { m3u8_url.clone() }
+    let has_drm: bool = re_is_match("#EXT-X-(?:SESSION-)?KEY:[^\\n]*KEYFORMAT=\"(?:com\\.apple\\.streamingkeydelivery|com\\.microsoft\\.playready)\"", content.clone())
+    let parsed: (Vec<Info>, Info) = ie.parse_m3u8_formats_and_subtitles_opts(content, final_url, video_id, .Some("mp4"), "m3u8_native", false, .Some("hls"))?
+    for f in parsed.0 {
+        let fmt: Info = f.clone()
+        fmt.set("has_drm", Json.bool(has_drm))
+        out.push(fmt.clone())
+    }
+    out
+}
+
+pub fn yahoo_japannews_extract_formats(ie: InfoExtractor, json_data: Json, content_id: str) -> Vec<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let formats: Vec<Info> = []
+    let results: Vec<Json> = match j_obj_get(json_data.clone(), "ResultSet") {
+        .Some(result_set) => match j_obj_get(result_set, "Result") {
+            .Some(v) => yj_items(v),
+            .None => [],
+        },
+        .None => [],
+    }
+    for result in results {
+        let url_sets: Vec<Json> = match j_obj_get(result, "VideoUrlSet") {
+            .Some(v) => yj_items(v),
+            .None => [],
+        }
+        for url_set in url_sets {
+            let video_urls: Vec<Json> = match j_obj_get(url_set, "VideoUrl") {
+                .Some(v) => yj_items(v),
+                .None => [],
+            }
+            for vid in video_urls {
+                let delivery: str = ec_jget_str(vid.clone(), "delivery") ?? ""
+                let url: str = url_or_none_local(ec_jget_str(vid.clone(), "Url")) ?? ""
+                if delivery.len() == 0u64 || url.len() == 0u64 {
+                    continue
+                }
+                if delivery == "hls" {
+                    let fmts: Vec<Info> = yahoo_japannews_m3u8_formats(ie.clone(), url.clone(), content_id.clone())?
+                    for f in fmts {
+                        formats.push(f.clone())
+                    }
+                } else {
+                    let bitrate: Option<i64> = jget_i64(vid.clone(), "bitrate")
+                    let bitrate_str: Option<str> = match bitrate {
+                        .Some(b) => .Some("$b"),
+                        .None => Option.None,
+                    }
+                    let f: Info = Info.new()
+                    f.set("url", Json.str(url.clone()))
+                    f.set("format_id", Json.str(ec_join_nonempty([Option.Some("http".clone()), bitrate_str], "-")))
+                    info_set_opt_int(mut f, "height", jget_i64(vid.clone(), "height"))
+                    info_set_opt_int(mut f, "width", jget_i64(vid.clone(), "width"))
+                    info_set_opt_int(mut f, "tbr", bitrate)
+                    formats.push(f.clone())
+                }
+            }
+        }
+    }
+    ie.remove_duplicate_formats(formats)
+}
+
+// Page-state extraction; `yahoo_japannews_extract_from_html` adds the page fetch.
+pub fn yahoo_japannews_extract_from_state(video_id: str, webpage: str, state: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(YAHOO_JAPANNEWS_IE_KEY, YAHOO_JAPANNEWS_IE_NAME)
+    let content_id: i64 = match yahoo_japannews_content_id(state.clone()) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "This article does not contain a video"),
+    }
+    let space_id: Option<str> = yahoo_japannews_space_id(state.clone())
+    let ak: str = yahoo_japannews_ak(space_id)
+    let api_url: str = "https://feapi-yvpub.yahooapis.jp/v1/content/$content_id"
+    let query: Vec<(str, Option<str>)> = [
+        ("appid".clone(), Option.Some(YAHOO_JAPANNEWS_APPID.clone())),
+        ("output".clone(), Option.Some("json".clone())),
+        ("domain".clone(), Option.Some(YAHOO_JAPANNEWS_HOST.clone())),
+        ("ak".clone(), Option.Some(ak.clone())),
+        ("device_type".clone(), Option.Some("1100".clone())),
+    ].to_vec()
+    let no_headers: Vec<(str, str)> = []
+    let json_data: Json = match ie.download_json_full(api_url.clone(), video_id.clone(), "JSON metadata", Option.None, true, no_headers, query)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download JSON metadata: $api_url"),
+    }
+    let formats: Vec<Info> = yahoo_japannews_extract_formats(ie, json_data, video_id.clone())?
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    match yahoo_japannews_title(state.clone(), webpage.clone())? {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    match yahoo_japannews_description(state.clone(), webpage.clone())? {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => {},
+    }
+    match yahoo_japannews_thumbnail(state, webpage)? {
+        .Some(t) => info_set_str(mut info, "thumbnail", t),
+        .None => {},
+    }
+    info.set("formats", Json.list(formats_json))
+    info
+}
+
+pub fn yahoo_japannews_extract_from_html(url: str, webpage: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(YAHOO_JAPANNEWS_IE_KEY, YAHOO_JAPANNEWS_IE_NAME)
+    let video_id: str = re_text_named(YAHOO_JAPANNEWS_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    // `search_json` with default=None and fatal=true fails before searching in this framework
+    // version, so request the null fallback and raise here when the state is missing.
+    let state: Json = ie.search_json(webpage.clone(), "__PRELOADED_STATE__\\s*=", Option.None, false)?
+    if j_is_null(state.clone()) {
+        fail DlpError.make(.Extractor, "Unable to extract preloaded state")
+    }
+    yahoo_japannews_extract_from_state(video_id, webpage, state)?
+}
+
+pub fn yahoo_japannews_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !yahoo_japannews_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(YAHOO_JAPANNEWS_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(YAHOO_JAPANNEWS_IE_KEY, YAHOO_JAPANNEWS_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    yahoo_japannews_extract_from_html(url, webpage)?
+}

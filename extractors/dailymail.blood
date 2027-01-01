@@ -1,0 +1,158 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="DailyMail" name="DailyMail" suitable="dailymail_suitable" extract="dailymail_extract" valid_url="https?://(?:www\\.)?dailymail\\.co\\.uk/(?:video/[^/]+/video-|embed/video/)(?P<id>[0-9]+)"
+//
+// Port of yt_dlp/extractor/dailymail.py (DailyMailIE).
+// Upstream test: http://www.dailymail.co.uk/video/tvshowbiz/video-1295863/The-Mountain-appears-sparkling-water-ad-Heavy-Bubbles.html
+// Reads the `data-opts` JSON blob, then fetches the player sources JSON and builds
+// one format per rendition.
+
+pub const DAILYMAIL_IE_KEY: str = "DailyMail"
+pub const DAILYMAIL_IE_NAME: str = "DailyMail"
+pub const DAILYMAIL_VALID_URL: str = "https?://(?:www\\.)?dailymail\\.co\\.uk/(?:video/[^/]+/video-|embed/video/)(?P<id>[0-9]+)"
+
+pub fn dailymail_suitable(url: str) -> bool {
+    re_is_match(DAILYMAIL_VALID_URL, url)
+}
+
+pub fn dailymail_int_or_none(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { .. } => j_as_i64(v),
+        Json.Str { v: s } => ec_parse_i64_opt(s),
+        _ => Option.None,
+    }
+}
+
+pub fn dailymail_determine_protocol(url: str) -> str {
+    if url.starts_with("rtmp") {
+        return "rtmp"
+    }
+    let ext: str = determine_ext_local(url.clone())
+    if ext == "m3u8" {
+        return "m3u8_native"
+    }
+    if ext == "f4m" {
+        return "f4m"
+    }
+    let parts: UrlParts = parse_url(url)
+    parts.scheme.clone()
+}
+
+pub fn dailymail_parse_video_data(webpage: str) -> Json fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(DAILYMAIL_IE_KEY, DAILYMAIL_IE_NAME)
+    let raw: str = ie.search_regex("data-opts='(\\{.+?\\})'", webpage, "video data", Option.None, true)? ?? ""
+    parse_json_local(raw, true, true)?
+}
+
+pub fn dailymail_sources_url(video_id: str, video_data: Json) -> str {
+    match j_obj_get(video_data.clone(), "plugins") {
+        .Some(plugins) => match j_obj_get(plugins, "sources") {
+            .Some(sources) => match ec_jget_str(sources, "url") {
+                .Some(u) => if u.len() > 0u64 { return u },
+                .None => {},
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(video_data, "sources") {
+        .Some(sources) => match ec_jget_str(sources, "url") {
+            .Some(u) => if u.len() > 0u64 { return u },
+            .None => {},
+        },
+        .None => {},
+    }
+    "http://www.dailymail.co.uk/api/player/$video_id/video-sources.json"
+}
+
+pub fn dailymail_extract_from_data(video_id: str, video_data: Json, video_sources_in: Json) -> Info fails { DlpError } {
+    let title: str = match ec_jget_str(video_data.clone(), "title") {
+        .Some(t) => html_decode_entities(t),
+        .None => fail DlpError.make(.Extractor, "Unable to extract title"),
+    }
+    let sources: Json = video_sources_in.clone()
+    match j_obj_get(sources.clone(), "body") {
+        .Some(body) => {
+            if ec_json_truthy(body.clone()) {
+                sources = body
+            }
+        },
+        .None => {},
+    }
+    let renditions: Vec<Json> = match j_obj_get(sources.clone(), "renditions") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => fail DlpError.make(.Extractor, "Unable to extract renditions"),
+    }
+    let formats: Vec<Json> = []
+    for rendition in renditions {
+        if j_as_object(rendition.clone()) is .None {
+            continue
+        }
+        let rendition_url: str = ec_jget_str(rendition.clone(), "url") ?? ""
+        if rendition_url.len() == 0u64 {
+            continue
+        }
+        let tbr: Option<i64> = match j_obj_get(rendition.clone(), "encodingRate") {
+            .Some(v) => match dailymail_int_or_none(v) {
+                .Some(n) => .Some(n / 1000i64),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+        let container: Option<str> = ec_jget_str(rendition.clone(), "videoContainer")
+        let is_hls: bool = match container {
+            .Some(c) => c == "M2TS",
+            .None => false,
+        }
+        let protocol: str = if is_hls { "m3u8_native".clone() } else { dailymail_determine_protocol(rendition_url.clone()) }
+        let prefix: str = if is_hls { "hls".clone() } else { protocol.clone() }
+        let format_id: str = match tbr {
+            .Some(t) => "$prefix-$t",
+            .None => prefix.clone(),
+        }
+        let f: Info = Info.new()
+        f.set("format_id", Json.str(format_id))
+        f.set("url", Json.str(rendition_url))
+        info_set_opt_int(mut f, "width", dailymail_int_or_none(j_obj_get(rendition.clone(), "frameWidth") ?? Json.Null))
+        info_set_opt_int(mut f, "height", dailymail_int_or_none(j_obj_get(rendition.clone(), "frameHeight") ?? Json.Null))
+        info_set_opt_int(mut f, "tbr", tbr)
+        info_set_opt_str(mut f, "vcodec", ec_jget_str(rendition.clone(), "videoCodec"))
+        info_set_opt_str(mut f, "container", container)
+        info_set_str(mut f, "protocol", protocol)
+        if is_hls {
+            info_set_str(mut f, "ext", "mp4")
+        }
+        formats.push(f.to_json())
+    }
+    let description: Option<str> = match ec_jget_str(video_data.clone(), "descr") {
+        .Some(d) => .Some(html_decode_entities(d)),
+        .None => Option.None,
+    }
+    let thumbnail: Option<str> = match ec_jget_str(video_data.clone(), "poster") {
+        .Some(p) => if p.len() > 0u64 { .Some(p) } else { ec_jget_str(video_data.clone(), "thumbnail") },
+        .None => ec_jget_str(video_data.clone(), "thumbnail"),
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn dailymail_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !dailymail_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(DAILYMAIL_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(DAILYMAIL_IE_KEY, DAILYMAIL_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    let video_data: Json = dailymail_parse_video_data(webpage)?
+    let sources_url: str = dailymail_sources_url(video_id.clone(), video_data.clone())
+    let video_sources: Json = ie.download_json(sources_url, video_id.clone(), "JSON metadata", Option.None)?
+    dailymail_extract_from_data(video_id, video_data, video_sources)?
+}

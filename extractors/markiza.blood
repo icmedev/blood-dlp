@@ -1,0 +1,65 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="MarkizaPage" name="MarkizaPage" suitable="markizapage_suitable" extract="markizapage_extract" valid_url="https?://(?:www\\.)?(?:(?:[^/]+\\.)?markiza|tvnoviny)\\.sk/(?:[^/]+/)*(?P<id>\\d+)_"
+//
+// Port of yt_dlp/extractor/markiza.py (MarkizaPageIE; the videoarchiv MarkizaIE is not ported).
+// Upstream test: http://www.markiza.sk/soubiz/zahranicny/1923705_oteckovia-maju-svoj-den-ti-slavni-nie-su-o-nic-menej-rozkosni
+// The page is fetched with expected status 500 (some hosts answer 500 with a usable page);
+// video ids are collected from initPlayer_/data-entity/player_ markers and returned as a playlist
+// of url entries pointing at videoarchiv.markiza.sk.
+
+pub const MARKIZAPAGE_IE_KEY: str = "MarkizaPage"
+pub const MARKIZAPAGE_IE_NAME: str = "MarkizaPage"
+pub const MARKIZAPAGE_VALID_URL: str = "https?://(?:www\\.)?(?:(?:[^/]+\\.)?markiza|tvnoviny)\\.sk/(?:[^/]+/)*(?P<id>\\d+)_"
+pub const MARKIZA_VIDEO_VALID_URL: str = "https?://(?:www\\.)?videoarchiv\\.markiza\\.sk/(?:video/(?:[^/]+/)*|embed/)(?P<id>\\d+)(?:[_/]|$)"
+
+pub fn markizapage_suitable(url: str) -> bool {
+    if re_is_match(MARKIZA_VIDEO_VALID_URL, url.clone()) {
+        return false
+    }
+    re_is_match(MARKIZAPAGE_VALID_URL, url)
+}
+
+pub fn markizapage_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let playlist_id: str = re_text_named(MARKIZAPAGE_VALID_URL, url.clone(), "id") ?? ""
+    if playlist_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ids: Vec<str> = re_find_all_group1("(?:initPlayer_|data-entity=[\"']|id=[\"']player_)(\\d+)", webpage)
+    let entries: Vec<Json> = []
+    let seen: Vec<str> = []
+    for video_id in ids {
+        if seen.contains(video_id.clone()) {
+            continue
+        }
+        seen.push(video_id.clone())
+        let e: Info = Info.new()
+        e.set("_type", Json.str("url"))
+        e.set("url", Json.str("http://videoarchiv.markiza.sk/video/$video_id"))
+        entries.push(e.to_json())
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", playlist_id)
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn markizapage_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !markizapage_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let playlist_id: str = re_text_named(MARKIZAPAGE_VALID_URL, url.clone(), "id") ?? ""
+    if playlist_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(MARKIZAPAGE_IE_KEY, MARKIZAPAGE_IE_NAME)
+    let headers: Vec<(str, str)> = []
+    let query: Vec<(str, Option<str>)> = []
+    let webpage_opt: Option<str> = ie.download_webpage_full(url.clone(), playlist_id.clone(), "webpage", .Some(500u16), true, headers, query)?
+    let webpage: str = match webpage_opt {
+        .Some(w) => w,
+        .None => fail DlpError.make(.Download, "Unable to download webpage: $url"),
+    }
+    markizapage_extract_from_html(url, webpage)?
+}

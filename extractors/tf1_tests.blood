@@ -1,0 +1,122 @@
+namespace bdlp
+
+// Offline tests for the TF1 extractor (canned HTTP layer; www.tf1.fr answers HTTP 501
+// from this network, so no fixture replay dir was captured).
+
+priv const TF1_URL: str = "https://www.tf1.fr/tmc/quotidien-avec-yann-barthes/videos/quotidien-premiere-partie-11-juin-2019.html"
+
+priv fn tf1_graphql_body() -> str {
+    "{\"data\":{\"videoBySlug\":{\"streamId\":\"13641379\",\"title\":\"Quotidien - Première partie du 11 juin 2019\",\"date\":\"2019-06-11T16:06:29+02:00\",\"season\":\"2019\",\"episode\":\"105\",\"tags\":[{\"label\":\"intégrale\"},{\"label\":\"\"},{\"label\":\"quotidien\"},{\"label\":\"Replay\"}],\"publicPlayingInfos\":{\"duration\":1738},\"decoration\":{\"description\":\"Quotidien du 11 juin\",\"programLabel\":\"Quotidien avec Yann Barthès\",\"image\":{\"sources\":[{\"url\":\"https://photos.tf1.fr/1280/720/quotidien-11.jpg\",\"width\":1280},{\"url\":\"\",\"width\":0}]}}}}}"
+}
+
+priv fn tf1_stub_response(req: HttpRequest) -> HttpResponse {
+    let url: str = req.url.clone()
+    let body_text: str = if url.starts_with("https://www.tf1.fr/graphql/web") {
+        tf1_graphql_body()
+    } else {
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [("content-type", "application/json")], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn tf1_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = tf1_stub_response(req)
+    r
+}
+
+layer Tf1TestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        tf1_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = tf1_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = tf1_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by Tf1TestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by Tf1TestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by Tf1TestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "tf1: URL matching" {
+    assert tf1_suitable(TF1_URL)
+    assert tf1_suitable("https://www.tf1.fr/tmc/burger-quiz/videos/burger-quiz-du-19-aout-2023-s03-episode-21-85585666.html")
+    assert tf1_suitable("http://www.tf1.fr/tf1/koh-lanta/videos/replay-koh-lanta-22-mai-2015.html")
+    assert tf1_suitable("http://www.tf1.fr/hd1/documentaire/videos/mylene-farmer-d-une-icone.html")
+    assert !tf1_suitable("https://www.tf1.fr/tmc/quotidien-avec-yann-barthes/videos/")
+    assert !tf1_suitable("https://example.com/tmc/show/videos/x.html")
+}
+
+test "tf1: graphql variables helper" {
+    assert tf1_graphql_variables("tmc", "quotidien-premiere-partie-11-juin-2019") == "{\"programSlug\": \"tmc\", \"slug\": \"quotidien-premiere-partie-11-juin-2019\"}"
+}
+
+test "tf1: extract from graphql payload" {
+    let payload: Json = parse_json_local(tf1_graphql_body(), true, true)?
+    let data: Json = j_obj_get(payload, "data") ?? Json.Null
+    let video: Json = j_obj_get(data, "videoBySlug") ?? Json.Null
+    let info: Info = tf1_extract_from_json(TF1_URL, video)?
+    assert info.get_str("_type") == .Some("url_transparent")
+    assert info.get_str("id") == .Some("13641379")
+    assert info.get_str("url") == .Some("wat:13641379")
+    assert info.get_str("title") == .Some("Quotidien - Première partie du 11 juin 2019")
+    assert info.get_str("description") == .Some("Quotidien du 11 juin")
+    assert info.get_str("series") == .Some("Quotidien avec Yann Barthès")
+    assert info.get_i64("timestamp") == .Some(1560261989i64)
+    assert info.get_i64("duration") == .Some(1738i64)
+    assert info.get_i64("season_number") == .Some(2019i64)
+    assert info.get_i64("episode_number") == .Some(105i64)
+    match info.get("tags") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 3u64
+            assert j_as_str(items[0].clone()) == .Some("intégrale")
+            assert j_as_str(items[2].clone()) == .Some("Replay")
+        },
+        _ => assert false,
+    }
+    match info.get("thumbnails") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 1u64
+            let t0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert t0.get_str("url") == .Some("https://photos.tf1.fr/1280/720/quotidien-11.jpg")
+            assert t0.get_i64("width") == .Some(1280i64)
+        },
+        _ => assert false,
+    }
+}
+
+test "tf1: extract via canned HTTP layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), Tf1TestHttp } {
+        let info: Info = tf1_extract(TF1_URL)?
+        assert info.get_str("_type") == .Some("url_transparent")
+        assert info.get_str("id") == .Some("13641379")
+        assert info.get_str("url") == .Some("wat:13641379")
+        assert info.get_str("title") == .Some("Quotidien - Première partie du 11 juin 2019")
+        assert info.get_i64("duration") == .Some(1738i64)
+    }
+}
+
+test "tf1: registry dispatch" {
+    match suitable_extractor(TF1_URL) {
+        .Some(d) => assert d.ie_key == "TF1",
+        .None => assert false,
+    }
+}

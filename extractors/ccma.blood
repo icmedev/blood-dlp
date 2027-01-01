@@ -1,0 +1,255 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="CCMA" name="CCMA" suitable="ccma_suitable" extract="ccma_extract" valid_url="https?://(?:www\\.)?3cat\\.cat/(?:3cat|tv3/sx3)/[^/?#]+/(?P<type>video|audio)/(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/ccma.py (CCMAIE).
+// Upstream test: https://www.3cat.cat/3cat/lespot-de-la-marato-de-tv3/video/5630208/
+// Reads the pvideo media JSON (api-media.3cat.cat) and maps formats, subtitles, thumbnails
+// and programme metadata.
+
+pub const CCMA_IE_KEY: str = "CCMA"
+pub const CCMA_IE_NAME: str = "CCMA"
+pub const CCMA_VALID_URL: str = "https?://(?:www\\.)?3cat\\.cat/(?:3cat|tv3/sx3)/[^/?#]+/(?P<type>video|audio)/(?P<id>\\d+)"
+
+pub fn ccma_suitable(url: str) -> bool {
+    re_is_match(CCMA_VALID_URL, url)
+}
+
+priv fn ccma_sub_object(v: Json, key: str) -> Option<Json> {
+    match j_obj_get(v.clone(), key) {
+        .Some(x) => if j_is_null(x.clone()) { Option.None } else { .Some(x) },
+        .None => Option.None,
+    }
+}
+
+// Pure extraction from the media.jsp payload; `ccma_extract` fetches it.
+pub fn ccma_extract_from_json(url: str, media_type: str, media_id: str, media: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let _ = url
+    let ie: InfoExtractor = InfoExtractor.new(CCMA_IE_KEY, CCMA_IE_NAME)
+    let media_obj: Json = match ccma_sub_object(media.clone(), "media") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract media"),
+    }
+    let formats: Vec<Json> = []
+    let media_url_val: Json = match j_obj_get(media_obj.clone(), "url") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    match media_url_val.clone() {
+        Json.List { items } => {
+            for format_ in items {
+                let format_url: Option<str> = match ec_jget_str(format_.clone(), "file") {
+                    .Some(f) => url_or_none_local(.Some(f)),
+                    .None => Option.None,
+                }
+                let format_url_s: str = match format_url {
+                    .Some(u) => u,
+                    .None => continue,
+                }
+                if determine_ext_local(format_url_s.clone()) == "mpd" {
+                    let no_headers: Vec<(str, str)> = []
+                    let no_query: Vec<(str, Option<str>)> = []
+                    let dash_formats: Vec<Info> = ie.extract_mpd_formats_opts(format_url_s.clone(), media_id.clone(), .Some("dash"), false, no_headers, no_query)?
+                    for df in dash_formats {
+                        formats.push(df.to_json())
+                    }
+                    continue
+                }
+                let label: Option<str> = ec_jget_str(format_.clone(), "label")
+                let f: Info = parse_resolution_local(label.clone() ?? "")
+                f.set("url", Json.str(format_url_s.clone()))
+                info_set_opt_str(mut f, "format_id", label)
+                formats.push(f.to_json())
+            }
+        },
+        Json.Str { v } => {
+            let f: Info = Info.new()
+            f.set("url", Json.str(v.clone()))
+            if media_type == "audio" {
+                f.set("vcodec", Json.str("none"))
+            } else {
+                f.set("vcodec", Json.Null)
+            }
+            formats.push(f.to_json())
+        },
+        _ => {
+            match j_as_str(media_url_val.clone()) {
+                .Some(s) => {
+                    let f: Info = Info.new()
+                    f.set("url", Json.str(s.clone()))
+                    if media_type == "audio" {
+                        f.set("vcodec", Json.str("none"))
+                    } else {
+                        f.set("vcodec", Json.Null)
+                    }
+                    formats.push(f.to_json())
+                },
+                .None => {},
+            }
+        },
+    }
+
+    let informacio: Json = match ccma_sub_object(media.clone(), "informacio") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract informacio"),
+    }
+    let title: str = ec_jget_str(informacio.clone(), "titol") ?? ""
+
+    let mut_duration: Option<i64> = Option.None
+    match ccma_sub_object(informacio.clone(), "durada") {
+        .Some(durada) => {
+            match jget_i64(durada.clone(), "milisegons") {
+                .Some(ms) => {
+                    let secs: i64 = ms / 1000i64
+                    if secs != 0i64 {
+                        mut_duration = .Some(secs)
+                    }
+                },
+                .None => {},
+            }
+            if mut_duration is .None {
+                match ec_jget_str(durada.clone(), "text") {
+                    .Some(txt) => match parse_duration_local(txt) {
+                        .Some(d) => mut_duration = .Some(d.to_i64()),
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let mut_categories: Option<Vec<Json>> = Option.None
+    match ccma_sub_object(informacio.clone(), "tematica") {
+        .Some(tematica) => match ec_jget_str(tematica, "text") {
+            .Some(t) => if t.len() > 0u64 {
+                mut_categories = .Some([Json.str(t)])
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+
+    let timestamp: Option<i64> = match ccma_sub_object(informacio.clone(), "data_emissio") {
+        .Some(de) => match ec_jget_str(de, "utc") {
+            .Some(u) => unified_timestamp_local(.Some(u)),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+
+    let subtitles: Info = Info.new()
+    let subtitols: Vec<Json> = match j_obj_get(media.clone(), "subtitols") {
+        .Some(Json.List { items }) => items.clone(),
+        .Some(Json.Object { .. }) => [j_obj_get(media.clone(), "subtitols").unwrap_or(Json.Null)],
+        _ => [],
+    }
+    for st in subtitols {
+        match st.clone() {
+            Json.Object { .. } => {},
+            _ => continue,
+        }
+        let sub_url: str = ec_jget_str(st.clone(), "url") ?? ""
+        if sub_url.len() == 0u64 {
+            continue
+        }
+        let mut_lang: Option<str> = ec_jget_str(st.clone(), "iso")
+        if mut_lang is .None || (mut_lang ?? "").len() == 0u64 {
+            mut_lang = ec_jget_str(st.clone(), "text")
+        }
+        if mut_lang is .None || (mut_lang ?? "").len() == 0u64 {
+            mut_lang = .Some("ca")
+        }
+        let lang: str = mut_lang ?? "ca"
+        let sub: Info = Info.new()
+        sub.set("url", Json.str(sub_url.clone()))
+        let existing: Vec<Json> = match subtitles.get(lang.clone()) {
+            .Some(Json.List { items }) => items.clone(),
+            _ => [],
+        }
+        existing.push(sub.to_json())
+        subtitles.set(lang, Json.list(existing))
+    }
+
+    let thumbnails: Vec<Json> = []
+    match ccma_sub_object(media.clone(), "imatges") {
+        .Some(imatges) => match ec_jget_str(imatges.clone(), "url") {
+            .Some(thumbnail_url) => if thumbnail_url.len() > 0u64 {
+                let th: Info = Info.new()
+                th.set("url", Json.str(thumbnail_url.clone()))
+                info_set_opt_int(mut th, "width", jget_i64(imatges.clone(), "amplada"))
+                info_set_opt_int(mut th, "height", jget_i64(imatges.clone(), "alcada"))
+                thumbnails.push(th.to_json())
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+
+    let mut_age_limit: Option<i64> = Option.None
+    match ccma_sub_object(informacio.clone(), "codi_etic") {
+        .Some(codi) => match ec_jget_str(codi, "id") {
+            .Some(codi_etic) => if codi_etic.len() > 0u64 {
+                let parts: Vec<str> = codi_etic.split("_")
+                if parts.len() == 2u64 {
+                    if parts[1] == "TP" {
+                        mut_age_limit = .Some(0i64)
+                    } else {
+                        mut_age_limit = ec_parse_i64_opt(parts[1].clone())
+                    }
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", media_id)
+    info_set_str(mut info, "title", title)
+    match ec_jget_str(informacio.clone(), "descripcio") {
+        .Some(d) => info_set_str(mut info, "description", clean_html_local(d)),
+        .None => info_set_null(mut info, "description"),
+    }
+    info_set_opt_int(mut info, "duration", mut_duration)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info.set("thumbnails", Json.list(thumbnails))
+    info.set("subtitles", subtitles.to_json())
+    info.set("formats", Json.list(formats))
+    info_set_opt_int(mut info, "age_limit", mut_age_limit)
+    info_set_opt_str(mut info, "alt_title", ec_jget_str(informacio.clone(), "titol_complet"))
+    info_set_opt_int(mut info, "episode_number", match j_obj_get(informacio.clone(), "capitol") {
+        .Some(v) => json_int_or_none(v),
+        .None => Option.None,
+    })
+    match mut_categories {
+        .Some(cats) => info.set("categories", Json.list(cats)),
+        .None => info_set_null(mut info, "categories"),
+    }
+    info_set_opt_str(mut info, "series", ec_jget_str(informacio.clone(), "programa"))
+    info
+}
+
+pub fn ccma_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !ccma_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let media_type: str = re_text_named(CCMA_VALID_URL, url.clone(), "type") ?? ""
+    let media_id: str = re_text_named(CCMA_VALID_URL, url.clone(), "id") ?? ""
+    if media_type.len() == 0u64 || media_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(CCMA_IE_KEY, CCMA_IE_NAME)
+    let query: Vec<(str, Option<str>)> = [
+        ("media", .Some(media_type.clone())),
+        ("idint", .Some(media_id.clone())),
+        ("format", .Some("dm".clone())),
+    ]
+    let no_headers: Vec<(str, str)> = []
+    let media: Json = match ie.download_json_full("http://api-media.3cat.cat/pvideo/media.jsp", media_id.clone(), "JSON metadata", Option.None, true, no_headers, query)? {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    ccma_extract_from_json(url, media_type, media_id, media)?
+}

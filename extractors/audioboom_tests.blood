@@ -1,0 +1,50 @@
+namespace bdlp
+
+// Offline tests for the AudioBoom extractor (fixture: fixtures/extractors/audioboom/).
+
+test "audioboom: URL matching" {
+    assert audioboom_suitable("https://audioboom.com/posts/7398103-asim-chaudhry")
+    assert audioboom_suitable("https://www.audioboom.com/boos/8128496")
+    assert audioboom_suitable("https://audioboom.com/posts/8128496.mp3")
+    assert audioboom_suitable("https://audioboom.com/posts/4279833-3-09-2016-czaban-hour-3?t=0")
+    assert !audioboom_suitable("https://audioboom.com/channel/perkins")
+    assert !audioboom_suitable("https://example.com/posts/7398103")
+}
+
+test "audioboom: extract_from_html against captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = std.sys.Fs.read_text("fixtures/extractors/audioboom/req-02.html")?
+        let info: Info = audioboom_extract_from_html("https://audioboom.com/posts/7398103-asim-chaudhry", html)?
+        assert info.get_str("id") == .Some("7398103")
+        assert info.get_str("title") == .Some("Asim Chaudhry")
+        assert info.get_str("uploader") == .Some("Sue Perkins: An hour or so with...")
+        assert info.get_str("url") == .Some("https://dts.podtrac.com/redirect.mp3/audioboom.com/posts/7398103.mp3?modified=1589263840&sid=5004289&source=web")
+        assert info.get_f64("duration") == .Some(4000.99)
+        match info.get_str("description") {
+            .Some(d) => {
+                assert d.starts_with("Asim Chaudhry is best known for playing Chabuddy G")
+                assert d.contains("\nAsim and Sue discuss the origins")
+                assert d.ends_with("Produced by Dan Quick")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "audioboom: extract via fixture replay layer (follows 301 redirect)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/audioboom") } {
+        let info: Info = audioboom_extract("https://audioboom.com/posts/7398103-asim-chaudhry")?
+        assert info.get_str("id") == .Some("7398103")
+        assert info.get_str("title") == .Some("Asim Chaudhry")
+        assert info.get_f64("duration") == .Some(4000.99)
+    }
+}
+
+test "audioboom: registry dispatch" {
+    match suitable_extractor("https://audioboom.com/posts/7398103-asim-chaudhry") {
+        .Some(d) => assert d.ie_key == "AudioBoom",
+        .None => assert false,
+    }
+    assert registry_suitable("AudioBoom", "https://audioboom.com/posts/8128496.mp3")
+    assert !registry_suitable("AudioBoom", "https://example.com/posts/1")
+}

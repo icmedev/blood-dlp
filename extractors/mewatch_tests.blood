@@ -1,0 +1,102 @@
+namespace bdlp
+
+// Offline tests for the MeWatch extractor. The upstream site is reachable but the
+// ToggleIE gateway (`tvpapi.as.tvinci.com`) answers 404, so yt-dlp cannot complete a
+// capture; the HTTP path is exercised with a canned-response layer instead of a fixture.
+
+priv const MEWATCH_URL: str = "https://www.mewatch.sg/watch/Recipe-Of-Life-E1-179371"
+
+priv fn mewatch_item_json() -> str {
+    "{\"id\":179371,\"title\":\"Recipe Of Life 味之道\",\"customId\":\"1008625\",\"customMetadata\":{\"genre\":\"Drama\"}}"
+}
+
+priv fn mewatch_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let url: str = req.url.clone()
+    let status: u16 = 200u16
+    let body_text: str = if url == "https://cdn.mewatch.sg/api/items/179371?segments=all" {
+        mewatch_item_json()
+    } else if url.starts_with("https://cdn.mewatch.sg/api/items/") {
+        "{\"id\":0}"
+    } else {
+        status = 404u16
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: status, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer MeWatchTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        mewatch_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = mewatch_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = mewatch_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by MeWatchTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by MeWatchTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by MeWatchTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "mewatch: URL matching" {
+    assert mewatch_suitable(MEWATCH_URL)
+    assert mewatch_suitable("https://www.mewatch.sg/watch/Little-Red-Dot-Detectives-S2-搜密。打卡。小红点-S2-E1-176232")
+    assert mewatch_suitable("https://www.mewatch.sg/watch/Little-Red-Dot-Detectives-S2-%E6%90%9C%E5%AF%86%E3%80%82%E6%89%93%E5%8D%A1%E3%80%82%E5%B0%8F%E7%BA%A2%E7%82%B9-S2-E1-176232")
+    assert mewatch_suitable("https://live.mewatch.sg/watch/Recipe-Of-Life-E41-189759")
+    assert !mewatch_suitable("https://www.mewatch.sg/en/series/lion-moms-tif/trailers/lion-moms-premier/343115")
+    assert !mewatch_suitable("https://example.com/watch/Recipe-Of-Life-E1-179371")
+}
+
+test "mewatch: item JSON parser" {
+    let data: Json = parse_json_local(mewatch_item_json(), true, true)?
+    assert mewatch_custom_id(data.clone()) == .Some("1008625")
+    let info: Info = mewatch_extract_from_json(MEWATCH_URL, data)?
+    assert info.get_str("_type") == .Some("url_transparent")
+    assert info.get_str("url") == .Some("toggle:1008625")
+    assert info.get_str("ie_key") == .Some("Toggle")
+    assert info.get_str("id") == .Some("1008625")
+    assert mewatch_custom_id(parse_json_local("{\"id\":1}", true, true)?) == .None
+}
+
+test "mewatch: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), MeWatchTestHttp } {
+        let info: Info = mewatch_extract(MEWATCH_URL)?
+        assert info.get_str("_type") == .Some("url_transparent")
+        assert info.get_str("url") == .Some("toggle:1008625")
+        assert info.get_str("ie_key") == .Some("Toggle")
+        assert info.get_str("id") == .Some("1008625")
+        let err_ok: bool = try {
+            let _ = mewatch_extract("https://example.com/watch/Recipe-Of-Life-E1-179371")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, .. } => true,
+            DlpError { .. } => false,
+        }
+        assert err_ok
+    }
+}
+
+test "mewatch: registry dispatch" {
+    match suitable_extractor(MEWATCH_URL) {
+        .Some(d) => assert d.ie_key == "MeWatch",
+        .None => assert false,
+    }
+}

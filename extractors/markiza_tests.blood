@@ -1,0 +1,48 @@
+namespace bdlp
+
+// Offline tests for the MarkizaPage extractor (no fixture: the site answers 403 to yt-dlp).
+// Canned-HTML tests cover the playlist extraction from the page markers.
+
+test "markiza: URL matching" {
+    assert markizapage_suitable("http://www.markiza.sk/soubiz/zahranicny/1923705_oteckovia-maju-svoj-den-ti-slavni-nie-su-o-nic-menej-rozkosni")
+    assert markizapage_suitable("http://dajto.markiza.sk/filmy-a-serialy/1774695_frajeri-vo-vegas")
+    assert markizapage_suitable("http://superstar.markiza.sk/aktualne/1923870_to-je-ale-telo-spevacka-ukazala-sexy-postavicku-v-bikinach")
+    assert markizapage_suitable("http://hybsa.markiza.sk/aktualne/1923790_uzasna-atmosfera-na-hybsa-v-poprade-superstaristi-si-prve-koncerty-pred-davom-ludi-poriadne-uzili")
+    assert markizapage_suitable("http://doma.markiza.sk/filmy/1885250_moja-vysnivana-svadba")
+    assert markizapage_suitable("http://www.tvnoviny.sk/domace/1923887_po-smrti-manzela-ju-cakalo-poriadne-prekvapenie")
+    assert !markizapage_suitable("https://example.com/1923705_oteckovia")
+    assert !markizapage_suitable("http://www.markiza.sk/soubiz/zahranicny/oteckovia")
+}
+
+test "markiza: videoarchiv URLs belong to Markiza, not MarkizaPage" {
+    assert !markizapage_suitable("http://videoarchiv.markiza.sk/video/oteckovia/84723_oteckovia-109")
+    assert !markizapage_suitable("http://videoarchiv.markiza.sk/video/84723")
+    assert !markizapage_suitable("http://videoarchiv.markiza.sk/embed/85295")
+}
+
+test "markiza: playlist from canned page markers" {
+    let html: str = "<div id=\"player_123\"></div><script>initPlayer_456;</script><div data-entity=\"789\"></div><div data-entity='789'></div><span id=\"player_321\"></span>"
+    let info: Info = markizapage_extract_from_html("http://www.markiza.sk/soubiz/zahranicny/1923705_oteckovia-maju-svoj-den", html)?
+    assert info.get_str("_type") == .Some("playlist")
+    assert info.get_str("id") == .Some("1923705")
+    match info.get("entries") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 4u64
+            let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert e0.get_str("_type") == .Some("url")
+            assert e0.get_str("url") == .Some("http://videoarchiv.markiza.sk/video/123")
+            let e1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+            assert e1.get_str("url") == .Some("http://videoarchiv.markiza.sk/video/456")
+            let e3: Info = Info.from_json(items[3].clone()) ?? Info.new()
+            assert e3.get_str("url") == .Some("http://videoarchiv.markiza.sk/video/321")
+        },
+        _ => assert false,
+    }
+}
+
+test "markiza: registry dispatch" {
+    match suitable_extractor("http://www.markiza.sk/soubiz/zahranicny/1923705_oteckovia-maju-svoj-den") {
+        .Some(d) => assert d.ie_key == "MarkizaPage",
+        .None => assert false,
+    }
+}

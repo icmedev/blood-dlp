@@ -1,0 +1,66 @@
+namespace bdlp
+
+// Offline tests for the Box extractor (fixture: fixtures/extractors/box/).
+
+test "box: URL matching" {
+    assert box_suitable("https://mlssoccer.app.box.com/s/0evd2o3e08l60lr4ygukepvnkord1o1x/file/510727257538")
+    assert box_suitable("https://utexas.app.box.com/s/2x6vanv85fdl8j2eqlcxmv0gp1wvps6e")
+    assert box_suitable("https://thejacksonlaboratory.ent.box.com/s/2x09dm6vcg6y28o0oox1so4l0t8wzt6l/file/1536173056065")
+    assert !box_suitable("https://example.com/s/abc")
+    assert !box_suitable("https://app.dropbox.com/s/abc")
+}
+
+test "box: manifest URL and token body helpers" {
+    let manifest: str = box_manifest_url("https://public.boxcloud.com/api/2.0/internal_files/1/representations/dash/content/{+asset_path}", "2!abc-123", "https://app.box.com/s/shared1")
+    assert manifest == "https://public.boxcloud.com/api/2.0/internal_files/1/representations/dash/content/manifest.mpd?access_token=2%21abc-123&shared_link=https%3A%2F%2Fapp.box.com%2Fs%2Fshared1"
+    assert box_token_body("510727257538") == "{\"fileIDs\": [\"510727257538\"]}"
+}
+
+test "box: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/box") } {
+        let info: Info = box_extract("https://mlssoccer.app.box.com/s/0evd2o3e08l60lr4ygukepvnkord1o1x/file/510727257538")?
+        assert info.get_str("id") == .Some("510727257538")
+        assert info.get_str("title") == .Some("Garber   St. Louis will be 28th MLS team  +scarving.mp4")
+        assert info.get_str("uploader") == .Some("")
+        assert info.get_str("uploader_id") == .Some("235196876")
+        assert info.get_i64("timestamp") == .Some(1566320259i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                let seen: Vec<str> = []
+                for it in items {
+                    let f: Info = Info.from_json(it.clone()) ?? Info.new()
+                    let fid: str = f.get_str("format_id") ?? ""
+                    if fid == "2" {
+                        assert f.get_str("ext") == .Some("m4a")
+                        assert f.get_str("acodec") == .Some("mp4a.40.2")
+                        seen.push(fid)
+                    } else if fid == "1" {
+                        assert f.get_str("ext") == .Some("mp4")
+                        assert f.get_i64("width") == .Some(854i64)
+                        assert f.get_i64("height") == .Some(480i64)
+                        assert f.get_str("vcodec") == .Some("avc1.42c028")
+                        seen.push(fid)
+                    } else if fid == "0" {
+                        assert f.get_str("ext") == .Some("mp4")
+                        assert f.get_i64("width") == .Some(1280i64)
+                        assert f.get_i64("height") == .Some(720i64)
+                        assert f.get_str("vcodec") == .Some("avc1.640028")
+                        seen.push(fid)
+                    }
+                }
+                assert seen.len() == 3u64
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "box: registry dispatch" {
+    match suitable_extractor("https://mlssoccer.app.box.com/s/0evd2o3e08l60lr4ygukepvnkord1o1x/file/510727257538") {
+        .Some(d) => assert d.ie_key == "Box",
+        .None => assert false,
+    }
+    assert registry_suitable("Box", "https://utexas.app.box.com/s/2x6vanv85fdl8j2eqlcxmv0gp1wvps6e")
+    assert !registry_suitable("Box", "https://example.com/s/abc")
+}

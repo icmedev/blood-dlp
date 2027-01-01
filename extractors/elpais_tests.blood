@@ -1,0 +1,97 @@
+namespace bdlp
+
+// Offline tests for the ElPais extractor (canned HTML and a canned HTTP layer; the legacy
+// test pages no longer carry `var url_cache`, so no fixture replay dir was captured).
+
+priv const ELPAIS_URL: str = "http://elpais.com/elpais/2017/01/26/ciencia/1485456786_417876.html"
+
+priv fn elpais_page_html() -> str {
+    "<html><head><meta property=\"og:description\" content=\"Una descripcion\"><meta name=\"datePublished\" content=\"2017-01-26\"></head><body><script>var url_cache = \"https://cdn.elpais.com/\"; URLMediaFile = url_cache + 'video/123.mp4'; URLMediaStill = url_cache + 'img/123.jpg'; tituloVideo = 'Titulo de prueba';</script></body></html>"
+}
+
+priv fn elpais_jsonp_html() -> str {
+    "<html><head><meta property=\"og:description\" content=\"Desc JSONP\"><meta name=\"datePublished\" content=\"2016-03-03\"></head><body><script>var url_cache = \"https://cdn.elpais.com/\"; id_multimedia = 'abc123'; tituloVideo = 'Con JSONP';</script></body></html>"
+}
+
+priv fn elpais_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let url: str = req.url.clone()
+    let body_text: str = if url.starts_with("http://elpais.com/vdpep/1/?pepid=abc123") {
+        "callback({\"mp4\":\"video/fromjsonp.mp4\"})"
+    } else if url.contains("1485456786_417876") {
+        elpais_page_html()
+    } else if url.contains("1487062137_075943") {
+        elpais_jsonp_html()
+    } else {
+        "<html></html>"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer ElPaisTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        elpais_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = elpais_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = elpais_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by ElPaisTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by ElPaisTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by ElPaisTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "elpais: URL matching" {
+    assert elpais_suitable(ELPAIS_URL)
+    assert elpais_suitable("http://blogs.elpais.com/la-voz-de-inaki/2014/02/tiempo-nuevo-recetas-viejas.html")
+    assert elpais_suitable("http://elcomidista.elpais.com/elcomidista/2016/02/24/articulo/1456340311_668921.html#?id_externo_nwl=newsletter")
+    assert elpais_suitable("http://epv.elpais.com/epv/2017/02/14/programa_la_voz_de_inaki/1487062137_075943.html")
+    assert !elpais_suitable("https://elpais.com/")
+    assert !elpais_suitable("https://example.com/articulo/123.html")
+}
+
+test "elpais: direct video URL parser" {
+    let info: Info = elpais_extract_from_html(ELPAIS_URL, elpais_page_html())?
+    assert info.get_str("id") == .Some("1485456786_417876")
+    assert info.get_str("url") == .Some("https://cdn.elpais.com/video/123.mp4")
+    assert info.get_str("title") == .Some("Titulo de prueba")
+    assert info.get_str("thumbnail") == .Some("https://cdn.elpais.com/img/123.jpg")
+    assert info.get_str("description") == .Some("Una descripcion")
+    assert info.get_str("upload_date") == .Some("20170126")
+}
+
+test "elpais: JSONP multimedia path via canned HTTP" {
+    provide { http.Client.Stub(.empty()), ElPaisTestHttp } {
+        let info: Info = elpais_extract("http://epv.elpais.com/epv/2017/02/14/programa_la_voz_de_inaki/1487062137_075943.html")?
+        assert info.get_str("id") == .Some("1487062137_075943")
+        assert info.get_str("url") == .Some("https://cdn.elpais.com/video/fromjsonp.mp4")
+        assert info.get_str("title") == .Some("Con JSONP")
+        assert info.get_str("description") == .Some("Desc JSONP")
+        assert info.get_str("upload_date") == .Some("20160303")
+    }
+}
+
+test "elpais: registry dispatch" {
+    match suitable_extractor(ELPAIS_URL) {
+        .Some(d) => assert d.ie_key == "ElPais",
+        .None => assert false,
+    }
+}

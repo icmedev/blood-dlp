@@ -1,0 +1,246 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="EpidemicSound" name="EpidemicSound" suitable="epidemicsound_suitable" extract="epidemicsound_extract" valid_url="https?://(?:www\\.)?epidemicsound\\.com/(?:(?P<sfx>sound-effects/tracks)|track)/(?P<id>[0-9a-zA-Z-]+)"
+//
+// Port of yt_dlp/extractor/epidemicsound.py (EpidemicSoundIE).
+// Upstream test: https://www.epidemicsound.com/track/yFfQVRpSPz/
+// Fetches the track JSON (with the `kosmos-id` path segment for sound effects)
+// and maps its metadata, cover art and stem URLs.
+
+pub const EPIDEMICSOUND_IE_KEY: str = "EpidemicSound"
+pub const EPIDEMICSOUND_IE_NAME: str = "EpidemicSound"
+pub const EPIDEMICSOUND_VALID_URL: str = "https?://(?:www\\.)?epidemicsound\\.com/(?:(?P<sfx>sound-effects/tracks)|track)/(?P<id>[0-9a-zA-Z-]+)"
+
+pub fn epidemicsound_suitable(url: str) -> bool {
+    re_is_match(EPIDEMICSOUND_VALID_URL, url)
+}
+
+pub fn epidemicsound_json_url(video_id: str, is_sfx: bool) -> str {
+    if is_sfx {
+        "https://www.epidemicsound.com/json/track/kosmos-id/$video_id"
+    } else {
+        "https://www.epidemicsound.com/json/track/$video_id"
+    }
+}
+
+pub fn epidemicsound_str_or_none(v: Json) -> Option<str> {
+    match v {
+        Json.Str { v: s } => .Some(s.clone()),
+        Json.Num { text, .. } => .Some(text.clone()),
+        Json.Bool { v: b } => if b { .Some("True".clone()) } else { .Some("False".clone()) },
+        _ => Option.None,
+    }
+}
+
+pub fn epidemicsound_parse_thumbnail(url: str) -> Option<Json> {
+    if url_or_none_local(.Some(url.clone())) is .None {
+        return Option.None
+    }
+    let th: Info = Info.new()
+    th.set("url", Json.str(url.clone()))
+    let parts: UrlParts = parse_url(url.clone())
+    let width: Option<i64> = Option.None
+    let height: Option<i64> = Option.None
+    if parts.query.len() > 0u64 {
+        let qs: Vec<(str, Vec<str>)> = parse_qs_raw(parts.query.clone(), false)
+        for pair in qs {
+            if pair.0 == "width" && pair.1.len() > 0u64 {
+                width = ec_parse_i64_opt(pair.1[0].clone())
+            } else if pair.0 == "height" && pair.1.len() > 0u64 {
+                height = ec_parse_i64_opt(pair.1[0].clone())
+            }
+        }
+    }
+    if width is .Some(_) || height is .Some(_) {
+        info_set_opt_int(mut th, "width", width)
+        info_set_opt_int(mut th, "height", height)
+    } else {
+        let res: Info = parse_resolution_local(url.clone())
+        match res.get_i64("width") {
+            .Some(w) => th.set("width", Json.int(w)),
+            .None => {},
+        }
+        match res.get_i64("height") {
+            .Some(h) => th.set("height", Json.int(h)),
+            .None => {},
+        }
+    }
+    .Some(th.to_json())
+}
+
+pub fn epidemicsound_extract_from_json(url: str, data: Json) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(EPIDEMICSOUND_IE_KEY, EPIDEMICSOUND_IE_NAME)
+    let _ = ie
+    let thumb_urls: Vec<str> = []
+    match ec_jget_str(data.clone(), "imageUrl") {
+        .Some(u) => thumb_urls.push(u),
+        .None => {},
+    }
+    match ec_jget_str(data.clone(), "cover") {
+        .Some(u) => thumb_urls.push(u),
+        .None => {},
+    }
+    match j_obj_get(data.clone(), "coverArt") {
+        .Some(cover_art) => match url_or_none_local(ec_jget_str(cover_art.clone(), "baseUrl")) {
+            .Some(base) => {
+                match ec_jget_list(cover_art.clone(), "sizes") {
+                    .Some(sizes) => {
+                        for size in sizes {
+                            if j_as_str(size.clone()) is .Some(s) {
+                                thumb_urls.push("$base$s")
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    let unique_urls: Vec<str> = ordered_set_local(thumb_urls)
+    let thumbnails: Vec<Json> = []
+    for u in unique_urls {
+        match epidemicsound_parse_thumbnail(u) {
+            .Some(t) => thumbnails.push(t),
+            .None => {},
+        }
+    }
+    let formats: Vec<Json> = []
+    match j_obj_get(data.clone(), "stems") {
+        .Some(stems) => match j_as_object(stems) {
+            .Some(obj) => {
+                for e in obj.entries() {
+                    let key: str = e.0.clone()
+                    let stem: Json = e.1.clone()
+                    let format: str = key.clone()
+                    let format_id: str = ec_jget_str(stem.clone(), "stemType") ?? ""
+                    let format_note_raw: Option<str> = match j_obj_get(stem.clone(), "s3TrackId") {
+                        .Some(v) => epidemicsound_str_or_none(v),
+                        .None => Option.None,
+                    }
+                    let stem_url: Option<str> = url_or_none_local(ec_jget_str(stem.clone(), "lqMp3Url"))
+                    if format.len() == 0u64 {
+                        format = format_id.clone()
+                    } else if format_id.len() == 0u64 {
+                        format_id = format.clone()
+                    }
+                    if stem_url is .None || format.len() == 0u64 {
+                        continue
+                    }
+                    let f: Info = Info.new()
+                    f.set("format", Json.str(format.clone()))
+                    f.set("format_id", Json.str(format_id.clone()))
+                    match format_note_raw {
+                        .Some(n) => if n.len() > 0u64 {
+                            f.set("format_note", Json.str("track ID $n"))
+                        },
+                        .None => {},
+                    }
+                    match stem_url {
+                        .Some(u) => f.set("url", Json.str(u)),
+                        .None => {},
+                    }
+                    if format != "full" {
+                        f.set("preference", Json.int(-2i64))
+                    }
+                    formats.push(f.to_json())
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    let categories: Vec<Json> = []
+    match ec_jget_list(data.clone(), "genres") {
+        .Some(genres) => {
+            for g in genres {
+                match ec_jget_str(g, "tag") {
+                    .Some(t) => categories.push(Json.str(t)),
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    let tags: Vec<Json> = []
+    match ec_jget_list(data.clone(), "metadataTags") {
+        .Some(items) => {
+            for t in items {
+                if j_as_str(t.clone()) is .Some(s) {
+                    tags.push(Json.str(s))
+                }
+            }
+        },
+        .None => {},
+    }
+    let info: Info = Info.new()
+    match j_obj_get(data.clone(), "id") {
+        .Some(v) => match epidemicsound_str_or_none(v) {
+            .Some(s) => info_set_str(mut info, "id", s),
+            .None => {},
+        },
+        .None => {},
+    }
+    match ec_jget_str(data.clone(), "publicSlug") {
+        .Some(s) => info_set_str(mut info, "display_id", s),
+        .None => {},
+    }
+    match ec_jget_str(data.clone(), "title") {
+        .Some(s) => info_set_str(mut info, "title", s),
+        .None => {},
+    }
+    match ec_jget_str(data.clone(), "oldTitle") {
+        .Some(s) => info_set_str(mut info, "alt_title", s),
+        .None => {},
+    }
+    match j_obj_get(data.clone(), "length") {
+        .Some(v) => match parse_float_or_none(v) {
+            .Some(d) => info_set_f64(mut info, "duration", d),
+            .None => {},
+        },
+        .None => {},
+    }
+    match ec_jget_str(data.clone(), "added") {
+        .Some(s) => match parse_iso8601_local(s) {
+            .Some(ts) => info_set_int(mut info, "timestamp", ts),
+            .None => {},
+        },
+        .None => {},
+    }
+    match ec_jget_str(data.clone(), "releaseDate") {
+        .Some(s) => match parse_iso8601_local(s) {
+            .Some(ts) => info_set_int(mut info, "release_timestamp", ts),
+            .None => {},
+        },
+        .None => {},
+    }
+    if categories.len() > 0u64 {
+        info.set("categories", Json.list(categories))
+    }
+    if tags.len() > 0u64 {
+        info.set("tags", Json.list(tags))
+    }
+    match ec_jget_bool(data.clone(), "isExplicit") {
+        .Some(true) => info_set_int(mut info, "age_limit", 18i64),
+        _ => {},
+    }
+    info.set("thumbnails", Json.list(thumbnails))
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn epidemicsound_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !epidemicsound_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(EPIDEMICSOUND_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let is_sfx: bool = re_text_named(EPIDEMICSOUND_VALID_URL, url.clone(), "sfx") is .Some(_)
+    let ie: InfoExtractor = InfoExtractor.new(EPIDEMICSOUND_IE_KEY, EPIDEMICSOUND_IE_NAME)
+    let json_url: str = epidemicsound_json_url(video_id.clone(), is_sfx)
+    let data: Json = ie.download_json(json_url, video_id, "JSON metadata", Option.None)?
+    epidemicsound_extract_from_json(url, data)?
+}

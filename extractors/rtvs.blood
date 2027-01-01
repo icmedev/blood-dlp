@@ -1,0 +1,118 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="RTVS" name="stvr" suitable="rtvs_suitable" extract="rtvs_extract" valid_url="https?://(?:www\\.)?(?:rtvs|stvr)\\.sk/(?:radio|televizia)/archiv(?:/\\d+)?/(?P<id>\\d+)/?(?:[#?]|$)"
+//
+// Port of yt_dlp/extractor/rtvs.py (RTVSIE).
+// Upstream tests: http://www.rtvs.sk/radio/archiv/11224/414872
+//                 http://www.rtvs.sk/televizia/archiv/8249/63118
+//                 https://www.rtvs.sk/televizia/archiv/18083?utm_source=web&utm_medium=rozcestnik&utm_campaign=Robin
+//                 https://www.stvr.sk/radio/archiv/11224/414872
+
+pub const RTVS_IE_KEY: str = "RTVS"
+pub const RTVS_IE_NAME: str = "stvr"
+pub const RTVS_VALID_URL: str = "https?://(?:www\\.)?(?:rtvs|stvr)\\.sk/(?:radio|televizia)/archiv(?:/\\d+)?/(?P<id>\\d+)/?(?:[#?]|$)"
+
+pub fn rtvs_suitable(url: str) -> bool {
+    re_is_match(RTVS_VALID_URL, url)
+}
+
+pub fn rtvs_iframe_id(webpage: str) -> Option<str> {
+    re_text_idx("<iframe[^>]+id\\s*=\\s*\"player_[^_]+_([0-9]+)\"", webpage, 1u64)
+}
+
+pub fn rtvs_iframe_url(webpage: str, iframe_id: str) -> Option<str> {
+    let pat: str = "<iframe[^>]+id\\s*=\\s*\"player_[^_]+_${iframe_id}\"[^>]+src\\s*=\\s*\"([^\"]+)\""
+    re_text_idx(pat, webpage, 1u64)
+}
+
+pub fn rtvs_json_url(iframe_html: str) -> Option<str> {
+    match re_text_idx("var\\s+url\\s*=\\s*\"([^\"]+)\"\\s*\\+\\s*ruurl", iframe_html, 1u64) {
+        .Some(u) => .Some("https:${u}b=mozilla&p=win&v=97&f=0&d=1"),
+        .None => Option.None,
+    }
+}
+
+priv fn rtvs_first_playlist_item(data: Json) -> Json {
+    match j_obj_get(data.clone(), "clip") {
+        .Some(clip) => {
+            if !j_is_null(clip.clone()) {
+                return clip
+            }
+        },
+        .None => {},
+    }
+    let playlist: Json = match j_obj_get(data, "playlist") {
+        .Some(p) => p,
+        .None => Json.Null,
+    }
+    j_at(playlist, 0u64)
+}
+
+// Pure extraction from the iframe player JSON; `rtvs_extract` fetches it.
+pub fn rtvs_extract_from_data(url: str, iframe_id: str, data: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let video_id: str = re_text_named(RTVS_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(RTVS_IE_KEY, RTVS_IE_NAME)
+    let item: Json = rtvs_first_playlist_item(data)
+    let sources: Json = match j_obj_get(item.clone(), "sources") {
+        .Some(s) => s,
+        .None => Json.Null,
+    }
+    let source: Json = j_at(sources, 0u64)
+    let src: str = ec_jget_str(source.clone(), "src") ?? ""
+    let src_type: str = ec_jget_str(source, "type") ?? ""
+    let formats: Vec<Json> = []
+    if src_type == "audio/mp3" {
+        let f: Info = Info.new()
+        f.set("url", Json.str(src.clone()))
+        formats.push(f.to_json())
+    } else if src.len() > 0u64 {
+        let no_headers: Vec<(str, str)> = []
+        let no_query: Vec<(str, Option<str>)> = []
+        let m3u8: Vec<Info> = ie.extract_m3u8_formats_opts(src.clone(), video_id.clone(), .Some("mp4"), "m3u8_native", .None, false, true, no_headers, no_query)?
+        for f in m3u8 {
+            formats.push(f.to_json())
+        }
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "display_id", iframe_id)
+    info_set_opt_str(mut info, "title", ec_jget_str(item.clone(), "title"))
+    info_set_opt_str(mut info, "description", ec_jget_str(item.clone(), "description"))
+    let duration: Option<f64> = match ec_jget_str(item.clone(), "length") {
+        .Some(l) => parse_duration_local(l),
+        .None => Option.None,
+    }
+    info_set_opt_f64(mut info, "duration", duration)
+    info_set_opt_str(mut info, "thumbnail", ec_jget_str(item.clone(), "image"))
+    let dt: Option<str> = ec_jget_str(item, "datetime_create")
+    info_set_opt_int(mut info, "timestamp", unified_timestamp_local(dt))
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn rtvs_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !rtvs_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(RTVS_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(RTVS_IE_KEY, RTVS_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    let iframe_id: str = match rtvs_iframe_id(webpage.clone()) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract Iframe ID"),
+    }
+    let iframe_url: str = match rtvs_iframe_url(webpage, iframe_id.clone()) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract Iframe URL"),
+    }
+    let iframe_html: str = ie.download_webpage(iframe_url, video_id.clone(), "Downloading iframe")?
+    let json_url: str = match rtvs_json_url(iframe_html) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract json URL"),
+    }
+    let data: Json = ie.download_json(json_url, video_id, "JSON metadata", Option.None)?
+    rtvs_extract_from_data(url, iframe_id, data)?
+}

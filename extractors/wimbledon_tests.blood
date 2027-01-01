@@ -1,0 +1,100 @@
+namespace bdlp
+
+// Offline tests for the Wimbledon extractor. Both upstream test clips answer HTTP 404 on the
+// related-content API (capture failed), so these tests use canned HTTP responses.
+
+priv const WIMB_URL: str = "https://www.wimbledon.com/en_GB/video/media/6330247525112.html"
+
+priv fn wimbledon_metadata_json() -> str {
+    "{\"title\":\"Coco Gauff | My Wimbledon Inspiration\",\"description\":\"\",\"metadata\":{\"duration\":\"163072\"}}"
+}
+
+priv fn wimbledon_stub_response(req: HttpRequest) -> HttpResponse {
+    let body_text: str = if req.url.starts_with("https://www.wimbledon.com/relatedcontent/rest/v2/wim_v1/en/content/wim_v1_6330247525112_en") {
+        wimbledon_metadata_json()
+    } else {
+        ""
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn wimbledon_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = wimbledon_stub_response(req)
+    r
+}
+
+layer WimbledonTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        wimbledon_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = wimbledon_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = wimbledon_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by WimbledonTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by WimbledonTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by WimbledonTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "wimbledon: URL matching" {
+    assert wimbledon_suitable("https://www.wimbledon.com/en_GB/video/media/6330247525112.html")
+    assert wimbledon_suitable("https://www.wimbledon.com/en_US/video/media/6309327106112.html")
+    assert wimbledon_suitable("https://wimbledon.com/es_Es/video/media/6308377909112.html")
+    assert !wimbledon_suitable("https://www.wimbledon.com/en_GB/video/media/abc.html")
+    assert !wimbledon_suitable("https://example.com/en_GB/video/media/6330247525112.html")
+}
+
+test "wimbledon: parser against canned JSON" {
+    let metadata: Json = parse_json_local(wimbledon_metadata_json(), false, true)?
+    let info: Info = wimbledon_extract_from_json("6330247525112", metadata)
+    assert info.get_str("_type") == .Some("url_transparent")
+    assert info.get_str("url") == .Some("http://players.brightcove.net/3506358525001/default_default/index.html?videoId=6330247525112")
+    assert info.get_str("ie_key") == .Some("BrightcoveNew")
+    assert info.get_str("id") == .Some("6330247525112")
+    assert info.get_str("title") == .Some("Coco Gauff | My Wimbledon Inspiration")
+    assert info.get_str("description") == .Some("")
+    assert info.get_i64("duration") == .Some(163072i64)
+
+    let colon_meta: Json = parse_json_local("{\"title\":\"t\",\"metadata\":{\"duration\":\"2:43\"}}", false, true)?
+    let info2: Info = wimbledon_extract_from_json("1", colon_meta)
+    match info2.get_f64("duration") {
+        .Some(d) => assert d > 162.9 && d < 163.1,
+        .None => assert false,
+    }
+}
+
+test "wimbledon: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), WimbledonTestHttp } {
+        let info: Info = wimbledon_extract(WIMB_URL)?
+        assert info.get_str("_type") == .Some("url_transparent")
+        assert info.get_str("ie_key") == .Some("BrightcoveNew")
+        assert info.get_str("id") == .Some("6330247525112")
+        assert info.get_str("title") == .Some("Coco Gauff | My Wimbledon Inspiration")
+    }
+}
+
+test "wimbledon: registry dispatch" {
+    match suitable_extractor(WIMB_URL) {
+        .Some(d) => assert d.ie_key == "Wimbledon",
+        .None => assert false,
+    }
+}

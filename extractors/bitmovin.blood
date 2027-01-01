@@ -1,0 +1,58 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Bitmovin" name="Bitmovin" suitable="bitmovin_suitable" extract="bitmovin_extract" valid_url="https?://streams\\.bitmovin\\.com/(?P<id>\\w+)"
+//
+// Port of yt_dlp/extractor/bitmovin.py (BitmovinIE).
+// Upstream test: https://streams.bitmovin.com/cqkl1t5giv3lrce7pjbg/embed
+// Reads the player config JSON, then parses the HLS master playlist with the shared m3u8 parser.
+
+pub const BITMOVIN_IE_KEY: str = "Bitmovin"
+pub const BITMOVIN_IE_NAME: str = "Bitmovin"
+pub const BITMOVIN_VALID_URL: str = "https?://streams\\.bitmovin\\.com/(?P<id>\\w+)"
+
+pub fn bitmovin_suitable(url: str) -> bool {
+    re_is_match(BITMOVIN_VALID_URL, url)
+}
+
+pub fn bitmovin_extract_from_config(url: str, video_id: str, player_config: Json) -> Info {
+    let _ = url
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    match ec_jget_str(player_config.clone(), "title") {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    match ec_jget_str(player_config.clone(), "poster") {
+        .Some(p) => info_set_str(mut info, "thumbnail", p),
+        .None => {},
+    }
+    info
+}
+
+pub fn bitmovin_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !bitmovin_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(BITMOVIN_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(BITMOVIN_IE_KEY, BITMOVIN_IE_NAME)
+    let data: Json = ie.download_json("https://streams.bitmovin.com/$video_id/config", video_id.clone(), "JSON metadata", Option.None)?
+    let sources: Json = match j_obj_get(data, "sources") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let hls: str = ec_jget_str(sources.clone(), "hls") ?? ""
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let (formats, subtitles) = ie.extract_m3u8_formats_and_subtitles_opts(hls, video_id.clone(), .Some("mp4"), "m3u8_native", .None, false, true, no_headers, no_query)?
+    let info: Info = bitmovin_extract_from_config(url, video_id, sources)
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    info.set("formats", Json.list(formats_json))
+    info.set("subtitles", subtitles.to_json())
+    info
+}

@@ -1,0 +1,43 @@
+namespace bdlp
+
+// Offline tests for the HotStarPrefix extractor (no HTTP requests; URL redirect result only).
+
+test "hotstar prefix: URL matching" {
+    assert hotstar_prefix_suitable("hotstar:1000076273")
+    assert hotstar_prefix_suitable("hotstar:movies:1260009879")
+    assert hotstar_prefix_suitable("hotstar:episode:1000234847")
+    assert hotstar_prefix_suitable("hotstar:sports:1260065956")
+    assert !hotstar_prefix_suitable("https://www.hotstar.com/movies/premam/1000091195")
+    assert !hotstar_prefix_suitable("hotstar:movies:abc")
+    assert !hotstar_prefix_suitable("hotstar:movies:1260009879/extra")
+}
+
+test "hotstar prefix: target URL construction" {
+    assert hotstar_prefix_video_url("1000076273", Option.None) == "https://www.hotstar.com/ignore_me/1000076273"
+    assert hotstar_prefix_video_url("1260009879", .Some("movies")) == "https://www.hotstar.com/movies/ignore_me/1260009879"
+    assert hotstar_prefix_video_url("1000234847", .Some("episode")) == "https://www.hotstar.com/episode/ignore_me/1000234847"
+}
+
+test "hotstar prefix: extract returns url result" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestHttpClient } {
+        let info: Info = hotstar_prefix_extract("hotstar:movies:1260009879")?
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("url") == .Some("https://www.hotstar.com/movies/ignore_me/1260009879")
+        assert info.get_str("ie_key") == .Some("HotStar")
+        assert info.get_str("id") == .Some("1260009879")
+        let info2: Info = hotstar_prefix_extract("hotstar:1000076273")?
+        assert info2.get_str("url") == .Some("https://www.hotstar.com/ignore_me/1000076273")
+        assert info2.get_str("id") == .Some("1000076273")
+    }
+}
+
+test "hotstar prefix: registry dispatch" {
+    match suitable_extractor("hotstar:movies:1260009879") {
+        .Some(d) => assert d.ie_key == "HotStarPrefix",
+        .None => assert false,
+    }
+    match suitable_extractor("https://www.hotstar.com/movies/premam/1000091195") {
+        .Some(d) => assert d.ie_key != "HotStarPrefix",
+        .None => assert true,
+    }
+}

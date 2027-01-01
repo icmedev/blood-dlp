@@ -1,0 +1,116 @@
+namespace bdlp
+
+// Offline tests for the BongaCams extractor (pure helpers and a canned HTTP layer;
+// de.bongacams.net does not resolve from this network, so no fixture replay dir).
+
+priv const BONGACAMS_URL: str = "https://de.bongacams.com/claireashton"
+priv const BONGACAMS_URL_FALLBACK: str = "https://de.bongacams.com/noname"
+
+priv fn bongacams_amf_sample_json() -> str {
+    "{\"localData\":{\"videoServerUrl\":\"https://edge1.bongacams.com\"},\"performerData\":{\"username\":\"ClaireAshton\",\"displayName\":\"ClaireAshton\",\"loversCount\":1234}}"
+}
+
+priv fn bongacams_amf_fallback_sample_json() -> str {
+    "{\"localData\":{\"videoServerUrl\":\"https://edge1.bongacams.com\"},\"performerData\":{}}"
+}
+
+priv fn bongacams_m3u8() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\nchunk.m3u8\n"
+}
+
+priv fn bongacams_stub_body(url: str, body_text: str) -> str {
+    if url.starts_with("https://de.bongacams.com/tools/amf.php") {
+        if body_text.contains("args%5B%5D=noname") {
+            return bongacams_amf_fallback_sample_json()
+        }
+        return bongacams_amf_sample_json()
+    }
+    if url.contains("/hls/stream_") {
+        return bongacams_m3u8()
+    }
+    "{}"
+}
+
+priv fn bongacams_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body_text: str = match req.body.clone() {
+        .Some(b) => std.text.from_utf8_lossy(b.view_of()),
+        .None => "",
+    }
+    let body: Vec<u8> = std.bytes.of_str(bongacams_stub_body(req.url.clone(), body_text))
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer BongaCamsTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        bongacams_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = bongacams_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = bongacams_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by BongaCamsTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by BongaCamsTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by BongaCamsTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "bongacams: URL matching" {
+    assert bongacams_suitable(BONGACAMS_URL)
+    assert bongacams_suitable("https://cn.bongacams.com/azumi-8")
+    assert bongacams_suitable("https://de.bongacams.net/claireashton")
+    assert bongacams_suitable("https://bongacams2.com/someone")
+    assert !bongacams_suitable("https://example.com/claireashton")
+    assert !bongacams_suitable("https://bongacams.com/")
+}
+
+test "bongacams: helper functions" {
+    assert bongacams_amf_url("de.bongacams.net") == "https://de.bongacams.net/tools/amf.php"
+    assert bongacams_hls_url("https://edge1.bongacams.com", "ClaireAshton") == "https://edge1.bongacams.com/hls/stream_ClaireAshton/playlist.m3u8"
+}
+
+test "bongacams: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), BongaCamsTestHttp } {
+        let info: Info = bongacams_extract(BONGACAMS_URL)?
+        assert info.get_str("id") == .Some("claireashton")
+        assert info.get_str("title") == .Some("ClaireAshton")
+        assert info.get_str("uploader") == .Some("ClaireAshton")
+        assert info.get_str("uploader_id") == .Some("ClaireAshton")
+        assert info.get_i64("like_count") == .Some(1234i64)
+        assert info.get_i64("age_limit") == .Some(18i64)
+        assert info.get_bool("is_live") == .Some(true)
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() >= 1u64,
+            _ => assert false,
+        }
+        let fallback: Info = bongacams_extract(BONGACAMS_URL_FALLBACK)?
+        assert fallback.get_str("id") == .Some("noname")
+        assert fallback.get_str("uploader_id") == .Some("noname")
+        assert fallback.get_str("title") == .Some("noname")
+    }
+}
+
+test "bongacams: registry dispatch" {
+    match suitable_extractor(BONGACAMS_URL) {
+        .Some(d) => assert d.ie_key == "BongaCams",
+        .None => assert false,
+    }
+    assert registry_suitable("BongaCams", "https://de.bongacams.net/claireashton")
+    assert !registry_suitable("BongaCams", "https://example.com/claireashton")
+}

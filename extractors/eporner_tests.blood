@@ -1,0 +1,71 @@
+namespace bdlp
+
+// Offline tests for the Eporner extractor (canned HTTP responses).
+
+priv const EPORNER_URL: str = "https://www.eporner.com/video-FJsA19J3Y3H/one-of-the-greats/"
+
+test "eporner: URL matching" {
+    assert eporner_suitable(EPORNER_URL)
+    assert eporner_suitable("http://www.eporner.com/hd-porn/95008/Infamous-Tiffany-Teen-Strip-Tease-Video/")
+    assert eporner_suitable("http://www.eporner.com/hd-porn/3YRUtzMcWn0")
+    assert eporner_suitable("http://www.eporner.com/embed/3YRUtzMcWn0")
+    assert !eporner_suitable("https://example.com/video-FJsA19J3Y3H/one-of-the-greats/")
+}
+
+test "eporner: hash calculation" {
+    assert eporner_calc_hash("0123456789abcdef0123456789abcdef") == "bd4yv1275p7zbd4yv1275p7z"
+    assert eporner_calc_hash("00000000deadbeef0000000000000000") == "01ps9wxb00"
+}
+
+test "eporner: extract from canned page and JSON" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestHttpClient } {
+        let page: str = "<html><head><meta property=\"og:title\" content=\"One of the Greats\"><meta name=\"duration\" content=\"1838\"><script>var hash = \"0123456789abcdef0123456789abcdef\";</script><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"VideoObject\",\"name\":\"One of the Greats\",\"description\":\"A description\",\"thumbnailUrl\":\"https://static-eu-cdn.eporner.com/thumbs/x.jpg\"}</script></head><body><div class=\"download-av1\"></div><span id=\"cinemaviews1\">1,234</span></body></html>"
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/video-FJsA19J3Y3H/one-of-the-greats/" }, 200u16, page)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Prefix { prefix: "/xhr/video/FJsA19J3Y3H" }, 200u16, "{\"available\":true,\"sources\":{\"mp4\":{\"720p\":{\"src\":\"https://gvideo.eporner.com/FJsA19J3Y3H/FJsA19J3Y3H-720p.mp4\"},\"360p\":{\"src\":\"https://gvideo.eporner.com/FJsA19J3Y3H/FJsA19J3Y3H-360p.mp4\"}}}}")
+        let info: Info = eporner_extract(EPORNER_URL)?
+        assert info.get_str("id") == .Some("FJsA19J3Y3H")
+        assert info.get_str("display_id") == .Some("one-of-the-greats")
+        assert info.get_str("title") == .Some("One of the Greats")
+        assert info.get_str("description") == .Some("A description")
+        assert info.get_i64("age_limit") == .Some(18i64)
+        assert info.get_i64("view_count") == .Some(1234i64)
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 1837.9 && d < 1838.1,
+            .None => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 4u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("720p")
+                assert f0.get_i64("height") == .Some(720i64)
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f1.get_str("format_id") == .Some("av1-720p")
+                assert f1.get_str("vcodec") == .Some("av1")
+                assert f1.get_str("url") == .Some("https://gvideo.eporner.com/FJsA19J3Y3H/FJsA19J3Y3H-720p-av1.mp4")
+                let f3: Info = Info.from_json(items[3].clone()) ?? Info.new()
+                assert f3.get_str("format_id") == .Some("av1-360p")
+            },
+            _ => assert false,
+        }
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+    }
+}
+
+test "eporner: unavailable video error" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestHttpClient } {
+        let page: str = "<html><head><meta property=\"og:title\" content=\"Gone\"><script>var hash = \"0123456789abcdef0123456789abcdef\";</script></head><body></body></html>"
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/video-FJsA19J3Y3H/one-of-the-greats/" }, 200u16, page)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Prefix { prefix: "/xhr/video/FJsA19J3Y3H" }, 200u16, "{\"available\":false,\"message\":\"Video not found\"}")
+        let failed: bool = try { let _ = eporner_extract(EPORNER_URL)?; false } catch { DlpError { .. } => true }
+        assert failed
+    }
+}
+
+test "eporner: registry dispatch" {
+    match suitable_extractor(EPORNER_URL) {
+        .Some(d) => assert d.ie_key == "Eporner",
+        .None => assert false,
+    }
+}

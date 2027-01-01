@@ -1,0 +1,59 @@
+namespace bdlp
+
+// Offline tests for the Libsyn extractor (fixture: fixtures/extractors/libsyn/).
+
+priv const LIBSYN_URL: str = "http://html5-player.libsyn.com/embed/episode/id/6385796/"
+
+test "libsyn: URL matching" {
+    assert libsyn_suitable(LIBSYN_URL)
+    assert libsyn_suitable("https://html5-player.libsyn.com/embed/episode/id/3727166/height/75/width/200/theme/standard/direction/no/autoplay/no/autonext/no/thumbnail/no/preload/no/no_addthis/no/")
+    assert !libsyn_suitable("https://example.com/embed/episode/id/6385796/")
+    assert !libsyn_suitable("https://html5-player.libsyn.com/")
+}
+
+test "libsyn: parser against captured page" {
+    provide { std.sys.Host } {
+        let html: str = std.sys.Fs.read_text("fixtures/extractors/libsyn/req-02.html")?
+        let info: Info = libsyn_extract_from_html("http://html5-player.libsyn.com/embed/episode/id/6385796", html)?
+        assert info.get_str("id") == .Some("6385796")
+        assert info.get_str("title") == .Some("The Allistair McCaw Podcast - Developing a Growth Mindset")
+        assert info.get_str("upload_date") == .Some("20180320")
+        assert info.get_str("thumbnail") == .Some("https://assets.libsyn.com/secure/content/19822497/?height=90&width=90")
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 833.9 && d < 834.1,
+            .None => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("libsyn")
+                assert f0.get_str("url") == .Some("http://traffic.libsyn.com/force-cdn/highwinds/championminded/Growth_Mindset_Ep8.mp3")
+                let f2: Info = Info.from_json(items[2].clone()) ?? Info.new()
+                assert f2.get_str("format_id") == .Some("download")
+                assert f2.get_str("url") == .Some("http://traffic.libsyn.com/forcedn/championminded/Growth_Mindset_Ep8.mp3")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "libsyn: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/libsyn") } {
+        let info: Info = libsyn_extract(LIBSYN_URL)?
+        assert info.get_str("id") == .Some("6385796")
+        assert info.get_str("title") == .Some("The Allistair McCaw Podcast - Developing a Growth Mindset")
+        assert info.get_str("upload_date") == .Some("20180320")
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 3u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "libsyn: registry dispatch" {
+    match suitable_extractor(LIBSYN_URL) {
+        .Some(d) => assert d.ie_key == "Libsyn",
+        .None => assert false,
+    }
+}

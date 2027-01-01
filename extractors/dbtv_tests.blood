@@ -1,0 +1,87 @@
+namespace bdlp
+
+// Offline tests for the DBTV extractor (fixture: fixtures/extractors/dbtv/).
+
+priv const DBTV_URL: str = "https://www.dagbladet.no/video/truer-iran-bor-passe-dere/PalfB2Cw"
+
+test "dbtv: URL matching" {
+    assert dbtv_suitable(DBTV_URL)
+    assert dbtv_suitable("https://www.dagbladet.no/video/embed/xlGmyIeN9Jo/?autoplay=false")
+    assert dbtv_suitable("https://www.dagbladet.no/video/PynxJnNWChE/")
+    assert dbtv_suitable("https://dagbladet.no/video/PynxJnNWChE")
+    assert !dbtv_suitable("https://www.dagbladet.no/nyheter/rekordstort-russisk-angrep/83325693")
+    assert !dbtv_suitable("https://example.com/video/PynxJnNWChE/")
+}
+
+test "dbtv: transparent result mapping for jwplatform and youtube ids" {
+    let jw: Info = dbtv_extract_from_url(DBTV_URL)?
+    assert jw.get_str("_type") == .Some("url_transparent")
+    assert jw.get_str("id") == .Some("PalfB2Cw")
+    assert jw.get_str("display_id") == .Some("truer-iran-bor-passe-dere")
+    assert jw.get_str("url") == .Some("jwplatform:PalfB2Cw")
+    assert jw.get_str("ie_key") == .Some("JWPlatform")
+
+    let yt: Info = dbtv_extract_from_url("https://www.dagbladet.no/video/embed/xlGmyIeN9Jo/?autoplay=false")?
+    assert yt.get_str("_type") == .Some("url_transparent")
+    assert yt.get_str("id") == .Some("xlGmyIeN9Jo")
+    assert yt.get_str("url") == .Some("xlGmyIeN9Jo")
+    assert yt.get_str("ie_key") == .Some("Youtube")
+}
+
+test "dbtv: jwplayer extract_from_json against captured fixture" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/dbtv") } {
+        let raw: str = std.sys.Fs.read_text("fixtures/extractors/dbtv/req-01.json")?
+        let data: Json = parse_json_local(raw, true, true)?
+        let info: Info = dbtv_jwplayer_extract_from_json(DBTV_URL, "PalfB2Cw", .Some("truer-iran-bor-passe-dere"), data)?
+        assert info.get_str("id") == .Some("PalfB2Cw")
+        assert info.get_str("display_id") == .Some("truer-iran-bor-passe-dere")
+        assert info.get_str("title") == .Some("Truer Iran: - Bør passe dere!")
+        assert info.get_str("description") == .Some("TRUMP: Under pressekonferansen som skulle handle om Arbeidsminister Alexander Acostas avgang ble det også tid til andre ting. Video: AP.")
+        assert info.get_str("thumbnail") == .Some("https://cdn.jwplayer.com/v2/media/PalfB2Cw/poster.jpg?width=720")
+        assert info.get_i64("timestamp") == .Some(1562943027i64)
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 131.9 && d < 132.1,
+            .None => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 11u64
+                let found_hls: bool = false
+                let found_mp4: bool = false
+                for item in items.clone() {
+                    let f: Info = Info.from_json(item.clone()) ?? Info.new()
+                    if f.get_str("format_id") == .Some("510") {
+                        found_hls = true
+                        assert f.get_str("protocol") == .Some("m3u8_native")
+                        assert f.get_i64("height") == .Some(180i64)
+                    }
+                    if f.get_str("format_id") == .Some("180p") {
+                        found_mp4 = true
+                        assert f.get_str("ext") == .Some("mp4")
+                        assert f.get_i64("height") == .Some(180i64)
+                        assert f.get_i64("filesize") == .Some(8302324i64)
+                    }
+                }
+                assert found_hls && found_mp4
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "dbtv: extract via fixture replay layer and registry dispatch" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/dbtv") } {
+        let info: Info = dbtv_extract(DBTV_URL)?
+        assert info.get_str("id") == .Some("PalfB2Cw")
+        assert info.get_str("display_id") == .Some("truer-iran-bor-passe-dere")
+        assert info.get_str("title") == .Some("Truer Iran: - Bør passe dere!")
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 11u64,
+            _ => assert false,
+        }
+        match suitable_extractor(DBTV_URL) {
+            .Some(d) => assert d.ie_key == "DBTV",
+            .None => assert false,
+        }
+    }
+}

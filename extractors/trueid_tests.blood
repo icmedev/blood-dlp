@@ -1,0 +1,208 @@
+namespace bdlp
+
+// Offline tests for the TrueID extractor. trueid.id no longer resolves in DNS, so the HTTP
+// path uses a canned-response layer instead of a fixture replay directory.
+
+priv const TRUEID_URL: str = "https://trueid.id/movie/XYNlDOZZJzL6/pengabdi-setan/"
+priv const TRUEID_GEO_URL: str = "https://trueid.id/series/zZOBVPb62EwR/geo-id/geo-slug/"
+priv const TRUEID_REMOVED_URL: str = "https://trueid.ph/movie/removed/removed-slug/"
+priv const TRUEID_DIRECT_URL: str = "https://trueid.id/movie/direct-id/direct-slug/"
+
+priv fn trueid_sample_html() -> str {
+    "<!DOCTYPE html><html><body><script id=\"__NEXT_DATA__\" type=\"application/json\">{\"props\":{\"pageProps\":{\"initialContentData\":{\"title\":\"Pengabdi Setan\",\"slug_title\":\"pengabdi-setan\",\"synopsis\":\"A synopsis\",\"create_date\":\"2020-09-16T07:05:11Z\",\"publish_date\":\"2020-06-30T21:00:00Z\",\"release_year\":\"1982\",\"rate\":\"PG\",\"count_views\":\"1234\",\"count_likes\":56,\"count_ratings\":\"7\",\"article_category_details\":[{\"name\":\"Film Indonesia\"},{\"name\":\"Horror\"},{\"name\":\"Mystery\"}],\"actor\":[\"Aktor A\",\"Aktor B\"],\"director\":[\"Sutradara X\"],\"thumb_list\":{\"original\":\"https://cms.dmpcdn.com/movie/thumb.png\",\"empty\":\"\"},\"display_country\":\"ID\"}}}}</script></body></html>"
+}
+
+priv fn trueid_html_search_page() -> str {
+    "<!DOCTYPE html><html><head><title>Nonton Film Lucu Gratis</title></head><body>Xem Phim Hay Miễn phí</body></html>"
+}
+
+priv fn trueid_m3u8_doc() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720\nhttps://cdn.trueid.net/stream/XYNlDOZZJzL6/720p.m3u8\n"
+}
+
+priv fn trueid_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let url: str = req.url.clone()
+    let status: u16 = 200u16
+    let body_text: str = if url == "https://trueid.id/cmsPostProxy/contents/video/XYNlDOZZJzL6/streamer?os=android" {
+        "{\"data\":{\"stream\":{\"stream_url\":\"https://cdn.trueid.net/stream/XYNlDOZZJzL6/master.m3u8\"}}}"
+    } else if url == "https://trueid.id/cmsPostProxy/contents/video/geo-id/streamer?os=android" {
+        status = 403u16
+        "{\"meta\":{\"message\":\"This video is not available in your country\"}}"
+    } else if url == "https://trueid.ph/cmsPostProxy/contents/video/removed/streamer?os=android" {
+        status = 403u16
+        "{\"meta\":{\"message\":\"Content removed\"}}"
+    } else if url == "https://trueid.id/cmsPostProxy/contents/video/direct-id/streamer?os=android" {
+        "{\"data\":{\"stream\":{\"stream_url\":\"https://cdn.trueid.net/stream/direct.mp4\"}}}"
+    } else if url == "https://cdn.trueid.net/stream/XYNlDOZZJzL6/master.m3u8" {
+        trueid_m3u8_doc()
+    } else if url == TRUEID_URL {
+        trueid_sample_html()
+    } else if url == TRUEID_GEO_URL || url == TRUEID_REMOVED_URL || url == TRUEID_DIRECT_URL {
+        trueid_html_search_page()
+    } else {
+        status = 404u16
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: status, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer TrueIdTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        trueid_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = trueid_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = trueid_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by TrueIdTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by TrueIdTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by TrueIdTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "trueid: URL matching" {
+    assert trueid_suitable(TRUEID_URL)
+    assert trueid_suitable("https://trueid.id/series/zZOBVPb62EwR/qXY73rwyl7oj/one-piece-ep-1/")
+    assert trueid_suitable("https://vn.trueid.net/series/7DNPM7Bpa9wv/pwLgEQ4Xbda2/haikyu-vua-bong-chuyen-phan-1/")
+    assert trueid_suitable("https://trueid.ph/series/l8rvvAw7Jwv8/l8rvvAw7Jwv8/naruto-trailer/")
+    assert !trueid_suitable("https://trueid.id/")
+    assert !trueid_suitable("https://example.com/movie/XYNlDOZZJzL6/pengabdi-setan/")
+}
+
+test "trueid: age limit helper" {
+    assert trueid_age_limit(.Some("PG")) == .Some(7)
+    assert trueid_age_limit(.Some("13")) == .Some(13)
+    assert trueid_age_limit(.Some("R")) == .Some(16)
+    assert trueid_age_limit(.Some("G")) == .Some(0)
+    assert trueid_age_limit(.None) == .None
+}
+
+test "trueid: nextjs data and metadata parser" {
+    let initial: Json = trueid_initial_data(trueid_sample_html())?
+    let info: Info = trueid_metadata_from_page(TRUEID_URL, trueid_sample_html(), initial.clone())?
+    assert info.get_str("id") == .Some("XYNlDOZZJzL6")
+    assert info.get_str("title") == .Some("Pengabdi Setan")
+    assert info.get_str("display_id") == .Some("pengabdi-setan")
+    assert info.get_str("description") == .Some("A synopsis")
+    assert info.get_i64("timestamp") == unified_timestamp_local(.Some("2020-09-16T07:05:11Z"))
+    assert info.get_i64("release_timestamp") == unified_timestamp_local(.Some("2020-06-30T21:00:00Z"))
+    assert info.get_i64("release_year") == .Some(1982)
+    assert info.get_i64("age_limit") == .Some(7)
+    assert info.get_i64("view_count") == .Some(1234)
+    assert info.get_i64("like_count") == .Some(56)
+    assert info.get_i64("average_rating") == .Some(7)
+    match info.get("categories") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 3u64
+            assert j_as_str(items[0].clone()) == .Some("Film Indonesia")
+            assert j_as_str(items[2].clone()) == .Some("Mystery")
+        },
+        _ => assert false,
+    }
+    match info.get("cast") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 3u64
+            assert j_as_str(items[0].clone()) == .Some("Aktor A")
+            assert j_as_str(items[2].clone()) == .Some("Sutradara X")
+        },
+        _ => assert false,
+    }
+    match info.get("thumbnails") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 1u64
+            let t0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert t0.get_str("id") == .Some("original")
+            assert t0.get_str("url") == .Some("https://cms.dmpcdn.com/movie/thumb.png")
+        },
+        _ => assert false,
+    }
+
+    // Title fallback from the page text when initialContentData has no title.
+    let empty: Info = Info.new()
+    let fallback: Info = trueid_metadata_from_page(TRUEID_URL, trueid_html_search_page(), empty.to_json())?
+    assert fallback.get_str("title") == .Some("Film Lucu")
+    assert fallback.get_str("display_id") == .None
+    assert fallback.get_i64("age_limit") == .None
+    match fallback.get("cast") {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+}
+
+test "trueid: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TrueIdTestHttp } {
+        let info: Info = trueid_extract(TRUEID_URL)?
+        assert info.get_str("id") == .Some("XYNlDOZZJzL6")
+        assert info.get_str("title") == .Some("Pengabdi Setan")
+        assert info.get_i64("age_limit") == .Some(7)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("ext") == .Some("mp4")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_str("url") == .Some("https://cdn.trueid.net/stream/XYNlDOZZJzL6/720p.m3u8")
+            },
+            _ => assert false,
+        }
+
+        let direct: Info = trueid_extract(TRUEID_DIRECT_URL)?
+        assert direct.get_str("id") == .Some("direct-id")
+        assert direct.get_str("title") == .Some("Film Lucu")
+        match direct.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("url") == .Some("https://cdn.trueid.net/stream/direct.mp4")
+            },
+            _ => assert false,
+        }
+
+        let geo_ok: bool = try {
+            let _ = trueid_extract(TRUEID_GEO_URL)?
+            false
+        } catch {
+            DlpError { kind: .Geo, msg: m } => m == "This video is not available in your country",
+            DlpError { .. } => false,
+        }
+        assert geo_ok
+
+        let removed_ok: bool = try {
+            let _ = trueid_extract(TRUEID_REMOVED_URL)?
+            false
+        } catch {
+            DlpError { kind: .NoFormats, msg: m } => m == "Content removed",
+            DlpError { .. } => false,
+        }
+        assert removed_ok
+    }
+}
+
+test "trueid: registry dispatch" {
+    match suitable_extractor(TRUEID_URL) {
+        .Some(d) => assert d.ie_key == "TrueID",
+        .None => assert false,
+    }
+    match suitable_extractor("https://vn.trueid.net/series/7DNPM7Bpa9wv/pwLgEQ4Xbda2/haikyu-vua-bong-chuyen-phan-1/") {
+        .Some(d) => assert d.ie_key == "TrueID",
+        .None => assert false,
+    }
+}

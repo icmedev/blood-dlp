@@ -1,0 +1,150 @@
+namespace bdlp
+
+// Offline tests for the AbcNews extractor.
+// The upstream story pages no longer carry an `everscroll` entry under `__abcnews__`
+// (yt-dlp raises KeyError('everscroll')), so there is no captured fixture; these tests run
+// the parser and the full extract path against canned payloads.
+
+priv const ABCNEWS_URL: str = "https://abcnews.go.com/Entertainment/peter-billingsley-child-actor-christmas-story-hollywood-power/story?id=51286501"
+
+priv const ABCNEWS_STORY_JSON: str = "{\"page\":{\"content\":{\"story\":{\"everscroll\":[{\"featuredVideo\":{\"id\":\"38897857\",\"name\":\"Justin Timberlake Drops Hints For Secret Single\",\"description\":\"Lara Spencer reports the buzziest stories of the day.\",\"images\":\"https://s.abcnews.com/images/thumb.jpg\",\"uploadDate\":\"2016-05-05T10:18:00.000Z\",\"duration\":180,\"video\":{\"feed\":\"http://abcnews.go.com/video/itemfeed?id=38897857\"}},\"articleContents\":{\"headline\":\"Justin Timberlake Performs Stop Feeling\",\"subHead\":\"Eurovision 2016\",\"inlines\":[{\"type\":\"video\",\"id\":\"38897858\",\"imgSrc\":\"https://s.abcnews.com/images/v.jpg\",\"description\":\"Inline video\",\"duration\":\"PT1M30S\"},{\"type\":\"iframe\",\"attrs\":{\"src\":\"https://www.youtube.com/embed/abc123\"}},{\"type\":\"video\",\"id\":\"38897859\",\"imgDefault\":\"https://s.abcnews.com/images/default.jpg\",\"description\":\"Second inline\",\"duration\":\"2:05\"}]}}]}}}}"
+
+priv const ABCNEWS_HTML: str = "<html><head><title>Story</title></head><body><script>window['__abcnews__'] = {\"page\":{\"content\":{\"story\":{\"everscroll\":[{\"featuredVideo\":{\"id\":\"38897857\",\"name\":\"Justin Timberlake Drops Hints For Secret Single\",\"description\":\"Lara Spencer reports the buzziest stories of the day.\",\"images\":\"https://s.abcnews.com/images/thumb.jpg\",\"uploadDate\":\"2016-05-05T10:18:00.000Z\",\"duration\":180,\"video\":{\"feed\":\"http://abcnews.go.com/video/itemfeed?id=38897857\"}},\"articleContents\":{\"headline\":\"Justin Timberlake Performs Stop Feeling\",\"subHead\":\"Eurovision 2016\",\"inlines\":[{\"type\":\"video\",\"id\":\"38897858\",\"imgSrc\":\"https://s.abcnews.com/images/v.jpg\",\"description\":\"Inline video\",\"duration\":\"PT1M30S\"},{\"type\":\"iframe\",\"attrs\":{\"src\":\"https://www.youtube.com/embed/abc123\"}},{\"type\":\"video\",\"id\":\"38897859\",\"imgDefault\":\"https://s.abcnews.com/images/default.jpg\",\"description\":\"Second inline\",\"duration\":\"2:05\"}]}}]}}}};</script></body></html>"
+
+priv fn abcnews_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    if req.url.contains("abcnews.go.com/Entertainment/peter-billingsley-child-actor-christmas-story-hollywood-power/story?id=51286501") {
+        let body: Vec<u8> = std.bytes.of_str(ABCNEWS_HTML.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    fail DlpError.make(.Download, "unexpected request in AbcNews test: ${req.url}")
+}
+
+layer AbcnewsTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        abcnews_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = abcnews_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = abcnews_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by AbcnewsTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by AbcnewsTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by AbcnewsTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "abcnews: URL matching" {
+    assert abcnews_suitable(ABCNEWS_URL)
+    assert abcnews_suitable("http://abcnews.go.com/Entertainment/justin-timberlake-performs-stop-feeling-eurovision-2016/story?id=39125818")
+    assert abcnews_suitable("http://abcnews.go.com/Technology/exclusive-apple-ceo-tim-cook-iphone-cracking-software/story?id=37173343")
+    assert !abcnews_suitable("http://abcnews.go.com/video/embed?id=46979033")
+    assert !abcnews_suitable("http://abcnews.go.com/ThisWeek/video/week-exclusive-irans-foreign-minister-zarif-20411932")
+    assert !abcnews_suitable("https://example.com/story?id=51286501")
+}
+
+test "abcnews: story JSON from canned HTML" {
+    provide { std.sys.Host } {
+        let story: Json = abcnews_story_from_html(ABCNEWS_HTML.clone())?
+        let contents: Json = match j_obj_get(story, "articleContents") { .Some(v) => v, .None => Json.Null }
+        assert ec_jget_str(contents, "headline") == .Some("Justin Timberlake Performs Stop Feeling")
+    }
+}
+
+test "abcnews: playlist extraction from story JSON" {
+    provide { std.sys.Host } {
+        let data: Json = parse_json_local(ABCNEWS_STORY_JSON.clone(), true, true)?
+        let story: Json = match j_obj_get(data, "page") {
+            .Some(p) => match j_obj_get(p, "content") {
+                .Some(c) => match j_obj_get(c, "story") {
+                    .Some(s) => match j_obj_get(s, "everscroll") {
+                        .Some(Json.List { items }) => items[0].clone(),
+                        _ => Json.Null,
+                    },
+                    .None => Json.Null,
+                },
+                .None => Json.Null,
+            },
+            .None => Json.Null,
+        }
+        let info: Info = abcnews_extract_from_story("51286501", story)
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("51286501")
+        assert info.get_str("title") == .Some("Justin Timberlake Performs Stop Feeling")
+        assert info.get_str("description") == .Some("Eurovision 2016")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 4u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("_type") == .Some("url")
+                assert e0.get_str("ie_key") == .Some("AbcNewsVideo")
+                assert e0.get_str("id") == .Some("38897857")
+                assert e0.get_str("title") == .Some("Justin Timberlake Drops Hints For Secret Single")
+                assert e0.get_str("url") == .Some("http://abcnews.go.com/video/itemfeed?id=38897857")
+                assert e0.get_str("thumbnail") == .Some("https://s.abcnews.com/images/thumb.jpg")
+                assert e0.get_i64("timestamp") == .Some(1462443480i64)
+                match e0.get_f64("duration") {
+                    .Some(d) => assert d > 179.9 && d < 180.1,
+                    .None => assert false,
+                }
+                let e1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert e1.get_str("_type") == .Some("url")
+                assert e1.get_str("ie_key") == .Some("AbcNewsVideo")
+                assert e1.get_str("id") == .Some("38897858")
+                assert e1.get_str("url") == .Some("http://abcnews.go.com/video/embed?id=38897858")
+                assert e1.get_str("thumbnail") == .Some("https://s.abcnews.com/images/v.jpg")
+                match e1.get_f64("duration") {
+                    .Some(d) => assert d > 89.9 && d < 90.1,
+                    .None => assert false,
+                }
+                let e2: Info = Info.from_json(items[2].clone()) ?? Info.new()
+                assert e2.get_str("_type") == .Some("url")
+                assert e2.get_str("url") == .Some("https://www.youtube.com/embed/abc123")
+                assert e2.get_str("ie_key") is .None
+                let e3: Info = Info.from_json(items[3].clone()) ?? Info.new()
+                assert e3.get_str("id") == .Some("38897859")
+                assert e3.get_str("thumbnail") == .Some("https://s.abcnews.com/images/default.jpg")
+                match e3.get_f64("duration") {
+                    .Some(d) => assert d > 124.9 && d < 125.1,
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "abcnews: extract via canned HTTP layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), AbcnewsTestHttp } {
+        let info: Info = abcnews_extract(ABCNEWS_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("51286501")
+        match info.get("entries") {
+            .Some(Json.List { items }) => assert items.len() == 4u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "abcnews: registry dispatch" {
+    match suitable_extractor(ABCNEWS_URL) {
+        .Some(d) => assert d.ie_key == "AbcNews",
+        .None => assert false,
+    }
+}

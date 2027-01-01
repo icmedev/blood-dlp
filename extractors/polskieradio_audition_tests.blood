@@ -1,0 +1,159 @@
+namespace bdlp
+
+// Offline tests for the PolskieRadioAudition extractor (canned HTTP layer; the live
+// next.js pages serve an empty pageProps fallback shell, so no fixture replay dir was
+// captured).
+
+priv const PR_AUDITION_URL: str = "https://trojka.polskieradio.pl/audycja/8906"
+
+priv fn pr_nextjs_html() -> str {
+    "<html><body><script id=\"__NEXT_DATA__\" type=\"application/json\">{\"props\":{\"pageProps\":{\"data\":{\"details\":{\"name\":\"Trójka budzi\",\"description\":{\"lead\":\"Poranna audycja\"},\"photo\":\"https://static.prsa.pl/images/abc.jpg\"},\"episodes\":[{\"id\":1}],\"articles\":[{\"id\":2}]}}},\"page\":\"/audycja/[id]\"}</script></body></html>"
+}
+
+priv fn pr_episode_page_1() -> str {
+    "{\"data\":[{\"id\":101,\"file\":\"https://cdn.polskieradio.pl/audio/101.mp3\",\"title\":\"Odcinek 1\",\"duration\":1200,\"datePublic\":\"2026-12-30T06:00:00\"},{\"id\":102,\"file\":\"https://cdn.polskieradio.pl/audio/102.mp3\",\"title\":\"Odcinek 2\",\"duration\":\"900\",\"datePublic\":\"2026-12-29T06:00:00\"}]}"
+}
+
+priv fn pr_episode_page_2() -> str {
+    "{\"data\":[{\"id\":103,\"file\":\"https://cdn.polskieradio.pl/audio/103.mp3\",\"title\":\"Odcinek 3\",\"duration\":600,\"datePublic\":\"2026-12-28T06:00:00\"}]}"
+}
+
+priv fn pr_article_page_1() -> str {
+    "{\"data\":[{\"id\":201,\"url\":\"https://www.polskieradio.pl/8/2385/Artykul/201,Tytul\",\"shortTitle\":\"Artykuł 1\",\"description\":{\"lead\":\"Lead artykułu\"},\"datePublic\":\"2026-12-30T08:00:00\"}]}"
+}
+
+priv fn pr_stub_response(req: HttpRequest) -> HttpResponse {
+    let url: str = req.url.clone()
+    let body_text: str = if url.starts_with("https://trojka.polskieradio.pl/audycja/") {
+        pr_nextjs_html()
+    } else if url.starts_with("https://lp3test.polskieradio.pl/AudioArticle/GetListByCategoryId") {
+        if url.contains("skip=0&") || url.ends_with("skip=0") {
+            pr_episode_page_1()
+        } else if url.contains("skip=1&") || url.ends_with("skip=1") {
+            pr_episode_page_2()
+        } else {
+            "{\"data\":[]}"
+        }
+    } else if url.starts_with("https://lp3test.polskieradio.pl/Article/GetListByCategoryId") {
+        if url.contains("skip=0&") || url.ends_with("skip=0") {
+            pr_article_page_1()
+        } else {
+            "{\"data\":[]}"
+        }
+    } else {
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [("content-type", "application/json")], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn pr_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = pr_stub_response(req)
+    r
+}
+
+layer PolskieRadioAuditionTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        pr_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = pr_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = pr_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by PolskieRadioAuditionTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by PolskieRadioAuditionTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by PolskieRadioAuditionTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "polskieradio_audition: URL matching" {
+    assert polskieradio_audition_suitable(PR_AUDITION_URL)
+    assert polskieradio_audition_suitable("https://jedynka.polskieradio.pl/audycje/5102")
+    assert polskieradio_audition_suitable("https://jedynka.polskieradio.pl/audycje/5769")
+    assert polskieradio_audition_suitable("https://trojka.polskieradio.pl/audycja/305")
+    assert !polskieradio_audition_suitable("https://www.polskieradio.pl/8/2385")
+    assert !polskieradio_audition_suitable("https://example.com/audycja/8906")
+}
+
+test "polskieradio_audition: page props parser" {
+    let html: str = pr_nextjs_html()
+    let pat: str = "(?s)<script[^>]+id=\"__NEXT_DATA__\"[^>]*>(.*?)</script>"
+    let raw: str = re_text_idx(pat, html, 1u64) ?? "{}"
+    let nextjs: Json = parse_json_local(raw, true, true)?
+    let props: Json = polskieradio_audition_page_props(nextjs)
+    assert polskieradio_audition_page_has_list(props.clone(), ["episodes", "audios"])
+    assert polskieradio_audition_page_has_list(props.clone(), ["articles"])
+    assert !polskieradio_audition_page_has_list(props.clone(), ["missing"])
+    let details: Json = j_obj_get(props, "details") ?? Json.Null
+    assert ec_jget_str(details, "name") == .Some("Trójka budzi")
+}
+
+test "polskieradio_audition: LP3 page parsers" {
+    let ep_page: Json = parse_json_local(pr_episode_page_1(), true, true)?
+    assert polskieradio_audition_page_has_data(ep_page.clone())
+    let eps: Vec<Json> = polskieradio_audition_episode_entries(ep_page)?
+    assert eps.len() == 2u64
+    let e0: Info = Info.from_json(eps[0].clone()) ?? Info.new()
+    let e1: Info = Info.from_json(eps[1].clone()) ?? Info.new()
+    assert e0.get_str("id") == .Some("101")
+    assert e0.get_str("url") == .Some("https://cdn.polskieradio.pl/audio/101.mp3")
+    assert e0.get_str("title") == .Some("Odcinek 1")
+    assert e0.get_i64("duration") == .Some(1200i64)
+    assert e1.get_i64("duration") == .Some(900i64)
+    let art_page: Json = parse_json_local(pr_article_page_1(), true, true)?
+    let arts: Vec<Json> = polskieradio_audition_article_entries(art_page)?
+    assert arts.len() == 1u64
+    let a0: Info = Info.from_json(arts[0].clone()) ?? Info.new()
+    assert a0.get_str("_type") == .Some("url_transparent")
+    assert a0.get_str("id") == .Some("201")
+    assert a0.get_str("url") == .Some("https://www.polskieradio.pl/8/2385/Artykul/201,Tytul")
+    assert a0.get_str("title") == .Some("Artykuł 1")
+    assert a0.get_str("description") == .Some("Lead artykułu")
+}
+
+test "polskieradio_audition: extract via canned HTTP layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), PolskieRadioAuditionTestHttp } {
+        let info: Info = polskieradio_audition_extract(PR_AUDITION_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("8906")
+        assert info.get_str("title") == .Some("Trójka budzi")
+        assert info.get_str("description") == .Some("Poranna audycja")
+        assert info.get_str("thumbnail") == .Some("https://static.prsa.pl/images/abc.jpg")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 4u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                let e3: Info = Info.from_json(items[3].clone()) ?? Info.new()
+                assert e0.get_str("id") == .Some("101")
+                assert e0.get_str("url") == .Some("https://cdn.polskieradio.pl/audio/101.mp3")
+                assert e3.get_str("_type") == .Some("url_transparent")
+                assert e3.get_str("id") == .Some("201")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "polskieradio_audition: registry dispatch" {
+    match suitable_extractor(PR_AUDITION_URL) {
+        .Some(d) => assert d.ie_key == "PolskieRadioAudition",
+        .None => assert false,
+    }
+}

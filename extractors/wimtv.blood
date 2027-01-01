@@ -1,0 +1,158 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="WimTV" name="WimTV" suitable="wimtv_suitable" extract="wimtv_extract" valid_url="https?://platform\\.wim\\.tv/(?:(?:embed/)?\\?|#/webtv/.+?/)(?P<type>vod|live|cast)[=/](?P<id>[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12}).*?"
+//
+// Port of yt_dlp/extractor/wimtv.py (WimTVIE).
+// Upstream test: https://platform.wim.tv/embed/?vod=db29fb32-bade-47b6-a3a6-cb69fe80267a
+// Reads the player app auth and thumbnail host from the platform's static JS, requests an
+// OAuth client-credentials token, then asks the public play API for stream sources.
+
+pub const WIMTV_IE_KEY: str = "WimTV"
+pub const WIMTV_IE_NAME: str = "WimTV"
+pub const WIMTV_VALID_URL: str = "https?://platform\\.wim\\.tv/(?:(?:embed/)?\\?|#/webtv/.+?/)(?P<type>vod|live|cast)[=/](?P<id>[\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12}).*?"
+pub const WIMTV_REST_JS_URL: str = "https://platform.wim.tv/common/libs/player/wimtv/wim-rest.js"
+pub const WIMTV_ENDPOINT_JS_URL: str = "https://platform.wim.tv/common/config/endpointconfig.js"
+pub const WIMTV_TOKEN_URL: str = "https://platform.wim.tv/wimtv-server/oauth/token"
+
+pub fn wimtv_suitable(url: str) -> bool {
+    re_is_match(WIMTV_VALID_URL, url)
+}
+
+pub fn wimtv_parse_app_auth(rest_js: str) -> Option<str> {
+    re_text_idx("appAuth = \"(.+?)\"", rest_js, 1u64)
+}
+
+pub fn wimtv_parse_thumb_server(endpoint_js: str) -> Option<str> {
+    re_text_idx("PRODUCTION_HOSTNAME_THUMB = \"(.+?)\"", endpoint_js, 1u64)
+}
+
+pub fn wimtv_parse_thumb_server_path(endpoint_js: str) -> Option<str> {
+    re_text_idx("PRODUCTION_HOSTNAME_THUMB\\s*\\+\\s*\"(.+?)\"", endpoint_js, 1u64)
+}
+
+pub fn wimtv_generate_thumbnail(thumb_id: Option<str>, thumb_server: Option<str>, thumb_server_path: Option<str>, width: str) -> Option<str> {
+    let tid: str = match thumb_id {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if tid.len() == 0u64 {
+        return Option.None
+    }
+    let server: str = match thumb_server {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if server.len() == 0u64 {
+        return Option.None
+    }
+    let tpath: str = match thumb_server_path {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    .Some("${server}${tpath}/asset/thumbnail/${tid}/${width}")
+}
+
+pub fn wimtv_play_url(stream_type: str, video_id: str) -> str {
+    "https://platform.wim.tv/wimtv-server/api/public/${stream_type}/${video_id}/play"
+}
+
+pub fn wimtv_extract_from_play(video_id: str, is_live: bool, play_json: Json, thumb_server: Option<str>, thumb_server_path: Option<str>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(WIMTV_IE_KEY, WIMTV_IE_NAME)
+    let formats: Vec<Json> = []
+    let srcs: Vec<Json> = match j_obj_get(play_json.clone(), "srcs") {
+        .Some(v) => match v {
+            Json.Null => [],
+            _ => j_as_list(v) ?? [],
+        },
+        .None => [],
+    }
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    for src in srcs {
+        let mime: str = ec_jget_str(src.clone(), "mimeType") ?? ""
+        let streamer: str = ec_jget_str(src.clone(), "uniqueStreamer") ?? ""
+        if mime == "application/x-mpegurl" {
+            let fmts: Vec<Info> = ie.extract_m3u8_formats_opts(streamer, video_id.clone(), .Some("mp4"), "m3u8_native", .None, false, true, no_headers.clone(), no_query.clone())?
+            for f in fmts {
+                formats.push(f.to_json())
+            }
+        }
+        if mime == "video/flash" {
+            let f: Info = Info.new()
+            f.set("format_id", Json.str("rtmp"))
+            f.set("url", Json.str(streamer.clone()))
+            f.set("ext", Json.str(determine_ext_opt(streamer.clone(), .Some("flv")) ?? "flv"))
+            f.set("rtmp_live", Json.bool(is_live))
+            formats.push(f.to_json())
+        }
+    }
+    let resource: Json = match j_obj_get(play_json, "resource") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let thumb: Option<str> = wimtv_generate_thumbnail(ec_jget_str(resource.clone(), "thumbnailId"), thumb_server, thumb_server_path, "720")
+    let title_opt: Option<str> = match ec_jget_str(resource.clone(), "title") {
+        .Some(t) => if t.len() > 0u64 { .Some(t) } else { ec_jget_str(resource.clone(), "name") },
+        .None => ec_jget_str(resource.clone(), "name"),
+    }
+    let duration: Option<f64> = match ec_jget_str(resource.clone(), "duration") {
+        .Some(d) => parse_duration_local(d),
+        .None => Option.None,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_opt_str(mut info, "title", title_opt)
+    info_set_opt_f64(mut info, "duration", duration)
+    info.set("formats", Json.list(formats))
+    info_set_opt_str(mut info, "thumbnail", thumb)
+    info_set_bool(mut info, "is_live", is_live)
+    info
+}
+
+priv fn wimtv_post_json(url: str, body_text: str, headers: Vec<(str, str)>) -> Json needs { HttpClient } fails { DlpError } {
+    let req: HttpRequest = HttpRequest.post(url.clone()).with_text_body(body_text)
+    for h in headers {
+        req = req.with_header(h.0.clone(), h.1.clone())
+    }
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: $url")
+    }
+    let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+    parse_json_local(text, true, true)?
+}
+
+pub fn wimtv_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !wimtv_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let url_type: str = re_text_named(WIMTV_VALID_URL, url.clone(), "type") ?? ""
+    let video_id: str = re_text_named(WIMTV_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let is_live: bool = url_type == "live" || url_type == "cast"
+    let stream_type: str = if is_live { "${url_type}/channel" } else { "vod".clone() }
+    let ie: InfoExtractor = InfoExtractor.new(WIMTV_IE_KEY, WIMTV_IE_NAME)
+    let rest_js: str = ie.download_webpage(WIMTV_REST_JS_URL.clone(), "Player data", "webpage")?
+    let app_auth: str = match wimtv_parse_app_auth(rest_js) {
+        .Some(v) => if v.len() > 0u64 { v } else { fail DlpError.make(.Extractor, "app_auth not found") },
+        .None => fail DlpError.make(.Extractor, "app_auth not found"),
+    }
+    let endpoint_js: str = ie.download_webpage(WIMTV_ENDPOINT_JS_URL.clone(), "Player data", "webpage")?
+    let thumb_server: str = match wimtv_parse_thumb_server(endpoint_js.clone()) {
+        .Some(v) => if v.len() > 0u64 { v } else { fail DlpError.make(.Extractor, "thumb_server not found") },
+        .None => fail DlpError.make(.Extractor, "thumb_server not found"),
+    }
+    let thumb_server_path: str = match wimtv_parse_thumb_server_path(endpoint_js) {
+        .Some(v) => if v.len() > 0u64 { v } else { fail DlpError.make(.Extractor, "thumb_server_path not found") },
+        .None => fail DlpError.make(.Extractor, "thumb_server_path not found"),
+    }
+    let token_resp: Json = wimtv_post_json(WIMTV_TOKEN_URL.clone(), "grant_type=client_credentials", [("Authorization", "Basic ${app_auth}"), ("Content-Type", "application/x-www-form-urlencoded")].to_vec())?
+    let token: str = ec_jget_str(token_resp, "access_token") ?? ""
+    if token.len() == 0u64 {
+        fail DlpError.make(.Extractor, "access token not generated")
+    }
+    let play_json: Json = wimtv_post_json(wimtv_play_url(stream_type, video_id.clone()), "{}", [("Authorization", "Bearer ${token}"), ("Content-Type", "application/json")].to_vec())?
+    wimtv_extract_from_play(video_id, is_live, play_json, .Some(thumb_server), .Some(thumb_server_path))?
+}

@@ -1,0 +1,147 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="RottenTomatoes" name="RottenTomatoes" suitable="rottentomatoes_suitable" extract="rottentomatoes_extract" valid_url="https?://(?:www\\.)?rottentomatoes\\.com/m/(?P<playlist>[^/]+)(?:/(?P<tr>trailers)(?:/(?P<id>\\w+))?)?"
+//
+// Port of yt_dlp/extractor/rottentomatoes.py (RottenTomatoesIE).
+// Upstream tests: https://www.rottentomatoes.com/m/toy_story_3/trailers/VycaVoBKhGuk
+//                 http://www.rottentomatoes.com/m/toy_story_3
+//                 http://www.rottentomatoes.com/m/toy_story_3/trailers
+// The page embeds the video list as a JSON array inside <script id="videos">.
+
+pub const ROTTENTOMATOES_IE_KEY: str = "RottenTomatoes"
+pub const ROTTENTOMATOES_IE_NAME: str = "RottenTomatoes"
+pub const ROTTENTOMATOES_VALID_URL: str = "https?://(?:www\\.)?rottentomatoes\\.com/m/(?P<playlist>[^/]+)(?:/(?P<tr>trailers)(?:/(?P<id>\\w+))?)?"
+
+pub fn rottentomatoes_suitable(url: str) -> bool {
+    re_is_match(ROTTENTOMATOES_VALID_URL, url)
+}
+
+// Extracts the JSON array from `<script id="videos">` (or `heroVideos`).
+pub fn rottentomatoes_videos_json(html_text: str) -> Option<Json> {
+    let pat: str = "<script[^>]+\\bid=[\"'](?:heroV|v)ideos[\"'][^>]*>"
+    let compiled = re_compile_opt(pat)?
+    let caps = compiled.captures(html_text.clone())?
+    let span = caps.group(0u64)?
+    let rest: str = sslice(html_text.clone(), span.1, html_text.len())
+    let rel = find_opt(rest, "[")?
+    let start: u64 = span.1 + rel
+    let js: str = extract_balanced_local(html_text, start, 91u8, 93u8)?
+    let parsed: Result<Json, DlpError> = try { parse_json_local(js, true, true)? }
+    match parsed {
+        .Ok(v) => .Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn rottentomatoes_json_f64_opt(v: Json) -> Option<f64> {
+    match v {
+        Json.Num { .. } => j_as_f64(v),
+        Json.Str { v } => ec_parse_f64_opt(v),
+        _ => Option.None,
+    }
+}
+
+priv fn rottentomatoes_video_entries(ie: InfoExtractor, items: Vec<Json>, display_id: str) -> Vec<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let out: Vec<Info> = []
+    for v in items {
+        let public_id: Option<str> = ec_jget_str(v.clone(), "publicId")
+        let file: Option<str> = ec_jget_str(v.clone(), "file")
+        let vtype: Option<str> = ec_jget_str(v.clone(), "type")
+        let pid_ok: bool = match public_id.clone() { .Some(s) => s.len() > 0u64, .None => false }
+        let file_ok: bool = match file.clone() { .Some(s) => s.len() > 0u64, .None => false }
+        if !(pid_ok && file_ok && vtype == .Some("hls")) {
+            continue
+        }
+        let no_headers: Vec<(str, str)> = []
+        let no_query: Vec<(str, Option<str>)> = []
+        let m3u8: Vec<Info> = ie.extract_m3u8_formats_opts(file ?? "", display_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, false, no_headers, no_query)?
+        let fmts: Vec<Json> = []
+        for f in m3u8 {
+            fmts.push(f.to_json())
+        }
+        let entry: Info = Info.new()
+        entry.set("formats", Json.list(fmts))
+        info_set_str(mut entry, "id", public_id ?? "")
+        info_set_opt_str(mut entry, "title", ec_jget_str(v.clone(), "title"))
+        info_set_opt_str(mut entry, "description", ec_jget_str(v.clone(), "description"))
+        let duration: Option<f64> = match j_obj_get(v.clone(), "durationInSeconds") {
+            .Some(x) => rottentomatoes_json_f64_opt(x),
+            .None => Option.None,
+        }
+        info_set_opt_f64(mut entry, "duration", duration)
+        let thumbnail: Option<str> = match ec_jget_str(v.clone(), "image") {
+            .Some(s) => url_or_none_local(.Some(s)),
+            .None => Option.None,
+        }
+        info_set_opt_str(mut entry, "thumbnail", thumbnail)
+        out.push(entry)
+    }
+    out
+}
+
+// Pure extraction from the movie page; `rottentomatoes_extract` fetches it.
+pub fn rottentomatoes_extract_from_html(url: str, webpage: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(ROTTENTOMATOES_IE_KEY, ROTTENTOMATOES_IE_NAME)
+    let playlist_part: str = re_text_named(ROTTENTOMATOES_VALID_URL, url.clone(), "playlist") ?? ""
+    if playlist_part.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let trailers: Option<str> = re_text_named(ROTTENTOMATOES_VALID_URL, url.clone(), "tr")
+    let video_id: Option<str> = re_text_named(ROTTENTOMATOES_VALID_URL, url.clone(), "id")
+    let playlist_id: str = ec_join_nonempty([.Some(playlist_part), trailers], "-")
+    let data: Json = match rottentomatoes_videos_json(webpage.clone()) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract data"),
+    }
+    let items: Vec<Json> = match j_as_list(data) {
+        .Some(l) => l,
+        .None => [],
+    }
+    match video_id {
+        .Some(vid) => {
+            let found: Vec<Json> = []
+            for it in items {
+                if ec_jget_str(it.clone(), "publicId") == .Some(vid.clone()) {
+                    found.push(it.clone())
+                }
+            }
+            if found.len() == 0u64 {
+                fail DlpError.make(.Extractor, "Unable to extract video from webpage")
+            }
+            let entries: Vec<Info> = rottentomatoes_video_entries(ie, found, vid)?
+            if entries.len() == 0u64 {
+                fail DlpError.make(.Extractor, "Unable to extract video from webpage")
+            }
+            entries[0].clone()
+        },
+        .None => {
+            let entries: Vec<Info> = rottentomatoes_video_entries(ie, items, playlist_id.clone())?
+            let entry_jsons: Vec<Json> = []
+            for e in entries {
+                entry_jsons.push(e.to_json())
+            }
+            let title: Option<str> = match get_element_by_class("scoreboard__title", webpage) {
+                .Some(t) => .Some(clean_html_local(t)),
+                .None => Option.None,
+            }
+            let info: Info = Info.new()
+            info.set("_type", Json.str("playlist"))
+            info_set_str(mut info, "id", playlist_id)
+            info_set_opt_str(mut info, "title", title)
+            info.set("entries", Json.list(entry_jsons))
+            info
+        },
+    }
+}
+
+pub fn rottentomatoes_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !rottentomatoes_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let playlist_part: str = re_text_named(ROTTENTOMATOES_VALID_URL, url.clone(), "playlist") ?? ""
+    let trailers: Option<str> = re_text_named(ROTTENTOMATOES_VALID_URL, url.clone(), "tr")
+    let playlist_id: str = ec_join_nonempty([.Some(playlist_part), trailers], "-")
+    let ie: InfoExtractor = InfoExtractor.new(ROTTENTOMATOES_IE_KEY, ROTTENTOMATOES_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), playlist_id, "webpage")?
+    rottentomatoes_extract_from_html(url, webpage)?
+}

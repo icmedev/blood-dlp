@@ -1,0 +1,283 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="OlympicsReplay" name="OlympicsReplay" suitable="olympics_suitable" extract="olympics_extract" valid_url="https?://(?:www\\.)?olympics\\.com/[a-z]{2}/(?:paris-2024/)?(?:replay|videos?|original-series/episode)/(?P<id>[\\w-]+)"
+//
+// Port of yt_dlp/extractor/olympics.py (OlympicsReplayIE).
+// Upstream test: https://olympics.com/fr/video/men-s-109kg-group-a-weightlifting-tokyo-2020-replays
+// Current pages embed the playback manifest in the Next.js data payload; the tokenized HLS URL
+// comes from the metering token generator. Older pages are handled through page meta tags,
+// JSON-LD and the legacy token generator.
+
+pub const OLYMPICS_IE_KEY: str = "OlympicsReplay"
+pub const OLYMPICS_IE_NAME: str = "OlympicsReplay"
+pub const OLYMPICS_VALID_URL: str = "https?://(?:www\\.)?olympics\\.com/[a-z]{2}/(?:paris-2024/)?(?:replay|videos?|original-series/episode)/(?P<id>[\\w-]+)"
+pub const OLYMPICS_TOKENGENERATOR_URL: str = "https://metering.olympics.com/tokengenerator"
+pub const OLYMPICS_LEGACY_TOKENGENERATOR_URL: str = "https://olympics.com/tokenGenerator"
+pub const OLYMPICS_THUMB_RE: str = "/images/image/private/t_(?P<width_a>\\d+)-(?P<height_a>\\d+)_(?P<width>\\d+)/primary/[\\W\\w\\d]+"
+
+pub fn olympics_suitable(url: str) -> bool {
+    re_is_match(OLYMPICS_VALID_URL, url)
+}
+
+priv fn olympics_strip_query(url: str) -> str {
+    let p: UrlParts = parse_url(url.clone())
+    urlunsplit_parts(p.scheme, p.netloc, p.path, p.params, "", p.fragment)
+}
+
+pub fn olympics_find_current_video(nextjs: Json) -> Option<Json> {
+    let props: Json = match j_obj_get(nextjs.clone(), "props") { .Some(v) => v, .None => Json.Null }
+    let page_props: Json = match j_obj_get(props.clone(), "pageProps") { .Some(v) => v, .None => Json.Null }
+    let page: Json = match j_obj_get(page_props.clone(), "page") { .Some(v) => v, .None => Json.Null }
+    let items: Vec<Json> = ec_jget_list(page.clone(), "items") ?? []
+    for item in items {
+        if (ec_jget_str(item.clone(), "name") ?? "") == "videoPlaylist" {
+            let data: Json = match j_obj_get(item.clone(), "data") { .Some(v) => v, .None => Json.Null }
+            match j_obj_get(data.clone(), "currentVideo") {
+                .Some(cv) => match j_as_object(cv.clone()) {
+                    .Some(_) => return .Some(cv),
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn olympics_tokenize_url(m3u8_url: str, token: str, is_live: bool, video_id: str) -> str needs { HttpClient } fails { DlpError } {
+    let p: UrlParts = parse_url(m3u8_url.clone())
+    let pairs: Vec<(str, str)> = []
+    for pair in parse_qs_raw(p.query.clone(), false) {
+        for v in pair.1 {
+            pairs.push((pair.0.clone(), v.clone()))
+        }
+    }
+    pairs.push(("url", olympics_strip_query(m3u8_url.clone())))
+    if is_live {
+        pairs.push(("service-id", "live"))
+    } else {
+        pairs.push(("service-id", "vod"))
+    }
+    pairs.push(("user-auth", token.clone()))
+    let query: str = urlencode_pairs(pairs)
+    let ie: InfoExtractor = InfoExtractor.new(OLYMPICS_IE_KEY, OLYMPICS_IE_NAME)
+    let no_headers: Vec<(str, str)> = []
+    let url: str = "${OLYMPICS_TOKENGENERATOR_URL}?${query}"
+    let data: Json = match ie.download_json_full(url, video_id, "Downloading tokenized m3u8 url", Option.None, true, no_headers, [])? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download tokenized m3u8 url"),
+    }
+    let inner: Json = match j_obj_get(data.clone(), "data") { .Some(v) => v, .None => Json.Null }
+    ec_jget_str(inner.clone(), "url") ?? ""
+}
+
+pub fn olympics_legacy_tokenize_url(m3u8_url: str, video_id: str) -> str needs { HttpClient } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(OLYMPICS_IE_KEY, OLYMPICS_IE_NAME)
+    let no_headers: Vec<(str, str)> = []
+    let query: Vec<(str, Option<str>)> = [("url".clone(), .Some(m3u8_url.clone()))]
+    let data: Json = match ie.download_json_full(OLYMPICS_LEGACY_TOKENGENERATOR_URL, video_id, "Downloading legacy tokenized m3u8 url", Option.None, true, no_headers, query)? {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    j_as_str(data) ?? ""
+}
+
+priv fn olympics_countries_str(data: Json) -> str {
+    let countries: Vec<str> = []
+    match ec_jget_list(data.clone(), "countries") {
+        .Some(items) => {
+            for c in items {
+                match j_as_str(c) {
+                    .Some(s) => countries.push(s),
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    let joined: str = std.text.join(countries, ", ")
+    if joined.len() > 0u64 {
+        " in ${joined}"
+    } else {
+        ""
+    }
+}
+
+pub fn olympics_extract_from_nextjs(url: str, webpage: str, video_id: str) -> Option<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let _ = url
+    let ie: InfoExtractor = InfoExtractor.new(OLYMPICS_IE_KEY, OLYMPICS_IE_NAME)
+    let nextjs: Json = ie.search_nextjs_data_opts(webpage.clone(), video_id.clone(), false, .Some(Json.Null))?
+    let data: Json = match olympics_find_current_video(nextjs) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let geo_countries: str = olympics_countries_str(data.clone())
+    let geo_restricted: bool = match j_obj_get(data.clone(), "geoRestrictedVideo") {
+        .Some(v) => match j_as_bool(v) {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    }
+    if geo_restricted {
+        fail DlpError.make(.Geo, "This video is geo-restricted${geo_countries}")
+    }
+    let is_live: bool = (ec_jget_str(data.clone(), "streamingStatus") ?? "") == "LIVE"
+    let m3u8_url: str = ""
+    match ec_jget_str(data.clone(), "videoUrl") {
+        .Some(raw) => match url_or_none_local(.Some(raw)) {
+            .Some(u) => m3u8_url = u,
+            .None => {},
+        },
+        .None => {},
+    }
+    if m3u8_url.len() == 0u64 {
+        m3u8_url = ec_jget_str(data.clone(), "streamUrl") ?? ""
+    }
+    let jwt_token: str = ec_jget_str(data.clone(), "jwtToken") ?? ""
+    let tokenized_url: str = olympics_tokenize_url(m3u8_url, jwt_token, is_live, video_id.clone())?
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let m3u8_res: Result<(Vec<Info>, Info), DlpError> = try { ie.extract_m3u8_formats_and_subtitles_opts(tokenized_url, video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, true, no_headers, no_query)? }
+    let (formats, subtitles) = match m3u8_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            if err.msg.contains("georestricted") {
+                fail DlpError.make(.Geo, "This video is geo-restricted${geo_countries}")
+            }
+            fail err
+        },
+    }
+    let info: Info = Info.new()
+    info_set_opt_str(mut info, "id", ec_jget_str(data.clone(), "videoID"))
+    info_set_opt_str(mut info, "title", ec_jget_str(data.clone(), "title"))
+    match ec_jget_str(data.clone(), "contentDate") {
+        .Some(s) => info_set_opt_int(mut info, "timestamp", parse_iso8601_local(s)),
+        .None => {},
+    }
+    info_set_bool(mut info, "is_live", is_live)
+    let fmt_json: Vec<Json> = []
+    for f in formats {
+        fmt_json.push(f.to_json())
+    }
+    info.set("formats", Json.list(fmt_json))
+    info.set("subtitles", subtitles.to_json())
+    .Some(info)
+}
+
+pub fn olympics_extract_legacy(url: str, webpage: str, video_id: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let _ = url
+    let ie: InfoExtractor = InfoExtractor.new(OLYMPICS_IE_KEY, OLYMPICS_IE_NAME)
+    let title: Option<str> = ie.html_search_meta_any(["title".clone(), "og:title".clone(), "twitter:title".clone()], webpage.clone(), Option.None, true)?
+    let video_uuid: str = match ie.html_search_meta("episode_uid", webpage.clone(), Option.None, true)? {
+        .Some(v) => v,
+        .None => "",
+    }
+    let m3u8_url: str = match ie.html_search_meta("video_url", webpage.clone(), Option.None, true)? {
+        .Some(v) => v,
+        .None => "",
+    }
+    let json_ld: Json = ie.search_json_ld(webpage.clone(), video_uuid.clone())
+    let thumbnails_list: Vec<str> = []
+    let have_images: bool = false
+    match j_obj_get(json_ld.clone(), "image") {
+        .Some(img) => match j_as_list(img.clone()) {
+            .Some(items) => {
+                for it in items {
+                    match j_as_str(it) {
+                        .Some(s) => {
+                            thumbnails_list.push(s)
+                            have_images = true
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => match j_as_str(img) {
+                .Some(s) => {
+                    thumbnails_list.push(s)
+                    have_images = true
+                },
+                .None => {},
+            },
+        },
+        .None => {},
+    }
+    if !have_images {
+        let raw_images: str = match ie.html_search_regex("[\"']image[\"']:\\s*[\"']([^\"']+)[\"']", webpage.clone(), "images", .Some(""), false)? {
+            .Some(v) => v,
+            .None => "",
+        }
+        let cleaned: str = raw_images.replace("[", "").replace("]", "")
+        for part in cleaned.split(",") {
+            let trimmed: str = part.trim().clone()
+            if trimmed.len() > 0u64 {
+                thumbnails_list.push(trimmed)
+            }
+        }
+    }
+    let thumbnails: Vec<Json> = []
+    for thumbnail in thumbnails_list {
+        let width_a_raw: Option<str> = re_text_named(OLYMPICS_THUMB_RE, thumbnail.clone(), "width_a")
+        let height_a_raw: Option<str> = re_text_named(OLYMPICS_THUMB_RE, thumbnail.clone(), "height_a")
+        let width_raw: Option<str> = re_text_named(OLYMPICS_THUMB_RE, thumbnail.clone(), "width")
+        let width_a: Option<i64> = int_or_none_s(width_a_raw)
+        let height_a: Option<i64> = int_or_none_s(height_a_raw)
+        let width: Option<i64> = int_or_none_s(width_raw)
+        let height: Option<i64> = match width {
+            .Some(w) => match height_a {
+                .Some(ha) => match width_a {
+                    .Some(wa) => if wa != 0i64 { .Some((w.to_f64() * ha.to_f64() / wa.to_f64()).to_i64()) } else { Option.None },
+                    .None => Option.None,
+                },
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+        let th: Info = Info.new()
+        th.set("url", Json.str(thumbnail.clone()))
+        info_set_opt_int(mut th, "width", width)
+        info_set_opt_int(mut th, "height", height)
+        thumbnails.push(th.to_json())
+    }
+    let tokenized_url: str = olympics_legacy_tokenize_url(m3u8_url, video_uuid.clone())?
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let (formats, subtitles) = ie.extract_m3u8_formats_and_subtitles_opts(tokenized_url, video_uuid.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, true, no_headers, no_query)?
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_uuid.clone())
+    info_set_opt_str(mut info, "title", title)
+    info.set("thumbnails", Json.list(thumbnails))
+    let fmt_json: Vec<Json> = []
+    for f in formats {
+        fmt_json.push(f.to_json())
+    }
+    info.set("formats", Json.list(fmt_json))
+    info.set("subtitles", subtitles.to_json())
+    match j_as_object(json_ld) {
+        .Some(obj) => {
+            for e in obj.entries() {
+                info.set(e.0.clone(), e.1.clone())
+            }
+        },
+        .None => {},
+    }
+    info
+}
+
+pub fn olympics_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !olympics_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(OLYMPICS_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(OLYMPICS_IE_KEY, OLYMPICS_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    match olympics_extract_from_nextjs(url.clone(), webpage.clone(), video_id.clone())? {
+        .Some(info) => return info,
+        .None => {},
+    }
+    olympics_extract_legacy(url, webpage, video_id)?
+}

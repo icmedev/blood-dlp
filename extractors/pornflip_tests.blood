@@ -1,0 +1,119 @@
+namespace bdlp
+
+// Offline tests for the PornFlip extractor (canned HTTP layer; the live host presents
+// a mismatched TLS certificate from this network, so no fixture replay dir was captured).
+
+priv const PORNFLIP_URL: str = "https://www.pornflip.com/dzv9Mtw1qj2/sv/brazzers-double-dare-two-couples-fucked-jenna-reid-maya-bijou"
+
+priv fn pornflip_page_html() -> str {
+    "<html><head><meta property=\"og:image\" content=\"https://cdn.pornflip.com/t/abc.jpg\"></head><body><a id=\"mediaPlayerTitleLink\" href=\"/v/abc\">Brazzers - Double Dare</a>\n<div class=\"title-chanel\"> <a href=\"/c/brazzers\">Brazzers</a></div><a class=\"btn btn-up-rating\"><i></i><span> 1200</span></a><a class=\"btn btn-down-rating\"><i></i><span> 34</span></a><script>var player = {\"duration\": \"07:56\", \"interactionCount\": \"12345\", \"uploadDate\": \"2021-04-08T05:53:39+00:00\", \"url\": \"https://cdn.userscontent.net/dash/1234/manifest.mpd?token=abc&amp;x=1\"};var meta = \"&p[summary]=A+test+summary&p[other]=x\";</script></body></html>"
+}
+
+priv fn pornflip_mpd_xml() -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT10S\">
+  <Period>
+    <AdaptationSet mimeType=\"video/mp4\" segmentAlignment=\"true\">
+      <Representation id=\"1\" bandwidth=\"500000\" width=\"640\" height=\"360\" codecs=\"avc1.4d401e\">
+        <BaseURL>video.mp4</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>
+"
+}
+
+priv fn pornflip_stub_response(req: HttpRequest) -> HttpResponse {
+    let url: str = req.url.clone()
+    let body_text: str = if url.starts_with("https://www.pornflip.com/sv/") {
+        pornflip_page_html()
+    } else if url.contains("manifest.mpd") {
+        pornflip_mpd_xml()
+    } else {
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [("content-type", "text/html; charset=utf-8")], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn pornflip_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = pornflip_stub_response(req)
+    r
+}
+
+layer PornFlipTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        pornflip_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = pornflip_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = pornflip_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by PornFlipTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by PornFlipTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by PornFlipTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "pornflip: URL matching" {
+    assert pornflip_suitable(PORNFLIP_URL)
+    assert pornflip_suitable("https://www.pornflip.com/v/IrJEC40i21L")
+    assert pornflip_suitable("https://www.pornflip.com/Z3jzbChC5-P/sexintaxi-e-sereyna-gomez-czech-naked-couple")
+    assert pornflip_suitable("https://www.pornflip.com/embed/bLcDFxnrZnU")
+    assert !pornflip_suitable("https://example.com/v/IrJEC40i21L")
+}
+
+test "pornflip: extract from page HTML with canned MPD" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), PornFlipTestHttp } {
+        let html: str = pornflip_page_html()
+        let info: Info = pornflip_extract_from_html(PORNFLIP_URL, html)?
+        assert info.get_str("id") == .Some("dzv9Mtw1qj2")
+        assert info.get_str("title") == .Some("Brazzers - Double Dare")
+        assert info.get_str("uploader") == .Some("Brazzers")
+        assert info.get_str("description") == .Some("A+test+summary")
+        assert info.get_str("thumbnail") == .Some("https://cdn.pornflip.com/t/abc.jpg")
+        assert info.get_f64("duration") == .Some(476.0)
+        assert info.get_i64("view_count") == .Some(12345i64)
+        assert info.get_i64("like_count") == .Some(1200i64)
+        assert info.get_i64("dislike_count") == .Some(34i64)
+        assert info.get_i64("timestamp") == .Some(1617861219i64)
+        assert info.get_i64("age_limit") == .Some(18i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 1u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "pornflip: extract via canned HTTP layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), PornFlipTestHttp } {
+        let info: Info = pornflip_extract(PORNFLIP_URL)?
+        assert info.get_str("id") == .Some("dzv9Mtw1qj2")
+        assert info.get_str("title") == .Some("Brazzers - Double Dare")
+        assert info.get_f64("duration") == .Some(476.0)
+    }
+}
+
+test "pornflip: registry dispatch" {
+    match suitable_extractor(PORNFLIP_URL) {
+        .Some(d) => assert d.ie_key == "PornFlip",
+        .None => assert false,
+    }
+}

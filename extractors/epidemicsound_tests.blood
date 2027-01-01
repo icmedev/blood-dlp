@@ -1,0 +1,168 @@
+namespace bdlp
+
+// Offline tests for the EpidemicSound extractor. The track JSON endpoint answers
+// HTTP 404 from this network (fixture capture failed), so these tests use canned
+// track JSON payloads.
+
+priv const ES_TRACK_URL: str = "https://www.epidemicsound.com/track/yFfQVRpSPz/"
+priv const ES_SFX_URL: str = "https://www.epidemicsound.com/sound-effects/tracks/2f02f54b-9faa-4daf-abac-1cfe9e9cef69/"
+
+priv fn es_track_json() -> str {
+    "{\"id\":45014,\"publicSlug\":\"yFfQVRpSPz\",\"title\":\"Door Knock Door 1\",\"oldTitle\":\"Door Knock Door 1\",\"length\":1,\"added\":\"2014-11-07T02:32:33Z\",\"genres\":[{\"tag\":\"Misc. Door\"}],\"metadataTags\":[\"foley\",\"door\",\"knock\"],\"isExplicit\":false,\"imageUrl\":\"https://cdn.epidemicsound.com/curation-assets/default-sfx/3000x3000.jpg\",\"coverArt\":{\"baseUrl\":\"https://cdn.epidemicsound.com/art/\",\"sizes\":[\"300x300.jpg\",\"1500x1500.jpg\"]},\"stems\":{\"full\":{\"s3TrackId\":\"12345\",\"stemType\":\"full\",\"lqMp3Url\":\"https://cdn.epidemicsound.com/mp3/full.mp3\"},\"drums\":{\"s3TrackId\":\"12346\",\"stemType\":\"drums\",\"lqMp3Url\":\"https://cdn.epidemicsound.com/mp3/drums.mp3\"}}}"
+}
+
+priv fn es_sfx_json() -> str {
+    "{\"id\":208931,\"publicSlug\":\"6b2NXLURPr\",\"title\":\"Oven, Grill, Door Open 01\",\"oldTitle\":\"Oven Door\",\"length\":1.0,\"added\":\"2024-06-03T12:22:09Z\",\"releaseDate\":\"2023-11-21T00:00:00Z\",\"genres\":[{\"tag\":\"appliance\"}],\"metadataTags\":[],\"isExplicit\":true,\"imageUrl\":\"https://cdn.epidemicsound.com/curation-assets/default-sfx/3000x3000.jpg\",\"stems\":{\"full\":{\"s3TrackId\":\"999\",\"stemType\":\"full\",\"lqMp3Url\":\"https://cdn.epidemicsound.com/mp3/oven.mp3\"}}}"
+}
+
+priv fn es_stub_body(url: str) -> str {
+    if url.starts_with("https://www.epidemicsound.com/json/track/kosmos-id/") {
+        return es_sfx_json()
+    }
+    es_track_json()
+}
+
+priv fn es_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body: Vec<u8> = std.bytes.of_str(es_stub_body(req.url.clone()))
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer EpidemicSoundTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        es_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = es_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = es_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by EpidemicSoundTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by EpidemicSoundTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by EpidemicSoundTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "epidemicsound: URL matching" {
+    assert epidemicsound_suitable(ES_TRACK_URL)
+    assert epidemicsound_suitable(ES_SFX_URL)
+    assert !epidemicsound_suitable("https://www.epidemicsound.com/tracks/yFfQVRpSPz/")
+    assert !epidemicsound_suitable("https://example.com/track/yFfQVRpSPz/")
+}
+
+test "epidemicsound: JSON URL builder and thumbnail parser" {
+    assert epidemicsound_json_url("yFfQVRpSPz", false) == "https://www.epidemicsound.com/json/track/yFfQVRpSPz"
+    assert epidemicsound_json_url("2f02f54b-9faa-4daf-abac-1cfe9e9cef69", true) == "https://www.epidemicsound.com/json/track/kosmos-id/2f02f54b-9faa-4daf-abac-1cfe9e9cef69"
+    match epidemicsound_parse_thumbnail("https://cdn.epidemicsound.com/art/3000x3000.jpg") {
+        .Some(t) => {
+            let ti: Info = Info.from_json(t) ?? Info.new()
+            assert ti.get_str("url") == .Some("https://cdn.epidemicsound.com/art/3000x3000.jpg")
+            assert ti.get_i64("width") == .Some(3000i64)
+            assert ti.get_i64("height") == .Some(3000i64)
+        },
+        .None => assert false,
+    }
+    match epidemicsound_parse_thumbnail("https://cdn.example.com/img.jpg?width=300&height=200") {
+        .Some(t) => {
+            let ti: Info = Info.from_json(t) ?? Info.new()
+            assert ti.get_i64("width") == .Some(300i64)
+            assert ti.get_i64("height") == .Some(200i64)
+        },
+        .None => assert false,
+    }
+    assert epidemicsound_parse_thumbnail("not a url") is .None
+}
+
+test "epidemicsound: extract_from_json parses track metadata, thumbnails and stems" {
+    let data: Json = parse_json_local(es_track_json(), true, true)?
+    let info: Info = epidemicsound_extract_from_json(ES_TRACK_URL, data)?
+    assert info.get_str("id") == .Some("45014")
+    assert info.get_str("display_id") == .Some("yFfQVRpSPz")
+    assert info.get_str("title") == .Some("Door Knock Door 1")
+    assert info.get_str("alt_title") == .Some("Door Knock Door 1")
+    match info.get_f64("duration") {
+        .Some(d) => assert d > 0.99 && d < 1.01,
+        .None => assert false,
+    }
+    assert info.get_i64("timestamp") == .Some(1415327553i64)
+    match info.get("categories") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 1u64
+            assert j_as_str(items[0].clone()) == .Some("Misc. Door")
+        },
+        _ => assert false,
+    }
+    match info.get("tags") {
+        .Some(Json.List { items }) => assert items.len() == 3u64,
+        _ => assert false,
+    }
+    match info.get("thumbnails") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 3u64
+            let t0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert t0.get_str("url") == .Some("https://cdn.epidemicsound.com/curation-assets/default-sfx/3000x3000.jpg")
+            assert t0.get_i64("width") == .Some(3000i64)
+            let t1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+            assert t1.get_str("url") == .Some("https://cdn.epidemicsound.com/art/300x300.jpg")
+            let t2: Info = Info.from_json(items[2].clone()) ?? Info.new()
+            assert t2.get_str("url") == .Some("https://cdn.epidemicsound.com/art/1500x1500.jpg")
+        },
+        _ => assert false,
+    }
+    match info.get("formats") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert f0.get_str("format_id") == .Some("full")
+            assert f0.get_str("format") == .Some("full")
+            assert f0.get_str("format_note") == .Some("track ID 12345")
+            assert f0.get_str("url") == .Some("https://cdn.epidemicsound.com/mp3/full.mp3")
+            assert f0.get("preference") is .None
+            let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+            assert f1.get_str("format_id") == .Some("drums")
+            assert f1.get_str("format_note") == .Some("track ID 12346")
+            assert f1.get_i64("preference") == .Some(-2i64)
+        },
+        _ => assert false,
+    }
+}
+
+test "epidemicsound: extract via canned HTTP responses" {
+    provide { http.Client.Stub(.empty()), EpidemicSoundTestHttp } {
+        let track: Info = epidemicsound_extract(ES_TRACK_URL)?
+        assert track.get_str("id") == .Some("45014")
+        assert track.get_str("display_id") == .Some("yFfQVRpSPz")
+        let sfx: Info = epidemicsound_extract(ES_SFX_URL)?
+        assert sfx.get_str("id") == .Some("208931")
+        assert sfx.get_str("display_id") == .Some("6b2NXLURPr")
+        assert sfx.get_i64("release_timestamp") == .Some(1700524800i64)
+        assert sfx.get_i64("age_limit") == .Some(18i64)
+        assert sfx.get_i64("timestamp") == .Some(1717417329i64)
+    }
+}
+
+test "epidemicsound: registry dispatch" {
+    match suitable_extractor(ES_TRACK_URL) {
+        .Some(d) => assert d.ie_key == "EpidemicSound",
+        .None => assert false,
+    }
+    match suitable_extractor(ES_SFX_URL) {
+        .Some(d) => assert d.ie_key == "EpidemicSound",
+        .None => assert false,
+    }
+}

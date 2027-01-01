@@ -1,0 +1,107 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Alura" name="Alura" suitable="alura_suitable" extract="alura_extract" valid_url="https?://(?:cursos\\.)?alura\\.com\\.br/course/(?P<course_name>[^/]+)/task/(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/alura.py (AluraIE).
+// Upstream test: https://cursos.alura.com.br/course/clojure-mutabilidade-com-atoms-e-refs/task/60095
+// The task video endpoint lists one or more HLS URLs (`mp4` field); the page supplies the task title.
+
+pub const ALURA_IE_KEY: str = "Alura"
+pub const ALURA_IE_NAME: str = "Alura"
+pub const ALURA_VALID_URL: str = "https?://(?:cursos\\.)?alura\\.com\\.br/course/(?P<course_name>[^/]+)/task/(?P<id>\\d+)"
+pub const ALURA_VIDEO_URL: str = "https://cursos.alura.com.br/course/%s/task/%s/video"
+
+pub fn alura_suitable(url: str) -> bool {
+    re_is_match(ALURA_VALID_URL, url)
+}
+
+pub fn alura_video_url(course_name: str, video_id: str) -> str {
+    "https://cursos.alura.com.br/course/$course_name/task/$video_id/video"
+}
+
+pub fn alura_video_title(webpage: str) -> Option<str> {
+    match re_text_named("<span[^>]+class=[\"']task-body-header-title-text[\"'][^>]*>(?P<title>[^<]+)", webpage, "title") {
+        .Some(t) => .Some(clean_html_local(t)),
+        .None => Option.None,
+    }
+}
+
+pub fn alura_format_height(url: str, current: Option<i64>) -> Option<i64> {
+    match current {
+        .Some(h) => return .Some(h),
+        .None => {},
+    }
+    match re_text_named("^[\\w \\W]*-(?P<res>\\w*).mp4[\\W \\w]*", url, "res") {
+        .Some(res) => if res == "hd" { .Some(720i64) } else { .Some(480i64) },
+        .None => Option.None,
+    }
+}
+
+pub fn alura_json_truthy(v: Json) -> bool {
+    match v {
+        Json.Null => false,
+        Json.List { items } => items.len() > 0u64,
+        Json.Object { keys, .. } => keys.len() > 0u64,
+        Json.Bool { v } => v,
+        Json.Str { v } => v.len() > 0u64,
+        Json.Num { text, .. } => (ec_parse_f64_opt(text) ?? 0.0) != 0.0,
+    }
+}
+
+pub fn alura_extract_from_html(url: str, video_dict: Json, webpage: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let video_id: str = re_text_named(ALURA_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let title: str = match alura_video_title(webpage) {
+        .Some(t) => t,
+        .None => fail DlpError.make(.Extractor, "Unable to extract title"),
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ALURA_IE_KEY, ALURA_IE_NAME)
+    let formats: Vec<Json> = []
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let items: Vec<Json> = j_as_list(video_dict.clone()) ?? []
+    for video_obj in items {
+        let m3u8_url: str = match ec_jget_str(video_obj, "mp4") {
+            .Some(u) => u,
+            .None => continue,
+        }
+        if m3u8_url.len() == 0u64 {
+            continue
+        }
+        let fmts: Vec<Info> = ie.extract_m3u8_formats_opts(m3u8_url, "", .Some("mp4"), "m3u8_native", .Some("hls"), false, false, no_headers.clone(), no_query.clone())?
+        for f in fmts {
+            let f_url: str = f.get_str("url") ?? ""
+            let owned: Info = Info.from_json(f.to_json()) ?? Info.new()
+            match alura_format_height(f_url, f.get_i64("height")) {
+                .Some(h) => owned.set("height", Json.int(h)),
+                .None => {},
+            }
+            formats.push(owned.to_json())
+        }
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn alura_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !alura_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let course_name: str = re_text_named(ALURA_VALID_URL, url.clone(), "course_name") ?? ""
+    let video_id: str = re_text_named(ALURA_VALID_URL, url.clone(), "id") ?? ""
+    if course_name.len() == 0u64 || video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ALURA_IE_KEY, ALURA_IE_NAME)
+    let video_dict: Json = ie.download_json(alura_video_url(course_name, video_id.clone()), video_id.clone(), "Searching for videos", Option.None)?
+    if !alura_json_truthy(video_dict.clone()) {
+        fail DlpError.make(.Extractor, "No video found for task $video_id")
+    }
+    let webpage: str = ie.download_webpage(url.clone(), video_id, "webpage")?
+    alura_extract_from_html(url, video_dict, webpage)?
+}

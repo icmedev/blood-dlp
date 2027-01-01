@@ -1,0 +1,121 @@
+namespace bdlp
+
+// Offline tests for the CtsNews extractor. The upstream site now serves a new
+// template without the hidden `get_id` input, so fixture capture followed the
+// embedded YouTube page (> 1 MB) and failed; these tests use canned pages and
+// HTTP responses.
+
+priv const CTS_PAGE_URL: str = "http://news.cts.com.tw/cts/international/201501/201501291578109.html"
+
+priv fn cts_player_page() -> str {
+    "<html><head><meta name=\"description\" content=\"Israel and Hezbollah clash\"><meta name=\"title\" content=\"Israel clash - CTS\"><meta name=\"image\" content=\"https://img.cts.com.tw/1.jpg\"></head><body><input type=\"hidden\" name=\"get_id\" value=\"201501291578109\"><span>2015/01/29 22:09</span></body></html>"
+}
+
+priv fn cts_youtube_page() -> str {
+    "<html><body><iframe src=\"https://www.youtube.com/embed/wM0g8EoUZ_E?rel=0&amp;autoplay=1\"></iframe></body></html>"
+}
+
+priv fn cts_feed_json() -> str {
+    "{\"source_url\":\"https://video.cts.com.tw/news/201501291578109.mp4\"}"
+}
+
+priv fn cts_stub_body(url: str) -> str {
+    if url.starts_with("http://news.cts.com.tw/action/test_mp4feed.php") {
+        return cts_feed_json()
+    }
+    if url.starts_with("http://news.cts.com.tw/cts/money/201501/201501291578003.html") {
+        return cts_youtube_page()
+    }
+    cts_player_page()
+}
+
+priv fn cts_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body: Vec<u8> = std.bytes.of_str(cts_stub_body(req.url.clone()))
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer CtsNewsTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        cts_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = cts_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = cts_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by CtsNewsTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by CtsNewsTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by CtsNewsTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "ctsnews: URL matching" {
+    assert ctsnews_suitable(CTS_PAGE_URL)
+    assert ctsnews_suitable("http://news.cts.com.tw/cts/money/201501/201501291578003.html")
+    assert !ctsnews_suitable("https://news.cts.com.tw/cts/international/201501/201501291578109.htm")
+    assert !ctsnews_suitable("https://example.com/cts/international/201501/201501291578109.html")
+}
+
+test "ctsnews: youtube URL extraction" {
+    match ctsnews_find_youtube_url(cts_youtube_page()) {
+        .Some(u) => assert u == "https://www.youtube.com/watch?v=wM0g8EoUZ_E",
+        .None => assert false,
+    }
+    assert ctsnews_find_youtube_url(cts_player_page()) is .None
+    match ctsnews_find_youtube_url("<a href=\"https://youtu.be/aqz-KE-bpKQ\">x</a>") {
+        .Some(u) => assert u == "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+        .None => assert false,
+    }
+}
+
+test "ctsnews: extract_from_page with mp4 feed" {
+    let feed: Json = parse_json_local(cts_feed_json(), true, true)?
+    let info: Info = ctsnews_extract_from_page(CTS_PAGE_URL, cts_player_page(), .Some(feed))?
+    assert info.get_str("id") == .Some("201501291578109")
+    assert info.get_str("url") == .Some("https://video.cts.com.tw/news/201501291578109.mp4")
+    assert info.get_str("title") == .Some("Israel clash - CTS")
+    assert info.get_str("description") == .Some("Israel and Hezbollah clash")
+    assert info.get_str("thumbnail") == .Some("https://img.cts.com.tw/1.jpg")
+    assert info.get_i64("timestamp") == .Some(1422540540i64)
+}
+
+test "ctsnews: extract_from_page with embedded youtube video" {
+    let info: Info = ctsnews_extract_from_page("http://news.cts.com.tw/cts/money/201501/201501291578003.html", cts_youtube_page(), Option.None)?
+    assert info.get_str("_type") == .Some("url")
+    assert info.get_str("url") == .Some("https://www.youtube.com/watch?v=wM0g8EoUZ_E")
+    assert info.get_str("ie_key") == .Some("Youtube")
+}
+
+test "ctsnews: extract via canned HTTP responses" {
+    provide { http.Client.Stub(.empty()), CtsNewsTestHttp } {
+        let info: Info = ctsnews_extract(CTS_PAGE_URL)?
+        assert info.get_str("id") == .Some("201501291578109")
+        assert info.get_str("title") == .Some("Israel clash - CTS")
+        assert info.get_i64("timestamp") == .Some(1422540540i64)
+        let yt: Info = ctsnews_extract("http://news.cts.com.tw/cts/money/201501/201501291578003.html")?
+        assert yt.get_str("ie_key") == .Some("Youtube")
+    }
+}
+
+test "ctsnews: registry dispatch" {
+    match suitable_extractor(CTS_PAGE_URL) {
+        .Some(d) => assert d.ie_key == "CtsNews",
+        .None => assert false,
+    }
+}

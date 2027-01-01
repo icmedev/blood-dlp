@@ -1,0 +1,240 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="TV5MondePlus" name="TV5MONDE" suitable="tv5mondeplus_suitable" extract="tv5mondeplus_extract" valid_url="https?://(?:www\\.)?tv5monde\\.com/tv/video/(?P<id>[^/?#]+)"
+//
+// Port of yt_dlp/extractor/tv5mondeplus.py (TV5MondePlusIE).
+// Upstream test: https://www.tv5monde.com/tv/video/65931-baudouin-l-heritage-d-un-roi-baudouin-l-heritage-d-un-roi
+// tv5monde.com/tv/video/* now redirects to the tv5mondeplus.com/fr homepage (>1.5 MB), so
+// no fixture was captured.
+
+pub const TV5MONDEPLUS_IE_KEY: str = "TV5MondePlus"
+pub const TV5MONDEPLUS_IE_NAME: str = "TV5MONDE"
+pub const TV5MONDEPLUS_VALID_URL: str = "https?://(?:www\\.)?tv5monde\\.com/tv/video/(?P<id>[^/?#]+)"
+
+pub fn tv5mondeplus_suitable(url: str) -> bool {
+    re_is_match(TV5MONDEPLUS_VALID_URL, url)
+}
+
+priv fn tv5monde_attr(attrs: Vec<(str, Option<str>)>, name: str) -> Option<str> {
+    for pair in attrs {
+        if pair.0 == name {
+            return pair.1.clone()
+        }
+    }
+    Option.None
+}
+
+pub fn tv5monde_extract_subtitles(data_captions: Json) -> Info {
+    let subtitles: Info = Info.new()
+    let files: Vec<Json> = match j_obj_get(data_captions, "files") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    for f in files {
+        let raw_url: Option<str> = match ec_jget_str(f.clone(), "file") {
+            .Some(u) => url_or_none_local(.Some(u)),
+            .None => Option.None,
+        }
+        match raw_url {
+            .Some(u) => {
+                let label: str = match ec_jget_str(f, "label") {
+                    .Some(l) => if l.len() > 0u64 { l } else { "fra".clone() },
+                    .None => "fra".clone(),
+                }
+                let item: Info = Info.new()
+                item.set("url", Json.str(u))
+                let existing: Vec<Json> = match subtitles.get(label.clone()) {
+                    .Some(Json.List { items }) => items,
+                    _ => [],
+                }
+                existing.push(item.to_json())
+                subtitles.set(label, Json.list(existing))
+            },
+            .None => {},
+        }
+    }
+    subtitles
+}
+
+priv fn tv5monde_process_files(video_files: Vec<Json>, display_id: str, formats_in: Vec<Json>) -> (Vec<Json>, Option<str>) needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(TV5MONDEPLUS_IE_KEY, TV5MONDEPLUS_IE_NAME)
+    let formats: Vec<Json> = formats_in.clone()
+    let found_video_id: Option<str> = Option.None
+    for video_file in video_files {
+        let v_url: str = match ec_jget_str(video_file.clone(), "url") {
+            .Some(u) => if u.len() > 0u64 { u } else { continue },
+            .None => continue,
+        }
+        let file_type: str = ec_jget_str(video_file.clone(), "type") ?? ""
+        if file_type == "application/deferred" {
+            let d_param: str = percent_encode(v_url.clone(), "/", false)
+            let token: str = match ec_jget_str(video_file.clone(), "token") {
+                .Some(t) => if t.len() > 0u64 { t } else { continue },
+                .None => continue,
+            }
+            let deferred_url: str = "https://api.tv5monde.com/player/asset/${d_param}/resolve?condenseKS=true"
+            let headers: Vec<(str, str)> = [("Authorization", "Bearer ${token}")].to_vec()
+            let no_query: Vec<(str, Option<str>)> = []
+            let deferred_opt: Option<Json> = ie.download_json_full(deferred_url, display_id.clone(), "Downloading deferred info", Option.None, false, headers, no_query)?
+            let deferred_json: Json = match deferred_opt {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let first: Json = j_at(deferred_json.clone(), 0u64)
+            let resolved_url: str = match ec_jget_str(first, "url") {
+                .Some(u) => match url_or_none_local(.Some(u)) {
+                    .Some(valid) => valid,
+                    .None => continue,
+                },
+                .None => continue,
+            }
+            match re_first_group("materials/([\\da-zA-Z]{10}_[\\da-fA-F]{7})/", resolved_url.clone()) {
+                .Some(mid) => found_video_id = .Some(mid),
+                .None => {},
+            }
+            let deferred_list: Vec<Json> = j_as_list(deferred_json) ?? []
+            let (rec_formats, rec_video_id) = tv5monde_process_files(deferred_list, display_id.clone(), [])?
+            for f in rec_formats {
+                formats.push(f.clone())
+            }
+            match rec_video_id {
+                .Some(v) => found_video_id = .Some(v),
+                .None => {},
+            }
+            v_url = resolved_url
+        }
+        let video_format: str = match ec_jget_str(video_file.clone(), "format") {
+            .Some(f) => if f.len() > 0u64 { f } else { determine_ext_local(v_url.clone()) },
+            .None => determine_ext_local(v_url.clone()),
+        }
+        if video_format == "m3u8" {
+            let no_headers: Vec<(str, str)> = []
+            let no_query: Vec<(str, Option<str>)> = []
+            let fmts: Vec<Info> = ie.extract_m3u8_formats_opts(v_url, display_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, false, no_headers, no_query)?
+            for f in fmts {
+                formats.push(f.to_json())
+            }
+        } else if video_format == "mpd" {
+            let no_headers: Vec<(str, str)> = []
+            let no_query: Vec<(str, Option<str>)> = []
+            let fmts: Vec<Info> = ie.extract_mpd_formats_opts(v_url, display_id.clone(), Option.None, false, no_headers, no_query)?
+            for f in fmts {
+                formats.push(f.to_json())
+            }
+        } else {
+            let f: Info = Info.new()
+            f.set("url", Json.str(v_url))
+            f.set("format_id", Json.str(video_format))
+            formats.push(f.to_json())
+        }
+    }
+    (formats, found_video_id)
+}
+
+pub fn tv5mondeplus_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !tv5mondeplus_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(TV5MONDEPLUS_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(TV5MONDEPLUS_IE_KEY, TV5MONDEPLUS_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id.clone(), "webpage")?
+    if webpage.contains(">Ce programme n'est malheureusement pas disponible pour votre zone géographique.<") {
+        ie.raise_geo_restricted("Ce programme n'est malheureusement pas disponible pour votre zone géographique.")?
+    }
+    let loader_html: str = match ie.search_regex("(<[^>]+class=\"video_player_loader\"[^>]+>)", webpage.clone(), "video player loader", Option.None, true)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video player loader"),
+    }
+    let vpl_data: Vec<(str, Option<str>)> = extract_attributes(loader_html)
+    let broadcast_str: str = match tv5monde_attr(vpl_data.clone(), "data-broadcast") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract data-broadcast"),
+    }
+    let video_files_json: Json = ie.parse_json(broadcast_str)?
+    let video_files: Vec<Json> = j_as_list(video_files_json) ?? []
+    let (formats, found_video_id) = tv5monde_process_files(video_files, display_id.clone(), [])?
+    let metadata_opt: Option<Json> = match tv5monde_attr(vpl_data.clone(), "data-metadata") {
+        .Some(s) => ie.parse_json_lenient(s, true, true),
+        .None => Option.None,
+    }
+    let metadata: Json = match metadata_opt {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let video_id: str = match found_video_id {
+        .Some(v) => v,
+        .None => match re_first_group("data-guid=[\"']([\\da-f]{8}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{4}-[\\da-f]{12})", webpage.clone()) {
+            .Some(v) => v,
+            .None => match re_first_group("id_contenu[\"']\\s:\\s*(\\d+)", webpage.clone()) {
+                .Some(v) => v,
+                .None => display_id.clone(),
+            },
+        },
+    }
+    let info: Info = Info.new()
+    let content: Json = j_obj_get(metadata, "content") ?? Json.Null
+    match ec_jget_str(content.clone(), "id") {
+        .Some(v) => info_set_str(mut info, "id", v),
+        .None => {},
+    }
+    match ec_jget_str(content.clone(), "title") {
+        .Some(v) => {
+            info_set_str(mut info, "title", v.clone())
+            info_set_str(mut info, "episode", v)
+        },
+        .None => {},
+    }
+    match ec_jget_str(content.clone(), "series") {
+        .Some(v) => info_set_str(mut info, "series", v),
+        .None => {},
+    }
+    match j_obj_get(content.clone(), "publishDate_ts") {
+        .Some(v) => match json_int_or_none(v) {
+            .Some(ts) => info_set_int(mut info, "timestamp", ts),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(content, "duration") {
+        .Some(v) => match json_int_or_none(v) {
+            .Some(d) => info_set_int(mut info, "duration", d),
+            .None => {},
+        },
+        .None => {},
+    }
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "display_id", display_id.clone())
+    match get_element_by_class("main-title", webpage.clone()) {
+        .Some(t) => info_set_str(mut info, "title", clean_html_local(t)),
+        .None => {},
+    }
+    let ep_html: str = match get_element_html_by_class("ep-summary", webpage.clone()) {
+        .Some(h) => h,
+        .None => "",
+    }
+    match get_element_by_class("text", ep_html) {
+        .Some(d) => info_set_str(mut info, "description", clean_html_local(d)),
+        .None => {},
+    }
+    match tv5monde_attr(vpl_data.clone(), "data-image") {
+        .Some(img) => match url_or_none_local(.Some(img)) {
+            .Some(u) => info_set_str(mut info, "thumbnail", u),
+            .None => {},
+        },
+        .None => {},
+    }
+    info.set("formats", Json.list(formats))
+    let captions: Json = match tv5monde_attr(vpl_data, "data-captions") {
+        .Some(s) => match ie.parse_json_lenient(s, true, true) {
+            .Some(v) => v,
+            .None => Json.Null,
+        },
+        .None => Json.Null,
+    }
+    let subtitles: Info = tv5monde_extract_subtitles(captions)
+    info.set("subtitles", subtitles.to_json())
+    info
+}

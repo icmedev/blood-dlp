@@ -1,0 +1,282 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="CaracolTvPlay" name="CaracolTvPlay" suitable="caracoltv_suitable" extract="caracoltv_extract" valid_url="https?://play\\.caracoltv\\.com/videoDetails/(?P<id>[^/?#]+)"
+//
+// Port of yt_dlp/extractor/caracoltv.py (CaracolTvPlayIE).
+// Upstream test: https://play.caracoltv.com/videoDetails/OTo4NGFmNjUwOWQ2ZmM0NTg2YWRiOWU0MGNhOWViOWJkYQ==
+// Logs in as the guest account against the Inmobly gateway (Basic app token from the
+// coreConfig.js mediation block, then a bearer token and a user token), reads the feed for
+// the series id and returns either a single video or a playlist over all seasons.
+
+pub const CARACOLTV_IE_KEY: str = "CaracolTvPlay"
+pub const CARACOLTV_IE_NAME: str = "CaracolTvPlay"
+pub const CARACOLTV_VALID_URL: str = "https?://play\\.caracoltv\\.com/videoDetails/(?P<id>[^/?#]+)"
+pub const CARACOLTV_DEFAULT_KEY: str = "795cd9c089a1fc48094524a5eba85a3fca1331817c802f601735907c8bbb4f50"
+pub const CARACOLTV_DEFAULT_SECRET: str = "64dec00a6989ba83d087621465b5e5d38bdac22033b0613b659c442c78976fa0"
+pub const CARACOLTV_HOME_URL: str = "https://play.caracoltv.com/"
+pub const CARACOLTV_OAUTH_URL: str = "https://eu-gateway.inmobly.com/applications/oauth"
+pub const CARACOLTV_LOGIN_URL: str = "https://eu-gateway.inmobly.com/user/login"
+pub const CARACOLTV_FEED_URL: str = "https://eu-gateway.inmobly.com/feed"
+pub const CARACOLTV_DEVICE_ID: str = "00000000-0000-4000-8000-000000000000"
+pub const CARACOLTV_GUEST_EMAIL: str = "guest@inmobly.com"
+pub const CARACOLTV_GUEST_PASSWORD: str = "Test@gus1"
+
+pub fn caracoltv_suitable(url: str) -> bool {
+    re_is_match(CARACOLTV_VALID_URL, url)
+}
+
+pub fn caracoltv_config_js_path(webpage: str) -> Option<str> fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(CARACOLTV_IE_KEY, CARACOLTV_IE_NAME)
+    ie.search_regex("<script[^>]+src\\s*=\\s*\"([^\"]+coreConfig.js[^\"]+)", webpage, "config js url", Option.None, false)?
+}
+
+// Basic app token: base64("<key>:<secret>") from the mediation live block, with the
+// hard-coded fallback credentials when the config is unavailable.
+pub fn caracoltv_app_token(webpage: Option<str>, config_js: Option<str>) -> str fails { DlpError } {
+    let mut_key: Option<str> = Option.None
+    let mut_secret: Option<str> = Option.None
+    if webpage is .Some(html) && config_js is .Some(cfg) {
+        let path_opt: Option<str> = caracoltv_config_js_path(html)?
+        if path_opt is .Some(_) {
+            let mut_mediation: Json = Json.Null
+            match find_opt(cfg.clone(), "mediation") {
+                .Some(pos) => {
+                    let rest: str = sslice(cfg.clone(), pos, cfg.len())
+                    match find_opt(rest.clone(), "{") {
+                        .Some(rel) => {
+                            let start: u64 = pos + rel
+                            match extract_balanced_local(cfg.clone(), start, 123u8, 125u8) {
+                                .Some(js_text) => {
+                                    let normalized: str = js_to_json_local(js_text)
+                                    let parsed: Result<Json, DlpError> = try { parse_json_local(normalized, true, true)? }
+                                    match parsed {
+                                        .Ok(v) => mut_mediation = v,
+                                        .Err(_) => {},
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            match j_obj_get(mut_mediation, "live") {
+                .Some(live) => {
+                    mut_key = ec_jget_str(live.clone(), "key")
+                    mut_secret = ec_jget_str(live, "secret")
+                },
+                .None => {},
+            }
+        }
+    }
+    let key: str = match mut_key {
+        .Some(k) => if k.len() > 0u64 { k } else { CARACOLTV_DEFAULT_KEY.clone() },
+        .None => CARACOLTV_DEFAULT_KEY.clone(),
+    }
+    let secret: str = match mut_secret {
+        .Some(s) => if s.len() > 0u64 { s } else { CARACOLTV_DEFAULT_SECRET.clone() },
+        .None => CARACOLTV_DEFAULT_SECRET.clone(),
+    }
+    let creds: str = "$key:$secret"
+    std.enc.base64_str(std.bytes.of_str(creds).view_of(), std.enc.Base64.Standard)
+}
+
+// JSON body for the guest login request (Python json.dumps spacing preserved).
+pub fn caracoltv_login_body(email: str, password: str, device_id: str) -> str {
+    "{\"device_data\": {\"device_id\": \"$device_id\", \"device_token\": \"\", \"device_type\": \"web\"}, \"login_data\": {\"enabled\": true, \"email\": \"$email\", \"password\": \"$password\"}}"
+}
+
+priv fn caracoltv_json_text(v: Json) -> str {
+    match v {
+        Json.Str { v } => v.clone(),
+        Json.Num { text, .. } => text.clone(),
+        _ => "",
+    }
+}
+
+priv fn caracoltv_parse_json_response(resp: HttpResponse, url: str) -> Json fails { DlpError } {
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: $url")
+    }
+    let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+    parse_json_local(text, true, true)?
+}
+
+// One feed item -> video info; `series_id`/`season_id`/`season_number` stay null for
+// single-video feed responses.
+pub fn caracoltv_extract_video(video_data: Json, series_id: Option<str>, season_id: Option<str>, season_number: Option<i64>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(CARACOLTV_IE_KEY, CARACOLTV_IE_NAME)
+    let stream_url: str = ec_jget_str(video_data.clone(), "stream_url") ?? ""
+    if stream_url.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract stream_url")
+    }
+    let m3u8_video_id: str = series_id.clone() ?? ""
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let pair: (Vec<Info>, Info) = ie.extract_m3u8_formats_and_subtitles_opts(stream_url, m3u8_video_id, .Some("mp4".clone()), "m3u8_native", Option.None, false, true, no_headers, no_query)?
+    let formats: Vec<Json> = []
+    for f in pair.0 {
+        formats.push(f.to_json())
+    }
+    let thumbnails: Vec<Json> = []
+    let extra_thumbs: Vec<Json> = match j_obj_get(video_data.clone(), "extra_thumbs") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    for t in extra_thumbs {
+        match t.clone() {
+            Json.Object { .. } => {},
+            _ => continue,
+        }
+        let thumb_url: Option<str> = ec_jget_str(t.clone(), "thumb_url")
+        match thumb_url {
+            .Some(u) => {
+                let th: Info = Info.new()
+                th.set("url", Json.str(u.clone()))
+                match j_obj_get(t.clone(), "height") {
+                    .Some(h) => info_set_opt_int(mut th, "height", json_int_or_none(h)),
+                    .None => {},
+                }
+                match j_obj_get(t.clone(), "width") {
+                    .Some(w) => info_set_opt_int(mut th, "width", json_int_or_none(w)),
+                    .None => {},
+                }
+                thumbnails.push(th.to_json())
+            },
+            .None => {},
+        }
+    }
+    let mut_episode_number: Option<i64> = Option.None
+    match j_obj_get(video_data.clone(), "item_order") {
+        .Some(v) => mut_episode_number = json_int_or_none(v),
+        .None => {},
+    }
+    let is_live: bool = match j_obj_get(video_data.clone(), "entry_type") {
+        .Some(v) => match json_int_or_none(v) {
+            .Some(n) => n == 3i64,
+            .None => false,
+        },
+        .None => false,
+    }
+    let id_val: str = match j_obj_get(video_data.clone(), "id") {
+        .Some(v) => caracoltv_json_text(v),
+        .None => "",
+    }
+    let out: Info = Info.new()
+    info_set_str(mut out, "id", id_val)
+    info_set_opt_str(mut out, "title", ec_jget_str(video_data.clone(), "name"))
+    info_set_opt_str(mut out, "description", ec_jget_str(video_data.clone(), "description"))
+    out.set("formats", Json.list(formats))
+    out.set("subtitles", pair.1.to_json())
+    out.set("thumbnails", Json.list(thumbnails))
+    info_set_opt_str(mut out, "series_id", series_id)
+    info_set_opt_str(mut out, "season_id", season_id)
+    info_set_opt_int(mut out, "season_number", season_number)
+    info_set_opt_int(mut out, "episode_number", mut_episode_number)
+    info_set_bool(mut out, "is_live", is_live)
+    out
+}
+
+// Series feed item plus one fetched feed response per season -> playlist info.
+pub fn caracoltv_extract_playlist(series_id: str, series_item: Json, seasons: Vec<Json>, season_feeds: Vec<Json>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let entries: Vec<Json> = []
+    for i in 0..seasons.len() {
+        let season: Json = seasons[i].clone()
+        let season_id: Option<str> = ec_jget_str(season.clone(), "id")
+        let season_number: Option<i64> = match j_obj_get(season.clone(), "order") {
+            .Some(v) => json_int_or_none(v),
+            .None => Option.None,
+        }
+        let feed: Json = if i < season_feeds.len() { season_feeds[i].clone() } else { Json.Null }
+        let items: Vec<Json> = ec_jget_list(feed, "items") ?? []
+        for episode in items {
+            let video_info: Info = caracoltv_extract_video(episode, .Some(series_id.clone()), season_id.clone(), season_number)?
+            entries.push(video_info.to_json())
+        }
+    }
+    let out: Info = Info.new()
+    out.set("_type", Json.str("playlist"))
+    info_set_str(mut out, "id", series_id)
+    match ec_jget_str(series_item.clone(), "name") {
+        .Some(n) => info_set_str(mut out, "title", n),
+        .None => info_set_null(mut out, "title"),
+    }
+    match ec_jget_str(series_item.clone(), "description") {
+        .Some(d) => info_set_str(mut out, "description", d),
+        .None => {},
+    }
+    out.set("entries", Json.list(entries))
+    out
+}
+
+pub fn caracoltv_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !caracoltv_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let series_id: str = re_text_named(CARACOLTV_VALID_URL, url.clone(), "id") ?? ""
+    if series_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(CARACOLTV_IE_KEY, CARACOLTV_IE_NAME)
+    let webpage_opt: Option<str> = ie.download_webpage_opts(CARACOLTV_HOME_URL, series_id.clone(), "webpage", Option.None, false)?
+    let mut_config_js: Option<str> = Option.None
+    match webpage_opt.clone() {
+        .Some(html) => {
+            match caracoltv_config_js_path(html)? {
+                .Some(cfg_path) => {
+                    let cfg_url: str = urljoin_local(CARACOLTV_HOME_URL, cfg_path)
+                    mut_config_js = ie.download_webpage_opts(cfg_url, series_id.clone(), "Extracting JS config", Option.None, false)?
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let app_token: str = caracoltv_app_token(webpage_opt, mut_config_js)?
+
+    let oauth_req: HttpRequest = HttpRequest.post(CARACOLTV_OAUTH_URL).with_header("Authorization", "Basic $app_token")
+    let oauth_resp: HttpResponse = HttpClient.fetch(oauth_req)?
+    let oauth_json: Json = caracoltv_parse_json_response(oauth_resp, CARACOLTV_OAUTH_URL)?
+    let bearer: str = ec_jget_str(oauth_json, "token") ?? ""
+    if bearer.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract bearer token")
+    }
+
+    let login_body: str = caracoltv_login_body(CARACOLTV_GUEST_EMAIL, CARACOLTV_GUEST_PASSWORD, CARACOLTV_DEVICE_ID)
+    let login_req: HttpRequest = HttpRequest.post(CARACOLTV_LOGIN_URL).with_header("Content-Type", "application/json").with_header("Authorization", "Bearer $bearer").with_body(std.bytes.of_str(login_body.clone()))
+    let login_resp: HttpResponse = HttpClient.fetch(login_req)?
+    let login_json: Json = caracoltv_parse_json_response(login_resp, CARACOLTV_LOGIN_URL)?
+    let user_token: str = ec_jget_str(login_json, "user_token") ?? ""
+    if user_token.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract user token")
+    }
+
+    let auth_headers: Vec<(str, str)> = [("Authorization", "Bearer $user_token")]
+    let include_query: Vec<(str, Option<str>)> = [("include_ids", .Some(series_id.clone()))]
+    let feed: Json = match ie.download_json_full(CARACOLTV_FEED_URL, series_id.clone(), "JSON metadata", Option.None, true, auth_headers.clone(), include_query)? {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let feed_items: Vec<Json> = ec_jget_list(feed, "items") ?? []
+    if feed_items.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract feed items")
+    }
+    let series_item: Json = feed_items[0].clone()
+    let seasons: Vec<Json> = ec_jget_list(series_item.clone(), "seasons") ?? []
+    if seasons.len() == 0u64 {
+        return caracoltv_extract_video(series_item, Option.None, Option.None, Option.None)?
+    }
+    let season_feeds: Vec<Json> = []
+    for season in seasons.clone() {
+        let season_id: str = ec_jget_str(season.clone(), "id") ?? ""
+        let season_query: Vec<(str, Option<str>)> = [("season_id", .Some(season_id.clone()))]
+        let season_feed: Json = match ie.download_json_full(CARACOLTV_FEED_URL, series_id.clone(), "JSON metadata", Option.None, true, auth_headers.clone(), season_query)? {
+            .Some(v) => v,
+            .None => Json.Null,
+        }
+        season_feeds.push(season_feed)
+    }
+    caracoltv_extract_playlist(series_id, series_item, seasons, season_feeds)?
+}

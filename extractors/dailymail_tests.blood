@@ -1,0 +1,122 @@
+namespace bdlp
+
+// Offline tests for the DailyMail extractor. The upstream host is unreachable from
+// this network (TLS/transport failure during fixture capture), so these tests use
+// canned page and player-sources responses.
+
+priv const DM_URL: str = "http://www.dailymail.co.uk/video/tvshowbiz/video-1295863/The-Mountain-appears-sparkling-water-ad-Heavy-Bubbles.html"
+
+priv fn dm_page_html() -> str {
+    "<html><body><div data-opts='{\"title\":\"The Mountain appears in sparkling water ad for &#39;Heavy Bubbles&#39;\",\"descr\":\"Desc &amp; more\",\"poster\":\"https://i.dailymail.co.uk/poster.jpg\",\"plugins\":{\"sources\":{\"url\":\"http://www.dailymail.co.uk/api/player/1295863/video-sources.json\"}}}'></div></body></html>"
+}
+
+priv fn dm_sources_json() -> str {
+    "{\"body\":{\"renditions\":[{\"url\":\"https://video.dailymail.co.uk/video.mp4\",\"encodingRate\":1500000,\"videoContainer\":\"MP4\",\"frameWidth\":640,\"frameHeight\":360,\"videoCodec\":\"avc1\"},{\"url\":\"https://video.dailymail.co.uk/hls.m3u8\",\"encodingRate\":800000,\"videoContainer\":\"M2TS\",\"frameWidth\":640,\"frameHeight\":360,\"videoCodec\":\"avc1\"}]}}"
+}
+
+priv fn dm_stub_body(url: str) -> str {
+    if url.starts_with("http://www.dailymail.co.uk/api/player/") {
+        return dm_sources_json()
+    }
+    dm_page_html()
+}
+
+priv fn dm_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body: Vec<u8> = std.bytes.of_str(dm_stub_body(req.url.clone()))
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer DailyMailTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        dm_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = dm_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = dm_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by DailyMailTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by DailyMailTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by DailyMailTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "dailymail: URL matching" {
+    assert dailymail_suitable(DM_URL)
+    assert dailymail_suitable("http://www.dailymail.co.uk/embed/video/1295863.html")
+    assert !dailymail_suitable("https://www.dailymail.co.uk/news/article-123/index.html")
+    assert !dailymail_suitable("https://example.com/video/tvshowbiz/video-1295863/foo.html")
+}
+
+test "dailymail: protocol and sources URL helpers" {
+    assert dailymail_determine_protocol("https://video.dailymail.co.uk/v.mp4") == "https"
+    assert dailymail_determine_protocol("http://video.dailymail.co.uk/v.mp4") == "http"
+    assert dailymail_determine_protocol("https://video.dailymail.co.uk/master.m3u8") == "m3u8_native"
+    let data: Json = parse_json_local("{\"title\":\"T\"}", true, true)?
+    assert dailymail_sources_url("1295863", data) == "http://www.dailymail.co.uk/api/player/1295863/video-sources.json"
+}
+
+test "dailymail: extract_from_data parses renditions" {
+    let webpage: str = dm_page_html()
+    let video_data: Json = dailymail_parse_video_data(webpage)?
+    assert ec_jget_str(video_data.clone(), "title") == .Some("The Mountain appears in sparkling water ad for &#39;Heavy Bubbles&#39;")
+    assert dailymail_sources_url("1295863", video_data.clone()) == "http://www.dailymail.co.uk/api/player/1295863/video-sources.json"
+    let sources: Json = parse_json_local(dm_sources_json(), true, true)?
+    let info: Info = dailymail_extract_from_data("1295863", video_data, sources)?
+    assert info.get_str("id") == .Some("1295863")
+    assert info.get_str("title") == .Some("The Mountain appears in sparkling water ad for 'Heavy Bubbles'")
+    assert info.get_str("description") == .Some("Desc & more")
+    assert info.get_str("thumbnail") == .Some("https://i.dailymail.co.uk/poster.jpg")
+    match info.get("formats") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert f0.get_str("format_id") == .Some("https-1500")
+            assert f0.get_str("protocol") == .Some("https")
+            assert f0.get_i64("tbr") == .Some(1500i64)
+            assert f0.get_i64("width") == .Some(640i64)
+            assert f0.get_i64("height") == .Some(360i64)
+            assert f0.get_str("vcodec") == .Some("avc1")
+            let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+            assert f1.get_str("format_id") == .Some("hls-800")
+            assert f1.get_str("protocol") == .Some("m3u8_native")
+            assert f1.get_str("ext") == .Some("mp4")
+        },
+        _ => assert false,
+    }
+}
+
+test "dailymail: extract via canned HTTP responses" {
+    provide { http.Client.Stub(.empty()), DailyMailTestHttp } {
+        let info: Info = dailymail_extract(DM_URL)?
+        assert info.get_str("id") == .Some("1295863")
+        assert info.get_str("title") == .Some("The Mountain appears in sparkling water ad for 'Heavy Bubbles'")
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 2u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "dailymail: registry dispatch" {
+    match suitable_extractor(DM_URL) {
+        .Some(d) => assert d.ie_key == "DailyMail",
+        .None => assert false,
+    }
+}

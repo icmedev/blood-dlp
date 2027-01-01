@@ -1,0 +1,113 @@
+namespace bdlp
+
+// Offline tests for the 20min extractor. api.20min.ch answers 404, so the HTTP path is
+// exercised with a canned-response layer instead of a fixture replay directory.
+
+priv const TWENTYMIN_URL: str = "http://www.20min.ch/videotv/?vid=469148&cid=2"
+
+priv fn twentymin_video_json() -> str {
+    "{\"content\":{\"title\":\"85 000 Franken für 15 perfekte Minuten\",\"lead\":\"Ein Lead\",\"thumbnail\":\"https://example.com/thumb.jpg\",\"communityobject\":{\"thumbs_up\":42,\"thumbs_down\":3}}}"
+}
+
+priv fn twentymin_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let url: str = req.url.clone()
+    let status: u16 = 200u16
+    let body_text: str = if url == "http://api.20min.ch/video/469148/show" {
+        twentymin_video_json()
+    } else if url == "http://api.20min.ch/video/523629/show" {
+        "{\"content\":{\"title\":\"So kommen Sie bei Eis und Schnee sicher an\"}}"
+    } else {
+        status = 404u16
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: status, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer TwentyMinTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        twentymin_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = twentymin_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = twentymin_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by TwentyMinTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by TwentyMinTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by TwentyMinTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "twentymin: URL matching" {
+    assert twentymin_suitable(TWENTYMIN_URL)
+    assert twentymin_suitable("http://www.20min.ch/videoplayer/videoplayer.html?params=client@twentyDE|videoId@523629")
+    assert twentymin_suitable("http://www.20min.ch/videotv/?cid=44&vid=468738")
+    assert !twentymin_suitable("https://www.20min.ch/story/so-kommen-sie-bei-eis-und-schnee-sicher-an-557858045456")
+    assert !twentymin_suitable("https://example.com/videotv/?vid=469148")
+}
+
+test "twentymin: JSON parser" {
+    let data: Json = parse_json_local(twentymin_video_json(), true, true)?
+    let info: Info = twentymin_extract_from_json(TWENTYMIN_URL, data)?
+    assert info.get_str("id") == .Some("469148")
+    assert info.get_str("title") == .Some("85 000 Franken für 15 perfekte Minuten")
+    assert info.get_str("description") == .Some("Ein Lead")
+    assert info.get_str("thumbnail") == .Some("https://example.com/thumb.jpg")
+    assert info.get_i64("like_count") == .Some(42)
+    assert info.get_i64("dislike_count") == .Some(3)
+    match info.get("formats") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+            assert f0.get_str("format_id") == .Some("sd")
+            assert f0.get_str("url") == .Some("http://podcast.20min-tv.ch/podcast/20min/469148.mp4")
+            assert f0.get_i64("quality") == .Some(0)
+            assert f1.get_str("format_id") == .Some("hd")
+            assert f1.get_str("url") == .Some("http://podcast.20min-tv.ch/podcast/20min/469148h.mp4")
+            assert f1.get_i64("quality") == .Some(1)
+        },
+        _ => assert false,
+    }
+}
+
+test "twentymin: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TwentyMinTestHttp } {
+        let info: Info = twentymin_extract(TWENTYMIN_URL)?
+        assert info.get_str("id") == .Some("469148")
+        assert info.get_str("title") == .Some("85 000 Franken für 15 perfekte Minuten")
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 2u64,
+            _ => assert false,
+        }
+        let player: Info = twentymin_extract("http://www.20min.ch/videoplayer/videoplayer.html?params=client@twentyDE|videoId@523629")?
+        assert player.get_str("id") == .Some("523629")
+        assert player.get_str("title") == .Some("So kommen Sie bei Eis und Schnee sicher an")
+        assert player.get_str("description") == .None
+        assert player.get_i64("like_count") == .None
+    }
+}
+
+test "twentymin: registry dispatch" {
+    match suitable_extractor(TWENTYMIN_URL) {
+        .Some(d) => assert d.ie_key == "TwentyMinuten",
+        .None => assert false,
+    }
+}

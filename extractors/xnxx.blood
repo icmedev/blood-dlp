@@ -1,0 +1,160 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="XNXX" name="XNXX" suitable="xnxx_suitable" extract="xnxx_extract" valid_url="https?://(?:video|www)\\.xnxx3?\\.com/video-?(?P<id>[0-9a-z]+)/"
+//
+// Port of yt_dlp/extractor/xnxx.py (XNXXIE).
+// Upstream test: http://www.xnxx.com/video-55awb78/skyrim_test_video
+// Formats and metadata are read from the page's setVideo*/setVideoTitle* JavaScript calls.
+// The upstream backreference patterns for the quoted values are rewritten as separate
+// double-quoted and single-quoted matches (the regex crate has no backreferences).
+
+pub const XNXX_IE_KEY: str = "XNXX"
+pub const XNXX_IE_NAME: str = "XNXX"
+pub const XNXX_VALID_URL: str = "https?://(?:video|www)\\.xnxx3?\\.com/video-?(?P<id>[0-9a-z]+)/"
+pub const XNXX_SET_VIDEO_RE: str = "setVideo(?:Url(?P<id>Low|High)|(?P<hls>HLS))\\s*\\(\\s*[\"'](?P<url>(?:https?:)?//[^\"']+)[\"']"
+pub const XNXX_VIEWS_RE: str = "id=[\"']nb-views-number[^>]+>([\\d,.]+)"
+
+pub fn xnxx_suitable(url: str) -> bool {
+    re_is_match(XNXX_VALID_URL, url)
+}
+
+// `set<Meta>('...')` / `set<Meta>("...")` value lookup.
+pub fn xnxx_get_meta(webpage: str, meta: str, fatal: bool) -> Option<str> fails { DlpError } {
+    match re_text_idx("set${meta}\\s*\\(\\s*\"([^\"]+)\"", webpage.clone(), 1u64) {
+        .Some(v) => return .Some(v),
+        .None => {},
+    }
+    match re_text_idx("set${meta}\\s*\\(\\s*'([^']+)'", webpage.clone(), 1u64) {
+        .Some(v) => return .Some(v),
+        .None => {},
+    }
+    if fatal {
+        fail DlpError.make(.Extractor, "Unable to extract $meta")
+    }
+    Option.None
+}
+
+priv fn xnxx_or_fallback(first: Option<str>, second: Option<str>) -> Option<str> {
+    match first {
+        .Some(v) => if v.len() > 0u64 { .Some(v.clone()) } else { second },
+        .None => second,
+    }
+}
+
+// Pure extraction from the video page.
+pub fn xnxx_extract_from_html(url: str, webpage: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(XNXX_IE_KEY, XNXX_IE_NAME)
+    let video_id: str = re_text_named(XNXX_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+
+    let og_title: Option<str> = ie.og_search_title(webpage.clone(), Option.None, false)?
+    let title: str = ""
+    match xnxx_or_fallback(og_title, Option.None) {
+        .Some(t) => title = t,
+        .None => {
+            match xnxx_get_meta(webpage.clone(), "VideoTitle", true)? {
+                .Some(t) => title = t,
+                .None => fail DlpError.make(.Extractor, "Unable to extract VideoTitle"),
+            }
+        },
+    }
+
+    let formats: Vec<Json> = []
+    match re_compile_opt(XNXX_SET_VIDEO_RE) {
+        .Some(matcher) => {
+            let idx_id: u64 = matcher.capture_index("id") ?? 0u64
+            let idx_url: u64 = matcher.capture_index("url") ?? 0u64
+            let all: Vec<regex.Captures> = matcher.captures_all(webpage.clone())
+            for caps in all {
+                let format_url: str = caps.text(webpage.clone(), idx_url) ?? ""
+                if format_url.len() == 0u64 {
+                    continue
+                }
+                if determine_ext_local(format_url.clone()) == "m3u8" {
+                    let no_headers: Vec<(str, str)> = []
+                    let no_query: Vec<(str, Option<str>)> = []
+                    let fmts: Vec<Info> = ie.extract_m3u8_formats_opts(format_url.clone(), video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, false, no_headers, no_query)?
+                    for f in fmts {
+                        let owned: Info = f.clone()
+                        owned.set("quality", Json.int(1i64))
+                        formats.push(owned.to_json())
+                    }
+                } else {
+                    let f: Info = Info.new()
+                    f.set("url", Json.str(format_url))
+                    match caps.text(webpage.clone(), idx_id) {
+                        .Some(raw_id) => {
+                            let format_id: str = std.text.ascii_lower_str(raw_id)
+                            f.set("format_id", Json.str(format_id.clone()))
+                            let q: i64 = if format_id == "low" { -1i64 } else { 0i64 }
+                            f.set("quality", Json.int(q))
+                        },
+                        .None => f.set("quality", Json.int(0i64)),
+                    }
+                    formats.push(f.to_json())
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let thumbnail: Option<str> = Option.None
+    match xnxx_or_fallback(ie.og_search_thumbnail(webpage.clone(), Option.None, false)?, Option.None) {
+        .Some(t) => thumbnail = .Some(t),
+        .None => {
+            match xnxx_get_meta(webpage.clone(), "ThumbUrl", false)? {
+                .Some(t) => {
+                    if t.len() > 0u64 {
+                        thumbnail = .Some(t)
+                    } else {
+                        thumbnail = xnxx_get_meta(webpage.clone(), "ThumbUrl169", false)?
+                    }
+                },
+                .None => thumbnail = xnxx_get_meta(webpage.clone(), "ThumbUrl169", false)?,
+            }
+        },
+    }
+
+    let duration: Option<i64> = match ie.og_search_property("duration", webpage.clone(), Option.None, true)? {
+        .Some(raw) => int_or_none_s(Option.Some(raw.trim().clone())),
+        .None => Option.None,
+    }
+    let view_count: Option<i64> = match ie.search_regex(XNXX_VIEWS_RE, webpage.clone(), "view count", Option.None, false)? {
+        .Some(raw) => str_to_int_local(raw),
+        .None => Option.None,
+    }
+
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    match thumbnail {
+        .Some(t) => info_set_str(mut info, "thumbnail", t),
+        .None => {},
+    }
+    match duration {
+        .Some(d) => info_set_int(mut info, "duration", d),
+        .None => {},
+    }
+    match view_count {
+        .Some(v) => info_set_int(mut info, "view_count", v),
+        .None => {},
+    }
+    info_set_int(mut info, "age_limit", 18i64)
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn xnxx_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !xnxx_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(XNXX_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(XNXX_IE_KEY, XNXX_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    xnxx_extract_from_html(url, webpage)?
+}

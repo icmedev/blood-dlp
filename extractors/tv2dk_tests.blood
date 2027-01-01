@@ -1,0 +1,62 @@
+namespace bdlp
+
+// Offline tests for the TV2DK extractor (fixture: fixtures/extractors/tv2dk/).
+
+test "tv2dk: URL matching" {
+    assert tv2dk_suitable("https://www.tvsyd.dk/nyheder/28-10-2019/1930/1930-28-okt-2019?autoplay=1#player")
+    assert tv2dk_suitable("https://www.tv2lorry.dk/gadekamp/gadekamp-6-hoejhuse-i-koebenhavn")
+    assert tv2dk_suitable("https://www.tv2ostjylland.dk/artikel/minister-gaar-ind-i-sag-om-diabetes-teknologi")
+    assert tv2dk_suitable("https://www.tvmidtvest.dk/nyheder/27-10-2019/1930/1930-27-okt-2019")
+    assert tv2dk_suitable("https://tv2fyn.dk/artikel/fyn-kan-faa-landets-foerste-fabrik-til-groent-jetbraendstof")
+    assert tv2dk_suitable("https://www.tv2east.dk/artikel/gods-faar-indleveret-tonsvis-af-aebler-100-kilo-aebler-gaar-til-en-aeblebrandy")
+    assert tv2dk_suitable("https://www.tv2nord.dk/artikel/dybt-uacceptabelt")
+    assert tv2dk_suitable("https://www.tv2kosmopol.dk/metropolen/chaufforer-beordres-til-at-kore-videre-i-ulovlige-busser-med-rode-advarselslamper")
+    assert !tv2dk_suitable("https://www.tv2bornholm.dk/play")
+    assert !tv2dk_suitable("https://example.com/nyheder/123")
+}
+
+test "tv2dk: id extraction" {
+    assert re_text_named(TV2DK_VALID_URL, "https://www.tvmidtvest.dk/nyheder/27-10-2019/1930/1930-27-okt-2019", "id") == .Some("1930-27-okt-2019")
+    assert re_text_named(TV2DK_VALID_URL, "https://www.tv2lorry.dk/koebenhavn/rasmus-paludan-evakueret-til-egen-demonstration#player", "id") == .Some("rasmus-paludan-evakueret-til-egen-demonstration")
+}
+
+test "tv2dk: player ids from x-data attributes" {
+    let page: str = "<div><article><div x-data=\"video_player({jwpMediaId: 'sPp5z21q', title: '19:30'})\"></div></article></div>"
+    assert tv2dk_player_ids_from_html(page) == ["sPp5z21q".clone()].to_vec()
+    let page2: str = "<div x-data=\"simple_player({videoId: 'oD9cyq0m'})\"></div><div x-data=\"video_player({jwpMediaId: 'oD9cyq0m'})\"></div>"
+    assert tv2dk_player_ids_from_html(page2) == ["oD9cyq0m".clone()].to_vec()
+    let page3: str = "<article><div x-data=\"mediaPlayer({jwpMediaId: 'ignored'})\"></div></article>"
+    assert tv2dk_player_ids_from_html(page3).len() == 0u64
+    let page4: str = "<div x-data=\"video_player({jwpMediaId: 'inside'})\"></div><article><p>no player</p></article>"
+    assert tv2dk_player_ids_from_html(page4).len() == 0u64
+}
+
+test "tv2dk: extract_from_html against captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = std.sys.Fs.read_text("fixtures/extractors/tv2dk/req-01.html")?
+        let info: Info = tv2dk_extract_from_html("1930-27-okt-2019", html)
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("1930-27-okt-2019")
+        match info.get("entries") {
+            .Some(Json.List { items }) => assert items.len() == 0u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "tv2dk: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/tv2dk") } {
+        let info: Info = tv2dk_extract("https://www.tvmidtvest.dk/nyheder/27-10-2019/1930/1930-27-okt-2019")?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("1930-27-okt-2019")
+    }
+}
+
+test "tv2dk: registry dispatch" {
+    match suitable_extractor("https://www.tvmidtvest.dk/nyheder/27-10-2019/1930/1930-27-okt-2019") {
+        .Some(d) => assert d.ie_key == "TV2DK",
+        .None => assert false,
+    }
+    assert registry_suitable("TV2DK", "https://www.tv2lorry.dk/gadekamp/gadekamp-6-hoejhuse-i-koebenhavn")
+    assert !registry_suitable("TV2DK", "https://example.com/nope")
+}

@@ -1,0 +1,66 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Wimbledon" name="Wimbledon" suitable="wimbledon_suitable" extract="wimbledon_extract" valid_url="https?://(?:www\\.)?wimbledon\\.com/\\w+/video/media/(?P<id>\\d+)\\.html"
+//
+// Port of yt_dlp/extractor/wimbledon.py (WimbledonIE).
+// Upstream test: https://www.wimbledon.com/en_GB/video/media/6330247525112.html
+// Reads the related-content JSON for the clip and returns a url_transparent result pointing at
+// the Brightcove player.
+
+pub const WIMBLEDON_IE_KEY: str = "Wimbledon"
+pub const WIMBLEDON_IE_NAME: str = "Wimbledon"
+pub const WIMBLEDON_VALID_URL: str = "https?://(?:www\\.)?wimbledon\\.com/\\w+/video/media/(?P<id>\\d+)\\.html"
+pub const WIMBLEDON_API_URL: str = "https://www.wimbledon.com/relatedcontent/rest/v2/wim_v1/en/content/wim_v1_"
+pub const WIMBLEDON_BRIGHTCOVE_ACCOUNT: str = "3506358525001"
+
+pub fn wimbledon_suitable(url: str) -> bool {
+    re_is_match(WIMBLEDON_VALID_URL, url)
+}
+
+// Pure result builder from the related-content JSON.
+pub fn wimbledon_extract_from_json(video_id: str, metadata: Json) -> Info {
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url_transparent"))
+    info.set("url", Json.str("http://players.brightcove.net/${WIMBLEDON_BRIGHTCOVE_ACCOUNT}/default_default/index.html?videoId=$video_id"))
+    info.set("ie_key", Json.str("BrightcoveNew"))
+    info.set("id", Json.str(video_id))
+    match ec_jget_str(metadata.clone(), "title") {
+        .Some(t) => info.set("title", Json.str(t)),
+        .None => {},
+    }
+    match ec_jget_str(metadata.clone(), "description") {
+        .Some(d) => info.set("description", Json.str(d)),
+        .None => {},
+    }
+    match j_obj_get(metadata.clone(), "metadata") {
+        .Some(meta) => match j_obj_get(meta, "duration") {
+            .Some(Json.Str { v: raw }) => match parse_duration_local(raw) {
+                .Some(d) => {
+                    let whole: i64 = trunc_i64(d)
+                    if whole.to_f64() == d {
+                        info.set("duration", Json.int(whole))
+                    } else {
+                        info.set("duration", Json.float(d))
+                    }
+                },
+                .None => {},
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    info
+}
+
+pub fn wimbledon_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !wimbledon_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(WIMBLEDON_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(WIMBLEDON_IE_KEY, WIMBLEDON_IE_NAME)
+    let metadata: Json = ie.download_json("${WIMBLEDON_API_URL}${video_id}_en", video_id.clone(), "JSON metadata", Option.None)?
+    wimbledon_extract_from_json(video_id, metadata)
+}

@@ -1,0 +1,115 @@
+namespace bdlp
+
+// Offline tests for the Blackboard Collaborate launch extractor (pure JWT helper and a
+// canned HTTP layer; the upstream launch test URLs carry redacted tokens, so no fixture).
+
+priv const BBC_LAUNCH_PLAYBACK: str = "https://eu.bbcollab.com/collab/ui/session/playback/load/0a633b6a88824deb8c918f470b22b256"
+
+priv fn bbc_launch_token(resource_id: str) -> str {
+    let payload: str = "{\"resourceAccessTicket\":{\"resourceId\":\"$resource_id\"}}"
+    match jwt_encode(payload, "test-secret", Option.None) {
+        .Ok(t) => t,
+        .Err(_) => "".clone(),
+    }
+}
+
+priv fn bbc_launch_url(region_name: str, token: str) -> str {
+    "https://$region_name.bbcollab.com/launch/$token"
+}
+
+priv fn bbc_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let token: str = re_text_named(BLACKBOARDCOLLABORATE_LAUNCH_VALID_URL, req.url.clone(), "id") ?? ""
+    let rid: str = match blackboardcollaborate_launch_resource_id(token) {
+        .Some(v) => v,
+        .None => "",
+    }
+    let final_url: str = if rid == "loop-resource" {
+        "https://eu.bbcollab.com/launch/loop-resource"
+    } else {
+        BBC_LAUNCH_PLAYBACK
+    }
+    let body: Vec<u8> = std.bytes.of_str("")
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: final_url.clone() }
+}
+
+layer BlackboardCollaborateLaunchTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        bbc_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = bbc_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = bbc_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by BlackboardCollaborateLaunchTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by BlackboardCollaborateLaunchTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by BlackboardCollaborateLaunchTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "blackboardcollaborate launch: URL matching" {
+    let token: str = bbc_launch_token("0a633b6a88824deb8c918f470b22b256")
+    let launch: str = bbc_launch_url("au", token.clone())
+    assert blackboardcollaborate_launch_suitable(launch)
+    assert blackboardcollaborate_launch_suitable(bbc_launch_url("us", token.clone()))
+    assert blackboardcollaborate_launch_suitable(bbc_launch_url("eu", token.clone()))
+    assert !blackboardcollaborate_launch_suitable(BBC_LAUNCH_PLAYBACK)
+    assert !blackboardcollaborate_launch_suitable("https://eu.bbcollab.com/recording/f83be390ecff46c0bf7dccb9dddcf5f6")
+    assert !blackboardcollaborate_launch_suitable("https://example.com/launch/abc")
+}
+
+test "blackboardcollaborate launch: JWT resource id helper" {
+    let token: str = bbc_launch_token("0a633b6a88824deb8c918f470b22b256")
+    assert blackboardcollaborate_launch_resource_id(token) == .Some("0a633b6a88824deb8c918f470b22b256")
+    assert blackboardcollaborate_launch_resource_id("not-a-jwt") == .None
+    assert blackboardcollaborate_launch_resource_id("a.b") == .None
+}
+
+test "blackboardcollaborate launch: extract via canned HTTP responses" {
+    provide { http.Client.Stub(.empty()), BlackboardCollaborateLaunchTestHttp } {
+        let token: str = bbc_launch_token("0a633b6a88824deb8c918f470b22b256")
+        let info: Info = blackboardcollaborate_launch_extract(bbc_launch_url("eu", token))?
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("url") == .Some(BBC_LAUNCH_PLAYBACK)
+        assert info.get_str("ie_key") == .Some("BlackboardCollaborate")
+        assert info.get_str("id") == .Some("0a633b6a88824deb8c918f470b22b256")
+        let loop_token: str = bbc_launch_token("loop-resource")
+        let loop_ok: bool = try {
+            let _ = blackboardcollaborate_launch_extract(bbc_launch_url("eu", loop_token))?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, .. } => true,
+            DlpError { .. } => false,
+        }
+        assert loop_ok
+    }
+}
+
+test "blackboardcollaborate launch: registry dispatch" {
+    let token: str = bbc_launch_token("0a633b6a88824deb8c918f470b22b256")
+    match suitable_extractor(bbc_launch_url("au", token)) {
+        .Some(d) => assert d.ie_key == "BlackboardCollaborateLaunch",
+        .None => assert false,
+    }
+    match suitable_extractor(BBC_LAUNCH_PLAYBACK) {
+        .Some(d) => assert d.ie_key == "BlackboardCollaborate",
+        .None => assert false,
+    }
+    assert !registry_suitable("BlackboardCollaborateLaunch", BBC_LAUNCH_PLAYBACK)
+}

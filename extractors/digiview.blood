@@ -1,0 +1,99 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Digiview" name="Digiview" suitable="digiview_suitable" extract="digiview_extract" valid_url="https?://(?:www\\.)?ladigitale\\.dev/digiview/#/v/(?P<id>[0-9a-f]+)"
+//
+// Port of yt_dlp/extractor/digiview.py (DigiviewIE).
+// Upstream test: https://ladigitale.dev/digiview/#/v/67a8e50aee2ec
+// POSTs the clip id to the recuperer_video endpoint and returns a url_transparent
+// result for the YouTube clip with the optional trim range and metadata.
+
+pub const DIGIVIEW_IE_KEY: str = "Digiview"
+pub const DIGIVIEW_IE_NAME: str = "Digiview"
+pub const DIGIVIEW_VALID_URL: str = "https?://(?:www\\.)?ladigitale\\.dev/digiview/#/v/(?P<id>[0-9a-f]+)"
+pub const DIGIVIEW_API_URL: str = "https://ladigitale.dev/digiview/inc/recuperer_video.php"
+
+pub fn digiview_suitable(url: str) -> bool {
+    re_is_match(DIGIVIEW_VALID_URL, url)
+}
+
+pub fn digiview_json_int_or_none(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { .. } => j_as_i64(v),
+        Json.Str { v: s } => ec_parse_i64_opt(s),
+        _ => Option.None,
+    }
+}
+
+pub fn digiview_extract_from_json(url: str, video_data: Json) -> Info fails { DlpError } {
+    let video_id: str = re_text_named(DIGIVIEW_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let clip_id: str = ec_jget_str(video_data.clone(), "videoId") ?? ""
+    if clip_id.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract videoId")
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "_type", "url_transparent")
+    info_set_str(mut info, "url", "https://www.youtube.com/watch?v=$clip_id")
+    info_set_str(mut info, "ie_key", "Youtube")
+    info_set_str(mut info, "id", video_id)
+    match j_obj_get(video_data.clone(), "debut") {
+        .Some(v) => match digiview_json_int_or_none(v) {
+            .Some(n) => info_set_int(mut info, "section_start", n),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(video_data.clone(), "fin") {
+        .Some(v) => match digiview_json_int_or_none(v) {
+            .Some(n) => info_set_int(mut info, "section_end", n),
+            .None => {},
+        },
+        .None => {},
+    }
+    match ec_jget_str(video_data.clone(), "description") {
+        .Some(d) => {
+            let cleaned: str = clean_html_local(d)
+            if cleaned.len() > 0u64 {
+                info_set_str(mut info, "description", cleaned)
+            }
+        },
+        .None => {},
+    }
+    match ec_jget_str(video_data.clone(), "titre") {
+        .Some(t) => info_set_str(mut info, "title", t),
+        .None => {},
+    }
+    match url_or_none_local(ec_jget_str(video_data.clone(), "vignette")) {
+        .Some(u) => info_set_str(mut info, "thumbnail", u),
+        .None => {},
+    }
+    match j_obj_get(video_data.clone(), "vues") {
+        .Some(v) => match digiview_json_int_or_none(v) {
+            .Some(n) => info_set_int(mut info, "view_count", n),
+            .None => {},
+        },
+        .None => {},
+    }
+    info
+}
+
+pub fn digiview_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !digiview_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(DIGIVIEW_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let body: Vec<u8> = urlencode_postdata([("id", video_id.clone())])
+    let req: HttpRequest = HttpRequest.post(DIGIVIEW_API_URL).with_header("Content-Type", "application/x-www-form-urlencoded").with_body(body)
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: $DIGIVIEW_API_URL")
+    }
+    let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+    let video_data: Json = parse_json_local(text, true, true)?
+    digiview_extract_from_json(url, video_data)?
+}

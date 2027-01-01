@@ -1,0 +1,58 @@
+namespace bdlp
+
+// Offline tests for the SenateISVP extractor (fixture: fixtures/extractors/senategov/).
+
+priv const SENATE_ISVP_URL: str = "https://www.senate.gov/isvp/?auto_play=false&comm=help&filename=help090920&poster=https://www.help.senate.gov/assets/images/video-poster.png&stt=950"
+
+test "senategov: URL matching" {
+    assert senateisvp_suitable(SENATE_ISVP_URL)
+    assert senateisvp_suitable("http://www.senate.gov/isvp/?comm=judiciary&type=live&stt=&filename=judiciary031715&auto_play=false&wmode=transparent&poster=http%3A%2F%2Fwww.judiciary.senate.gov%2Fthemes%2Fjudiciary%2Fimages%2Fvideo-poster-flash-fit.png")
+    assert senateisvp_suitable("http://www.senate.gov/isvp?type=live&comm=banking&filename=banking012715")
+    assert !senateisvp_suitable("https://www.senate.gov/hearings/vaccines-saving-lives-ensuring-confidence-and-protecting-public-health")
+    assert !senateisvp_suitable("https://example.com/isvp/?comm=help&filename=help090920")
+}
+
+test "senategov: committee table" {
+    match senateisvp_committee("help") {
+        .Some(c) => {
+            assert c.0 == "76452"
+            assert c.1 == "https://help-f.akamaihd.net"
+            assert c.2 == "2036793"
+            assert c.3 == "help"
+        },
+        .None => assert false,
+    }
+    match senateisvp_committee("judiciary") {
+        .Some(c) => assert c.2 == "2036788",
+        .None => assert false,
+    }
+    assert senateisvp_committee("nonexistent") is .None
+}
+
+test "senategov: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/senategov") } {
+        let info: Info = senateisvp_extract(SENATE_ISVP_URL)?
+        assert info.get_str("id") == .Some("help090920")
+        assert info.get_str("title") == .Some("ISVP")
+        assert info.get_str("thumbnail") == .Some("https://www.help.senate.gov/assets/images/video-poster.png")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("395")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_str("url") == .Some("https://www-senate-gov-msl3archive.akamaized.net/help/help090920_1/index_396_av-p.m3u8?sd=10&rebase=on")
+                assert f0.get_i64("width") == .Some(640i64)
+                assert f0.get_i64("height") == .Some(360i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "senategov: registry dispatch" {
+    match suitable_extractor(SENATE_ISVP_URL) {
+        .Some(d) => assert d.ie_key == "SenateISVP",
+        .None => assert false,
+    }
+}

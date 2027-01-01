@@ -1,0 +1,127 @@
+namespace bdlp
+
+// Offline tests for the RedTube extractor (canned HTTP layer; the live host does not
+// resolve from this network, so no fixture replay dir was captured).
+
+priv const REDTUBE_URL: str = "https://www.redtube.com/38864951"
+
+priv fn redtube_page_html() -> str {
+    "<html><head><title>RedTube</title></head><body><h1 class=\"video_title_text\">Public Sex on the Balcony in Freezing Paris! Amateur Couple LeoLulu</h1><span>ADDED Jan 11, 2021</span><span class=\"video_view_count\">1,234,567</span><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"VideoObject\",\"name\":\"Public Sex on the Balcony in Freezing Paris! Amateur Couple LeoLulu\",\"description\":\"Watch video on Redtube\",\"thumbnailUrl\":\"https://ci.phncdn.com/videos/202101/11/38864951/original/thumb.jpg\",\"uploadDate\":\"2021-01-11T06:11:49+00:00\",\"duration\":\"PT10M46S\",\"interactionCount\":\"999\"}</script><script>var player = {sources: {\"720\": \"https://ci.phncdn.com/videos/38864951/720p.mp4\", \"480\": \"https://ci.phncdn.com/videos/38864951/480p.mp4\"}, mediaDefinition: [{\"videoUrl\": \"/videos/38864951/hls\", \"format\": \"hls\", \"quality\": \"\"}, {\"videoUrl\": \"https://ci.phncdn.com/videos/38864951/240p.mp4\", \"format\": \"mp4\", \"quality\": \"240\"}]};</script></body></html>"
+}
+
+priv fn redtube_m3u8() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720\n720p.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=640000,RESOLUTION=640x360\n360p.m3u8\n"
+}
+
+priv fn redtube_stub_response(req: HttpRequest) -> HttpResponse {
+    let url: str = req.url.clone()
+    let status: u16 = 200u16
+    let body_text: str = if url == "https://www.redtube.com/38864951" {
+        redtube_page_html()
+    } else if url == "https://www.redtube.com/videos/38864951/hls" {
+        "[{\"videoUrl\": \"https://ci.phncdn.com/videos/38864951/hls.m3u8\", \"format\": \"hls\"}]"
+    } else if url == "https://ci.phncdn.com/videos/38864951/hls.m3u8" {
+        redtube_m3u8()
+    } else if url.contains("deleted") {
+        status = 200u16
+        "<div id=\"video-deleted-info\">This video has been removed</div>"
+    } else {
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: status, headers: [("content-type", "text/html; charset=utf-8")], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn redtube_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = redtube_stub_response(req)
+    r
+}
+
+layer RedTubeTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        redtube_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = redtube_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = redtube_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by RedTubeTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by RedTubeTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by RedTubeTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "redtube: URL matching" {
+    assert redtube_suitable(REDTUBE_URL)
+    assert redtube_suitable("http://embed.redtube.com/?bgcolor=000000&id=1443286")
+    assert redtube_suitable("http://it.redtube.com/66418")
+    assert redtube_suitable("https://www.redtube.com.br/103224331")
+    assert !redtube_suitable("https://example.com/38864951")
+}
+
+test "redtube: extract from page HTML with canned media definitions" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), RedTubeTestHttp } {
+        let html: str = redtube_page_html()
+        let info: Info = redtube_extract_from_html(REDTUBE_URL, html)?
+        assert info.get_str("id") == .Some("38864951")
+        assert info.get_str("title") == .Some("Public Sex on the Balcony in Freezing Paris! Amateur Couple LeoLulu")
+        assert info.get_f64("duration") == .Some(646.0)
+        assert info.get_i64("age_limit") == .Some(18i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 5u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("url") == .Some("https://ci.phncdn.com/videos/38864951/720p.mp4")
+                assert f0.get_str("format_id") == .Some("720")
+                assert f0.get_i64("height") == .Some(720i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "redtube: extract via canned HTTP layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), RedTubeTestHttp } {
+        let info: Info = redtube_extract(REDTUBE_URL)?
+        assert info.get_str("id") == .Some("38864951")
+        assert info.get_str("title") == .Some("Public Sex on the Balcony in Freezing Paris! Amateur Couple LeoLulu")
+        assert info.get_i64("age_limit") == .Some(18i64)
+    }
+}
+
+test "redtube: removed video error" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), RedTubeTestHttp } {
+        let failed: bool = try {
+            let _ = redtube_extract_from_html("https://www.redtube.com/12345", "<div id=\"video-deleted-info\">This video has been removed</div>")?
+            false
+        } catch {
+            DlpError { kind: .Extractor, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert failed
+    }
+}
+
+test "redtube: registry dispatch" {
+    match suitable_extractor(REDTUBE_URL) {
+        .Some(d) => assert d.ie_key == "RedTube",
+        .None => assert false,
+    }
+}

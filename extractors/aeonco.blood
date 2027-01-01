@@ -1,0 +1,62 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="AeonCo" name="AeonCo" suitable="aeonco_suitable" extract="aeonco_extract" valid_url="https?://(?:www\\.)?aeon\\.co/videos/(?P<id>[^/?]+)"
+//
+// Port of yt_dlp/extractor/aeonco.py (AeonCoIE).
+// Upstream test: https://aeon.co/videos/raw-solar-storm-footage-is-the-punk-rock-antidote-to-sleek-james-webb-imagery
+// The article page embeds the clip as a JSON-LD VideoObject; its embedUrl is returned as a `url`
+// result. Vimeo embeds carry a smuggled Referer header (https://aeon.co/) like the upstream
+// VimeoIE._smuggle_referrer helper.
+
+pub const AEONCO_IE_KEY: str = "AeonCo"
+pub const AEONCO_IE_NAME: str = "AeonCo"
+pub const AEONCO_VALID_URL: str = "https?://(?:www\\.)?aeon\\.co/videos/(?P<id>[^/?]+)"
+
+pub fn aeonco_suitable(url: str) -> bool {
+    re_is_match(AEONCO_VALID_URL, url)
+}
+
+// Pure extraction from the article page.
+pub fn aeonco_extract_from_html(video_id: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(AEONCO_IE_KEY, AEONCO_IE_NAME)
+    let json_lds: Vec<Json> = ie.yield_json_ld(webpage, video_id)
+    let embed_url: str = ""
+    for ld in json_lds {
+        let ld_type: Option<str> = ec_jget_str(ld.clone(), "@type")
+        if ld_type != .Some("VideoObject") {
+            continue
+        }
+        match url_or_none_local(ec_jget_str(ld, "embedUrl")) {
+            .Some(u) => {
+                embed_url = u
+                break
+            },
+            .None => {},
+        }
+    }
+    if embed_url.len() == 0u64 {
+        fail DlpError.make(.Extractor, "No embed URL found in webpage")
+    }
+    let final_url: str = if embed_url.contains("player.vimeo.com") {
+        smuggle_url(embed_url, "{\"referer\":\"https://aeon.co/\"}")
+    } else {
+        embed_url
+    }
+    let out: Info = Info.new()
+    out.set("_type", Json.str("url"))
+    out.set("url", Json.str(final_url))
+    out
+}
+
+pub fn aeonco_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !aeonco_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(AEONCO_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(AEONCO_IE_KEY, AEONCO_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    aeonco_extract_from_html(video_id, webpage)?
+}

@@ -1,0 +1,175 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Box" name="Box" suitable="box_suitable" extract="box_extract" valid_url="https?://(?:[^.]+\\.)?(?P<service>app|ent)\\.box\\.com/s/(?P<shared_name>[^/?#]+)(?:/file/(?P<id>\\d+))?"
+//
+// Port of yt_dlp/extractor/box.py (BoxIE).
+// Upstream test: https://mlssoccer.app.box.com/s/0evd2o3e08l60lr4ygukepvnkord1o1x/file/510727257538
+// Exchanges the shared-link page's request token for an end-user API token, reads the file
+// metadata from api.box.com and parses the DASH manifest listed under `representations`.
+
+pub const BOX_IE_KEY: str = "Box"
+pub const BOX_IE_NAME: str = "Box"
+pub const BOX_VALID_URL: str = "https?://(?:[^.]+\\.)?(?P<service>app|ent)\\.box\\.com/s/(?P<shared_name>[^/?#]+)(?:/file/(?P<id>\\d+))?"
+pub const BOX_FILE_FIELDS: str = "authenticated_download_url,created_at,created_by,description,extension,is_download_available,name,representations,size"
+
+pub fn box_suitable(url: str) -> bool {
+    re_is_match(BOX_VALID_URL, url)
+}
+
+pub fn box_token_body(file_id: str) -> str {
+    "{\"fileIDs\": [\"$file_id\"]}"
+}
+
+pub fn box_manifest_url(url_template: str, access_token: str, shared_link: str) -> str {
+    let base: str = url_template.replace("{+asset_path}", "manifest.mpd")
+    update_url_query(base, [("access_token", access_token.clone()), ("shared_link", shared_link.clone())])
+}
+
+priv fn box_post_json(url: str, body_text: str, headers: Vec<(str, str)>) -> Json needs { HttpClient } fails { DlpError } {
+    let req: HttpRequest = HttpRequest.post(url.clone()).with_header("Content-Type", "application/json").with_text_body(body_text)
+    for h in headers {
+        req = req.with_header(h.0.clone(), h.1.clone())
+    }
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail DlpError.make(.Download, "Unable to download JSON metadata: HTTP Error ${resp.status}: $url")
+    }
+    let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+    parse_json_local(text, true, true)?
+}
+
+priv fn box_str_or_int(v: Json) -> Option<str> {
+    match j_as_str(v.clone()) {
+        .Some(s) => .Some(s),
+        .None => match j_as_i64(v) {
+            .Some(n) => .Some("$n"),
+            .None => Option.None,
+        },
+    }
+}
+
+pub fn box_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !box_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let service: str = re_text_named(BOX_VALID_URL, url.clone(), "service") ?? ""
+    let shared_name: str = re_text_named(BOX_VALID_URL, url.clone(), "shared_name") ?? ""
+    if service.len() == 0u64 || shared_name.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let file_id_opt: Option<str> = re_text_named(BOX_VALID_URL, url.clone(), "id")
+    let ie: InfoExtractor = InfoExtractor.new(BOX_IE_KEY, BOX_IE_NAME)
+    let page_id: str = match file_id_opt.clone() {
+        .Some(f) => f,
+        .None => shared_name.clone(),
+    }
+    let webpage: str = ie.download_webpage(url.clone(), page_id, "webpage")?
+    let file_id: str = match file_id_opt {
+        .Some(f) => f,
+        .None => {
+            let post_stream_data: Json = ie.search_json(webpage.clone(), "Box\\.postStreamData\\s*=", .Some(Json.Null), false)?
+            let shared_item: Json = match j_obj_get(post_stream_data, "/app-api/enduserapp/shared-item") {
+                .Some(v) => v,
+                .None => Json.Null,
+            }
+            let item_type: str = ec_jget_str(shared_item.clone(), "itemType") ?? ""
+            if item_type != "file" {
+                fail DlpError.make(.Extractor, "The requested resource is not a file")
+            }
+            match j_obj_get(shared_item, "itemID") {
+                .Some(v) => match box_str_or_int(v) {
+                    .Some(s) => s,
+                    .None => fail DlpError.make(.Extractor, "Unable to extract itemID"),
+                },
+                .None => fail DlpError.make(.Extractor, "Unable to extract itemID"),
+            }
+        },
+    }
+    let config: Json = ie.search_json(webpage.clone(), "Box\\.config\\s*=", .Some(Json.Null), false)?
+    let request_token: str = match ec_jget_str(config, "requestToken") {
+        .Some(t) => t,
+        .None => fail DlpError.make(.Extractor, "Unable to extract requestToken"),
+    }
+    let token_url: str = "https://$service.box.com/app-api/enduserapp/elements/tokens"
+    let token_headers: Vec<(str, str)> = [
+        ("X-Request-Token", request_token),
+        ("X-Box-EndUser-API", "sharedName=$shared_name"),
+    ]
+    let tokens: Json = box_post_json(token_url, box_token_body(file_id.clone()), token_headers)?
+    let access_token: str = match j_obj_get(tokens, file_id.clone()) {
+        .Some(entry) => match ec_jget_str(entry, "read") {
+            .Some(t) => t,
+            .None => fail DlpError.make(.Extractor, "Unable to extract access token"),
+        },
+        .None => fail DlpError.make(.Extractor, "Unable to extract access token"),
+    }
+    let shared_link: str = "https://$service.box.com/s/$shared_name"
+    let api_headers: Vec<(str, str)> = [
+        ("Authorization", "Bearer $access_token"),
+        ("BoxApi", "shared_link=$shared_link"),
+        ("X-Rep-Hints", "[dash]"),
+    ]
+    let api_query: Vec<(str, Option<str>)> = [("fields", .Some(BOX_FILE_FIELDS))]
+    let file_json: Json = match ie.download_json_full("https://api.box.com/2.0/files/$file_id", file_id.clone(), "Downloading file JSON metadata", Option.None, true, api_headers, api_query)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download file JSON metadata"),
+    }
+    let title: str = ec_jget_str(file_json.clone(), "name") ?? ""
+    let formats: Vec<Json> = []
+    let reps: Json = match j_obj_get(file_json.clone(), "representations") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let entries: Vec<Json> = ec_jget_list(reps, "entries") ?? []
+    for entry in entries {
+        let rep_name: str = ec_jget_str(entry.clone(), "representation") ?? ""
+        if rep_name != "dash" {
+            continue
+        }
+        let content: Json = match j_obj_get(entry, "content") {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let url_tmpl: str = match ec_jget_str(content, "url_template") {
+            .Some(u) => match url_or_none_local(.Some(u)) {
+                .Some(valid) => valid,
+                .None => continue,
+            },
+            .None => continue,
+        }
+        let manifest_url: str = box_manifest_url(url_tmpl, access_token.clone(), shared_link.clone())
+        let fmts: Vec<Info> = ie.extract_mpd_formats(manifest_url.clone(), file_id.clone())?
+        let parts: UrlParts = parse_url(manifest_url)
+        for fmt in fmts {
+            let owned: Info = Info.from_json(fmt.to_json()) ?? Info.new()
+            owned.set("extra_param_to_segment_url", Json.str(parts.query.clone()))
+            formats.push(owned.to_json())
+        }
+    }
+    let creator: Json = match j_obj_get(file_json.clone(), "created_by") {
+        .Some(c) => c,
+        .None => Json.Null,
+    }
+    let description: Option<str> = match ec_jget_str(file_json.clone(), "description") {
+        .Some(d) => if d.len() > 0u64 { .Some(d) } else { Option.None },
+        .None => Option.None,
+    }
+    let uploader: Option<str> = ec_jget_str(creator.clone(), "name")
+    let uploader_id: Option<str> = match j_obj_get(creator, "id") {
+        .Some(v) => box_str_or_int(v),
+        .None => Option.None,
+    }
+    let timestamp: Option<i64> = match ec_jget_str(file_json.clone(), "created_at") {
+        .Some(ts) => parse_iso8601_local(ts),
+        .None => Option.None,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", file_id)
+    info_set_str(mut info, "title", title)
+    info.set("formats", Json.list(formats))
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_str(mut info, "uploader", uploader)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info_set_opt_str(mut info, "uploader_id", uploader_id)
+    info
+}

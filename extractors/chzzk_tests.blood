@@ -1,0 +1,93 @@
+namespace bdlp
+
+// Offline tests for the CHZZK video extractor (fixture: fixtures/extractors/chzzk/).
+
+priv const CHZZK_VIDEO_URL: str = "https://chzzk.naver.com/video/1980"
+
+test "chzzk: URL matching" {
+    assert chzzk_video_suitable(CHZZK_VIDEO_URL)
+    assert chzzk_video_suitable("https://chzzk.naver.com/video/1754")
+    assert chzzk_video_suitable("https://chzzk.naver.com/video/2458")
+    assert chzzk_video_suitable("https://chzzk.naver.com/video/6325166")
+    assert !chzzk_video_suitable("https://chzzk.naver.com/live/c68b8ef525fb3d2fa146344d84991753")
+    assert !chzzk_video_suitable("https://chzzk.naver.com/video/abc")
+    assert !chzzk_video_suitable("https://example.com/video/1980")
+}
+
+test "chzzk: extract_from_meta against captured fixture (MPD playback)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/chzzk") } {
+        let raw: str = std.sys.Fs.read_text("fixtures/extractors/chzzk/req-01.json")?
+        let data: Json = parse_json_local(raw, true, true)?
+        let content: Json = match j_obj_get(data, "content") {
+            .Some(v) => v,
+            .None => Json.Null,
+        }
+        let info: Info = chzzk_video_extract_from_meta(CHZZK_VIDEO_URL, "1980", content)?
+        assert info.get_str("id") == .Some("1980")
+        assert info.get_str("title") == .Some("※시청주의※한번보면 잊기 힘든 영상")
+        assert info.get_str("channel") == .Some("라디유")
+        assert info.get_str("channel_id") == .Some("68f895c59a1043bc5019b5e08c83a5c5")
+        assert info.get_bool("channel_is_verified") == .Some(true)
+        assert info.get_str("live_status") == .Some("not_live")
+        assert info.get_i64("duration") == .Some(95i64)
+        assert info.get_i64("view_count") == .Some(56816i64)
+        match info.get_f64("timestamp") {
+            .Some(ts) => assert ts > 1703102631.0 && ts < 1703102632.0,
+            .None => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 8u64
+                let found_ts: bool = false
+                let found_mp4: bool = false
+                for item in items.clone() {
+                    let f: Info = Info.from_json(item.clone()) ?? Info.new()
+                    if f.get_str("format_id") == .Some("438e9634-9f72-11ee-8afe-80615f0c47f0") {
+                        found_ts = true
+                        assert f.get_str("ext") == .Some("ts")
+                        assert f.get_str("protocol") == .Some("http_dash_segments")
+                        assert f.get_i64("height") == .Some(144i64)
+                    }
+                    if f.get_str("format_id") == .Some("PD_1080P_1920_8000_192") {
+                        found_mp4 = true
+                        assert f.get_str("ext") == .Some("mp4")
+                        assert f.get_i64("height") == .Some(1080i64)
+                    }
+                }
+                assert found_ts && found_mp4
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "chzzk: unknown status without playback raises no formats" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/chzzk") } {
+        let raw: str = "{\"vodStatus\":\"NONE\",\"liveRewindPlaybackJson\":null,\"videoTitle\":\"x\"}"
+        let meta: Json = parse_json_local(raw, true, true)?
+        let failed: bool = try {
+            let _ = chzzk_video_extract_from_meta(CHZZK_VIDEO_URL, "1980", meta)?
+            false
+        } catch {
+            DlpError { kind: .NoFormats, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert failed
+    }
+}
+
+test "chzzk: extract via fixture replay layer and registry dispatch" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/chzzk") } {
+        let info: Info = chzzk_video_extract(CHZZK_VIDEO_URL)?
+        assert info.get_str("id") == .Some("1980")
+        assert info.get_str("title") == .Some("※시청주의※한번보면 잊기 힘든 영상")
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 8u64,
+            _ => assert false,
+        }
+        match suitable_extractor(CHZZK_VIDEO_URL) {
+            .Some(d) => assert d.ie_key == "CHZZKVideo",
+            .None => assert false,
+        }
+    }
+}

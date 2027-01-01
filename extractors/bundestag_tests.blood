@@ -1,0 +1,118 @@
+namespace bdlp
+
+// Offline tests for the Bundestag extractor (fixture: fixtures/extractors/bundestag/).
+
+priv const BUNDESTAG_URL: str = "https://dbtg.tv/cvid/7605304"
+
+priv fn bundestag_fixture_share() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/bundestag/req-02.json")?
+}
+
+test "bundestag: URL matching" {
+    assert bundestag_suitable(BUNDESTAG_URL)
+    assert bundestag_suitable("https://www.bundestag.de/mediathek?videoid=7602120&url=L21lZGlhdGhla292ZXJsYXk=&mod=mediathek")
+    assert bundestag_suitable("https://www.bundestag.de/mediathek?videoid=7604941#url=L21lZGlhdGhla292ZXJsYXk/dmlkZW9pZD03NjA0OTQx&mod=mediathek")
+    assert bundestag_suitable("http://dbtg.tv/fvid/3594346")
+    assert !bundestag_suitable("https://example.com/cvid/7605304")
+    assert !bundestag_suitable("https://dbtg.tv/cvid/")
+}
+
+test "bundestag: video id extraction" {
+    assert bundestag_video_id(BUNDESTAG_URL) == "7605304"
+    assert bundestag_video_id("https://www.bundestag.de/mediathek?videoid=7602120&url=L21lZGlhdGhla292ZXJsYXk=&mod=mediathek") == "7602120"
+    assert bundestag_video_id("http://dbtg.tv/fvid/3594346") == "3594346"
+    assert bundestag_instance_url("7605304") == "https://cldf-wzw-od.r53.cdn.tv1.eu/13014bundestagod/_definst_/13014bundestag/ondemand/3777parlamentsfernsehen/archiv/app144277506/145293313/7605304/7605304_playlist.smil/playlist.m3u8"
+}
+
+test "bundestag: share formats from captured fixture" {
+    provide { std.sys.Host } {
+        let data: Json = parse_json_local(bundestag_fixture_share()?, true, true)?
+        assert bundestag_share_status_ok(data.clone())
+        let formats: Vec<Json> = bundestag_share_formats_from_json("7605304", data)
+        assert formats.len() == 6u64
+        let by_id: Info = Info.new()
+        for item in formats {
+            let f: Info = Info.from_json(item) ?? Info.new()
+            by_id.set(f.get_str("format_id") ?? "", f.to_json())
+        }
+        let audio: Info = Info.from_json(by_id.get("audioUrlStereo") ?? Json.Null) ?? Info.new()
+        assert audio.get_str("vcodec") == .Some("none")
+        assert audio.get_str("acodec") == .Some("mp3")
+        assert audio.get_i64("audio_channels") == .Some(2i64)
+        assert audio.get_i64("abr") == .Some(128i64)
+        assert audio.get_str("ext") == .Some("mp3")
+        assert audio.get_str("url") == .Some("https://cldf-od.r53.cdn.tv1.eu/1000153copo/ondemand/app144277506/145293313/7605304/7605304_mp3_128kb_stereo_de_128.mp3?fdl=1")
+        let low: Info = Info.from_json(by_id.get("downloadUrlLow") ?? Json.Null) ?? Info.new()
+        assert low.get_str("vcodec") == .Some("h264")
+        assert low.get_i64("tbr") == .Some(514i64)
+        assert low.get_i64("width") == .Some(512i64)
+        assert low.get_i64("height") == .Some(288i64)
+        assert low.get_str("ext") == .Some("mp4")
+        let srt: Info = Info.from_json(by_id.get("downloadUrlSRT") ?? Json.Null) ?? Info.new()
+        assert srt.get_str("url") == .Some("https://cldf-od.r53.cdn.tv1.eu/1000153copo/ondemand/app144277506/145293313/7605304/7605304.srt")
+        assert srt.get_str("vcodec") is .None
+    }
+}
+
+test "bundestag: share status error message" {
+    provide { std.sys.Host } {
+        let bad: Json = parse_json_local("{\"status\":{\"code\":0,\"message\":\"not found\"}}", true, true)?
+        assert !bundestag_share_status_ok(bad.clone())
+        assert bundestag_share_status_message(bad) == "not found"
+        let unknown: Json = parse_json_local("{}", true, true)?
+        assert !bundestag_share_status_ok(unknown.clone())
+        assert bundestag_share_status_message(unknown) == "Unknown Share API Error"
+    }
+}
+
+test "bundestag: overlay parser" {
+    provide { std.sys.Host } {
+        let html: str = "<div class=\"overlay\"><h3><span class=\"date\">15.12.2023</span>145. Sitzung vom 15.12.2023, TOP 24 Barrierefreiheit</h3><p>Befragung der <b>Bundesregierung</b></p></div>"
+        let parsed: (Option<str>, Option<str>) = bundestag_extract_overlay(html)
+        match parsed.0 {
+            .Some(t) => assert t == "145. Sitzung vom 15.12.2023, TOP 24 Barrierefreiheit",
+            .None => assert false,
+        }
+        match parsed.1 {
+            .Some(d) => assert d == "Befragung der Bundesregierung",
+            .None => assert false,
+        }
+        let empty: (Option<str>, Option<str>) = bundestag_extract_overlay("<div>nothing here</div>")
+        assert empty.0 is .None
+        assert empty.1 is .None
+    }
+}
+
+test "bundestag: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/bundestag") } {
+        let info: Info = bundestag_extract(BUNDESTAG_URL)?
+        assert info.get_str("id") == .Some("7605304")
+        assert info.get_str("title") is .None
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 12u64
+                let ids: Vec<str> = []
+                for item in items {
+                    let f: Info = Info.from_json(item) ?? Info.new()
+                    ids.push(f.get_str("format_id") ?? "")
+                }
+                assert ids.contains("instance-5129")
+                assert ids.contains("audioUrlStereo")
+                assert ids.contains("downloadUrlLow")
+                assert ids.contains("downloadUrlSRT")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "bundestag: registry dispatch" {
+    match suitable_extractor(BUNDESTAG_URL) {
+        .Some(d) => assert d.ie_key == "Bundestag",
+        .None => assert false,
+    }
+    match suitable_extractor("https://www.bundestag.de/mediathek?videoid=7602120&url=L21lZGlhdGhla292ZXJsYXk=&mod=mediathek") {
+        .Some(d) => assert d.ie_key == "Bundestag",
+        .None => assert false,
+    }
+}

@@ -1,0 +1,82 @@
+namespace bdlp
+
+// Offline tests for the HearThisAt extractor (fixture: fixtures/extractors/hearthisat/).
+
+priv const HEARTHISAT_URL: str = "https://hearthis.at/moofi/dr-kreep"
+
+test "hearthisat: URL matching" {
+    assert hearthisat_suitable(HEARTHISAT_URL)
+    assert hearthisat_suitable("https://www.hearthis.at/moofi/dr-kreep")
+    assert hearthisat_suitable("https://hearthis.at/twitchsf/dj-jim-hopkins-totally-bitchin-80s-dance-mix/")
+    assert hearthisat_suitable("https://hearthis.at/tindalos/0001-tindalos-gnrique/eQd/")
+    assert !hearthisat_suitable("https://example.com/moofi/dr-kreep")
+    assert !hearthisat_suitable("https://hearthis.at/moofi/")
+    assert !hearthisat_suitable("https://hearthis.at/")
+}
+
+test "hearthisat: API URL rewrite" {
+    assert hearthisat_api_url("https://hearthis.at/moofi/dr-kreep") == "https://api-v2.hearthis.at/moofi/dr-kreep"
+    assert hearthisat_api_url("https://www.hearthis.at/moofi/dr-kreep") == "https://api-v2.hearthis.at/moofi/dr-kreep"
+}
+
+test "hearthisat: parser against captured JSON" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/hearthisat/req-02.json")?
+        let data: Json = parse_json_local(text, true, true)?
+        let info: Info = hearthisat_extract_from_json(HEARTHISAT_URL, data)?
+        assert info.get_str("id") == .Some("150939")
+        assert info.get_str("display_id") == .Some("moofi - dr-kreep")
+        assert info.get_str("title") == .Some("Moofi - Dr. Kreep")
+        assert info.get_str("description") == .Some("Creepy Patch. Mutable Instruments Braids Vowel + Formant Mode.")
+        assert info.get_str("genre") == .Some("Experimental")
+        assert info.get_str("thumbnail") == .Some("https://img.hearthis.at/p/e/e/_/uploads/34080/image_track/150939/w500_h500_q70_ptrue_v2_----cropped_3797d5ef099e45d7f7e4317edcbbf900dr.kreep.jpg")
+        assert info.get_i64("timestamp") == .Some(1421564134i64)
+        assert info.get_i64("view_count") == .Some(1052i64)
+        assert info.get_i64("duration") == .Some(70i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("mp3")
+                assert f0.get_str("ext") == .Some("mp3")
+                assert f0.get_str("vcodec") == .Some("none")
+                assert f0.get_str("acodec") == .Some("mp3")
+                assert f0.get_str("url") == .Some("https://hearthis.app/moofi/dr-kreep/listen/?s=uUA")
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f1.get_str("format_id") == .Some("wav")
+                assert f1.get_str("ext") == .Some("wav")
+                assert f1.get_str("acodec") == .Some("wav")
+                assert f1.get_i64("quality") == .Some(2i64)
+                assert f1.get_str("url") == .Some("https://hearthis.app/moofi/dr-kreep/download/?secret=Oc6sA")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "hearthisat: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/hearthisat") } {
+        let info: Info = hearthisat_extract(HEARTHISAT_URL)?
+        assert info.get_str("id") == .Some("150939")
+        assert info.get_str("title") == .Some("Moofi - Dr. Kreep")
+        assert info.get_str("display_id") == .Some("moofi - dr-kreep")
+        assert info.get_str("genre") == .Some("Experimental")
+        assert info.get_i64("timestamp") == .Some(1421564134i64)
+        assert info.get_i64("view_count") == .Some(1052i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 2u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "hearthisat: registry dispatch" {
+    match suitable_extractor(HEARTHISAT_URL) {
+        .Some(d) => assert d.ie_key == "HearThisAt",
+        .None => assert false,
+    }
+    match suitable_extractor("https://example.com/moofi/dr-kreep") {
+        .Some(d) => assert d.ie_key != "HearThisAt",
+        .None => assert true,
+    }
+}

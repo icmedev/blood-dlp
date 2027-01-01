@@ -1,0 +1,107 @@
+namespace bdlp
+
+// Offline tests for the Elonet extractor. elonet.finna.fi answers HTTP 403 from
+// this network (fixture capture failed), so these tests use canned HTML and an
+// HLS manifest.
+
+priv const ELONET_URL: str = "https://elonet.finna.fi/Record/kavi.elonet_elokuva_107867"
+
+priv fn elonet_page_html() -> str {
+    "<html><head><meta property=\"og:title\" content=\"Valkoinen peura\"><meta property=\"og:description\" content=\"A film about a white reindeer.\"><meta property=\"og:image\" content=\"https://elonet.finna.fi/Cover/Show?id=kavi.elonet_elokuva_107867\"></head><body><div id='video-data' data-video-sources=\"[{&quot;src&quot;:&quot;https://elonet.finna.fi/master.m3u8&quot;,&quot;type&quot;:&quot;hls&quot;}]\"></div></body></html>"
+}
+
+priv fn elonet_m3u8() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720\nhttps://elonet.finna.fi/720.m3u8\n"
+}
+
+priv fn elonet_stub_body(url: str) -> str {
+    if url.starts_with("https://elonet.finna.fi/Record/") {
+        return elonet_page_html()
+    }
+    if url.starts_with("https://elonet.finna.fi/master.m3u8") {
+        return elonet_m3u8()
+    }
+    "{}"
+}
+
+priv fn elonet_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let body: Vec<u8> = std.bytes.of_str(elonet_stub_body(req.url.clone()))
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer ElonetTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        elonet_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = elonet_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = elonet_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by ElonetTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by ElonetTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by ElonetTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "elonet: URL matching" {
+    assert elonet_suitable(ELONET_URL)
+    assert elonet_suitable("https://elonet.finna.fi/Record/kavi.elonet_elokuva_116539")
+    assert !elonet_suitable("https://elonet.finna.fi/Record/kavi.elonet_elokuva_abc")
+    assert !elonet_suitable("https://example.com/Record/kavi.elonet_elokuva_107867")
+}
+
+test "elonet: parse_sources reads the video-data attribute" {
+    let sources: Json = elonet_parse_sources(elonet_page_html())?
+    assert ec_jget_str(j_at(sources, 0u64), "src") == .Some("https://elonet.finna.fi/master.m3u8")
+}
+
+test "elonet: extract_from_html parses HLS formats" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), ElonetTestHttp } {
+        let info: Info = elonet_extract_from_html(ELONET_URL, elonet_page_html())?
+        assert info.get_str("id") == .Some("107867")
+        assert info.get_str("title") == .Some("Valkoinen peura")
+        assert info.get_str("description") == .Some("A film about a white reindeer.")
+        assert info.get_str("thumbnail") == .Some("https://elonet.finna.fi/Cover/Show?id=kavi.elonet_elokuva_107867")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() >= 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_str("url") == .Some("https://elonet.finna.fi/720.m3u8")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "elonet: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), ElonetTestHttp } {
+        let info: Info = elonet_extract(ELONET_URL)?
+        assert info.get_str("id") == .Some("107867")
+        assert info.get_str("title") == .Some("Valkoinen peura")
+    }
+}
+
+test "elonet: registry dispatch" {
+    match suitable_extractor(ELONET_URL) {
+        .Some(d) => assert d.ie_key == "Elonet",
+        .None => assert false,
+    }
+}

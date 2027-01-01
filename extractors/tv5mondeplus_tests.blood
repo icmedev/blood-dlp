@@ -1,0 +1,177 @@
+namespace bdlp
+
+// Offline tests for the TV5MondePlus extractor. tv5monde.com/tv/video/* redirects to the
+// tv5mondeplus.com/fr homepage from this region, so the HTTP path uses a canned-response
+// layer instead of a fixture replay directory.
+
+priv const TV5_URL: str = "https://www.tv5monde.com/tv/video/65931-baudouin-l-heritage-d-un-roi-baudouin-l-heritage-d-un-roi"
+priv const TV5_GEO_URL: str = "https://www.tv5monde.com/tv/video/12345-geo-blocked"
+priv const TV5_GUID_URL: str = "https://www.tv5monde.com/tv/video/52952-toute-la-vie-mardi-23-mars-2021"
+priv const TV5_DEFERRED_URL: str = "https://example.com/deferred/asset1"
+priv const TV5_DEFERRED_API: str = "https://api.tv5monde.com/player/asset/https%3A//example.com/deferred/asset1/resolve?condenseKS=true"
+priv const TV5_MATERIAL_M3U8: str = "https://example.com/materials/3FPa7JMu21_6D4BA7b/master.m3u8"
+
+priv fn tv5_m3u8_doc() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720\nchunk.m3u8\n"
+}
+
+priv fn tv5_sample_page() -> str {
+    "<html><body><h1 class=\"main-title\">Baudouin, l'héritage d'un roi</h1><div class=\"ep-summary\"><p class=\"text\">Un documentaire sur Baudouin.</p></div><div class=\"video_player_loader\" data-image=\"https://psi.tv5monde.com/upsilon-images/960x540/6f/baudouin-f49c6b0e.jpg\" data-broadcast='[{\"url\": \"https://example.com/hls/master.m3u8\", \"format\": \"m3u8\"}, {\"url\": \"https://example.com/video.mp4\", \"format\": \"mp4\"}, {\"url\": \"https://example.com/deferred/asset1\", \"type\": \"application/deferred\", \"token\": \"tok123\"}]' data-metadata='{\"content\": {\"id\": \"999\", \"title\": \"Metadata Title\", \"series\": \"Baudouin heritage\", \"publishDate_ts\": 1706641242, \"duration\": 4842}}' data-captions='{\"files\": [{\"file\": \"https://example.com/subs.fr.vtt\", \"label\": \"fra\"}, {\"file\": \"https://example.com/subs.en.vtt\", \"label\": \"eng\"}, {\"file\": \"not a url\", \"label\": \"bad\"}]}'></div></body></html>"
+}
+
+priv fn tv5_guid_page() -> str {
+    "<html><body><h1 class=\"main-title\">Toute la vie</h1><div class=\"ep-summary\"><p class=\"text\">Une série.</p></div><div class=\"video_player_loader\" data-image=\"https://psi.tv5monde.com/media/image/960px/5880553.jpg\" data-broadcast='[{\"url\": \"https://example.com/video2.mp4\", \"format\": \"mp4\"}]' data-metadata='{\"content\": {\"title\": \"Toute la vie\", \"series\": \"Toute la vie\", \"duration\": 2526}}' data-guid=\"12345678-1234-1234-1234-123456789abc\" data-captions='{}'></div></body></html>"
+}
+
+priv fn tv5_geo_page() -> str {
+    "<html><body><div>>Ce programme n'est malheureusement pas disponible pour votre zone géographique.<</div></body></html>"
+}
+
+priv fn tv5_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let url: str = req.url.clone()
+    let status: u16 = 200u16
+    let body_text: str = if url == TV5_URL {
+        tv5_sample_page()
+    } else if url == TV5_GUID_URL {
+        tv5_guid_page()
+    } else if url == TV5_GEO_URL {
+        tv5_geo_page()
+    } else if url == "https://example.com/hls/master.m3u8" || url == TV5_MATERIAL_M3U8 {
+        tv5_m3u8_doc()
+    } else if url == TV5_DEFERRED_API {
+        "[{\"url\": \"https://example.com/materials/3FPa7JMu21_6D4BA7b/master.m3u8\", \"format\": \"m3u8\"}, {\"url\": \"https://example.com/sub.mp4\", \"format\": \"mp4\"}]"
+    } else {
+        status = 404u16
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: status, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer TV5TestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        tv5_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = tv5_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = tv5_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by TV5TestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by TV5TestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by TV5TestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "tv5mondeplus: URL matching" {
+    assert tv5mondeplus_suitable(TV5_URL)
+    assert tv5mondeplus_suitable("https://www.tv5monde.com/tv/video/52952-toute-la-vie-mardi-23-mars-2021")
+    assert tv5mondeplus_suitable("https://tv5monde.com/tv/video/8771-ce-fleuve-qui-nous-charrie-ce-fleuve-qui-nous-charrie-p001-ce-fleuve-qui-nous-charrie")
+    assert !tv5mondeplus_suitable("https://www.tv5mondeplus.com/fr")
+    assert !tv5mondeplus_suitable("https://www.tv5monde.com/tv/video/")
+    assert !tv5mondeplus_suitable("https://example.com/tv/video/65931-baudouin")
+}
+
+test "tv5mondeplus: subtitles parser" {
+    let captions: Json = parse_json_local("{\"files\": [{\"file\": \"https://example.com/subs.fr.vtt\", \"label\": \"fra\"}, {\"file\": \"https://example.com/subs.en.vtt\", \"label\": \"eng\"}, {\"file\": \"https://example.com/subs2.fr.vtt\"}, {\"file\": \"not a url\", \"label\": \"bad\"}]}", true, true)?
+    let subs: Info = tv5monde_extract_subtitles(captions)
+    assert subs.keys().len() == 2u64
+    match subs.get("fra") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            let s0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert s0.get_str("url") == .Some("https://example.com/subs.fr.vtt")
+        },
+        _ => assert false,
+    }
+    match subs.get("eng") {
+        .Some(Json.List { items }) => assert items.len() == 1u64,
+        _ => assert false,
+    }
+    assert tv5monde_extract_subtitles(Json.Null).keys().len() == 0u64
+}
+
+test "tv5mondeplus: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TV5TestHttp } {
+        let info: Info = tv5mondeplus_extract(TV5_URL)?
+        assert info.get_str("id") == .Some("3FPa7JMu21_6D4BA7b")
+        assert info.get_str("display_id") == .Some("65931-baudouin-l-heritage-d-un-roi-baudouin-l-heritage-d-un-roi")
+        assert info.get_str("title") == .Some("Baudouin, l'héritage d'un roi")
+        assert info.get_str("episode") == .Some("Metadata Title")
+        assert info.get_str("series") == .Some("Baudouin heritage")
+        assert info.get_i64("timestamp") == .Some(1706641242)
+        assert info.get_i64("duration") == .Some(4842)
+        assert info.get_str("description") == .Some("Un documentaire sur Baudouin.")
+        assert info.get_str("thumbnail") == .Some("https://psi.tv5monde.com/upsilon-images/960x540/6f/baudouin-f49c6b0e.jpg")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 5u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("ext") == .Some("mp4")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_str("url") == .Some("https://example.com/hls/chunk.m3u8")
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f1.get_str("format_id") == .Some("mp4")
+                assert f1.get_str("url") == .Some("https://example.com/video.mp4")
+                let f3: Info = Info.from_json(items[3].clone()) ?? Info.new()
+                assert f3.get_str("format_id") == .Some("mp4")
+                assert f3.get_str("url") == .Some("https://example.com/sub.mp4")
+            },
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, .. }) => {
+                assert keys.len() == 2u64
+                assert keys.contains("fra")
+                assert keys.contains("eng")
+            },
+            _ => assert false,
+        }
+
+        let guid: Info = tv5mondeplus_extract(TV5_GUID_URL)?
+        assert guid.get_str("id") == .Some("12345678-1234-1234-1234-123456789abc")
+        assert guid.get_str("title") == .Some("Toute la vie")
+        assert guid.get_str("episode") == .Some("Toute la vie")
+        assert guid.get_i64("duration") == .Some(2526)
+        match guid.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("mp4")
+            },
+            _ => assert false,
+        }
+
+        let geo_ok: bool = try {
+            let _ = tv5mondeplus_extract(TV5_GEO_URL)?
+            false
+        } catch {
+            DlpError { kind: .Geo, .. } => true,
+            DlpError { .. } => false,
+        }
+        assert geo_ok
+    }
+}
+
+test "tv5mondeplus: registry dispatch" {
+    match suitable_extractor(TV5_URL) {
+        .Some(d) => assert d.ie_key == "TV5MondePlus",
+        .None => assert false,
+    }
+}

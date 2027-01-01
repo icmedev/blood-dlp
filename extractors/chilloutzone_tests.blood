@@ -1,0 +1,69 @@
+namespace bdlp
+
+// Offline tests for the Chilloutzone extractor (fixture: fixtures/extractors/chilloutzone/).
+
+priv const CHILLOUTZONE_URL: str = "https://www.chilloutzone.net/video/enemene-meck-alle-katzen-weg.html"
+
+priv fn chilloutzone_page_with_data(json_text: str) -> str {
+    let b64: str = std.enc.base64_str(std.bytes.of_str(json_text).view_of(), std.enc.Base64.Standard)
+    "<html><script>var cozVidData=\"$b64\";</script></html>"
+}
+
+test "chilloutzone: URL matching" {
+    assert chilloutzone_suitable(CHILLOUTZONE_URL)
+    assert chilloutzone_suitable("https://www.chilloutzone.net/video/eine-sekunde-bevor.html")
+    assert chilloutzone_suitable("https://www.chilloutzone.net/video/icon-blending.html")
+    assert chilloutzone_suitable("https://www.chilloutzone.net/video/ordentlich-abgeschuettelt.html")
+    assert !chilloutzone_suitable("https://www.chilloutzone.net/video/")
+    assert !chilloutzone_suitable("https://example.com/video/enemene-meck-alle-katzen-weg.html")
+}
+
+test "chilloutzone: extract_from_html against captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = std.sys.Fs.read_text("fixtures/extractors/chilloutzone/req-01.html")?
+        let info: Info = chilloutzone_extract_from_html(CHILLOUTZONE_URL, html)?
+        assert info.get_str("id") == .Some("enemene-meck-alle-katzen-weg")
+        assert info.get_str("title") == .Some("Enemene Meck - Alle Katzen weg")
+        assert info.get_str("description") == .Some("Ist das der Umkehrschluss des Niesenden Panda-Babys?")
+        assert info.get_i64("duration") == .Some(24i64)
+        assert info.get_i64("width") == .Some(640i64)
+        assert info.get_i64("height") == .Some(360i64)
+        assert info.get_str("url") == .Some("http://cdn31.chilloutzone.net/coz/_videos/18000/18088-enemene-meck-alle-katzen-weg.mp4")
+        assert info.get_str("ext") == .Some("mp4")
+    }
+}
+
+test "chilloutzone: native youtube, vimeo and generic fallbacks" {
+    provide { std.sys.Host } {
+        let yt_json: str = "{\"mediaUrl\":null,\"nativePlatform\":\"youtube\",\"sourcePriority\":\"native\",\"nativeVideoId\":\"1YVQaAgHyRU\",\"title\":\"x\"}"
+        let yt_info: Info = chilloutzone_extract_from_html("https://www.chilloutzone.net/video/eine-sekunde-bevor.html", chilloutzone_page_with_data(yt_json))?
+        assert yt_info.get_str("_type") == .Some("url")
+        assert yt_info.get_str("ie_key") == .Some("Youtube")
+        assert yt_info.get_str("url") == .Some("1YVQaAgHyRU")
+
+        let vimeo_json: str = "{\"mediaUrl\":null,\"nativePlatform\":\"vimeo\",\"sourcePriority\":\"native\",\"nativeVideoId\":\"123456\"}"
+        let vimeo_info: Info = chilloutzone_extract_from_html("https://www.chilloutzone.net/video/icon-blending.html", chilloutzone_page_with_data(vimeo_json))?
+        assert vimeo_info.get_str("_type") == .Some("url")
+        assert vimeo_info.get_str("ie_key") == .Some("Vimeo")
+        assert vimeo_info.get_str("url") == .Some("https://vimeo.com/123456")
+
+        let generic_json: str = "{\"mediaUrl\":null,\"nativePlatform\":\"youtube\",\"sourcePriority\":\"coz\",\"title\":\"x\"}"
+        let generic_info: Info = chilloutzone_extract_from_html("https://www.chilloutzone.net/video/ordentlich-abgeschuettelt.html", chilloutzone_page_with_data(generic_json))?
+        assert generic_info.get_str("_type") == .Some("url")
+        assert generic_info.get_str("ie_key") == .Some("Generic")
+        assert generic_info.get_str("url") == .Some("https://www.chilloutzone.net/video/ordentlich-abgeschuettelt.html")
+    }
+}
+
+test "chilloutzone: extract via fixture replay layer and registry dispatch" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/chilloutzone") } {
+        let info: Info = chilloutzone_extract(CHILLOUTZONE_URL)?
+        assert info.get_str("id") == .Some("enemene-meck-alle-katzen-weg")
+        assert info.get_str("title") == .Some("Enemene Meck - Alle Katzen weg")
+        assert info.get_str("url") == .Some("http://cdn31.chilloutzone.net/coz/_videos/18000/18088-enemene-meck-alle-katzen-weg.mp4")
+        match suitable_extractor(CHILLOUTZONE_URL) {
+            .Some(d) => assert d.ie_key == "Chilloutzone",
+            .None => assert false,
+        }
+    }
+}

@@ -1,0 +1,181 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Allocine" name="Allocine" suitable="allocine_suitable" extract="allocine_extract" valid_url="https?://(?:www\\.)?allocine\\.fr/(?:article|video|film)/(?:fichearticle_gen_carticle=|player_gen_cmedia=|fichefilm_gen_cfilm=|video-)(?P<id>[0-9]+)(?:\\.html)?"
+//
+// Port of yt_dlp/extractor/allocine.py (AllocineIE).
+// Upstream test: http://www.allocine.fr/article/fichearticle_gen_carticle=18635087.html
+// Reads the `data-model` JSON when the page has one, otherwise the legacy AcVisiondataV5.ashx
+// JSON keyed by media id, and collects the source URLs as formats.
+
+pub const ALLOCINE_IE_KEY: str = "Allocine"
+pub const ALLOCINE_IE_NAME: str = "Allocine"
+pub const ALLOCINE_VALID_URL: str = "https?://(?:www\\.)?allocine\\.fr/(?:article|video|film)/(?:fichearticle_gen_carticle=|player_gen_cmedia=|fichefilm_gen_cfilm=|video-)(?P<id>[0-9]+)(?:\\.html)?"
+
+pub fn allocine_suitable(url: str) -> bool {
+    re_is_match(ALLOCINE_VALID_URL, url)
+}
+
+pub fn allocine_quality(format_id: str) -> i64 {
+    if format_id == "ld" {
+        0i64
+    } else if format_id == "md" {
+        1i64
+    } else if format_id == "hd" {
+        2i64
+    } else {
+        -1i64
+    }
+}
+
+// `url_basename(video_url).split('_')[:2]` -> (video_id, format_id).
+pub fn allocine_source_ids(video_url: str) -> (str, str) {
+    let base: str = url_basename(video_url)
+    let parts: Vec<str> = base.split("_")
+    let vid: str = if parts.len() > 0u64 { parts[0].clone() } else { "".clone() }
+    let fid: str = if parts.len() > 1u64 { parts[1].clone() } else { "".clone() }
+    (vid, fid)
+}
+
+pub fn allocine_formats_from_model(video: Json) -> Vec<Json> {
+    let formats: Vec<Json> = []
+    let sources: Json = match j_obj_get(video, "sources") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    match sources {
+        Json.Object { values, .. } => {
+            for i in 0..values.len() {
+                let video_url: str = match j_as_str(values[i].clone()) {
+                    .Some(s) => s,
+                    .None => continue,
+                }
+                let ids: (str, str) = allocine_source_ids(video_url.clone())
+                let f: Info = Info.new()
+                f.set("format_id", Json.str(ids.1.clone()))
+                f.set("quality", Json.int(allocine_quality(ids.1.clone())))
+                f.set("url", Json.str(video_url))
+                formats.push(f.to_json())
+            }
+        },
+        _ => {},
+    }
+    formats
+}
+
+pub fn allocine_formats_from_media(media_data: Json) -> Vec<Json> {
+    let formats: Vec<Json> = []
+    let video: Json = match j_obj_get(media_data, "video") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    match video {
+        Json.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key: str = keys[i].clone()
+                if !key.ends_with("Path") || key.len() < 4u64 {
+                    continue
+                }
+                let value: str = match j_as_str(values[i].clone()) {
+                    .Some(s) => s,
+                    .None => continue,
+                }
+                let format_id: str = key[0..key.len() - 4u64].clone()
+                let f: Info = Info.new()
+                f.set("format_id", Json.str(format_id.clone()))
+                f.set("quality", Json.int(allocine_quality(format_id.clone())))
+                f.set("url", Json.str(value))
+                formats.push(f.to_json())
+            }
+        },
+        _ => {},
+    }
+    formats
+}
+
+priv fn allocine_build_info(display_id: str, video_id: str, title: Option<str>, webpage: str, formats: Vec<Json>, duration: Option<i64>, timestamp: Option<i64>, view_count: Option<i64>) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(ALLOCINE_IE_KEY, ALLOCINE_IE_NAME)
+    let description: Option<str> = ie.og_search_description(webpage.clone(), Option.None, false)?
+    let thumbnail: Option<str> = ie.og_search_thumbnail(webpage, Option.None, false)?
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "display_id", display_id)
+    info_set_opt_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info_set_opt_int(mut info, "duration", duration)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info_set_opt_int(mut info, "view_count", view_count)
+    info.set("formats", Json.list(formats))
+    info
+}
+
+// Pure extraction when the page carries a `data-model` JSON payload.
+pub fn allocine_extract_from_model(url: str, webpage: str, model_data: Json) -> Info fails { DlpError } {
+    let display_id: str = re_text_named(ALLOCINE_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let videos: Vec<Json> = ec_jget_list(model_data.clone(), "videos") ?? []
+    if videos.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract video data")
+    }
+    let video: Json = videos[0].clone()
+    let title: Option<str> = ec_jget_str(video.clone(), "title")
+    let formats: Vec<Json> = allocine_formats_from_model(video.clone())
+    let duration: Option<i64> = json_int_or_none_opt(j_obj_get(video.clone(), "duration"))
+    let view_count: Option<i64> = json_int_or_none_opt(j_obj_get(video.clone(), "view_count"))
+    let added_date: Option<str> = match j_obj_get(video.clone(), "added_at") {
+        .Some(a) => ec_jget_str(a, "date"),
+        .None => Option.None,
+    }
+    let timestamp: Option<i64> = unified_timestamp_local(added_date)
+    allocine_build_info(display_id.clone(), display_id, title, webpage, formats, duration, timestamp, view_count)?
+}
+
+// Pure extraction when the page has no `data-model` and the media JSON was fetched separately.
+pub fn allocine_extract_from_media(url: str, webpage: str, media_data: Json) -> Info fails { DlpError } {
+    let display_id: str = re_text_named(ALLOCINE_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ALLOCINE_IE_KEY, ALLOCINE_IE_NAME)
+    let title: Option<str> = remove_end(strip_or_none(ie.html_extract_title(webpage.clone())), " - AlloCiné")
+    let formats: Vec<Json> = allocine_formats_from_media(media_data)
+    allocine_build_info(display_id.clone(), display_id, title, webpage, formats, Option.None, Option.None, Option.None)?
+}
+
+pub fn allocine_extract_from_html(url: str, webpage: str, media_data: Option<Json>) -> Info needs { HttpClient } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(ALLOCINE_IE_KEY, ALLOCINE_IE_NAME)
+    let display_id: str = re_text_named(ALLOCINE_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let model_raw_opt: Option<str> = ie.search_regex("data-model=\"([^\"]+)\"", webpage.clone(), "data model", Option.None, false)?
+    match model_raw_opt {
+        .Some(model_raw) => {
+            let model_text: str = unescape_html(model_raw)
+            let model_data: Json = parse_json_local(model_text, true, true)?
+            allocine_extract_from_model(url, webpage, model_data)?
+        },
+        .None => {
+            let media: Json = match media_data {
+                .Some(m) => m,
+                .None => ie.download_json("http://www.allocine.fr/ws/AcVisiondataV5.ashx?media=$display_id", display_id.clone(), "JSON metadata", Option.None)?,
+            }
+            allocine_extract_from_media(url, webpage, media)?
+        },
+    }
+}
+
+pub fn allocine_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !allocine_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(ALLOCINE_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ALLOCINE_IE_KEY, ALLOCINE_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id.clone(), "webpage")?
+    allocine_extract_from_html(url, webpage, Option.None)?
+}

@@ -1,0 +1,54 @@
+namespace bdlp
+
+// Offline tests for the Embedly extractor (pure URL resolution; the upstream YouTube tab
+// test URL exceeds the 1 MB fixture body cap, so no fixture replay dir was captured).
+
+priv const EMBEDLY_YT_URL: str = "https://cdn.embedly.com/widgets/media.html?src=http%3A%2F%2Fwww.youtube.com%2Fembed%2Fvideoseries%3Flist%3DUUGLim4T2loE5rwCMdpCIPVg&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DSU4fj_aEMVw%26list%3DUUGLim4T2loE5rwCMdpCIPVg&image=http%3A%2F%2Fi.ytimg.com%2Fvi%2FSU4fj_aEMVw%2Fhqdefault.jpg&key=8ee8a2e6a8cc47aab1a5ee67f9a178e0&type=text%2Fhtml&schema=youtube&autoplay=1"
+priv const EMBEDLY_VIMEO_URL: str = "https://cdn.embedly.com/widgets/media.html?src=https://player.vimeo.com/video/1234567?h=abcdefgh"
+
+test "embedly: URL matching" {
+    assert embedly_suitable(EMBEDLY_YT_URL)
+    assert embedly_suitable(EMBEDLY_VIMEO_URL)
+    assert embedly_suitable("https://embedly.com/widgets/media.html?url=https%3A%2F%2Fexample.com%2Fv.mp4")
+    assert !embedly_suitable("https://www.embedly.com/widgets/media.html?url=https%3A%2F%2Fexample.com%2Fv.mp4")
+    assert !embedly_suitable("https://example.com/widgets/media.html?src=x")
+    assert !embedly_suitable("https://cdn.embedly.com/widgets/media.html")
+    assert !embedly_suitable("https://cdn.embedly.com/widgets/media.html?key=abc")
+}
+
+test "embedly: YouTube tab result from url parameter" {
+    let info: Info = embedly_extract(EMBEDLY_YT_URL)?
+    assert info.get_str("_type") == .Some("url")
+    assert info.get_str("url") == .Some("https://www.youtube.com/watch?v=SU4fj_aEMVw&list=UUGLim4T2loE5rwCMdpCIPVg")
+    assert info.get_str("ie_key") == .Some("YoutubeTab")
+}
+
+test "embedly: non-YouTube target is smuggled with referer" {
+    let info: Info = embedly_extract(EMBEDLY_VIMEO_URL)?
+    assert info.get_str("_type") == .Some("url")
+    let target: str = info.get_str("url") ?? ""
+    assert target.starts_with("https://player.vimeo.com/video/1234567?h=abcdefgh#__youtubedl_smuggle=")
+    assert target.contains("referer")
+    assert info.get_str("ie_key") == Option.None
+}
+
+test "embedly: url parameter fallback when src is absent" {
+    let info: Info = embedly_extract("https://cdn.embedly.com/widgets/media.html?url=https%3A%2F%2Fexample.com%2Fv.mp4")?
+    let target: str = info.get_str("url") ?? ""
+    assert target.starts_with("https://example.com/v.mp4#__youtubedl_smuggle=")
+}
+
+test "embedly: webpage link extraction" {
+    let html: str = "<div class=\"embedly-card\" href=\"https://example.com/a\"></div><iframe class=\"embedly-embed\" src=\"//cdn.embedly.com/widgets/media.html?url=https%3A%2F%2Fexample.com%2Fb&image=x\"></iframe>"
+    let urls: Vec<str> = embedly_extract_from_webpage(html)
+    assert urls.len() == 2u64
+    assert urls[0] == "https://example.com/a"
+    assert urls[1] == "https://example.com/b"
+}
+
+test "embedly: registry dispatch" {
+    match suitable_extractor(EMBEDLY_VIMEO_URL) {
+        .Some(d) => assert d.ie_key == "Embedly",
+        .None => assert false,
+    }
+}

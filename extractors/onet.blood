@@ -1,0 +1,62 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="OnetPl" name="onet.pl" suitable="onetpl_suitable" extract="onetpl_extract" valid_url="https?://(?:[^/]+\\.)?(?:onet|businessinsider\\.com|plejada)\\.pl/(?:[^/]+/)+(?P<id>[0-9a-z]+)"
+//
+// Port of yt_dlp/extractor/onet.py (OnetPlIE; the OnetMVP/Onet/OnetChannel classes are not ported).
+// Upstream test: http://film.onet.pl/zwiastuny/ghost-in-the-shell-drugi-zwiastun-pl/5q6yl3
+// Resolves the mvp video id from the page (or from the embedded pulsembed page) and returns
+// a url result for onetmvp:<id>.
+
+pub const ONETPL_IE_KEY: str = "OnetPl"
+pub const ONETPL_IE_NAME: str = "onet.pl"
+pub const ONETPL_VALID_URL: str = "https?://(?:[^/]+\\.)?(?:onet|businessinsider\\.com|plejada)\\.pl/(?:[^/]+/)+(?P<id>[0-9a-z]+)"
+
+pub fn onetpl_suitable(url: str) -> bool {
+    re_is_match(ONETPL_VALID_URL, url)
+}
+
+pub fn onetpl_search_mvp_id(webpage: str) -> Option<str> {
+    re_text_named("data-(?:params-)?mvp=[\"'](?P<id>\\d+\\.\\d+)", webpage, "id")
+}
+
+pub fn onetpl_pulsembed_url(webpage: str) -> Option<str> {
+    re_text_named("data-src=[\"'](?P<url>(?:https?:)?//pulsembed\\.eu/[^\"']+)[\"']", webpage, "url")
+}
+
+pub fn onetpl_result(mvp_id: str) -> Info {
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url"))
+    info_set_str(mut info, "url", "onetmvp:$mvp_id")
+    info.set("ie_key", Json.str("OnetMVP"))
+    info_set_str(mut info, "id", mvp_id)
+    info
+}
+
+pub fn onetpl_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !onetpl_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(ONETPL_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ONETPL_IE_KEY, ONETPL_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    let mvp_opt: Option<str> = onetpl_search_mvp_id(webpage.clone())
+    let mvp_id: str = match mvp_opt {
+        .Some(m) => m,
+        .None => {
+            let puls_opt: Option<str> = onetpl_pulsembed_url(webpage.clone())
+            let puls_url: str = match puls_opt {
+                .Some(u) => proto_relative_url_local(u),
+                .None => fail DlpError.make(.Extractor, "Unable to extract pulsembed url"),
+            }
+            let puls_page: str = ie.download_webpage(puls_url.clone(), video_id.clone(), "Downloading pulsembed webpage")?
+            match onetpl_search_mvp_id(puls_page) {
+                .Some(m2) => m2,
+                .None => fail DlpError.make(.Extractor, "Unable to extract mvp id"),
+            }
+        },
+    }
+    onetpl_result(mvp_id)
+}

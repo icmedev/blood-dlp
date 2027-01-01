@@ -1,0 +1,118 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Bigo" name="Bigo" suitable="bigo_suitable" extract="bigo_extract" valid_url="https?://(?:www\\.)?bigo\\.tv/(?:[a-z]{2,}/)?(?P<id>[^/]+)"
+//
+// Port of yt_dlp/extractor/bigo.py (BigoIE).
+// Upstream test: https://www.bigo.tv/ja/221338632
+// POSTs `siteId` to the studio info endpoint; a live room returns the HLS source to parse.
+
+pub const BIGO_IE_KEY: str = "Bigo"
+pub const BIGO_IE_NAME: str = "Bigo"
+pub const BIGO_VALID_URL: str = "https?://(?:www\\.)?bigo\\.tv/(?:[a-z]{2,}/)?(?P<id>[^/]+)"
+pub const BIGO_STUDIO_API: str = "https://ta.bigo.tv/official_website/studio/getInternalStudioInfo"
+
+pub fn bigo_suitable(url: str) -> bool {
+    re_is_match(BIGO_VALID_URL, url)
+}
+
+priv fn bigo_str_or_int(v: Json) -> Option<str> {
+    match j_as_str(v.clone()) {
+        .Some(s) => .Some(s),
+        .None => match j_as_i64(v) {
+            .Some(n) => .Some("$n"),
+            .None => Option.None,
+        },
+    }
+}
+
+priv fn bigo_post_studio_info(user_id: str) -> Json needs { HttpClient } fails { DlpError } {
+    let url: str = BIGO_STUDIO_API.clone()
+    let body: Vec<u8> = urlencode_postdata([("siteId", user_id.clone())])
+    let req: HttpRequest = HttpRequest.post(url.clone())
+        .with_header("Accept", "application/json")
+        .with_header("Content-Type", "application/x-www-form-urlencoded")
+        .with_body(body)
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail DlpError.make(.Download, "Unable to download JSON metadata: HTTP Error ${resp.status}: $url")
+    }
+    let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+    parse_json_local(text, true, true)?
+}
+
+pub fn bigo_extract_from_json(user_id: str, info_raw: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if j_as_object(info_raw.clone()) is .None {
+        fail DlpError.make(.Extractor, "Received invalid JSON data")
+    }
+    let code_truthy: bool = match j_obj_get(info_raw.clone(), "code") {
+        .Some(v) => ec_json_truthy(v),
+        .None => false,
+    }
+    if code_truthy {
+        let msg: str = ec_jget_str(info_raw.clone(), "msg") ?? ""
+        let code_str: str = match j_obj_get(info_raw.clone(), "code") {
+            .Some(v) => bigo_str_or_int(v) ?? "",
+            .None => "".clone(),
+        }
+        fail DlpError.make(.Extractor, "Bigo says: $msg (code $code_str)")
+    }
+    let info_json: Json = match j_obj_get(info_raw.clone(), "data") {
+        .Some(v) => if ec_json_truthy(v.clone()) { v } else { Json.Null },
+        .None => Json.Null,
+    }
+    let alive: bool = match j_obj_get(info_json.clone(), "alive") {
+        .Some(v) => ec_json_truthy(v),
+        .None => false,
+    }
+    if !alive {
+        fail DlpError.make(.Extractor, "The channel is not currently live")
+    }
+    let hls_src: str = ec_jget_str(info_json.clone(), "hls_src") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(BIGO_IE_KEY, BIGO_IE_NAME)
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let (formats, subs) = ie.extract_m3u8_formats_and_subtitles_opts(hls_src, user_id.clone(), .Some("mp4"), "m3u8", Option.None, false, true, no_headers, no_query)?
+    let room_id: Option<str> = match j_obj_get(info_json.clone(), "roomId") {
+        .Some(v) => bigo_str_or_int(v),
+        .None => Option.None,
+    }
+    let out_id: str = match room_id {
+        .Some(r) => if r.len() > 0u64 { r } else { user_id.clone() },
+        .None => user_id.clone(),
+    }
+    let nick_name: Option<str> = ec_jget_str(info_json.clone(), "nick_name")
+    let room_topic: Option<str> = ec_jget_str(info_json.clone(), "roomTopic")
+    let title: str = match room_topic {
+        .Some(t) => if t.len() > 0u64 { t } else { match nick_name.clone() { .Some(n) => if n.len() > 0u64 { n } else { user_id.clone() }, .None => user_id.clone() } },
+        .None => match nick_name.clone() { .Some(n) => if n.len() > 0u64 { n } else { user_id.clone() }, .None => user_id.clone() },
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", out_id)
+    info_set_str(mut info, "title", title)
+    let fmt_json: Vec<Json> = []
+    for f in formats {
+        fmt_json.push(f.to_json())
+    }
+    info.set("formats", Json.list(fmt_json))
+    info.set("subtitles", subs.to_json())
+    match ec_jget_str(info_json.clone(), "snapshot") {
+        .Some(s) => info_set_str(mut info, "thumbnail", s),
+        .None => info_set_null(mut info, "thumbnail"),
+    }
+    info_set_opt_str(mut info, "uploader", nick_name)
+    info_set_str(mut info, "uploader_id", user_id)
+    info_set_bool(mut info, "is_live", true)
+    info
+}
+
+pub fn bigo_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !bigo_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let user_id: str = re_text_named(BIGO_VALID_URL, url.clone(), "id") ?? ""
+    if user_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let info_raw: Json = bigo_post_studio_info(user_id.clone())?
+    bigo_extract_from_json(user_id, info_raw)?
+}

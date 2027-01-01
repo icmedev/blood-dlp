@@ -1,0 +1,139 @@
+namespace bdlp
+
+// Offline tests for the AitubeKZVideo extractor. aitube.kz presents an expired TLS certificate
+// from this network (capture failed), so these tests use canned HTTP responses.
+
+priv const AITUBE_URL: str = "https://aitube.kz/video?id=9291d29b-c038-49a1-ad42-3da2051d353c&playlistId=d55b1f5f-ef2a-4f23-b646-2a86275b86b7&season=1"
+priv const AITUBE_META_URL: str = "https://aitube.kz/video?id=aaaa1111-bbbb-2222-cccc-333344445555"
+priv const AITUBE_M3U8_PREFIX: str = "https://api-http.aitube.kz/kz.aitudala.aitube.staticaccess/video/"
+
+priv fn aitube_page() -> str {
+    "<html><head><script id=\"__NEXT_DATA__\" type=\"application/json\">{\"props\":{\"pageProps\":{\"videoInfo\":{\"title\":\"Ангел хранитель 1 серия\",\"description\":\"Смотреть любимые сериалы\",\"viewCount\":1234,\"likeCount\":56,\"channelTitle\":\"ASTANA TV\",\"channelId\":\"94962f73-013b-432c-8853-1bd78ca860fe\",\"coverUrl\":\"https://cdn.static02.aitube.kz/cover\",\"commentCount\":7,\"channelSubscriberCount\":\"89\"}}}}</script><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"VideoObject\",\"name\":\"ld title\",\"description\":\"ld desc\",\"uploadDate\":\"2022-11-02T08:28:39+0000\",\"thumbnailUrl\":\"https://cdn.static02.aitube.kz/ld-thumb\",\"duration\":\"PT36M14S\"}</script></head><body></body></html>"
+}
+
+priv fn aitube_meta_page() -> str {
+    "<html><head><meta property=\"og:title\" content=\"Meta Title\"><script id=\"__NEXT_DATA__\" type=\"application/json\">{\"props\":{\"pageProps\":{\"videoInfo\":{\"description\":\"desc\"}}}}</script></head><body></body></html>"
+}
+
+priv fn aitube_m3u8() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720\nchunk.m3u8\n"
+}
+
+priv fn aitube_stub_response(req: HttpRequest) -> HttpResponse {
+    let url: str = req.url.clone()
+    let body_text: str = if url.starts_with(AITUBE_M3U8_PREFIX) {
+        aitube_m3u8()
+    } else if url.starts_with("https://aitube.kz/video?id=aaaa1111") {
+        aitube_meta_page()
+    } else if url.starts_with("https://aitube.kz/video") {
+        aitube_page()
+    } else {
+        ""
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn aitube_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = aitube_stub_response(req)
+    r
+}
+
+layer AitubeTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        aitube_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = aitube_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = aitube_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by AitubeTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by AitubeTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by AitubeTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "aitube: URL matching" {
+    assert aitube_kz_video_suitable(AITUBE_URL)
+    assert aitube_kz_video_suitable("https://aitube.kz/embed/?id=9291d29b-c038-49a1-ad42-3da2051d353c")
+    assert aitube_kz_video_suitable("https://aitube.kz/video?season=1&id=9291d29b-c038-49a1-ad42-3da2051d353c&playlistId=d55b1f5f")
+    assert !aitube_kz_video_suitable("https://aitube.kz/video/9291d29b-c038-49a1-ad42-3da2051d353c")
+    assert !aitube_kz_video_suitable("https://example.com/video?id=9291d29b")
+}
+
+test "aitube: merge_dicts semantics" {
+    let info: Info = Info.new()
+    info.set("title", Json.str(""))
+    info.set("description", Json.str("keep"))
+    let extra: Json = parse_json_local("{\"title\":\"from ld\",\"description\":\"ld desc\",\"timestamp\":1667370519,\"thumbnails\":[]}", false, true)?
+    aitube_merge_json_ld(mut info, extra)
+    assert info.get_str("title") == .Some("from ld")
+    assert info.get_str("description") == .Some("keep")
+    assert info.get_i64("timestamp") == .Some(1667370519i64)
+}
+
+test "aitube: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), AitubeTestHttp } {
+        let info: Info = aitube_kz_video_extract(AITUBE_URL)?
+        assert info.get_str("id") == .Some("9291d29b-c038-49a1-ad42-3da2051d353c")
+        assert info.get_str("title") == .Some("Ангел хранитель 1 серия")
+        assert info.get_str("description") == .Some("Смотреть любимые сериалы")
+        assert info.get_i64("view_count") == .Some(1234i64)
+        assert info.get_i64("like_count") == .Some(56i64)
+        assert info.get_str("channel") == .Some("ASTANA TV")
+        assert info.get_str("channel_id") == .Some("94962f73-013b-432c-8853-1bd78ca860fe")
+        assert info.get_str("thumbnail") == .Some("https://cdn.static02.aitube.kz/cover")
+        assert info.get_i64("comment_count") == .Some(7i64)
+        assert info.get_i64("channel_follower_count") == .Some(89i64)
+        assert info.get_i64("timestamp") == .Some(1667377719i64)
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 2173.9 && d < 2174.1,
+            .None => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_str("url") == .Some("https://api-http.aitube.kz/kz.aitudala.aitube.staticaccess/video/9291d29b-c038-49a1-ad42-3da2051d353c/chunk.m3u8")
+            },
+            _ => assert false,
+        }
+        match info.get("thumbnails") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let t0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert t0.get_str("url") == .Some("https://cdn.static02.aitube.kz/ld-thumb")
+            },
+            _ => assert false,
+        }
+
+        let meta: Info = aitube_kz_video_extract(AITUBE_META_URL)?
+        assert meta.get_str("title") == .Some("Meta Title")
+        assert meta.get_str("description") == .Some("desc")
+    }
+}
+
+test "aitube: registry dispatch" {
+    match suitable_extractor(AITUBE_URL) {
+        .Some(d) => assert d.ie_key == "AitubeKZVideo",
+        .None => assert false,
+    }
+}

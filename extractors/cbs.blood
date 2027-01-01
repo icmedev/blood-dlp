@@ -1,0 +1,91 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="ParamountPressExpress" name="ParamountPressExpress" suitable="paramount_press_express_suitable" extract="paramount_press_express_extract" valid_url="https?://(?:www\\.)?paramountpressexpress\\.com(?:/[\\w-]+)+/(?P<yt>yt-)?video/?\\?watch=(?P<id>[\\w-]+)"
+//
+// Port of yt_dlp/extractor/cbs.py (ParamountPressExpressIE).
+// Upstream test: https://www.paramountpressexpress.com/cbs-entertainment/shows/survivor/video/?watch=pnzew7e2hx
+// yt-video pages redirect to YouTube; video pages read the Brightcove id/token and the
+// vcbrightcoveplayer attributes and return a BrightcoveNew url result with the token smuggled
+// in the URL fragment.
+
+pub const PARAMOUNT_PRESS_EXPRESS_IE_KEY: str = "ParamountPressExpress"
+pub const PARAMOUNT_PRESS_EXPRESS_IE_NAME: str = "ParamountPressExpress"
+pub const PARAMOUNT_PRESS_EXPRESS_VALID_URL: str = "https?://(?:www\\.)?paramountpressexpress\\.com(?:/[\\w-]+)+/(?P<yt>yt-)?video/?\\?watch=(?P<id>[\\w-]+)"
+pub const PARAMOUNT_PRESS_EXPRESS_DEFAULT_ACCOUNT: str = "6055873637001"
+pub const PARAMOUNT_PRESS_EXPRESS_DEFAULT_PLAYER: str = "OtLKgXlO9F"
+pub const PARAMOUNT_PRESS_EXPRESS_DEFAULT_EMBED: str = "default"
+
+pub fn paramount_press_express_suitable(url: str) -> bool {
+    re_is_match(PARAMOUNT_PRESS_EXPRESS_VALID_URL, url)
+}
+
+priv fn ppx_url_result(target_url: str, ie_key: str) -> Info {
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url"))
+    info.set("url", Json.str(target_url))
+    info.set("ie_key", Json.str(ie_key))
+    info
+}
+
+priv fn ppx_is_youtube(url: str) -> bool {
+    match re_text_named(PARAMOUNT_PRESS_EXPRESS_VALID_URL, url.clone(), "yt") {
+        .Some(v) => v.len() > 0u64,
+        .None => false,
+    }
+}
+
+priv fn ppx_attr(attrs: Vec<(str, Option<str>)>, name: str) -> Option<str> {
+    for a in attrs {
+        if a.0 == name {
+            return match a.1 {
+                .Some(v) => if v.len() > 0u64 { .Some(v.clone()) } else { Option.None },
+                .None => Option.None,
+            }
+        }
+    }
+    Option.None
+}
+
+// Pure extraction from a captured page; `paramount_press_express_extract` fetches it.
+pub fn paramount_press_express_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(PARAMOUNT_PRESS_EXPRESS_IE_KEY, PARAMOUNT_PRESS_EXPRESS_IE_NAME)
+    let display_id: str = re_text_named(PARAMOUNT_PRESS_EXPRESS_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    if ppx_is_youtube(url.clone()) {
+        return ppx_url_result(display_id, "Youtube")
+    }
+    let video_id: str = match ie.search_regex("\\bvideo_id\\s*=\\s*[\"'](\\d+)[\"']\\s*,", webpage.clone(), "Brightcove ID", Option.None, true)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract Brightcove ID"),
+    }
+    let token: str = match ie.search_regex("\\btoken\\s*=\\s*[\"']([\\w.-]+)[\"']", webpage.clone(), "token", Option.None, true)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract token"),
+    }
+    let player_html: str = get_element_html_by_attribute("id", "vcbrightcoveplayer", webpage.clone()) ?? ""
+    let attrs: Vec<(str, Option<str>)> = extract_attributes(player_html)
+    let account_id: str = ppx_attr(attrs.clone(), "data-account") ?? PARAMOUNT_PRESS_EXPRESS_DEFAULT_ACCOUNT
+    let player_id: str = ppx_attr(attrs.clone(), "data-player") ?? PARAMOUNT_PRESS_EXPRESS_DEFAULT_PLAYER
+    let embed: str = ppx_attr(attrs.clone(), "data-embed") ?? PARAMOUNT_PRESS_EXPRESS_DEFAULT_EMBED
+    let brightcove_url: str = "https://players.brightcove.net/$account_id/${player_id}_$embed/index.html?videoId=$video_id"
+    let smuggle_data: str = "{\"token\":\"$token\"}"
+    ppx_url_result(smuggle_url(brightcove_url, smuggle_data), "BrightcoveNew")
+}
+
+pub fn paramount_press_express_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !paramount_press_express_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(PARAMOUNT_PRESS_EXPRESS_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    if ppx_is_youtube(url.clone()) {
+        return ppx_url_result(display_id, "Youtube")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(PARAMOUNT_PRESS_EXPRESS_IE_KEY, PARAMOUNT_PRESS_EXPRESS_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id, "webpage")?
+    paramount_press_express_extract_from_html(url, webpage)?
+}

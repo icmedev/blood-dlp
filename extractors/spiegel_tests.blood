@@ -1,0 +1,104 @@
+namespace bdlp
+
+// Offline tests for the Spiegel extractor (fixture: fixtures/extractors/spiegel/).
+
+priv const SPIEGEL_URL: str = "http://www.spiegel.de/video/vulkan-tungurahua-in-ecuador-ist-wieder-aktiv-video-1259285.html"
+
+test "spiegel: URL matching" {
+    assert spiegel_suitable(SPIEGEL_URL)
+    assert spiegel_suitable("http://www.spiegel.de/video/schach-wm-videoanalyse-des-fuenften-spiels-video-1309159.html")
+    assert spiegel_suitable("https://www.spiegel.de/video/eifel-zoo-aufregung-um-ausgebrochene-raubtiere-video-99018031.html")
+    assert spiegel_suitable("https://www.spiegel.de/panorama/urteile-im-goldmuenzenprozess-haftstrafen-fuer-clanmitglieder-a-aae8df48-43c1-4c61-867d-23f0a2d254b7")
+    assert spiegel_suitable("http://www.spiegel.de/video/spiegel-tv-magazin-ueber-guellekrise-in-schleswig-holstein-video-99012776.html")
+    assert spiegel_suitable("http://www.spiegel.de/sport/sonst/badminton-wm-die-randsportart-soll-populaerer-werden-a-987092.html")
+    assert spiegel_suitable("https://www.manager-magazin.de/unternehmen/autoindustrie/beispiel-a-1234567.html")
+    assert !spiegel_suitable("https://example.com/video/foo-12345.html")
+    assert !spiegel_suitable("https://www.spiegel.de/")
+}
+
+test "spiegel: jwplayer parser against captured media JSON" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/spiegel") } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/spiegel/req-03.json")?
+        let data: Json = parse_json_local(text, true, true)?
+        let ie: InfoExtractor = InfoExtractor.new(SPIEGEL_IE_KEY, SPIEGEL_IE_NAME)
+        let info: Info = spiegel_jwplayer_extract(ie, "II0BUyxY", data)?
+        assert info.get_str("id") == .Some("II0BUyxY")
+        assert info.get_str("title") == .Some("Der \"Feuerschlund\" ist wieder aktiv")
+        assert info.get_str("thumbnail") == .Some("https://cdn.jwplayer.com/v2/media/II0BUyxY/poster.jpg?width=720")
+        assert info.get_i64("timestamp") == .Some(1362997920i64)
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 47.9 && d < 48.1,
+            .None => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 8u64
+                let hls_audio: u64 = 0u64
+                let audio_sources: u64 = 0u64
+                let http_video: u64 = 0u64
+                for item in items {
+                    let f: Info = Info.from_json(item.clone()) ?? Info.new()
+                    let fid: str = f.get_str("format_id") ?? ""
+                    if fid == "120" {
+                        hls_audio += 1u64
+                        assert f.get_str("vcodec") == .Some("none")
+                        assert f.get_str("protocol") == .Some("m3u8_native")
+                    }
+                    if f.get_str("ext") == .Some("m4a") {
+                        audio_sources += 1u64
+                        assert f.get_str("vcodec") == .Some("none")
+                    }
+                    if fid == "180p" {
+                        http_video += 1u64
+                        assert f.get_i64("tbr") == .Some(170i64)
+                        assert f.get_i64("filesize") == .Some(1046334i64)
+                    }
+                }
+                assert hls_audio == 1u64
+                assert audio_sources == 1u64
+                assert http_video == 1u64
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "spiegel: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/spiegel") } {
+        let info: Info = spiegel_extract(SPIEGEL_URL)?
+        assert info.get_str("id") == .Some("II0BUyxY")
+        assert info.get_str("display_id") == .Some("1259285")
+        assert info.get_str("title") == .Some("Vulkan Tungurahua in Ecuador ist wieder aktiv")
+        assert info.get_str("thumbnail") == .Some("https://cdn.jwplayer.com/v2/media/II0BUyxY/poster.jpg?width=720")
+        assert info.get_i64("timestamp") == .Some(1362997920i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 8u64
+                let found_audio: bool = false
+                let found_hls: bool = false
+                for item in items {
+                    let f: Info = Info.from_json(item.clone()) ?? Info.new()
+                    if f.get_str("ext") == .Some("m4a") {
+                        found_audio = true
+                        assert f.get_str("url") == .Some("https://cdn.jwplayer.com/videos/II0BUyxY-qEjLHLgQ.m4a")
+                        assert f.get_str("vcodec") == .Some("none")
+                    }
+                    if f.get_str("format_id") == .Some("120") {
+                        found_hls = true
+                        assert f.get_str("protocol") == .Some("m3u8_native")
+                    }
+                }
+                assert found_audio
+                assert found_hls
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "spiegel: registry dispatch" {
+    match suitable_extractor(SPIEGEL_URL) {
+        .Some(d) => assert d.ie_key == "Spiegel",
+        .None => assert false,
+    }
+}

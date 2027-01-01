@@ -1,0 +1,176 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="DVTV" name="dvtv" suitable="dvtv_suitable" extract="dvtv_extract" valid_url="https?://video\\.aktualne\\.cz/(?:[^/]+/)+r~(?P<id>[0-9a-f]{32})"
+//
+// Port of yt_dlp/extractor/dvtv.py (DVTVIE).
+// Upstream test: http://video.aktualne.cz/dvtv/vondra-o-ceskem-stoleti-pri-pohledu-na-havla-mi-bylo-trapne/r~e5efe9ca855511e4833a0025900fea04/
+// Reads the BBXPlayer.setup(...) JSON blob (or playlist.push(...) entries) from the article page.
+
+pub const DVTV_IE_KEY: str = "DVTV"
+pub const DVTV_IE_NAME: str = "dvtv"
+pub const DVTV_VALID_URL: str = "https?://video\\.aktualne\\.cz/(?:[^/]+/)+r~(?P<id>[0-9a-f]{32})"
+
+pub fn dvtv_suitable(url: str) -> bool {
+    re_is_match(DVTV_VALID_URL, url)
+}
+
+priv fn dvtv_json_int(v: Option<Json>) -> Option<i64> {
+    match v {
+        .Some(x) => match x {
+            Json.Num { .. } => json_int_or_none(x.clone()),
+            Json.Str { .. } => ec_parse_i64_opt(j_as_str(x.clone()) ?? ""),
+            _ => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn dvtv_merge_live_starter(data: Json) -> Json {
+    let data_obj: Info = match j_as_object(data.clone()) {
+        .Some(o) => o,
+        .None => return data.clone(),
+    }
+    let plugins: Json = match j_obj_get(data.clone(), "plugins") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let live_starter: Json = match j_obj_get(plugins, "liveStarter") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    match j_as_object(live_starter) {
+        .Some(ls) => {
+            for e in ls.entries() {
+                data_obj.set(e.0.clone(), e.1.clone())
+            }
+        },
+        .None => {},
+    }
+    data_obj.to_json()
+}
+
+pub fn dvtv_parse_video_metadata(js: str, video_id: str, timestamp: Option<i64>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(DVTV_IE_KEY, DVTV_IE_NAME)
+    let parsed: Json = parse_json_local(js_to_json_local(js), true, true)?
+    let data: Json = dvtv_merge_live_starter(parsed)
+    let raw_title: str = ec_jget_str(data.clone(), "title") ?? ""
+    let title: str = html_decode_entities(raw_title)
+    let formats: Vec<Json> = []
+    match j_obj_get(data.clone(), "tracks") {
+        .Some(tracks) => match j_as_object(tracks) {
+            .Some(tracks_obj) => {
+                for tr in tracks_obj.entries() {
+                    let track_list: Vec<Json> = match j_as_list(tr.1.clone()) {
+                        .Some(l) => l,
+                        .None => [],
+                    }
+                    for video in track_list {
+                        if j_as_object(video.clone()) is .None {
+                            continue
+                        }
+                        let video_url: str = ec_jget_str(video.clone(), "src") ?? ""
+                        if video_url.len() == 0u64 {
+                            continue
+                        }
+                        let video_type: Option<str> = ec_jget_str(video.clone(), "type")
+                        let vt_str: str = video_type.clone() ?? ""
+                        let ext: Option<str> = determine_ext_opt(video_url.clone(), mimetype2ext_local(vt_str.clone()))
+                        let ext_str: str = ext.clone() ?? ""
+                        if vt_str == "application/vnd.apple.mpegurl" || ext_str == "m3u8" {
+                            let m3u8_fmts: Vec<Info> = ie.extract_m3u8_formats_opts(video_url.clone(), video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, false, [], [])?
+                            for f in m3u8_fmts {
+                                formats.push(f.to_json())
+                            }
+                        } else if vt_str == "application/dash+xml" || ext_str == "mpd" {
+                            let mpd_fmts: Vec<Info> = ie.extract_mpd_formats_opts(video_url.clone(), video_id.clone(), .Some("dash"), false, [], [])?
+                            for f in mpd_fmts {
+                                formats.push(f.to_json())
+                            }
+                        } else {
+                            let label: Option<str> = ec_jget_str(video.clone(), "label")
+                            let height: Option<i64> = match ie.search_regex("^(\\d+)[pP]", label.clone() ?? "", "height", Option.None, false)? {
+                                .Some(h) => ec_parse_i64_opt(h),
+                                .None => Option.None,
+                            }
+                            let f: Info = Info.new()
+                            f.set("url", Json.str(video_url.clone()))
+                            f.set("format_id", Json.str(ec_join_nonempty([.Some("http".clone()), ext.clone(), label.clone()], "-")))
+                            match height {
+                                .Some(h) => f.set("height", Json.int(h)),
+                                .None => {},
+                            }
+                            formats.push(f.to_json())
+                        }
+                    }
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    let media_id: str = match ec_jget_str(data.clone(), "mediaid") {
+        .Some(v) => if v.len() > 0u64 { v } else { video_id.clone() },
+        .None => video_id.clone(),
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", media_id)
+    info_set_str(mut info, "title", title)
+    match ec_jget_str(data.clone(), "description") {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => info_set_null(mut info, "description"),
+    }
+    match ec_jget_str(data.clone(), "image") {
+        .Some(t) => info_set_str(mut info, "thumbnail", t),
+        .None => info_set_null(mut info, "thumbnail"),
+    }
+    info_set_opt_int(mut info, "duration", dvtv_json_int(j_obj_get(data.clone(), "duration")))
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn dvtv_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !dvtv_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(DVTV_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(DVTV_IE_KEY, DVTV_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    let timestamp: Option<i64> = match ie.html_search_meta("article:published_time", webpage.clone(), Option.None, false)? {
+        .Some(v) => parse_iso8601_local(v),
+        .None => Option.None,
+    }
+    let items: Vec<str> = re_find_all_group1("(?s)playlist\\.push\\((\\{.+?\\})\\);", webpage.clone())
+    if items.len() > 0u64 {
+        let entries: Vec<Json> = []
+        for item in items {
+            let entry: Info = dvtv_parse_video_metadata(item, video_id.clone(), timestamp)?
+            entries.push(entry.to_json())
+        }
+        let pl_title: Option<str> = ie.html_search_meta("twitter:title", webpage.clone(), Option.None, false)?
+        let info: Info = Info.new()
+        info.set("_type", Json.str("playlist"))
+        info_set_str(mut info, "id", video_id)
+        match pl_title {
+            .Some(t) => if t.len() > 0u64 { info_set_str(mut info, "title", t) },
+            .None => {},
+        }
+        info.set("entries", Json.list(entries))
+        return info
+    }
+    let item_opt: Option<str> = ie.search_regex("(?s)BBXPlayer\\.setup\\((.+?)\\);", webpage.clone(), "video", Option.None, false)?
+    match item_opt {
+        .Some(item_raw) => {
+            let stripped: Option<str> = re_first_group("\\w+?\\((.+)\\)", item_raw.clone())
+            let item: str = match stripped {
+                .Some(s) => s,
+                .None => item_raw.clone(),
+            }
+            dvtv_parse_video_metadata(item, video_id, timestamp)?
+        },
+        .None => fail DlpError.make(.Extractor, "Could not find neither video nor playlist"),
+    }
+}

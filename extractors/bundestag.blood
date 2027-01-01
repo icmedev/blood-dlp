@@ -1,0 +1,237 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Bundestag" name="Bundestag" suitable="bundestag_suitable" extract="bundestag_extract" valid_url="(?:https?://dbtg\\.tv/[cf]vid/(?P<id>\\d+))|(?:https?://www\\.bundestag\\.de/mediathek/?\\?(?:[^#]+&)?videoid=(?P<id2>\\d+))"
+//
+// Port of yt_dlp/extractor/bundestag.py (BundestagIE).
+// Upstream test: https://dbtg.tv/cvid/7605304
+// Formats come from the instance HLS manifest plus the webtv shareData JSON (audio and download
+// URLs); title and description are scraped from the mediathekoverlay page when it is available.
+
+pub const BUNDESTAG_IE_KEY: str = "Bundestag"
+pub const BUNDESTAG_IE_NAME: str = "Bundestag"
+pub const BUNDESTAG_VALID_URL: str = "(?:https?://dbtg\\.tv/[cf]vid/(?P<id>\\d+))|(?:https?://www\\.bundestag\\.de/mediathek/?\\?(?:[^#]+&)?videoid=(?P<id2>\\d+))"
+pub const BUNDESTAG_INSTANCE_FORMAT: str = "https://cldf-wzw-od.r53.cdn.tv1.eu/13014bundestagod/_definst_/13014bundestag/ondemand/3777parlamentsfernsehen/archiv/app144277506/145293313/{0}/{0}_playlist.smil/playlist.m3u8"
+pub const BUNDESTAG_SHARE_URL: str = "https://webtv.bundestag.de/player/macros/_x_s-144277506/shareData.json?contentId="
+pub const BUNDESTAG_OVERLAY_URL: str = "https://www.bundestag.de/mediathekoverlay"
+pub const BUNDESTAG_SHARE_AUDIO_REGEX: str = "/\\d+_(?P<codec>\\w+)_(?P<bitrate>\\d+)kb_(?P<channels>\\w+)_\\w+_\\d+\\.(?P<ext>\\w+)"
+pub const BUNDESTAG_SHARE_VIDEO_REGEX: str = "/\\d+_(?P<codec>\\w+)_(?P<width>\\w+)_(?P<height>\\w+)_(?P<bitrate>\\d+)kb_\\w+_\\w+_\\d+\\.(?P<ext>\\w+)"
+
+pub fn bundestag_suitable(url: str) -> bool {
+    re_is_match(BUNDESTAG_VALID_URL, url)
+}
+
+pub fn bundestag_video_id(url: str) -> str {
+    match re_text_named(BUNDESTAG_VALID_URL, url.clone(), "id") {
+        .Some(v) => v,
+        .None => re_text_named(BUNDESTAG_VALID_URL, url, "id2") ?? "",
+    }
+}
+
+pub fn bundestag_instance_url(video_id: str) -> str {
+    let fmt: str = BUNDESTAG_INSTANCE_FORMAT.replace("{0}", video_id.clone())
+    fmt
+}
+
+pub fn bundestag_share_status_ok(share_data: Json) -> bool {
+    match j_obj_get(share_data, "status") {
+        .Some(s) => match jget_i64(s, "code") {
+            .Some(c) => c == 1i64,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn bundestag_share_status_message(share_data: Json) -> str {
+    match j_obj_get(share_data, "status") {
+        .Some(s) => match ec_jget_str(s, "message") {
+            .Some(m) => if m.len() > 0u64 { m } else { "Unknown Share API Error".clone() },
+            .None => "Unknown Share API Error",
+        },
+        .None => "Unknown Share API Error",
+    }
+}
+
+// Parses the shareData JSON object into formats; the caller handles status-code warnings.
+pub fn bundestag_share_formats_from_json(video_id: str, share_data: Json) -> Vec<Json> {
+    let _ = video_id
+    let out: Vec<Json> = []
+    match share_data {
+        Json.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let name: str = keys[i].clone()
+                let url_opt: Option<str> = match values[i].clone() {
+                    Json.Str { v } => url_or_none_local(.Some(v)),
+                    _ => Option.None,
+                }
+                let url: str = match url_opt {
+                    .Some(u) => u,
+                    .None => continue,
+                }
+                if name.starts_with("audio") {
+                    let f: Info = Info.new()
+                    f.set("format_id", Json.str(name.clone()))
+                    f.set("url", Json.str(url.clone()))
+                    f.set("vcodec", Json.str("none"))
+                    let codec: Option<str> = re_text_named(BUNDESTAG_SHARE_AUDIO_REGEX, url.clone(), "codec")
+                    let bitrate: Option<str> = re_text_named(BUNDESTAG_SHARE_AUDIO_REGEX, url.clone(), "bitrate")
+                    let channels: Option<str> = re_text_named(BUNDESTAG_SHARE_AUDIO_REGEX, url.clone(), "channels")
+                    let ext: Option<str> = re_text_named(BUNDESTAG_SHARE_AUDIO_REGEX, url.clone(), "ext")
+                    match codec {
+                        .Some(c) => f.set("acodec", Json.str(c)),
+                        .None => {},
+                    }
+                    match channels {
+                        .Some(ch) => {
+                            if ch == "mono" {
+                                f.set("audio_channels", Json.int(1i64))
+                            } else if ch == "stereo" {
+                                f.set("audio_channels", Json.int(2i64))
+                            }
+                        },
+                        .None => {},
+                    }
+                    match bitrate {
+                        .Some(b) => match ec_parse_i64_opt(b) {
+                            .Some(v) => f.set("abr", Json.int(v)),
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                    match ext {
+                        .Some(e) => f.set("ext", Json.str(e)),
+                        .None => {},
+                    }
+                    out.push(f.to_json())
+                } else if name.starts_with("download") {
+                    let f: Info = Info.new()
+                    f.set("format_id", Json.str(name.clone()))
+                    f.set("url", Json.str(url.clone()))
+                    let codec: Option<str> = re_text_named(BUNDESTAG_SHARE_VIDEO_REGEX, url.clone(), "codec")
+                    let width: Option<str> = re_text_named(BUNDESTAG_SHARE_VIDEO_REGEX, url.clone(), "width")
+                    let height: Option<str> = re_text_named(BUNDESTAG_SHARE_VIDEO_REGEX, url.clone(), "height")
+                    let bitrate: Option<str> = re_text_named(BUNDESTAG_SHARE_VIDEO_REGEX, url.clone(), "bitrate")
+                    let ext: Option<str> = re_text_named(BUNDESTAG_SHARE_VIDEO_REGEX, url.clone(), "ext")
+                    match codec {
+                        .Some(c) => f.set("vcodec", Json.str(c)),
+                        .None => {},
+                    }
+                    match bitrate {
+                        .Some(b) => match ec_parse_i64_opt(b) {
+                            .Some(v) => f.set("tbr", Json.int(v)),
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                    match width {
+                        .Some(w) => match ec_parse_i64_opt(w) {
+                            .Some(v) => f.set("width", Json.int(v)),
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                    match height {
+                        .Some(h) => match ec_parse_i64_opt(h) {
+                            .Some(v) => f.set("height", Json.int(v)),
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                    match ext {
+                        .Some(e) => f.set("ext", Json.str(e)),
+                        .None => {},
+                    }
+                    out.push(f.to_json())
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn bundestag_find_tag_text(html_text: str, tag: str) -> Option<str> {
+    match get_element_text_and_html_by_tag(tag, html_text) {
+        .Ok(pair) => .Some(pair.0.clone()),
+        .Err(_) => Option.None,
+    }
+}
+
+// Title (first h3, with nested span removed) and description (first p) from the overlay page.
+pub fn bundestag_extract_overlay(overlay_html: str) -> (Option<str>, Option<str>) {
+    let title: Option<str> = match bundestag_find_tag_text(overlay_html.clone(), "h3") {
+        .Some(raw) => {
+            let stripped: str = re_replace_all("<span[^>]*>[^<]+</span>", raw, "")
+            let cleaned: str = clean_html_local(stripped)
+            if cleaned.len() > 0u64 { .Some(cleaned) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+    let description: Option<str> = match bundestag_find_tag_text(overlay_html, "p") {
+        .Some(raw) => {
+            let cleaned: str = clean_html_local(raw)
+            if cleaned.len() > 0u64 { .Some(cleaned) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+    (title, description)
+}
+
+pub fn bundestag_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let video_id: str = bundestag_video_id(url.clone())
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(BUNDESTAG_IE_KEY, BUNDESTAG_IE_NAME)
+    let formats: Vec<Json> = []
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let m3u8_res: Result<Vec<Info>, DlpError> = try { ie.extract_m3u8_formats_opts(bundestag_instance_url(video_id.clone()), video_id.clone(), .Some("mp4"), "m3u8_native", .Some("instance"), false, true, no_headers.clone(), no_query.clone())? }
+    match m3u8_res {
+        .Ok(fmts) => {
+            for f in fmts {
+                formats.push(f.to_json())
+            }
+        },
+        .Err(err) => {
+            if err.msg.contains("HTTP Error 404") {
+                fail DlpError.make(.Extractor, "Could not find video id")
+            }
+            let emsg: str = err.msg.clone()
+            ie.report_warning("Error extracting hls formats: $emsg")
+        },
+    }
+    let share_url: str = "${BUNDESTAG_SHARE_URL}${video_id}"
+    let share_data: Json = ie.download_json(share_url, video_id.clone(), "Downloading share format JSON", Option.None)?
+    if !bundestag_share_status_ok(share_data.clone()) {
+        ie.report_warning("Share API response: ${bundestag_share_status_message(share_data.clone())}")
+    } else {
+        for f in bundestag_share_formats_from_json(video_id.clone(), share_data) {
+            formats.push(f.clone())
+        }
+    }
+    if formats.len() == 0u64 {
+        let empty_info: Info = Info.new()
+        ie.raise_no_formats(empty_info, "Could not find suitable formats")?
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info.set("formats", Json.list(formats))
+    let overlay_query: Vec<(str, Option<str>)> = [("videoid", .Some(video_id.clone())), ("view", .Some("main"))]
+    let overlay_opt: Option<str> = ie.download_webpage_full(BUNDESTAG_OVERLAY_URL.clone(), video_id.clone(), "Downloading metadata overlay", .None, false, no_headers, overlay_query)?
+    match overlay_opt {
+        .Some(overlay) => {
+            let parsed: (Option<str>, Option<str>) = bundestag_extract_overlay(overlay)
+            match parsed.0 {
+                .Some(t) => info_set_str(mut info, "title", t),
+                .None => {},
+            }
+            match parsed.1 {
+                .Some(d) => info_set_str(mut info, "description", d),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    info
+}

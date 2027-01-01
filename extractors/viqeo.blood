@@ -1,0 +1,159 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Viqeo" name="Viqeo" suitable="viqeo_suitable" extract="viqeo_extract" valid_url="(?:viqeo:|https?://cdn\\.viqeo\\.tv/embed/*\\?.*?\\bvid=|https?://api\\.viqeo\\.tv/v\\d+/data/startup?.*?\\bvideo(?:%5B%5D|\\[\\])=)(?P<id>[\\da-f]+)"
+//
+// Port of yt_dlp/extractor/viqeo.py (ViqeoIE).
+// Upstream test: https://cdn.viqeo.tv/embed/?vid=cde96f09d25f39bee837
+// The embed page carries a `SLOT_DATA = {...};` JSON blob listing media files and thumbnails.
+// Upstream marks the extractor _WORKING = False; the port keeps the same parsing logic.
+
+pub const VIQEO_IE_KEY: str = "Viqeo"
+pub const VIQEO_IE_NAME: str = "Viqeo"
+pub const VIQEO_VALID_URL: str = "(?:viqeo:|https?://cdn\\.viqeo\\.tv/embed/*\\?.*?\\bvid=|https?://api\\.viqeo\\.tv/v\\d+/data/startup?.*?\\bvideo(?:%5B%5D|\\[\\])=)(?P<id>[\\da-f]+)"
+pub const VIQEO_SLOT_RE: str = "SLOT_DATA\\s*=\\s*(?P<data>\\{.+?\\})\\s*;"
+
+pub fn viqeo_suitable(url: str) -> bool {
+    re_is_match(VIQEO_VALID_URL, url)
+}
+
+priv fn viqeo_str_or_none(v: Json) -> Option<str> {
+    match v {
+        Json.Str { v: s } => .Some(s.clone()),
+        Json.Num { text, .. } => .Some(text.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn viqeo_int_or_none(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { .. } => j_as_i64(v),
+        Json.Str { v: s } => match ec_parse_i64_opt(s.trim()) {
+            .Some(n) => .Some(n),
+            .None => match ec_parse_f64_opt(s.trim()) {
+                .Some(f) => .Some(trunc_i64(f)),
+                .None => Option.None,
+            },
+        },
+        _ => Option.None,
+    }
+}
+
+// Pure extraction from the embed page.
+pub fn viqeo_extract_from_html(video_id: str, webpage: str) -> Info fails { DlpError } {
+    let slot: str = match re_text_named(VIQEO_SLOT_RE, webpage, "data") {
+        .Some(s) => s,
+        .None => fail DlpError.make(.Extractor, "Unable to extract slot data"),
+    }
+    let data: Json = parse_json_local(slot, true, true)?
+
+    let formats: Vec<Json> = []
+    let thumbnails: Vec<Json> = []
+    match j_obj_get(data.clone(), "mediaFiles") {
+        .Some(files) => match j_as_list(files) {
+            .Some(items) => {
+                for media_file in items {
+                    match media_file {
+                        Json.Object { .. } => {},
+                        _ => continue,
+                    }
+                    let media_url: str = match url_or_none_local(ec_jget_str(media_file.clone(), "url")) {
+                        .Some(u) => u,
+                        .None => continue,
+                    }
+                    if !(media_url.starts_with("http") || media_url.starts_with("//")) {
+                        continue
+                    }
+                    let media_type: str = match j_obj_get(media_file.clone(), "type") {
+                        .Some(v) => viqeo_str_or_none(v) ?? "",
+                        .None => "",
+                    }
+                    if media_type.len() == 0u64 {
+                        continue
+                    }
+                    let type_parts: Vec<str> = media_type.split("/")
+                    let media_kind: str = if type_parts.len() > 0u64 { std.text.ascii_lower_str(type_parts[0].clone()) } else { "" }
+                    let f: Info = Info.new()
+                    f.set("url", Json.str(media_url))
+                    match j_obj_get(media_file.clone(), "width") {
+                        .Some(w) => match viqeo_int_or_none(w) {
+                            .Some(n) => f.set("width", Json.int(n)),
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                    match j_obj_get(media_file.clone(), "height") {
+                        .Some(h) => match viqeo_int_or_none(h) {
+                            .Some(n) => f.set("height", Json.int(n)),
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                    let format_id: Option<str> = match j_obj_get(media_file.clone(), "quality") {
+                        .Some(q) => viqeo_str_or_none(q),
+                        .None => Option.None,
+                    }
+                    if media_kind == "image" {
+                        match format_id.clone() {
+                            .Some(fid) => f.set("id", Json.str(fid)),
+                            .None => {},
+                        }
+                        thumbnails.push(f.to_json())
+                    } else if media_kind == "video" || media_kind == "audio" {
+                        let is_audio: bool = media_kind == "audio"
+                        match format_id.clone() {
+                            .Some(fid) => {
+                                let out_fid: str = if is_audio { "audio" } else { fid }
+                                f.set("format_id", Json.str(out_fid))
+                            },
+                            .None => {
+                                if is_audio {
+                                    f.set("format_id", Json.str("audio"))
+                                }
+                            },
+                        }
+                        match j_obj_get(media_file.clone(), "fps") {
+                            .Some(v) => match viqeo_int_or_none(v) {
+                                .Some(n) => f.set("fps", Json.int(n)),
+                                .None => {},
+                            },
+                            .None => {},
+                        }
+                        if is_audio {
+                            f.set("vcodec", Json.str("none"))
+                        }
+                        formats.push(f.to_json())
+                    }
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", video_id)
+    match j_obj_get(data.clone(), "duration") {
+        .Some(d) => match viqeo_int_or_none(d) {
+            .Some(n) => info_set_int(mut info, "duration", n),
+            .None => {},
+        },
+        .None => {},
+    }
+    info.set("thumbnails", Json.list(thumbnails))
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn viqeo_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !viqeo_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(VIQEO_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(VIQEO_IE_KEY, VIQEO_IE_NAME)
+    let webpage: str = ie.download_webpage("https://cdn.viqeo.tv/embed/?vid=$video_id", video_id.clone(), "webpage")?
+    viqeo_extract_from_html(video_id, webpage)?
+}

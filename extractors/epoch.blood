@@ -1,0 +1,75 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Epoch" name="Epoch" suitable="epoch_suitable" extract="epoch_extract" valid_url="https?://www\\.theepochtimes\\.com/[\\w-]+_(?P<id>\\d+)\\.html"
+//
+// Port of yt_dlp/extractor/epoch.py (EpochIE).
+// Upstream test: https://www.theepochtimes.com/they-can-do-audio-video-physical-surveillance-on-you-24h-365d-a-year-rex-lee-on-intrusive-apps_4661688.html
+// Reads the Youmaker video id from the `videobox` element and parses its HLS manifest
+// (vs1.youmaker.com redirects to vod.brightchat.com).
+
+pub const EPOCH_IE_KEY: str = "Epoch"
+pub const EPOCH_IE_NAME: str = "Epoch"
+pub const EPOCH_VALID_URL: str = "https?://www\\.theepochtimes\\.com/[\\w-]+_(?P<id>\\d+)\\.html"
+
+pub fn epoch_suitable(url: str) -> bool {
+    re_is_match(EPOCH_VALID_URL, url)
+}
+
+pub fn epoch_videobox_id(webpage: str) -> Option<str> {
+    let html_opt: Option<str> = get_element_html_by_attribute("id", "videobox", webpage.clone())
+    let tag: str = match html_opt {
+        .Some(t) => t,
+        .None => return Option.None,
+    }
+    let attrs: Vec<(str, Option<str>)> = extract_attributes(tag)
+    for a in attrs {
+        if a.0 == "data-id" {
+            return match a.1 {
+                .Some(v) => if v.len() > 0u64 { .Some(v.clone()) } else { Option.None },
+                .None => Option.None,
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn epoch_m3u8_url(youmaker_video_id: str) -> str {
+    "http://vs1.youmaker.com/assets/$youmaker_video_id/playlist.m3u8"
+}
+
+// Pure extraction from the page HTML; `epoch_extract` wraps it with the HTTP fetches.
+pub fn epoch_extract_from_html(url: str, webpage: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let video_id: str = re_text_named(EPOCH_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let youmaker_video_id: str = match epoch_videobox_id(webpage.clone()) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract Youmaker video id"),
+    }
+    let ie: InfoExtractor = InfoExtractor.new(EPOCH_IE_KEY, EPOCH_IE_NAME)
+    let m3u8_url: str = epoch_m3u8_url(youmaker_video_id.clone())
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let pair: (Vec<Info>, Info) = ie.extract_m3u8_formats_and_subtitles_opts(m3u8_url, youmaker_video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, true, no_headers, no_query)?
+    let formats: Vec<Json> = []
+    for f in pair.0 {
+        formats.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", youmaker_video_id)
+    info.set("formats", Json.list(formats))
+    info.set("subtitles", pair.1.to_json())
+    info_set_opt_str(mut info, "title", ie.html_extract_title(webpage))
+    info
+}
+
+pub fn epoch_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !epoch_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(EPOCH_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(EPOCH_IE_KEY, EPOCH_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id, "webpage")?
+    epoch_extract_from_html(url, webpage)?
+}

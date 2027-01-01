@@ -1,0 +1,191 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Toggo" name="toggo" suitable="toggo_suitable" extract="toggo_extract" valid_url="https?://(?:www\\.)?toggo\\.de/(?:toggolino/)?[^/?#]+/(?:folge|video)/(?P<id>[^/?#]+)"
+//
+// Port of yt_dlp/extractor/toggo.py (ToggoIE).
+// Upstream test: https://www.toggo.de/weihnachtsmann--co-kg/folge/ein-geschenk-fuer-zwei
+// Reads the assetstore JSON and returns a url result for the Brightcove player
+// (BrightcoveNew is a separate extractor, not ported in this snapshot) with the Toggo
+// metadata overlaid. production-n.toggo.de answers 404, so no fixture was captured.
+
+pub const TOGGO_IE_KEY: str = "Toggo"
+pub const TOGGO_IE_NAME: str = "toggo"
+pub const TOGGO_VALID_URL: str = "https?://(?:www\\.)?toggo\\.de/(?:toggolino/)?[^/?#]+/(?:folge|video)/(?P<id>[^/?#]+)"
+pub const TOGGO_BRIGHTCOVE_ACCOUNT: str = "6057955896001"
+
+pub fn toggo_suitable(url: str) -> bool {
+    re_is_match(TOGGO_VALID_URL, url)
+}
+
+pub fn toggo_brightcove_url(brightcove_id: str) -> str {
+    "http://players.brightcove.net/${TOGGO_BRIGHTCOVE_ACCOUNT}/default_default/index.html?videoId=${brightcove_id}"
+}
+
+priv fn toggo_scalar_str(v: Json) -> Option<str> {
+    match v {
+        Json.Str { v } => .Some(v.clone()),
+        Json.Num { text, .. } => .Some(text.clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn toggo_brightcove_id(data: Json) -> Option<str> {
+    let fields: Vec<Json> = match j_obj_get(data, "custom_fields") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    for field in fields {
+        if (ec_jget_str(field.clone(), "key") ?? "") == "video-cloud-id" {
+            match j_obj_get(field, "value") {
+                .Some(v) => match toggo_scalar_str(v) {
+                    .Some(s) => if s.len() > 0u64 { return .Some(s) },
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+    }
+    Option.None
+}
+
+// Upstream post-processes the BrightcoveNew formats before merging them into the result:
+// hidden non-DRM DASH manifests live under `/clear/` instead of `/cenc/`, and FairPlay
+// manifests are flagged as DRM. BrightcoveNew is not registered in this snapshot, so this
+// helper is exported for the eventual merge step.
+pub fn toggo_fix_formats(formats: Vec<Info>) -> Vec<Info> {
+    let out: Vec<Info> = []
+    for f in formats {
+        let fixed: Info = f.clone()
+        let base: str = fixed.get_str("fragment_base_url") ?? ""
+        if base.contains("/dash/live/cenc/") {
+            fixed.set("fragment_base_url", Json.str(base.replace("/cenc/", "/clear/")))
+            fixed.set("has_drm", Json.bool(false))
+        }
+        let manifest: str = fixed.get_str("manifest_url") ?? ""
+        if manifest.contains("/fairplay/") {
+            fixed.set("has_drm", Json.bool(true))
+        }
+        out.push(fixed)
+    }
+    out
+}
+
+pub fn toggo_thumbnails(data: Json) -> Vec<Json> {
+    let thumbnails: Vec<Json> = []
+    match j_obj_get(data, "images") {
+        .Some(Json.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let name: str = keys[i].clone()
+                let url: str = match toggo_scalar_str(values[i].clone()) {
+                    .Some(u) => u,
+                    .None => continue,
+                }
+                let th: Info = Info.new()
+                th.set("id", Json.str(name))
+                th.set("url", Json.str(url.clone()))
+                let width_opt: Option<i64> = toggo_query_width(url.clone())
+                info_set_opt_int(mut th, "width", width_opt)
+                thumbnails.push(th.to_json())
+            }
+        },
+        _ => {},
+    }
+    thumbnails
+}
+
+priv fn toggo_query_width(url: str) -> Option<i64> {
+    let query: Vec<(str, Vec<str>)> = parse_qs(url)
+    for pair in query {
+        if pair.0 == "width" {
+            if pair.1.len() > 0u64 {
+                return ec_parse_i64_opt(pair.1[0].clone())
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn toggo_extract_from_json(url: str, payload: Json) -> Info fails { DlpError } {
+    let display_id: str = re_text_named(TOGGO_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let data: Json = match j_obj_get(payload, "data") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract data"),
+    }
+    let brightcove_id: str = match toggo_brightcove_id(data.clone()) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video-cloud-id"),
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url"))
+    info_set_str(mut info, "url", toggo_brightcove_url(brightcove_id))
+    info.set("ie_key", Json.str("BrightcoveNew"))
+    match j_obj_get(data.clone(), "id") {
+        .Some(v) => match toggo_scalar_str(v) {
+            .Some(s) => info_set_str(mut info, "id", s),
+            .None => {},
+        },
+        .None => {},
+    }
+    info_set_str(mut info, "display_id", display_id)
+    match ec_jget_str(data.clone(), "title") {
+        .Some(v) => {
+            info_set_str(mut info, "title", v.clone())
+            info_set_str(mut info, "episode", v)
+        },
+        .None => {},
+    }
+    match ec_jget_str(data.clone(), "language") {
+        .Some(v) => info_set_str(mut info, "language", v),
+        .None => {},
+    }
+    match ec_jget_str(data.clone(), "description") {
+        .Some(v) => info_set_str(mut info, "description", v),
+        .None => {},
+    }
+    match jget_i64(data.clone(), "earliest_start_date") {
+        .Some(v) => info_set_int(mut info, "release_timestamp", v),
+        .None => {},
+    }
+    match ec_jget_str(data.clone(), "series_title") {
+        .Some(v) => info_set_str(mut info, "series", v),
+        .None => {},
+    }
+    match ec_jget_str(data.clone(), "season_title") {
+        .Some(v) => info_set_str(mut info, "season", v),
+        .None => {},
+    }
+    match jget_i64(data.clone(), "season_no") {
+        .Some(v) => info_set_int(mut info, "season_number", v),
+        .None => {},
+    }
+    match ec_jget_str(data.clone(), "season_id") {
+        .Some(v) => info_set_str(mut info, "season_id", v),
+        .None => {},
+    }
+    match jget_i64(data.clone(), "episode_no") {
+        .Some(v) => info_set_int(mut info, "episode_number", v),
+        .None => {},
+    }
+    match j_obj_get(data.clone(), "id") {
+        .Some(v) => match toggo_scalar_str(v) {
+            .Some(s) => info_set_str(mut info, "episode_id", s),
+            .None => {},
+        },
+        .None => {},
+    }
+    info.set("thumbnails", Json.list(toggo_thumbnails(data)))
+    info
+}
+
+pub fn toggo_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !toggo_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(TOGGO_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(TOGGO_IE_KEY, TOGGO_IE_NAME)
+    let payload: Json = ie.download_json("https://production-n.toggo.de/api/assetstore/vod/asset/${display_id}", display_id, "JSON metadata", Option.None)?
+    toggo_extract_from_json(url, payload)?
+}

@@ -1,0 +1,159 @@
+namespace bdlp
+
+// Offline tests for the UDNEmbed extractor. The embed page is now an empty stub, so the
+// HTTP path uses a canned-response layer instead of a fixture replay directory.
+
+priv const UDN_URL: str = "https://video.udn.com/embed/news/300040"
+priv const UDN_PLAY_URL: str = "https://video.udn.com/play/news/303776"
+
+priv fn udn_sample_page() -> str {
+    "<html><body><script>var options = {\"video\": {\"mp4\": \"/api/mp4/300040\", \"hls\": \"/api/hls/300040\"}, \"title\": \"生物老師男變女 全校挺\\\"做自己\\\"\", \"poster\": \"https://cdn.udn.com/img/300040.jpg\"};</script></body></html>"
+}
+
+priv fn udn_fallback_page() -> str {
+    "<html><body><script>var options = {\"video\": {\"mp4\": \"/api/mp4/303776\"}, title: 'Fallback Title', poster: 'https://cdn.udn.com/img/303776.jpg', ts: Date.now()};</script></body></html>"
+}
+
+priv fn udn_youtube_page() -> str {
+    "<html><body><script>var options = {\"video\": {\"youtube\": \"https://www.youtube.com/watch?v=dQw4w9WgXcQ\"}, \"title\": \"YT\"};</script></body></html>"
+}
+
+priv fn udn_m3u8_doc() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720\nhttps://cdn.udn.com/hls/300040/720p.m3u8\n"
+}
+
+priv fn udn_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let url: str = req.url.clone()
+    let status: u16 = 200u16
+    let body_text: str = if url == UDN_URL {
+        udn_sample_page()
+    } else if url == "https://video.udn.com/api/mp4/300040" {
+        "https://cdn.udn.com/video/300040_720p_1500.mp4"
+    } else if url == "https://video.udn.com/api/hls/300040" {
+        "https://cdn.udn.com/hls/300040/master.m3u8"
+    } else if url == "https://cdn.udn.com/hls/300040/master.m3u8" {
+        udn_m3u8_doc()
+    } else if url == UDN_PLAY_URL {
+        udn_fallback_page()
+    } else if url == "https://video.udn.com/api/mp4/303776" {
+        "https://cdn.udn.com/video/303776.mp4"
+    } else {
+        status = 404u16
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: status, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer UdnTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        udn_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = udn_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = udn_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by UdnTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by UdnTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by UdnTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "udn: URL matching" {
+    assert udn_embed_suitable(UDN_URL)
+    assert udn_embed_suitable("http://video.udn.com/embed/news/300040")
+    assert udn_embed_suitable(UDN_PLAY_URL)
+    assert !udn_embed_suitable("https://video.udn.com/news/1308561")
+    assert !udn_embed_suitable("https://example.com/embed/news/300040")
+}
+
+test "udn: page parser" {
+    let parsed: Info = udn_parse_page(udn_sample_page())?
+    assert parsed.get_str("title") == .Some("生物老師男變女 全校挺\"做自己\"")
+    assert parsed.get_str("poster") == .Some("https://cdn.udn.com/img/300040.jpg")
+    match parsed.get("video_urls") {
+        .Some(v) => {
+            assert ec_jget_str(v.clone(), "mp4") == .Some("/api/mp4/300040")
+            assert ec_jget_str(v, "hls") == .Some("/api/hls/300040")
+        },
+        .None => assert false,
+    }
+
+    let fallback: Info = udn_parse_page(udn_fallback_page())?
+    assert fallback.get_str("title") == .Some("Fallback Title")
+    assert fallback.get_str("poster") == .Some("https://cdn.udn.com/img/303776.jpg")
+    match fallback.get("video_urls") {
+        .Some(v) => assert ec_jget_str(v, "mp4") == .Some("/api/mp4/303776"),
+        .None => assert false,
+    }
+
+    let yt: Info = udn_parse_page(udn_youtube_page())?
+    assert yt.get_str("_type") == .Some("url")
+    assert yt.get_str("url") == .Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert yt.get_str("ie_key") == .Some("Youtube")
+}
+
+test "udn: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), UdnTestHttp } {
+        let info: Info = udn_embed_extract(UDN_URL)?
+        assert info.get_str("id") == .Some("300040")
+        assert info.get_str("title") == .Some("生物老師男變女 全校挺\"做自己\"")
+        assert info.get_str("thumbnail") == .Some("https://cdn.udn.com/img/300040.jpg")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let f_mp4: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f_mp4.get_str("format_id") == .Some("http-mp4")
+                assert f_mp4.get_str("url") == .Some("https://cdn.udn.com/video/300040_720p_1500.mp4")
+                assert f_mp4.get_i64("height") == .Some(720)
+                assert f_mp4.get_i64("tbr") == .Some(1500)
+                let f_hls: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f_hls.get_str("ext") == .Some("mp4")
+                assert f_hls.get_str("protocol") == .Some("m3u8_native")
+            },
+            _ => assert false,
+        }
+
+        let play: Info = udn_embed_extract(UDN_PLAY_URL)?
+        assert play.get_str("id") == .Some("303776")
+        assert play.get_str("title") == .Some("Fallback Title")
+        match play.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("http-mp4")
+                assert f0.get_str("url") == .Some("https://cdn.udn.com/video/303776.mp4")
+                assert f0.get_i64("height") == .None
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "udn: registry dispatch" {
+    match suitable_extractor(UDN_URL) {
+        .Some(d) => assert d.ie_key == "UDNEmbed",
+        .None => assert false,
+    }
+    match suitable_extractor(UDN_PLAY_URL) {
+        .Some(d) => assert d.ie_key == "UDNEmbed",
+        .None => assert false,
+    }
+}

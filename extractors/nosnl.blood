@@ -1,0 +1,251 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="NOSNLArticle" name="NOSNLArticle" suitable="nosnl_suitable" extract="nosnl_extract" valid_url="https?://nos\\.nl/(?P<type>video|(\\w+/)?\\w+)/?\\d+-(?P<display_id>[\\w-]+)"
+//
+// Port of yt_dlp/extractor/nosnl.py (NOSNLArticleIE).
+// Upstream test: https://nos.nl/nieuwsuur/artikel/2440353-verzakking-door-droogte-dreigt-tot-een-miljoen-kwetsbare-huizen
+// Article and video pages carry their media list in the Next.js data payload; video items
+// resolve through the site's HLS manifests and audio items link an mp3 directly.
+
+pub const NOSNL_IE_KEY: str = "NOSNLArticle"
+pub const NOSNL_IE_NAME: str = "NOSNLArticle"
+pub const NOSNL_VALID_URL: str = "https?://nos\\.nl/(?P<type>video|(\\w+/)?\\w+)/?\\d+-(?P<display_id>[\\w-]+)"
+
+pub fn nosnl_suitable(url: str) -> bool {
+    re_is_match(NOSNL_VALID_URL, url)
+}
+
+priv fn nosnl_first_str(v: Json) -> Option<str> {
+    match v {
+        Json.Str { v } => .Some(v.clone()),
+        Json.List { items } => {
+            for it in items {
+                match nosnl_first_str(it.clone()) {
+                    .Some(s) => return .Some(s),
+                    .None => {},
+                }
+            }
+            Option.None
+        },
+        Json.Object { keys, values } => {
+            let _ = keys
+            for it in values {
+                match nosnl_first_str(it.clone()) {
+                    .Some(s) => return .Some(s),
+                    .None => {},
+                }
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn nosnl_id_str(item: Json) -> Option<str> {
+    match j_obj_get(item.clone(), "id") {
+        .Some(v) => match j_as_str(v.clone()) {
+            .Some(s) => .Some(s),
+            .None => match j_as_i64(v) {
+                .Some(n) => .Some("$n"),
+                .None => Option.None,
+            },
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn nosnl_parse_duration_json(v: Json) -> Option<f64> {
+    match v {
+        Json.Num { text, .. } => ec_parse_f64_opt(text),
+        Json.Str { v } => parse_duration_local(v),
+        _ => Option.None,
+    }
+}
+
+pub fn nosnl_entry_from_item(item: Json, display_id: str) -> Json needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let item_type: str = ec_jget_str(item.clone(), "type") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(NOSNL_IE_KEY, NOSNL_IE_NAME)
+    if item_type == "video" {
+        let source: Json = match j_obj_get(item.clone(), "source") {
+            .Some(v) => v,
+            .None => Json.Null,
+        }
+        let m3u8_url: str = ec_jget_str(source.clone(), "url") ?? ""
+        let no_headers: Vec<(str, str)> = []
+        let no_query: Vec<(str, Option<str>)> = []
+        let (formats, subtitle) = ie.extract_m3u8_formats_and_subtitles_opts(m3u8_url, display_id.clone(), .Some("mp4"), "m3u8_native", Option.None, false, true, no_headers, no_query)?
+        let thumbnails: Vec<Json> = []
+        let ratios: Vec<Json> = ec_jget_list(item.clone(), "imagesByRatio") ?? []
+        if ratios.len() > 0u64 {
+            let images: Vec<Json> = j_as_list(ratios[0].clone()) ?? []
+            for image in images {
+                let url_v: Json = match j_obj_get(image.clone(), "url") {
+                    .Some(v) => v,
+                    .None => Json.Null,
+                }
+                match nosnl_first_str(url_v) {
+                    .Some(u) => {
+                        let th: Info = Info.new()
+                        th.set("url", Json.str(u))
+                        info_set_opt_int(mut th, "width", jget_i64(image.clone(), "width"))
+                        info_set_opt_int(mut th, "height", jget_i64(image.clone(), "height"))
+                        thumbnails.push(th.to_json())
+                    },
+                    .None => {},
+                }
+            }
+        }
+        let fmt_json: Vec<Json> = []
+        for f in formats {
+            fmt_json.push(f.to_json())
+        }
+        let e: Info = Info.new()
+        e.set("_type", Json.str("video"))
+        info_set_opt_str(mut e, "id", nosnl_id_str(item.clone()))
+        info_set_opt_str(mut e, "title", ec_jget_str(item.clone(), "title"))
+        info_set_opt_str(mut e, "description", ec_jget_str(item.clone(), "description"))
+        e.set("formats", Json.list(fmt_json))
+        e.set("subtitles", subtitle.to_json())
+        match j_obj_get(item.clone(), "duration") {
+            .Some(d) => info_set_opt_f64(mut e, "duration", nosnl_parse_duration_json(d)),
+            .None => {},
+        }
+        e.set("thumbnails", Json.list(thumbnails))
+        return e.to_json()
+    }
+    if item_type == "audio" {
+        let media: Json = match j_obj_get(item.clone(), "media") {
+            .Some(v) => v,
+            .None => Json.Null,
+        }
+        let e: Info = Info.new()
+        e.set("_type", Json.str("video"))
+        info_set_opt_str(mut e, "id", nosnl_id_str(item.clone()))
+        info_set_opt_str(mut e, "title", ec_jget_str(item.clone(), "title"))
+        info_set_opt_str(mut e, "url", ec_jget_str(media.clone(), "src"))
+        e.set("ext", Json.str("mp3"))
+        return e.to_json()
+    }
+    Json.Null
+}
+
+pub fn nosnl_info_from_data(data: Json, webpage: str) -> Info needs { std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(NOSNL_IE_KEY, NOSNL_IE_NAME)
+    let data_title: Option<str> = ec_jget_str(data.clone(), "title")
+    let title: Option<str> = match data_title {
+        .Some(t) => if t.len() > 0u64 { .Some(t) } else { ie.html_search_meta_any(["title".clone(), "og:title".clone(), "twitter:title".clone()], webpage.clone(), Option.None, false)? },
+        .None => ie.html_search_meta_any(["title".clone(), "og:title".clone(), "twitter:title".clone()], webpage.clone(), Option.None, false)?,
+    }
+    let data_desc: Option<str> = ec_jget_str(data.clone(), "description")
+    let description: Option<str> = match data_desc {
+        .Some(d) => if d.len() > 0u64 { .Some(d) } else { ie.html_search_meta_any(["description".clone(), "twitter:description".clone(), "og:description".clone()], webpage.clone(), Option.None, false)? },
+        .None => ie.html_search_meta_any(["description".clone(), "twitter:description".clone(), "og:description".clone()], webpage.clone(), Option.None, false)?,
+    }
+    let share_image: Option<str> = ec_jget_str(data.clone(), "shareImageSrc")
+    let thumbnail: Option<str> = match share_image {
+        .Some(s) => if s.len() > 0u64 { .Some(s) } else { ie.html_search_meta_any(["og:image".clone(), "twitter:image".clone()], webpage.clone(), Option.None, false)? },
+        .None => ie.html_search_meta_any(["og:image".clone(), "twitter:image".clone()], webpage.clone(), Option.None, false)?,
+    }
+    let modified_timestamp: Option<i64> = match ec_jget_str(data.clone(), "modifiedAt") {
+        .Some(s) => parse_iso8601_local(s),
+        .None => Option.None,
+    }
+    let timestamp: Option<i64> = match ec_jget_str(data.clone(), "publishedAt") {
+        .Some(s) => parse_iso8601_local(s),
+        .None => Option.None,
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_opt_str(mut info, "id", nosnl_id_str(data.clone()))
+    info_set_opt_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    match ec_jget_list(data.clone(), "keywords") {
+        .Some(kws) => {
+            let tags: Vec<Json> = []
+            for k in kws {
+                match j_as_str(k) {
+                    .Some(s) => tags.push(Json.str(s)),
+                    .None => {},
+                }
+            }
+            info.set("tags", Json.list(tags))
+        },
+        .None => {},
+    }
+    info_set_opt_int(mut info, "modified_timestamp", modified_timestamp)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    let categories: Vec<Json> = []
+    match ec_jget_list(data.clone(), "categories") {
+        .Some(cats) => {
+            for c in cats {
+                match ec_jget_str(c, "label") {
+                    .Some(l) => categories.push(Json.str(l)),
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    if categories.len() > 0u64 {
+        info.set("categories", Json.list(categories))
+    }
+    info
+}
+
+pub fn nosnl_playlist_entries(data: Json, site_type: str, display_id: str) -> Vec<Json> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let items: Vec<Json> = []
+    if site_type == "video" {
+        match j_obj_get(data.clone(), "video") {
+            .Some(v) => items.push(v),
+            .None => {},
+        }
+    } else {
+        match ec_jget_list(data.clone(), "items") {
+            .Some(v) => {
+                for it in v {
+                    items.push(it.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    let entries: Vec<Json> = []
+    for item in items {
+        let e: Json = nosnl_entry_from_item(item, display_id.clone())?
+        if !j_is_null(e.clone()) {
+            entries.push(e)
+        }
+    }
+    entries
+}
+
+pub fn nosnl_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !nosnl_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let site_type: str = re_text_named(NOSNL_VALID_URL, url.clone(), "type") ?? ""
+    let display_id: str = re_text_named(NOSNL_VALID_URL, url.clone(), "display_id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(NOSNL_IE_KEY, NOSNL_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id.clone(), "webpage")?
+    let nextjs: Json = ie.search_nextjs_data(webpage.clone(), display_id.clone())?
+    let props: Json = match j_obj_get(nextjs.clone(), "props") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let page_props: Json = match j_obj_get(props.clone(), "pageProps") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let data: Json = match j_obj_get(page_props.clone(), "data") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract next.js page data"),
+    }
+    let info: Info = nosnl_info_from_data(data.clone(), webpage)?
+    let entries: Vec<Json> = nosnl_playlist_entries(data.clone(), site_type, display_id.clone())?
+    info.set("entries", Json.list(entries))
+    info
+}

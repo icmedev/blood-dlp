@@ -1,0 +1,72 @@
+namespace bdlp
+
+// Offline tests for the MediaKlikk extractor (canned HTTP responses).
+
+priv const MEDIAKLIKK_URL: str = "https://mediaklikk.hu/ajanlo/video/2025/08/04/heviz-dzsungel-a-viz-alatt-ajanlo-08-10/"
+
+test "mediaklikk: URL matching" {
+    assert mediaklikk_suitable(MEDIAKLIKK_URL)
+    assert mediaklikk_suitable("https://mediaklikk.hu/video/hazajaro-bilo-hegyseg-verocei-barangolas-a-drava-menten/")
+    assert mediaklikk_suitable("https://m4sport.hu/video/2025/08/07/holnap-kezdodik-a-12-vilagjatekok/")
+    assert mediaklikk_suitable("https://hirado.hu/video/2025/08/09/idojaras-jelentes-2025-augusztus-9-2230")
+    assert mediaklikk_suitable("https://hirado.hu/belfold/video/2025/08/09/nyitott-porta-napok-2025/")
+    assert !mediaklikk_suitable("https://example.com/video/2025/08/04/foo/")
+    assert !mediaklikk_suitable("https://mediaklikk.hu/hello/world/")
+}
+
+test "mediaklikk: playlist url selection" {
+    let pj: Json = parse_json_local("{\"playlist\":[{\"type\":\"dash\",\"file\":\"https://example.com/a.mpd\"},{\"type\":\"hls\",\"file\":\"https://example.com/master.m3u8\"}]}", true, true)?
+    assert mediaklikk_playlist_url(pj.clone()) == .Some("https://example.com/master.m3u8")
+    let none_pj: Json = parse_json_local("{\"playlist\":[{\"type\":\"dash\",\"file\":\"https://example.com/a.mpd\"}]}", true, true)?
+    assert mediaklikk_playlist_url(none_pj) == .None
+}
+
+test "mediaklikk: extract from canned pages" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestHttpClient } {
+        let page: str = "<html><head><meta property=\"og:title\" content=\"Fallback Title\"><meta property=\"og:image\" content=\"https://cdn.cms.mtv.hu/thumb.jpg\"></head><body><script>loadPlayer(\"abc\", {\"contentId\": 8573769, \"title\": \"Hévíz - dzsungel a víz alatt – Ajánló (08.10.)\", \"token\": \"https%3A%2F%2Fexample.com%2Fvideo%3Ftoken%3D1\", \"bgImage\": \"https://cdn.cms.mtv.hu/bg.jpg\"});</script></body></html>"
+        let player_page: str = "<html><body><script>pl.setup({\"playlist\":[{\"type\":\"hls\",\"file\":\"https://example.com/master.m3u8\"}]});</script></body></html>"
+        let m3u8: str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360,CODECS=\"avc1.4d401f,mp4a.40.2\"\n360p.m3u8\n"
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/ajanlo/video/2025/08/04/heviz-dzsungel-a-viz-alatt-ajanlo-08-10/" }, 200u16, page)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Prefix { prefix: "/playernew/player.php" }, 200u16, player_page)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/master.m3u8" }, 200u16, m3u8)
+        let info: Info = mediaklikk_extract(MEDIAKLIKK_URL)?
+        assert info.get_str("id") == .Some("8573769")
+        assert info.get_str("title") == .Some("Hévíz - dzsungel a víz alatt – Ajánló (08.10.)")
+        assert info.get_str("display_id") == .Some("heviz-dzsungel-a-viz-alatt-ajanlo-08-10")
+        assert info.get_str("upload_date") == .Some("20250804")
+        assert info.get_str("thumbnail") == .Some("https://cdn.cms.mtv.hu/bg.jpg")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+            },
+            _ => assert false,
+        }
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+    }
+}
+
+test "mediaklikk: extract uses fallback title and html date" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestHttpClient } {
+        let page: str = "<html><head><meta property=\"og:title\" content=\"Hazajáró\"><meta property=\"og:image\" content=\"https://cdn.cms.mtv.hu/thumb2.jpg\"></head><body><p class=\"article_date\">2025-07-03</p><script>loadPlayer({\"contentId\": \"8482167\", \"token\": \"https%3A%2F%2Fx\"});</script></body></html>"
+        let player_page: str = "<html><body><script>pl.setup({\"playlist\":[{\"type\":\"hls\",\"file\":\"https://example.com/master.m3u8\"}]});</script></body></html>"
+        let m3u8: str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360,CODECS=\"avc1.4d401f,mp4a.40.2\"\n360p.m3u8\n"
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/video/hazajaro-bilo-hegyseg-verocei-barangolas-a-drava-menten/" }, 200u16, page)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Prefix { prefix: "/playernew/player.php" }, 200u16, player_page)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/master.m3u8" }, 200u16, m3u8)
+        let info: Info = mediaklikk_extract("https://mediaklikk.hu/video/hazajaro-bilo-hegyseg-verocei-barangolas-a-drava-menten/")?
+        assert info.get_str("id") == .Some("8482167")
+        assert info.get_str("title") == .Some("Hazajáró")
+        assert info.get_str("upload_date") == .Some("20250703")
+        assert info.get_str("thumbnail") == .Some("https://cdn.cms.mtv.hu/thumb2.jpg")
+    }
+}
+
+test "mediaklikk: registry dispatch" {
+    match suitable_extractor(MEDIAKLIKK_URL) {
+        .Some(d) => assert d.ie_key == "MediaKlikk",
+        .None => assert false,
+    }
+}

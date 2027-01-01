@@ -1,0 +1,150 @@
+namespace bdlp
+
+// Offline tests for the PlyrEmbed embed discovery helper.
+// PlyrEmbedIE has _VALID_URL = False upstream and is consulted by GenericIE while scanning a
+// page, so no fixture is captured; the embed markup below mirrors the upstream webpage tests.
+
+priv const PLYR_PROFILE_URL: str = "https://www.profile.nl"
+priv const PLYR_DHM_URL: str = "https://www.dhm.de/zeughauskino/filmreihen/online-filmreihen/filme-des-marshall-plans/200000000-mouths/"
+priv const PLYR_INARCASSA_URL: str = "https://www.inarcassa.it/"
+
+priv fn plyr_page_html() -> str {
+    "<html><body><div class=\"plyr\" data-plyr-embed-id=\"https://player.vimeo.com/video/522319456/90e5c96063?dnt=1\" data-plyr-provider=\"vimeo\"></div><div data-plyr-provider=\"vimeo\" data-plyr-embed-id=\"803435276\"></div><div data-plyr-embed-id=\"GF-BjYKoAqI\" data-plyr-provider=\"youtube\"></div><div data-plyr-provider=\"youtube\" data-plyr-embed-id=\"B1TZV8rNZoc\"></div><div data-plyr-embed-id=\"xyz\" data-plyr-provider=\"dailymotion\"></div></body></html>"
+}
+
+priv fn plyr_stub_response(req: HttpRequest) -> HttpResponse {
+    let body_text: str = if req.url.clone() == PLYR_PROFILE_URL {
+        plyr_page_html()
+    } else if req.url.clone() == PLYR_DHM_URL {
+        "<html><body><div class=\"plyr\" data-plyr-embed-id=\"https://player.vimeo.com/video/522319456/90e5c96063?dnt=1\" data-plyr-provider=\"vimeo\"></div></body></html>"
+    } else if req.url.clone() == PLYR_INARCASSA_URL {
+        "<html><body><div data-plyr-provider=\"vimeo\" data-plyr-embed-id=\"803435276\"></div></body></html>"
+    } else {
+        "<html><body></body></html>"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn plyr_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = plyr_stub_response(req)
+    r
+}
+
+layer PlyrTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        plyr_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = plyr_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = plyr_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by PlyrTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by PlyrTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by PlyrTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "plyr: URL matching is always false (embed-only extractor)" {
+    assert !plyr_suitable(PLYR_PROFILE_URL)
+    assert !plyr_suitable(PLYR_DHM_URL)
+    assert !plyr_suitable(PLYR_INARCASSA_URL)
+    assert !plyr_suitable("https://example.com/")
+    match suitable_extractor(PLYR_PROFILE_URL) {
+        .Some(d) => assert d.ie_key == "Generic",
+        .None => assert false,
+    }
+}
+
+test "plyr: embed URL discovery" {
+    let urls: Vec<str> = plyr_extract_embed_urls(PLYR_DHM_URL, plyr_page_html())
+    assert urls.len() == 4u64
+    let (vimeo0, data0) = unsmuggle_url(urls[0].clone())
+    assert vimeo0 == "https://player.vimeo.com/video/522319456/90e5c96063?dnt=1"
+    match data0 {
+        .Some(d) => assert ec_jget_str(d.clone(), "referer") == .Some(PLYR_DHM_URL),
+        .None => assert false,
+    }
+    let (vimeo1, data1) = unsmuggle_url(urls[1].clone())
+    assert vimeo1 == "https://player.vimeo.com/video/803435276"
+    match data1 {
+        .Some(d) => assert ec_jget_str(d.clone(), "referer") == .Some(PLYR_DHM_URL),
+        .None => assert false,
+    }
+    assert urls[2] == "https://youtube.com/watch?v=GF-BjYKoAqI"
+    assert urls[3] == "https://youtube.com/watch?v=B1TZV8rNZoc"
+
+    let dhm_urls: Vec<str> = plyr_extract_embed_urls(PLYR_DHM_URL, "<html><body><div class=\"plyr\" data-plyr-embed-id=\"https://player.vimeo.com/video/522319456/90e5c96063?dnt=1\" data-plyr-provider=\"vimeo\"></div></body></html>")
+    assert dhm_urls.len() == 1u64
+    let inarcassa_urls: Vec<str> = plyr_extract_embed_urls(PLYR_INARCASSA_URL, "<html><body><div data-plyr-provider=\"vimeo\" data-plyr-embed-id=\"803435276\"></div></body></html>")
+    assert inarcassa_urls.len() == 1u64
+    let (inarcassa_embed, _) = unsmuggle_url(inarcassa_urls[0].clone())
+    assert inarcassa_embed == "https://player.vimeo.com/video/803435276"
+    let none_urls: Vec<str> = plyr_extract_embed_urls("https://example.com/", "<html><body></body></html>")
+    assert none_urls.len() == 0u64
+}
+
+test "plyr: extract via canned HTTP" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), PlyrTestHttp } {
+        let info: Info = plyr_extract(PLYR_PROFILE_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 4u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("_type") == .Some("url")
+                match e0.get_str("url") {
+                    .Some(u) => {
+                        let (base_url, data) = unsmuggle_url(u)
+                        assert base_url == "https://player.vimeo.com/video/522319456/90e5c96063?dnt=1"
+                        match data {
+                            .Some(d) => assert ec_jget_str(d.clone(), "referer") == .Some(PLYR_PROFILE_URL),
+                            .None => assert false,
+                        }
+                    },
+                    .None => assert false,
+                }
+                let e2: Info = Info.from_json(items[2].clone()) ?? Info.new()
+                assert e2.get_str("url") == .Some("https://youtube.com/watch?v=GF-BjYKoAqI")
+            },
+            _ => assert false,
+        }
+
+        let no_embed_ok: bool = try {
+            let _ = plyr_extract("https://example.com/")?
+            false
+        } catch {
+            DlpError { kind: .UnsupportedUrl, .. } => true,
+            DlpError { .. } => false,
+        }
+        assert no_embed_ok
+    }
+}
+
+test "plyr: registry lookup by key" {
+    match get_info_extractor("PlyrEmbed") {
+        .Some(d) => {
+            assert d.ie_key == "PlyrEmbed"
+            assert d.name == "PlyrEmbed"
+        },
+        .None => assert false,
+    }
+}

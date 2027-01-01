@@ -1,0 +1,56 @@
+namespace bdlp
+
+// Offline tests for the CDAFolder extractor (canned HTTP responses).
+
+priv const CDAFOLDER_URL: str = "https://www.cda.pl/domino264/folder/31188385"
+
+test "cda: URL matching" {
+    assert cdafolder_suitable(CDAFOLDER_URL)
+    assert cdafolder_suitable("https://www.cda.pl/smiechawaTV/folder/2664592/vfilm")
+    assert cdafolder_suitable("https://m.cda.pl/smiechawaTV/folder/2664592/vfilm")
+    assert cdafolder_suitable("https://www.cda.pl/FILMY-SERIALE-ANIME-KRESKOWKI-BAJKI/folder/18493422")
+    assert !cdafolder_suitable("https://www.cda.pl/video/5749950c")
+    assert !cdafolder_suitable("https://example.com/domino264/folder/31188385")
+}
+
+test "cda: page parser and URL builder" {
+    let ids: Vec<str> = cdafolder_parse_page("<a class=\"x\" href=\"/video/abc123\">A</a><a href=\"/video/def456\">B</a><a href=\"/other/1\">C</a>")
+    assert ids.len() == 2u64
+    assert ids[0] == "abc123"
+    assert ids[1] == "def456"
+    assert cdafolder_page_url("domino264", "31188385", 1u64) == "https://www.cda.pl/domino264/folder/31188385/vfilm/1"
+    assert cdafolder_page_url("domino264", "31188385", 3u64) == "https://www.cda.pl/domino264/folder/31188385/vfilm/3"
+}
+
+test "cda: extract playlist from canned pages" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestHttpClient } {
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/domino264/folder/31188385" }, 200u16, "<html><head><meta property=\"og:title\" content=\"SERIA DRUGA\"></head><body></body></html>")
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/domino264/folder/31188385/vfilm/1" }, 200u16, "<a href=\"/video/5749950c\">x</a><a href=\"/video/57413289\">y</a>")
+        let info: Info = cdafolder_extract(CDAFOLDER_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("31188385")
+        assert info.get_str("title") == .Some("SERIA DRUGA")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("_type") == .Some("url")
+                assert e0.get_str("url") == .Some("https://www.cda.pl/video/5749950c")
+                assert e0.get_str("ie_key") == .Some("CDA")
+                assert e0.get_str("id") == .Some("5749950c")
+                let e1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert e1.get_str("id") == .Some("57413289")
+            },
+            _ => assert false,
+        }
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+    }
+}
+
+test "cda: registry dispatch" {
+    match suitable_extractor(CDAFOLDER_URL) {
+        .Some(d) => assert d.ie_key == "CDAFolder",
+        .None => assert false,
+    }
+}

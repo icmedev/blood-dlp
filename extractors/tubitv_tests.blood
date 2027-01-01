@@ -1,0 +1,126 @@
+namespace bdlp
+
+// Offline tests for the TubiTvShow extractor. tubitv.com serves a geo-block page from this
+// region (no `window.__REACT_QUERY_STATE__`), so the HTTP path uses a canned-response layer
+// instead of a fixture replay directory.
+
+priv const TUBITV_SEASON1_URL: str = "https://tubitv.com/series/300000435/the-saddle-club/season-1"
+priv const TUBITV_FULL_URL: str = "https://tubitv.com/series/300000435/the-saddle-club/"
+
+priv fn tubitv_sample_html() -> str {
+    "<!DOCTYPE html><html><body><script>window.__REACT_QUERY_STATE__ = {\"queries\":[{\"queryKey\":[\"show\"],\"state\":{\"data\":{\"seasons\":[{\"number\":\"1\",\"episodes\":[{\"id\":101,\"num\":1},{\"id\":102,\"num\":2}]},{\"number\":\"2\",\"episodes\":[{\"id\":201,\"num\":1},{\"id\":\"202\"}]}]}}},{\"queryKey\":[\"other\"],\"state\":{\"data\":{}}}]};</script></body></html>"
+}
+
+priv fn tubitv_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let url: str = req.url.clone()
+    let status: u16 = 200u16
+    let body_text: str = if url.starts_with("https://tubitv.com/series/300000435/the-saddle-club") {
+        tubitv_sample_html()
+    } else {
+        status = 404u16
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: status, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer TubiTvTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        tubitv_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = tubitv_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = tubitv_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by TubiTvTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by TubiTvTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by TubiTvTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "tubitv: URL matching" {
+    assert tubitv_show_suitable("https://tubitv.com/series/3936/the-joy-of-painting-with-bob-ross?start=true")
+    assert tubitv_show_suitable(TUBITV_SEASON1_URL)
+    assert tubitv_show_suitable("https://tubitv.com/series/300000435/the-saddle-club/season-2")
+    assert tubitv_show_suitable(TUBITV_FULL_URL)
+    assert !tubitv_show_suitable("https://tubitv.com/movies/100004539/the-39-steps")
+    assert !tubitv_show_suitable("https://tubitv.com/tv-shows/554628/s01-e01-rise-of-the-snakes")
+    assert !tubitv_show_suitable("https://example.com/series/300000435/the-saddle-club")
+}
+
+test "tubitv: react query state parser and entries" {
+    let state: Json = tubitv_search_react_query_state(tubitv_sample_html())?
+    let all_entries: Vec<Json> = tubitv_show_entries_from_state(state.clone(), Option.None)
+    assert all_entries.len() == 4u64
+    let e0: Info = Info.from_json(all_entries[0].clone()) ?? Info.new()
+    assert e0.get_str("_type") == .Some("url")
+    assert e0.get_str("url") == .Some("https://tubitv.com/tv-shows/101/")
+    assert e0.get_str("ie_key") == .Some("TubiTv")
+    assert e0.get_str("id") == .Some("101")
+    assert e0.get_i64("season_number") == .Some(1)
+    assert e0.get_i64("episode_number") == .Some(1)
+    let e2: Info = Info.from_json(all_entries[2].clone()) ?? Info.new()
+    assert e2.get_str("url") == .Some("https://tubitv.com/tv-shows/201/")
+    assert e2.get_i64("season_number") == .Some(2)
+    let e3: Info = Info.from_json(all_entries[3].clone()) ?? Info.new()
+    assert e3.get_str("id") == .Some("202")
+    assert e3.get_i64("episode_number") == .None
+
+    let season1: Vec<Json> = tubitv_show_entries_from_state(state.clone(), .Some("1"))
+    assert season1.len() == 2u64
+    let season2: Vec<Json> = tubitv_show_entries_from_state(state.clone(), .Some("2"))
+    assert season2.len() == 2u64
+    let season9: Vec<Json> = tubitv_show_entries_from_state(state, .Some("9"))
+    assert season9.len() == 0u64
+}
+
+test "tubitv: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TubiTvTestHttp } {
+        let season1: Info = tubitv_show_extract(TUBITV_SEASON1_URL)?
+        assert season1.get_str("_type") == .Some("playlist")
+        assert season1.get_str("id") == .Some("the-saddle-club-season-1")
+        match season1.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("url") == .Some("https://tubitv.com/tv-shows/101/")
+                assert e0.get_i64("season_number") == .Some(1)
+            },
+            _ => assert false,
+        }
+        let full: Info = tubitv_show_extract(TUBITV_FULL_URL)?
+        assert full.get_str("id") == .Some("the-saddle-club")
+        match full.get("entries") {
+            .Some(Json.List { items }) => assert items.len() == 4u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "tubitv: registry dispatch" {
+    match suitable_extractor(TUBITV_SEASON1_URL) {
+        .Some(d) => assert d.ie_key == "TubiTvShow",
+        .None => assert false,
+    }
+    match suitable_extractor(TUBITV_FULL_URL) {
+        .Some(d) => assert d.ie_key == "TubiTvShow",
+        .None => assert false,
+    }
+}

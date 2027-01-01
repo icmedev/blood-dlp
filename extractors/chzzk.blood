@@ -1,0 +1,168 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="CHZZKVideo" name="chzzk:video" suitable="chzzk_video_suitable" extract="chzzk_video_extract" valid_url="https?://chzzk\\.naver\\.com/video/(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/chzzk.py (CHZZKVideoIE).
+// Upstream test: https://chzzk.naver.com/video/1980
+// Reads the service/v3 videos JSON; ABR_HLS VODs use the Naver neonplayer MPD playback
+// endpoint, other statuses parse liveRewindPlaybackJson and the HLS manifest it points to.
+
+pub const CHZZK_VIDEO_IE_KEY: str = "CHZZKVideo"
+pub const CHZZK_VIDEO_IE_NAME: str = "chzzk:video"
+pub const CHZZK_VIDEO_VALID_URL: str = "https?://chzzk\\.naver\\.com/video/(?P<id>\\d+)"
+
+pub fn chzzk_video_suitable(url: str) -> bool {
+    re_is_match(CHZZK_VIDEO_VALID_URL, url)
+}
+
+// Pure extraction from the video metadata payload; `chzzk_video_extract` fetches it.
+pub fn chzzk_video_extract_from_meta(url: str, video_id: str, video_meta: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let _ = url
+    let ie: InfoExtractor = InfoExtractor.new(CHZZK_VIDEO_IE_KEY, CHZZK_VIDEO_IE_NAME)
+    let mut_live_open_present: bool = false
+    match j_obj_get(video_meta.clone(), "liveOpenDate") {
+        .Some(v) => if !j_is_null(v.clone()) {
+            mut_live_open_present = true
+            match j_as_str(v) {
+                .Some(s) => if s.len() == 0u64 {
+                    mut_live_open_present = false
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let live_open_present: bool = mut_live_open_present
+    let live_status: str = if live_open_present { "was_live" } else { "not_live" }
+    let video_status: str = ec_jget_str(video_meta.clone(), "vodStatus") ?? ""
+    let formats: Vec<Info> = []
+    let subtitles: Info = Info.new()
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    if video_status == "ABR_HLS" {
+        let playback_id: str = ec_jget_str(video_meta.clone(), "videoId") ?? ""
+        let playback_url: str = "https://apis.naver.com/neonplayer/vodplay/v1/playback/$playback_id"
+        let key: str = ec_jget_str(video_meta.clone(), "inKey") ?? ""
+        let query: Vec<(str, Option<str>)> = [
+            ("key", .Some(key)),
+            ("env", .Some("real".clone())),
+            ("lc", .Some("en_US".clone())),
+            ("cpl", .Some("en_US".clone())),
+        ]
+        let pair: (Vec<Info>, Info) = ie.extract_mpd_formats_and_subtitles_opts(playback_url, video_id.clone(), Option.None, true, no_headers, query)?
+        for f in pair.0 {
+            formats.push(f.clone())
+        }
+        for e in pair.1.entries() {
+            subtitles.set(e.0.clone(), e.1.clone())
+        }
+    } else {
+        let fatal: bool = video_status == "UPLOAD"
+        let playback_raw_opt: Option<str> = ec_jget_str(video_meta.clone(), "liveRewindPlaybackJson")
+        let mut_playback: Json = Json.Null
+        match playback_raw_opt {
+            .Some(raw) => {
+                if raw.len() > 0u64 {
+                    let parsed: Result<Json, DlpError> = try { parse_json_local(raw.clone(), true, true)? }
+                    match parsed {
+                        .Ok(v) => mut_playback = v,
+                        .Err(err) => {
+                            if fatal {
+                                fail DlpError.make(.Extractor, "Unable to parse JSON: ${err.msg}")
+                            }
+                        },
+                    }
+                }
+            },
+            .None => {},
+        }
+        let mut_media_path: str = ""
+        match j_obj_get(mut_playback.clone(), "media") {
+            .Some(media) => match j_as_list(media) {
+                .Some(items) => if items.len() > 0u64 {
+                    match ec_jget_str(items[0].clone(), "path") {
+                        .Some(p) => mut_media_path = p,
+                        .None => {},
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+        let pair: (Vec<Info>, Info) = ie.extract_m3u8_formats_and_subtitles_opts(mut_media_path.clone(), video_id.clone(), .Some("mp4".clone()), "m3u8_native", .Some("hls".clone()), false, fatal, no_headers, no_query)?
+        for f in pair.0 {
+            formats.push(f.clone())
+        }
+        for e in pair.1.entries() {
+            subtitles.set(e.0.clone(), e.1.clone())
+        }
+        if formats.len() == 0u64 {
+            let dummy: Info = Info.new()
+            ie.raise_no_formats(dummy, "Unknown video status detected: \"$video_status\"")?
+        }
+    }
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    let channel: Json = match j_obj_get(video_meta.clone(), "channel") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let out: Info = Info.new()
+    info_set_str(mut out, "id", video_id)
+    out.set("formats", Json.list(formats_json))
+    out.set("subtitles", subtitles.to_json())
+    info_set_str(mut out, "live_status", live_status)
+    info_set_opt_str(mut out, "title", ec_jget_str(video_meta.clone(), "videoTitle"))
+    match ec_jget_str(video_meta.clone(), "thumbnailImageUrl") {
+        .Some(t) => info_set_opt_str(mut out, "thumbnail", url_or_none_local(.Some(t))),
+        .None => {},
+    }
+    match j_obj_get(video_meta.clone(), "publishDateAt") {
+        .Some(v) => match j_as_f64(v) {
+            .Some(ms) => info_set_f64(mut out, "timestamp", ms / 1000.0),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(video_meta.clone(), "readCount") {
+        .Some(v) => info_set_opt_int(mut out, "view_count", json_int_or_none(v)),
+        .None => {},
+    }
+    match j_obj_get(video_meta.clone(), "duration") {
+        .Some(v) => info_set_opt_int(mut out, "duration", json_int_or_none(v)),
+        .None => {},
+    }
+    match ec_jget_str(channel.clone(), "channelName") {
+        .Some(c) => info_set_str(mut out, "channel", c),
+        .None => {},
+    }
+    match ec_jget_str(channel.clone(), "channelId") {
+        .Some(cid) => info_set_str(mut out, "channel_id", cid),
+        .None => {},
+    }
+    match ec_jget_bool(channel.clone(), "verifiedMark") {
+        .Some(v) => info_set_bool(mut out, "channel_is_verified", v),
+        .None => {},
+    }
+    out
+}
+
+pub fn chzzk_video_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !chzzk_video_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(CHZZK_VIDEO_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(CHZZK_VIDEO_IE_KEY, CHZZK_VIDEO_IE_NAME)
+    let api_url: str = "https://api.chzzk.naver.com/service/v3/videos/$video_id"
+    let data: Json = ie.download_json(api_url, video_id.clone(), "JSON metadata", Option.None)?
+    let video_meta: Json = match j_obj_get(data, "content") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video metadata"),
+    }
+    chzzk_video_extract_from_meta(url, video_id, video_meta)?
+}

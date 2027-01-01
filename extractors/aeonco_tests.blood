@@ -1,0 +1,117 @@
+namespace bdlp
+
+// Offline tests for the AeonCo extractor. The article page resolves but the embedded player
+// host (player.vimeo.com) does not resolve from this network (capture failed), so these tests
+// use canned HTTP responses.
+
+priv const AEON_URL: str = "https://aeon.co/videos/raw-solar-storm-footage-is-the-punk-rock-antidote-to-sleek-james-webb-imagery"
+
+priv fn aeon_vimeo_page() -> str {
+    "<html><head><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"VideoObject\",\"name\":\"Brilliant Noise\",\"embedUrl\":\"https://player.vimeo.com/video/1284717\"}</script></head><body></body></html>"
+}
+
+priv fn aeon_youtube_page() -> str {
+    "<html><head><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"VideoObject\",\"name\":\"Prisoner's Dilemma\",\"embedUrl\":\"https://www.youtube.com/embed/emyi4z-O0ls\"}</script></head><body></body></html>"
+}
+
+priv fn aeon_noembed_page() -> str {
+    "<html><head><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"Article\",\"headline\":\"x\"}</script></head><body></body></html>"
+}
+
+priv fn aeon_stub_response(req: HttpRequest) -> HttpResponse {
+    let url: str = req.url.clone()
+    let body_text: str = if url.contains("dazzling-timelapse") {
+        aeon_youtube_page()
+    } else if url.contains("chew-over-the-prisoners") {
+        aeon_noembed_page()
+    } else {
+        aeon_vimeo_page()
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn aeon_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = aeon_stub_response(req)
+    r
+}
+
+layer AeonCoTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        aeon_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = aeon_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = aeon_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by AeonCoTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by AeonCoTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by AeonCoTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "aeonco: URL matching" {
+    assert aeonco_suitable(AEON_URL)
+    assert aeonco_suitable("https://www.aeon.co/videos/dazzling-timelapse-shows-how-microbes-spoil-our-food-and-sometimes-enrich-it")
+    assert !aeonco_suitable("https://aeon.co/essays/some-article")
+    assert !aeonco_suitable("https://example.com/videos/raw-solar-storm")
+}
+
+test "aeonco: parser against canned pages" {
+    let vimeo: Info = aeonco_extract_from_html("raw-solar-storm", aeon_vimeo_page())?
+    assert vimeo.get_str("_type") == .Some("url")
+    let vimeo_url: str = vimeo.get_str("url") ?? ""
+    assert vimeo_url.starts_with("https://player.vimeo.com/video/1284717#__youtubedl_smuggle=")
+    let unsmuggled: (str, Option<Json>) = unsmuggle_url(vimeo_url)
+    assert unsmuggled.0 == "https://player.vimeo.com/video/1284717"
+    match unsmuggled.1 {
+        .Some(data) => assert ec_jget_str(data, "referer") == .Some("https://aeon.co/"),
+        .None => assert false,
+    }
+
+    let yt: Info = aeonco_extract_from_html("dazzling-timelapse", aeon_youtube_page())?
+    assert yt.get_str("_type") == .Some("url")
+    assert yt.get_str("url") == .Some("https://www.youtube.com/embed/emyi4z-O0ls")
+
+    let noembed_ok: bool = try {
+        let _ = aeonco_extract_from_html("chew-over-the-prisoners", aeon_noembed_page())?
+        false
+    } catch {
+        DlpError { kind: .Extractor, msg: m } => m == "No embed URL found in webpage",
+        DlpError { .. } => false,
+    }
+    assert noembed_ok
+}
+
+test "aeonco: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), AeonCoTestHttp } {
+        let info: Info = aeonco_extract(AEON_URL)?
+        assert info.get_str("_type") == .Some("url")
+        let u: str = info.get_str("url") ?? ""
+        assert u.starts_with("https://player.vimeo.com/video/1284717#__youtubedl_smuggle=")
+    }
+}
+
+test "aeonco: registry dispatch" {
+    match suitable_extractor(AEON_URL) {
+        .Some(d) => assert d.ie_key == "AeonCo",
+        .None => assert false,
+    }
+}

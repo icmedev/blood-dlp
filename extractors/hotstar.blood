@@ -1,0 +1,43 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="HotStarPrefix" name="HotStarPrefix" suitable="hotstar_prefix_suitable" extract="hotstar_prefix_extract" valid_url="hotstar:(?:(?P<type>\\w+):)?(?P<id>\\d+)$"
+//
+// Port of yt_dlp/extractor/hotstar.py (HotStarPrefixIE).
+// Upstream test: hotstar:movies:1260009879
+// Legacy "hotstar:" prefix resolves to a HotStar watch URL and hands off to the HotStar extractor.
+
+pub const HOTSTAR_PREFIX_IE_KEY: str = "HotStarPrefix"
+pub const HOTSTAR_PREFIX_IE_NAME: str = "HotStarPrefix"
+pub const HOTSTAR_PREFIX_VALID_URL: str = "hotstar:(?:(?P<type>\\w+):)?(?P<id>\\d+)$"
+pub const HOTSTAR_BASE_URL: str = "https://www.hotstar.com"
+
+pub fn hotstar_prefix_suitable(url: str) -> bool {
+    re_is_match(HOTSTAR_PREFIX_VALID_URL, url)
+}
+
+// Mirrors HotStarIE._video_url(video_id, video_type) with the default slug "ignore_me".
+pub fn hotstar_prefix_video_url(video_id: str, video_type: Option<str>) -> str {
+    let root: str = match video_type {
+        .Some(t) => if t.len() > 0u64 { "$HOTSTAR_BASE_URL/$t" } else { HOTSTAR_BASE_URL.clone() },
+        .None => HOTSTAR_BASE_URL.clone(),
+    }
+    "$root/ignore_me/$video_id"
+}
+
+pub fn hotstar_prefix_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !hotstar_prefix_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(HOTSTAR_PREFIX_VALID_URL, url.clone(), "id") ?? ""
+    let video_type: Option<str> = re_text_named(HOTSTAR_PREFIX_VALID_URL, url.clone(), "type")
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let target_url: str = hotstar_prefix_video_url(video_id.clone(), video_type)
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url"))
+    info_set_str(mut info, "url", target_url)
+    info_set_str(mut info, "ie_key", "HotStar")
+    info_set_str(mut info, "id", video_id)
+    info
+}

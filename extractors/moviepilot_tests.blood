@@ -1,0 +1,38 @@
+namespace bdlp
+
+// Offline tests for the Moviepilot extractor (no fixture: the site answers 403 to yt-dlp).
+// Canned next.js data covers the pageProps parsing.
+
+test "moviepilot: URL matching" {
+    assert moviepilot_suitable("https://www.moviepilot.de/movies/interstellar-2/")
+    assert moviepilot_suitable("https://www.moviepilot.de/movies/interstellar-2/trailer")
+    assert moviepilot_suitable("https://www.moviepilot.de/movies/interstellar-2/kinoprogramm/berlin")
+    assert moviepilot_suitable("https://www.moviepilot.de/movies/queen-slim/trailer")
+    assert moviepilot_suitable("https://www.moviepilot.de/movies/muellers-buero/")
+    assert !moviepilot_suitable("https://example.com/movies/interstellar-2/")
+    assert !moviepilot_suitable("https://www.moviepilot.de/serien/foo/")
+}
+
+test "moviepilot: url_transparent result from canned next.js page" {
+    let html: str = "<html><head><script id=\"__NEXT_DATA__\" type=\"application/json\">{\"props\":{\"initialProps\":{\"pageProps\":{\"title\":\"Interstellar\",\"summary\":\"A team of explorers travel through a wormhole.\",\"video\":{\"remoteId\":\"x7xdpkk\"}}}}}</script></head><body></body></html>"
+    let info: Info = moviepilot_extract_from_html("https://www.moviepilot.de/movies/interstellar-2/", html)?
+    assert info.get_str("_type") == .Some("url_transparent")
+    assert info.get_str("ie_key") == .Some("Dailymotion")
+    assert info.get_str("display_id") == .Some("interstellar-2")
+    assert info.get_str("title") == .Some("Interstellar")
+    assert info.get_str("description") == .Some("A team of explorers travel through a wormhole.")
+    assert info.get_str("url") == .Some("https://www.dailymotion.com/video/x7xdpkk")
+    let html_bad: str = "<html><head></head><body></body></html>"
+    let failed: bool = try {
+        let _ = moviepilot_extract_from_html("https://www.moviepilot.de/movies/interstellar-2/", html_bad)?
+        false
+    } catch { DlpError { .. } => true }
+    assert failed
+}
+
+test "moviepilot: registry dispatch" {
+    match suitable_extractor("https://www.moviepilot.de/movies/interstellar-2/") {
+        .Some(d) => assert d.ie_key == "Moviepilot",
+        .None => assert false,
+    }
+}

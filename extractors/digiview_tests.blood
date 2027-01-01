@@ -1,0 +1,101 @@
+namespace bdlp
+
+// Offline tests for the Digiview extractor. The recuperer_video endpoint answers
+// HTTP 403 from this network (fixture capture failed), so these tests use canned
+// POST responses.
+
+priv const DG_URL: str = "https://ladigitale.dev/digiview/#/v/67a8e50aee2ec"
+
+priv fn dg_json() -> str {
+    "{\"videoId\":\"aqz-KE-bpKQ\",\"debut\":\"5\",\"fin\":10,\"description\":\"<p>Big Buck Bunny</p>\",\"titre\":\"Big Buck Bunny\",\"vignette\":\"https://i.ytimg.com/vi/aqz-KE-bpKQ/hqdefault.jpg\",\"vues\":\"1234\"}"
+}
+
+priv fn dg_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    if req.method != "POST" || req.url != DIGIVIEW_API_URL {
+        fail DlpError.make(.Download, "unexpected request in Digiview test: ${req.method} ${req.url}")
+    }
+    let body_text: str = match req.body {
+        .Some(b) => std.text.from_utf8_lossy(b.view_of()),
+        .None => "",
+    }
+    if !body_text.contains("id=67a8e50aee2ec") {
+        let nf: Vec<u8> = std.bytes.of_str("{\"error\":\"not found\"}")
+        return HttpResponse { status: 404u16, headers: [], body: nf, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    let body: Vec<u8> = std.bytes.of_str(dg_json())
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer DigiviewTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        dg_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = dg_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = dg_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by DigiviewTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by DigiviewTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by DigiviewTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "digiview: URL matching" {
+    assert digiview_suitable(DG_URL)
+    assert digiview_suitable("https://ladigitale.dev/digiview/#/v/67a8e51d0dd58")
+    assert !digiview_suitable("https://ladigitale.dev/digiview/#/v/XYZ")
+    assert !digiview_suitable("https://example.com/digiview/#/v/67a8e50aee2ec")
+}
+
+test "digiview: extract_from_json builds url_transparent result" {
+    let data: Json = parse_json_local(dg_json(), true, true)?
+    let info: Info = digiview_extract_from_json(DG_URL, data)?
+    assert info.get_str("_type") == .Some("url_transparent")
+    assert info.get_str("url") == .Some("https://www.youtube.com/watch?v=aqz-KE-bpKQ")
+    assert info.get_str("ie_key") == .Some("Youtube")
+    assert info.get_str("id") == .Some("67a8e50aee2ec")
+    assert info.get_i64("section_start") == .Some(5i64)
+    assert info.get_i64("section_end") == .Some(10i64)
+    assert info.get_str("description") == .Some("Big Buck Bunny")
+    assert info.get_str("title") == .Some("Big Buck Bunny")
+    assert info.get_str("thumbnail") == .Some("https://i.ytimg.com/vi/aqz-KE-bpKQ/hqdefault.jpg")
+    assert info.get_i64("view_count") == .Some(1234i64)
+    let minimal: Json = parse_json_local("{\"videoId\":\"aqz-KE-bpKQ\"}", true, true)?
+    let info2: Info = digiview_extract_from_json(DG_URL, minimal)?
+    assert info2.get_str("id") == .Some("67a8e50aee2ec")
+    assert info2.get("section_start") is .None
+    assert info2.get("title") is .None
+}
+
+test "digiview: extract via canned HTTP responses (POST)" {
+    provide { http.Client.Stub(.empty()), DigiviewTestHttp } {
+        let info: Info = digiview_extract(DG_URL)?
+        assert info.get_str("_type") == .Some("url_transparent")
+        assert info.get_str("url") == .Some("https://www.youtube.com/watch?v=aqz-KE-bpKQ")
+        assert info.get_i64("section_end") == .Some(10i64)
+    }
+}
+
+test "digiview: registry dispatch" {
+    match suitable_extractor(DG_URL) {
+        .Some(d) => assert d.ie_key == "Digiview",
+        .None => assert false,
+    }
+}

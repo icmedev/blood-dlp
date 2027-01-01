@@ -1,0 +1,131 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Libsyn" name="Libsyn" suitable="libsyn_suitable" extract="libsyn_extract" valid_url="(?P<mainurl>https?://html5-player\\.libsyn\\.com/embed/episode/id/(?P<id>[0-9]+))"
+//
+// Port of yt_dlp/extractor/libsyn.py (LibsynIE).
+// Upstream test: http://html5-player.libsyn.com/embed/episode/id/6385796/
+// Parses the embedded `var playlistItem = {...};` JSON block plus the episode/podcast titles.
+
+pub const LIBSYN_IE_KEY: str = "Libsyn"
+pub const LIBSYN_IE_NAME: str = "Libsyn"
+pub const LIBSYN_VALID_URL: str = "(?P<mainurl>https?://html5-player\\.libsyn\\.com/embed/episode/id/(?P<id>[0-9]+))"
+
+pub fn libsyn_suitable(url: str) -> bool {
+    re_is_match(LIBSYN_VALID_URL, url)
+}
+
+priv fn libsyn_trim_or_none(s: str) -> Option<str> {
+    let t: str = s.trim().clone()
+    if t.len() > 0u64 { .Some(t) } else { Option.None }
+}
+
+priv fn libsyn_json_text(data: Json, key: str) -> Option<str> {
+    match j_obj_get(data, key) {
+        .Some(Json.Str { v }) => .Some(v.clone()),
+        .Some(Json.Num { text, .. }) => .Some(text.clone()),
+        _ => Option.None,
+    }
+}
+
+// Pure extraction from the embedded player page HTML.
+pub fn libsyn_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let video_id: str = re_text_named(LIBSYN_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(LIBSYN_IE_KEY, LIBSYN_IE_NAME)
+    let json_block: str = match ie.search_regex("var\\s+playlistItem\\s*=\\s*(\\{.+?\\});", webpage.clone(), "JSON data block", Option.None, true)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract JSON data block"),
+    }
+    let data: Json = parse_json_local(json_block, true, true)?
+    let mut_title: Option<str> = match libsyn_json_text(data.clone(), "item_title") {
+        .Some(t) => if t.len() > 0u64 { .Some(t) } else { Option.None },
+        .None => Option.None,
+    }
+    let episode_title_raw: Option<str> = match mut_title {
+        .Some(t) => .Some(t),
+        .None => match get_element_by_class("episode-title", webpage.clone()) {
+            .Some(t) => if t.len() > 0u64 { .Some(t) } else { Option.None },
+            .None => match ie.search_regex("data-title=\"([^\"]+)\"", webpage.clone(), "episode title", Option.None, false)? {
+                .Some(t) => .Some(t),
+                .None => ie.search_regex("(?s)<title>(.+?)</title>", webpage.clone(), "episode title", Option.None, true)?,
+            },
+        },
+    }
+    let episode_title: str = match episode_title_raw {
+        .Some(t) => t.trim().clone(),
+        .None => "",
+    }
+    let podcast_raw: Option<str> = match ie.search_regex("<h3>([^<]+)</h3>", webpage.clone(), "podcast title", Option.None, false)? {
+        .Some(h) => if h.len() > 0u64 { .Some(h) } else { Option.None },
+        .None => Option.None,
+    }
+    let podcast_candidate: Option<str> = match podcast_raw {
+        .Some(h) => .Some(h),
+        .None => get_element_by_class("podcast-title", webpage.clone()),
+    }
+    let podcast_title: Option<str> = match podcast_candidate {
+        .Some(p) => libsyn_trim_or_none(clean_html_local(p)),
+        .None => Option.None,
+    }
+    let title: str = match podcast_title {
+        .Some(p) => "$p - $episode_title",
+        .None => episode_title.clone(),
+    }
+    let formats: Vec<Json> = []
+    let format_keys: Vec<(str, str)> = [("media_url_libsyn", "libsyn"), ("media_url", "main"), ("download_link", "download")]
+    for pair in format_keys {
+        match libsyn_json_text(data.clone(), pair.0.clone()) {
+            .Some(f_url) => if f_url.len() > 0u64 {
+                let f: Info = Info.new()
+                f.set("url", Json.str(f_url))
+                f.set("format_id", Json.str(pair.1.clone()))
+                formats.push(f.to_json())
+            },
+            .None => {},
+        }
+    }
+    let description_raw: Option<str> = ie.html_search_regex("<p\\s+id=\"info_text_body\">(.+?)</p>", webpage.clone(), "description", Option.None, false)?
+    let description: Option<str> = match description_raw {
+        .Some(d) => libsyn_trim_or_none(d.replace("\u{00A0}", " ")),
+        .None => Option.None,
+    }
+    let release_raw: Option<str> = match ie.search_regex("<div class=\"release_date\">Released: ([^<]+)<", webpage.clone(), "release date", Option.None, false)? {
+        .Some(r) => .Some(r),
+        .None => libsyn_json_text(data.clone(), "release_date"),
+    }
+    let upload_date: Option<str> = match release_raw {
+        .Some(r) => unified_strdate(r),
+        .None => Option.None,
+    }
+    let thumbnail: Option<str> = libsyn_json_text(data.clone(), "thumbnail_url")
+    let duration: Option<f64> = match j_obj_get(data.clone(), "duration") {
+        .Some(Json.Str { v }) => parse_duration_local(v),
+        .Some(Json.Num { text, .. }) => ec_parse_f64_opt(text),
+        _ => Option.None,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info_set_opt_str(mut info, "upload_date", upload_date)
+    info_set_opt_f64(mut info, "duration", duration)
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn libsyn_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !libsyn_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let mainurl: str = re_text_named(LIBSYN_VALID_URL, url.clone(), "mainurl") ?? ""
+    let video_id: str = re_text_named(LIBSYN_VALID_URL, url.clone(), "id") ?? ""
+    if mainurl.len() == 0u64 || video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(LIBSYN_IE_KEY, LIBSYN_IE_NAME)
+    let webpage: str = ie.download_webpage(mainurl.clone(), video_id, "webpage")?
+    libsyn_extract_from_html(mainurl, webpage)?
+}

@@ -1,0 +1,153 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="ZenPorn" name="ZenPorn" suitable="zenporn_suitable" extract="zenporn_extract" valid_url="https?://(?:www\\.)?zenporn\\.com/video/(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/zenporn.py (ZenPornIE).
+// Upstream test: https://zenporn.com/video/15627016/desi-bhabi-ki-chudai
+// The page embeds the media host and internal video id; metadata comes from the host's
+// /api/json/video/<lifetime>/<bucket path>.json and the file list from /api/videofile.php,
+// whose video_url is base64 with Cyrillic lookalike letters.
+
+pub const ZENPORN_IE_KEY: str = "ZenPorn"
+pub const ZENPORN_IE_NAME: str = "ZenPorn"
+pub const ZENPORN_VALID_URL: str = "https?://(?:www\\.)?zenporn\\.com/video/(?P<id>\\d+)"
+pub const ZENPORN_EMBED_RE: str = "https://(?P<ext_domain>[\\w.-]+\\.\\w{3})/embed/(?P<extr_id>\\d+)/"
+
+pub fn zenporn_suitable(url: str) -> bool {
+    re_is_match(ZENPORN_VALID_URL, url)
+}
+
+// Reverse-engineered bucket path: `'/'.join(str(int(extr_id) // i * i) for i in (1_000_000, 1_000, 1))`.
+pub fn zenporn_gen_info_url(ext_domain: str, extr_id: str, lifetime: i64) -> str {
+    let n: i64 = match ec_parse_i64_opt(extr_id.clone()) {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    let a: i64 = (n / 1000000i64) * 1000000i64
+    let b: i64 = (n / 1000i64) * 1000i64
+    "https://$ext_domain/api/json/video/$lifetime/$a/$b/$n.json"
+}
+
+// Translates the Cyrillic lookalikes back to base64 characters and decodes strictly.
+pub fn zenporn_decode_video_url(encoded_url: str) -> Option<str> {
+    let translated: str = encoded_url
+        .replace("А", "A")
+        .replace("В", "B")
+        .replace("С", "C")
+        .replace("Е", "E")
+        .replace("М", "M")
+        .replace(".", "+")
+        .replace(",", "/")
+        .replace("~", "=")
+    if translated.len() == 0u64 || translated.len() % 4u64 != 0u64 {
+        return Option.None
+    }
+    let seen_pad: bool = false
+    for i in 0..translated.len() {
+        let c: u8 = translated.byte(i)
+        let is_alpha: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        let is_digit: bool = c >= 48u8 && c <= 57u8
+        let is_sym: bool = c == 43u8 || c == 47u8
+        if c == 61u8 {
+            seen_pad = true
+        } else if seen_pad || !(is_alpha || is_digit || is_sym) {
+            return Option.None
+        }
+    }
+    let bytes: Vec<u8> = base64_decode_local(translated)
+    let decoded: str = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+    if decoded.len() == 0u64 {
+        return Option.None
+    }
+    Option.Some(decoded)
+}
+
+// Pure extraction from the video page; performs the API requests described above.
+pub fn zenporn_extract_from_html(display_id: str, webpage: str) -> Info needs { HttpClient } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(ZENPORN_IE_KEY, ZENPORN_IE_NAME)
+    let ext_domain: str = match re_text_named(ZENPORN_EMBED_RE, webpage.clone(), "ext_domain") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract embed info"),
+    }
+    let video_id: str = match re_text_named(ZENPORN_EMBED_RE, webpage.clone(), "extr_id") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract embed info"),
+    }
+
+    let info_url: str = zenporn_gen_info_url(ext_domain.clone(), video_id.clone(), 86400i64)
+    let info_json: Option<Json> = ie.download_json_opts(info_url, video_id.clone(), "JSON metadata", Option.None, false)?
+
+    let no_headers: Vec<(str, str)> = []
+    let video_query: Vec<(str, Option<str>)> = [("video_id".clone(), .Some(video_id.clone())), ("lifetime".clone(), .Some("8640000".clone()))]
+    let video_json: Json = match ie.download_json_full("https://$ext_domain/api/videofile.php", video_id.clone(), "Downloading video file JSON", Option.None, true, no_headers, video_query)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Failed to download video file JSON"),
+    }
+    let first: Json = j_at(video_json, 0u64)
+    let encoded_url: str = ec_jget_str(first.clone(), "video_url") ?? ""
+    let decoded_url: str = match zenporn_decode_video_url(encoded_url) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to decode the video url"),
+    }
+
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "display_id", display_id)
+    match ec_jget_str(first.clone(), "format") {
+        .Some(fmt) => if fmt.len() > 0u64 {
+            info_set_str(mut info, "ext", determine_ext_opt(fmt, .Some("mp4")) ?? "mp4")
+        },
+        .None => {},
+    }
+    info_set_str(mut info, "url", "https://$ext_domain$decoded_url")
+    info_set_int(mut info, "age_limit", 18i64)
+
+    match info_json {
+        .Some(ij) => match j_obj_get(ij, "video") {
+            .Some(v) => {
+                match ec_jget_str(v.clone(), "title") {
+                    .Some(t) => info_set_str(mut info, "title", t),
+                    .None => {},
+                }
+                match ec_jget_str(v.clone(), "description") {
+                    .Some(d) => info_set_str(mut info, "description", d),
+                    .None => {},
+                }
+                match url_or_none_local(ec_jget_str(v.clone(), "thumb")) {
+                    .Some(t) => info_set_str(mut info, "thumbnail", t),
+                    .None => {},
+                }
+                match ec_jget_str(v.clone(), "post_date") {
+                    .Some(raw) => match unified_strdate(raw) {
+                        .Some(d) => info_set_str(mut info, "upload_date", d),
+                        .None => {},
+                    },
+                    .None => {},
+                }
+                match j_obj_get(v.clone(), "user") {
+                    .Some(user) => match ec_jget_str(user, "username") {
+                        .Some(u) => info_set_str(mut info, "uploader", u),
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    info
+}
+
+pub fn zenporn_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !zenporn_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(ZENPORN_VALID_URL, url.clone(), "id") ?? ""
+    if display_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ZENPORN_IE_KEY, ZENPORN_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id.clone(), "webpage")?
+    zenporn_extract_from_html(display_id, webpage)?
+}

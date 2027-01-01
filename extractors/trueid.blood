@@ -1,0 +1,277 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="TrueID" name="TrueID" suitable="trueid_suitable" extract="trueid_extract" valid_url="https?://(?P<domain>vn\\.trueid\\.net|trueid\\.(?:id|ph))/(?:movie|series/[^/]+)/(?P<id>[^/?#&]+)"
+//
+// Port of yt_dlp/extractor/trueid.py (TrueIDIE).
+// Upstream test: https://trueid.id/movie/XYNlDOZZJzL6/pengabdi-setan/
+// trueid.id no longer resolves in DNS, so no fixture was captured.
+
+pub const TRUEID_IE_KEY: str = "TrueID"
+pub const TRUEID_IE_NAME: str = "TrueID"
+pub const TRUEID_VALID_URL: str = "https?://(?P<domain>vn\\.trueid\\.net|trueid\\.(?:id|ph))/(?:movie|series/[^/]+)/(?P<id>[^/?#&]+)"
+
+pub fn trueid_suitable(url: str) -> bool {
+    re_is_match(TRUEID_VALID_URL, url)
+}
+
+priv fn trueid_json_int(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { text, is_int } => if is_int { ec_parse_i64_opt(text) } else { match ec_parse_f64_opt(text) { .Some(f) => .Some(f.to_i64()), .None => Option.None } },
+        Json.Str { v } => ec_parse_i64_opt(v.clone()),
+        _ => Option.None,
+    }
+}
+
+pub fn trueid_age_limit(rate: Option<str>) -> Option<i64> {
+    let raw: str = match rate {
+        .Some(v) => v.clone(),
+        .None => return Option.None,
+    }
+    if raw == "PG" {
+        return .Some(7i64)
+    }
+    match parse_age_limit(.Some(raw)) {
+        .Some(v) => .Some(v.to_i64()),
+        .None => Option.None,
+    }
+}
+
+pub fn trueid_initial_data(webpage: str) -> Json fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(TRUEID_IE_KEY, TRUEID_IE_NAME)
+    let nextjs_res: Result<Json, DlpError> = try { ie.search_nextjs_data_opts(webpage, "", false, Option.None)? }
+    let nextjs: Json = match nextjs_res {
+        .Ok(v) => v,
+        .Err(_) => Json.Null,
+    }
+    match j_obj_get(nextjs, "props") {
+        .Some(props) => match j_obj_get(props, "pageProps") {
+            .Some(pp) => match j_obj_get(pp, "initialContentData") {
+                .Some(icd) => if ec_json_truthy(icd.clone()) { return icd },
+                .None => {},
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    let empty: Info = Info.new()
+    empty.to_json()
+}
+
+// Builds the metadata fields of the info dict from the page and its Next.js
+// `initialContentData` object. Formats and subtitles are added by `trueid_extract`.
+pub fn trueid_metadata_from_page(url: str, webpage: str, initial_data: Json) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(TRUEID_IE_KEY, TRUEID_IE_NAME)
+    let video_id: str = re_text_named(TRUEID_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    let title_opt: Option<str> = match ec_jget_str(initial_data.clone(), "title") {
+        .Some(t) => if t.len() > 0u64 { .Some(t) } else { Option.None },
+        .None => Option.None,
+    }
+    let title: str = match title_opt {
+        .Some(t) => t,
+        .None => {
+            let found: Option<str> = Option.None
+            for pat in ["Nonton (?P<name>.+) Gratis", "Xem (?P<name>.+) Miễn phí", "Watch (?P<name>.+) Free"] {
+                if found is .None {
+                    match ie.html_search_regex(pat, webpage.clone(), "title", Option.None, false)? {
+                        .Some(v) => found = .Some(v),
+                        .None => {},
+                    }
+                }
+            }
+            match found {
+                .Some(v) => v,
+                .None => fail DlpError.make(.Extractor, "Unable to extract title"),
+            }
+        },
+    }
+    info_set_str(mut info, "title", title)
+    match ec_jget_str(initial_data.clone(), "slug_title") {
+        .Some(v) => info_set_str(mut info, "display_id", v),
+        .None => {},
+    }
+    match ec_jget_str(initial_data.clone(), "synopsis") {
+        .Some(v) => info_set_str(mut info, "description", v),
+        .None => {},
+    }
+    match ec_jget_str(initial_data.clone(), "create_date") {
+        .Some(v) => match unified_timestamp_local(.Some(v)) {
+            .Some(ts) => info_set_int(mut info, "timestamp", ts),
+            .None => {},
+        },
+        .None => {},
+    }
+    match ec_jget_str(initial_data.clone(), "publish_date") {
+        .Some(v) => match unified_timestamp_local(.Some(v)) {
+            .Some(ts) => info_set_int(mut info, "release_timestamp", ts),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(initial_data.clone(), "release_year") {
+        .Some(v) => match trueid_json_int(v) {
+            .Some(y) => info_set_int(mut info, "release_year", y),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(initial_data.clone(), "article_category_details") {
+        .Some(Json.List { items }) => {
+            let categories: Vec<Json> = []
+            for cat in items {
+                match ec_jget_str(cat, "name") {
+                    .Some(name) => categories.push(Json.str(name)),
+                    .None => {},
+                }
+            }
+            if categories.len() > 0u64 {
+                info.set("categories", Json.list(categories))
+            }
+        },
+        _ => {},
+    }
+    let thumbnails: Vec<Json> = []
+    match j_obj_get(initial_data.clone(), "thumb_list") {
+        .Some(Json.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let thumb_url: Option<str> = match j_as_str(values[i].clone()) {
+                    .Some(u) => url_or_none_local(.Some(u)),
+                    .None => Option.None,
+                }
+                match thumb_url {
+                    .Some(u) => {
+                        let th: Info = Info.new()
+                        th.set("id", Json.str(keys[i].clone()))
+                        th.set("url", Json.str(u))
+                        thumbnails.push(th.to_json())
+                    },
+                    .None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    info.set("thumbnails", Json.list(thumbnails))
+    let rate: Option<str> = ec_jget_str(initial_data.clone(), "rate")
+    match trueid_age_limit(rate) {
+        .Some(a) => info_set_int(mut info, "age_limit", a),
+        .None => {},
+    }
+    let cast: Vec<Json> = []
+    for key in ["actor", "director"] {
+        match j_obj_get(initial_data.clone(), key.clone()) {
+            .Some(Json.List { items }) => {
+                for item in items {
+                    cast.push(item.clone())
+                }
+            },
+            _ => {},
+        }
+    }
+    if cast.len() > 0u64 {
+        info.set("cast", Json.list(cast))
+    }
+    match j_obj_get(initial_data.clone(), "count_views") {
+        .Some(v) => match trueid_json_int(v) {
+            .Some(n) => info_set_int(mut info, "view_count", n),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(initial_data.clone(), "count_likes") {
+        .Some(v) => match trueid_json_int(v) {
+            .Some(n) => info_set_int(mut info, "like_count", n),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(initial_data, "count_ratings") {
+        .Some(v) => match trueid_json_int(v) {
+            .Some(n) => info_set_int(mut info, "average_rating", n),
+            .None => {},
+        },
+        .None => {},
+    }
+    info
+}
+
+pub fn trueid_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !trueid_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let domain: str = re_text_named(TRUEID_VALID_URL, url.clone(), "domain") ?? ""
+    let video_id: str = re_text_named(TRUEID_VALID_URL, url.clone(), "id") ?? ""
+    if domain.len() == 0u64 || video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(TRUEID_IE_KEY, TRUEID_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id.clone(), "webpage")?
+    let initial_data: Json = trueid_initial_data(webpage.clone())?
+    let streamer_url: str = "https://${domain}/cmsPostProxy/contents/video/${video_id}/streamer?os=android"
+    let req: HttpRequest = HttpRequest.post(streamer_url.clone()).with_body([])
+    let fetched: Option<HttpResponse> = try { .Some(HttpClient.fetch(req)?) } catch { DlpError { .. } => Option.None }
+    let resp: HttpResponse = match fetched {
+        .Some(r) => r,
+        .None => fail DlpError.make(.Download, "Unable to download JSON metadata: $streamer_url"),
+    }
+    if resp.status < 200u16 || resp.status > 299u16 {
+        let body_text: str = std.text.from_utf8_lossy(resp.body.view_of())
+        let err_res: Result<Json, DlpError> = try { parse_json_local(body_text, true, true)? }
+        let err_json: Json = match err_res {
+            .Ok(v) => v,
+            .Err(_) => Json.Null,
+        }
+        let errmsg: str = match j_obj_get(err_json, "meta") {
+            .Some(m) => ec_jget_str(m, "message") ?? "",
+            .None => "",
+        }
+        if errmsg.len() == 0u64 {
+            fail DlpError.make(.Download, "HTTP Error ${resp.status}: $streamer_url")
+        }
+        if errmsg.contains("country") {
+            fail DlpError.make(.Geo, errmsg)
+        }
+        fail DlpError.make(.NoFormats, errmsg)
+    }
+    let stream_json: Json = parse_json_local(std.text.from_utf8_lossy(resp.body.view_of()), true, true)?
+    let stream_data: Json = j_obj_get(stream_json, "data") ?? Json.Null
+    let formats: Vec<Json> = []
+    let subtitles: Info = Info.new()
+    if ec_json_truthy(stream_data.clone()) {
+        let stream: Json = j_obj_get(stream_data, "stream") ?? Json.Null
+        let stream_url: str = match ec_jget_str(stream, "stream_url") {
+            .Some(u) => u,
+            .None => fail DlpError.make(.Extractor, "Unable to extract stream_url"),
+        }
+        let stream_ext: str = determine_ext_local(stream_url.clone())
+        if stream_ext == "m3u8" {
+            let no_headers: Vec<(str, str)> = []
+            let no_query: Vec<(str, Option<str>)> = []
+            let (fmts, subs) = ie.extract_m3u8_formats_and_subtitles_opts(stream_url, video_id.clone(), .Some("mp4"), "m3u8_native", Option.None, false, true, no_headers, no_query)?
+            for f in fmts {
+                formats.push(f.to_json())
+            }
+            subtitles = subs
+        } else if stream_ext == "mpd" {
+            let no_headers: Vec<(str, str)> = []
+            let no_query: Vec<(str, Option<str>)> = []
+            let (fmts, subs) = ie.extract_mpd_formats_and_subtitles_opts(stream_url, video_id.clone(), Option.None, true, no_headers, no_query)?
+            for f in fmts {
+                formats.push(f.to_json())
+            }
+            subtitles = subs
+        } else {
+            let f: Info = Info.new()
+            f.set("url", Json.str(stream_url))
+            formats.push(f.to_json())
+        }
+    }
+    let info: Info = trueid_metadata_from_page(url, webpage, initial_data)?
+    info.set("formats", Json.list(formats))
+    info.set("subtitles", subtitles.to_json())
+    info
+}

@@ -1,0 +1,209 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="AbcNews" name="abcnews" suitable="abcnews_suitable" extract="abcnews_extract" valid_url="https?://abcnews\\.go\\.com/(?:[^/]+/)+(?P<display_id>[0-9a-z-]+)/story\\?id=(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/abcnews.py (AbcNewsIE).
+// Upstream test: https://abcnews.go.com/Entertainment/peter-billingsley-child-actor-christmas-story-hollywood-power/story?id=51286501
+// Parses the page's `window['__abcnews__']` JSON and returns a playlist of the featured video,
+// inline videos (AbcNewsVideo `url` entries) and embedded iframes.
+
+pub const ABCNEWS_IE_KEY: str = "AbcNews"
+pub const ABCNEWS_IE_NAME: str = "abcnews"
+pub const ABCNEWS_VALID_URL: str = "https?://abcnews\\.go\\.com/(?:[^/]+/)+(?P<display_id>[0-9a-z-]+)/story\\?id=(?P<id>\\d+)"
+
+pub fn abcnews_suitable(url: str) -> bool {
+    re_is_match(ABCNEWS_VALID_URL, url)
+}
+
+pub fn abcnews_empty_object() -> Json {
+    Json.Object { keys: [], values: [] }
+}
+
+priv fn abcnews_or_empty(v: Option<Json>) -> Json {
+    match v {
+        .Some(x) => match x.clone() {
+            Json.Null => abcnews_empty_object(),
+            other => other,
+        },
+        .None => abcnews_empty_object(),
+    }
+}
+
+priv fn abcnews_truthy_opt(v: Option<Json>) -> Option<Json> {
+    match v {
+        .Some(x) => if ec_json_truthy(x.clone()) { .Some(x.clone()) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+pub fn abcnews_story_from_html(webpage: str) -> Json fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(ABCNEWS_IE_KEY, ABCNEWS_IE_NAME)
+    let data_text: str = ie.search_regex("window\\['__abcnews__'\\]\\s*=\\s*(\\{.+?\\});", webpage, "data", Option.None, true)? ?? ""
+    let data: Json = parse_json_local(data_text, true, true)?
+    let page: Json = match j_obj_get(data, "page") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract page data"),
+    }
+    let content: Json = match j_obj_get(page, "content") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract content data"),
+    }
+    let story_data: Json = match j_obj_get(content, "story") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract story data"),
+    }
+    let everscroll: Vec<Json> = match j_obj_get(story_data, "everscroll") {
+        .Some(v) => j_as_list(v) ?? [],
+        .None => [],
+    }
+    if everscroll.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract story data")
+    }
+    everscroll[0].clone()
+}
+
+priv fn abcnews_duration(v: Option<Json>) -> Option<f64> {
+    match v {
+        .Some(Json.Str { v: s }) => parse_duration_local(s),
+        .Some(Json.Num { text, .. }) => ec_parse_f64_opt(text),
+        _ => Option.None,
+    }
+}
+
+pub fn abcnews_extract_from_story(story_id: str, story: Json) -> Info {
+    let article_contents: Json = abcnews_or_empty(j_obj_get(story.clone(), "articleContents"))
+    let entries: Vec<Json> = []
+    let featured_video: Json = abcnews_or_empty(j_obj_get(story.clone(), "featuredVideo"))
+    let feed: Option<str> = match j_obj_get(featured_video.clone(), "video") {
+        .Some(v) => match j_obj_get(v, "feed") {
+            .Some(f) => j_as_str(f),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    match feed {
+        .Some(feed_url) => if feed_url.len() > 0u64 {
+            let e: Info = Info.new()
+            e.set("_type", Json.str("url"))
+            e.set("ie_key", Json.str("AbcNewsVideo"))
+            e.set("url", Json.str(feed_url.clone()))
+            match abcnews_truthy_opt(j_obj_get(featured_video.clone(), "id")) {
+                .Some(v) => e.set("id", v),
+                .None => {},
+            }
+            match abcnews_truthy_opt(j_obj_get(featured_video.clone(), "name")) {
+                .Some(v) => e.set("title", v),
+                .None => {},
+            }
+            match abcnews_truthy_opt(j_obj_get(featured_video.clone(), "images")) {
+                .Some(v) => e.set("thumbnail", v),
+                .None => {},
+            }
+            match abcnews_truthy_opt(j_obj_get(featured_video.clone(), "description")) {
+                .Some(v) => e.set("description", v),
+                .None => {},
+            }
+            match ec_jget_str(featured_video.clone(), "uploadDate") {
+                .Some(d) => match parse_iso8601_local(d) {
+                    .Some(ts) => e.set("timestamp", Json.int(ts)),
+                    .None => {},
+                },
+                .None => {},
+            }
+            match abcnews_duration(j_obj_get(featured_video.clone(), "duration")) {
+                .Some(d) => e.set("duration", jf64(d)),
+                .None => {},
+            }
+            entries.push(e.to_json())
+        },
+        .None => {},
+    }
+    let inlines: Vec<Json> = match j_obj_get(article_contents.clone(), "inlines") {
+        .Some(v) => match v {
+            Json.Null => [],
+            _ => j_as_list(v) ?? [],
+        },
+        .None => [],
+    }
+    for inline in inlines {
+        let inline_type: str = ec_jget_str(inline.clone(), "type") ?? ""
+        if inline_type == "iframe" {
+            let iframe_url: Option<str> = match j_obj_get(inline.clone(), "attrs") {
+                .Some(attrs) => match j_obj_get(attrs, "src") {
+                    .Some(s) => j_as_str(s),
+                    .None => Option.None,
+                },
+                .None => Option.None,
+            }
+            match iframe_url {
+                .Some(u) => if u.len() > 0u64 {
+                    let e: Info = Info.new()
+                    e.set("_type", Json.str("url"))
+                    e.set("url", Json.str(u))
+                    entries.push(e.to_json())
+                },
+                .None => {},
+            }
+        } else if inline_type == "video" {
+            let video_id: Option<str> = match abcnews_truthy_opt(j_obj_get(inline.clone(), "id")) {
+                .Some(Json.Str { v }) => .Some(v),
+                .Some(Json.Num { text, .. }) => .Some(text),
+                _ => Option.None,
+            }
+            match video_id {
+                .Some(vid) => {
+                    let e: Info = Info.new()
+                    e.set("_type", Json.str("url"))
+                    e.set("ie_key", Json.str("AbcNewsVideo"))
+                    e.set("id", Json.str(vid.clone()))
+                    e.set("url", Json.str("http://abcnews.go.com/video/embed?id=${vid}"))
+                    let thumb: Option<Json> = match abcnews_truthy_opt(j_obj_get(inline.clone(), "imgSrc")) {
+                        .Some(v) => .Some(v),
+                        .None => abcnews_truthy_opt(j_obj_get(inline.clone(), "imgDefault")),
+                    }
+                    match thumb {
+                        .Some(v) => e.set("thumbnail", v),
+                        .None => {},
+                    }
+                    match abcnews_truthy_opt(j_obj_get(inline.clone(), "description")) {
+                        .Some(v) => e.set("description", v),
+                        .None => {},
+                    }
+                    match abcnews_duration(j_obj_get(inline.clone(), "duration")) {
+                        .Some(d) => e.set("duration", jf64(d)),
+                        .None => {},
+                    }
+                    entries.push(e.to_json())
+                },
+                .None => {},
+            }
+        }
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", story_id)
+    match ec_jget_str(article_contents.clone(), "headline") {
+        .Some(h) => info_set_str(mut info, "title", h),
+        .None => {},
+    }
+    match ec_jget_str(article_contents.clone(), "subHead") {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => {},
+    }
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn abcnews_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !abcnews_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let story_id: str = re_text_named(ABCNEWS_VALID_URL, url.clone(), "id") ?? ""
+    if story_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ABCNEWS_IE_KEY, ABCNEWS_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), story_id.clone(), "webpage")?
+    let story: Json = abcnews_story_from_html(webpage)?
+    abcnews_extract_from_story(story_id, story)
+}

@@ -1,0 +1,130 @@
+namespace bdlp
+
+// Offline tests for the Slutload extractor (canned HTTP layer; the live host does not
+// resolve from this network, so no fixture replay dir was captured).
+
+priv const SLUTLOAD_URL: str = "http://www.slutload.com/video/virginie-baisee-en-cam/TD73btpBqSxc/"
+
+priv fn slutload_embed_html() -> str {
+    "<html><head><title>Virginie baisee en cam</title></head><body><div class=\"player\" data-video-url=\"https://cdn.slutload.com/media/TD73btpBqSxc/video.mp4\" data-video-preview=\"https://cdn.slutload.com/media/TD73btpBqSxc/thumb.jpg\"></div></body></html>"
+}
+
+priv fn slutload_page_html() -> str {
+    "<html><body><h1><strong>Virginie baisee en cam</strong></h1><video controls><source src=\"https://cdn.slutload.com/media/TD73btpBqSxc/video.mp4\" type=\"video/mp4\"></video></body></html>"
+}
+
+priv fn slutload_stub_response(req: HttpRequest) -> HttpResponse {
+    let url: str = req.url.clone()
+    let status: u16 = 200u16
+    let body_text: str = if url.contains("/embed_player/TD73btpBqSxc") {
+        slutload_embed_html()
+    } else if url.contains("/embed_player/NOEMBED") {
+        status = 404u16
+        "not found"
+    } else if url.contains("/video/_/NOEMBED/") {
+        slutload_page_html()
+    } else {
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: status, headers: [("content-type", "text/html; charset=utf-8")], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn slutload_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = slutload_stub_response(req)
+    r
+}
+
+layer SlutloadTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        slutload_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = slutload_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = slutload_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by SlutloadTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by SlutloadTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by SlutloadTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "slutload: URL matching" {
+    assert slutload_suitable(SLUTLOAD_URL)
+    assert slutload_suitable("http://mobile.slutload.com/video/masturbation-solo/fviFLmc6kzJ/")
+    assert slutload_suitable("http://www.slutload.com/embed_player/TD73btpBqSxc/")
+    assert slutload_suitable("http://www.slutload.com/watch/TD73btpBqSxc/Virginie-Baisee-En-Cam.html")
+    assert !slutload_suitable("https://example.com/video/x/TD73btpBqSxc/")
+}
+
+test "slutload: embed page parser" {
+    provide { std.sys.Host } {
+        let html: str = slutload_embed_html()
+        let parsed: Option<Info> = slutload_extract_from_embed_html("TD73btpBqSxc", html)?
+        match parsed {
+            .Some(info) => {
+                assert info.get_str("id") == .Some("TD73btpBqSxc")
+                assert info.get_str("url") == .Some("https://cdn.slutload.com/media/TD73btpBqSxc/video.mp4")
+                assert info.get_str("title") == .Some("Virginie baisee en cam")
+                assert info.get_str("thumbnail") == .Some("https://cdn.slutload.com/media/TD73btpBqSxc/thumb.jpg")
+                assert info.get_i64("age_limit") == .Some(18i64)
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "slutload: fallback page parser" {
+    provide { std.sys.Host } {
+        let html: str = slutload_page_html()
+        let info: Info = slutload_extract_from_html(SLUTLOAD_URL, "TD73btpBqSxc", html)?
+        assert info.get_str("id") == .Some("TD73btpBqSxc")
+        assert info.get_str("title") == .Some("Virginie baisee en cam")
+        assert info.get_i64("age_limit") == .Some(18i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() >= 1u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "slutload: extract via canned HTTP layer (embed page)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), SlutloadTestHttp } {
+        let info: Info = slutload_extract(SLUTLOAD_URL)?
+        assert info.get_str("id") == .Some("TD73btpBqSxc")
+        assert info.get_str("url") == .Some("https://cdn.slutload.com/media/TD73btpBqSxc/video.mp4")
+        assert info.get_str("title") == .Some("Virginie baisee en cam")
+    }
+}
+
+test "slutload: extract via canned HTTP layer (fallback when embed missing)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), SlutloadTestHttp } {
+        let info: Info = slutload_extract("http://www.slutload.com/watch/NOEMBED/x.html")?
+        assert info.get_str("id") == .Some("NOEMBED")
+        assert info.get_str("title") == .Some("Virginie baisee en cam")
+    }
+}
+
+test "slutload: registry dispatch" {
+    match suitable_extractor(SLUTLOAD_URL) {
+        .Some(d) => assert d.ie_key == "Slutload",
+        .None => assert false,
+    }
+}

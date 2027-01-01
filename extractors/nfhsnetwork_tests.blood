@@ -1,0 +1,60 @@
+namespace bdlp
+
+// Offline tests for the NFHSNetwork extractor (fixture: fixtures/extractors/nfhsnetwork/).
+
+test "nfhsnetwork: URL matching" {
+    assert nfhsnetwork_suitable("https://www.nfhsnetwork.com/events/wiaa-wi/9aa2f92f82")
+    assert nfhsnetwork_suitable("https://www.nfhsnetwork.com/events/rockford-high-school-rockford-mi/gamcf7e54cfbc")
+    assert nfhsnetwork_suitable("https://www.nfhsnetwork.com/events/nfhs-network-special-events/dd8de71d45")
+    assert nfhsnetwork_suitable("https://nfhsnetwork.com/events/limon-high-school-limon-co/evt4a30e3726c")
+    assert !nfhsnetwork_suitable("https://www.nfhsnetwork.com/schools/wiaa-wi")
+    assert !nfhsnetwork_suitable("https://example.com/events/wiaa-wi/9aa2f92f82")
+}
+
+test "nfhsnetwork: parser against captured fixture" {
+    provide { std.sys.Host } {
+        let webpage: str = std.sys.Fs.read_text("fixtures/extractors/nfhsnetwork/req-01.html")?
+        let data_text: str = std.sys.Fs.read_text("fixtures/extractors/nfhsnetwork/req-02.json")?
+        let data: Json = parse_json_local(data_text, true, true)?
+        let info: Info = nfhsnetwork_info_from_data("9aa2f92f82", webpage, data)?
+        assert info.get_str("id") == .Some("9aa2f92f82")
+        assert info.get_str("title") == .Some("Competitive Equity  - Invalid DateTime")
+        assert info.get_str("description") == .Some("Committee members discuss points of their research regarding a competitive equity plan")
+        assert info.get_str("uploader") == .Some("WIAA: Wisconsin Interscholastic Athletic Association")
+        assert info.get_str("uploader_id") == .Some("a49f7d1002")
+        assert info.get_str("uploader_url") == .Some("https://www.nfhsnetwork.com/associations/wiaa-wi")
+        assert info.get_str("location") == .Some("Stevens Point, Wisconsin")
+        assert info.get_i64("timestamp") == .Some(1421856000i64)
+        assert info.get_str("upload_date") == .Some("20150121")
+        assert info.get_bool("is_live") == .Some(false)
+    }
+}
+
+test "nfhsnetwork: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/nfhsnetwork") } {
+        let info: Info = nfhsnetwork_extract("https://www.nfhsnetwork.com/events/wiaa-wi/9aa2f92f82")?
+        assert info.get_str("id") == .Some("9aa2f92f82")
+        assert info.get_str("title") == .Some("Competitive Equity  - Invalid DateTime")
+        assert info.get_str("uploader") == .Some("WIAA: Wisconsin Interscholastic Athletic Association")
+        assert info.get_i64("timestamp") == .Some(1421856000i64)
+        assert info.get_str("upload_date") == .Some("20150121")
+        assert info.get_bool("is_live") == .Some(false)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("url") == .Some("https://cfhls.nfhsnetwork.com/121689/121689.m3u8")
+                assert f0.get_str("ext") == .Some("mp4")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "nfhsnetwork: registry dispatch" {
+    match suitable_extractor("https://www.nfhsnetwork.com/events/wiaa-wi/9aa2f92f82") {
+        .Some(d) => assert d.ie_key == "NFHSNetwork",
+        .None => assert false,
+    }
+}

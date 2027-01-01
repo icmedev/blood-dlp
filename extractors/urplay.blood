@@ -1,0 +1,103 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="URPlay" name="URPlay" suitable="urplay_suitable" extract="urplay_extract" valid_url="https?://(?:www\\.)?ur(?:play|skola)\\.se/(?:program|Produkter)/(?P<id>[0-9]+)"
+//
+// Port of yt_dlp/extractor/urplay.py (URPlayIE).
+// Upstream test: https://urplay.se/program/203704-ur-samtiden-livet-universum-och-rymdens-markliga-musik-om-vetenskap-kritiskt-tankande-och-motstand
+// media-api.urplay.se answers 403 "This video is available in Sweden." from this region
+// (the extractor is geo-restricted to SE), so no fixture was captured.
+
+pub const URPLAY_IE_KEY: str = "URPlay"
+pub const URPLAY_IE_NAME: str = "URPlay"
+pub const URPLAY_VALID_URL: str = "https?://(?:www\\.)?ur(?:play|skola)\\.se/(?:program|Produkter)/(?P<id>[0-9]+)"
+
+pub fn urplay_suitable(url: str) -> bool {
+    re_is_match(URPLAY_VALID_URL, url)
+}
+
+pub fn urplay_normalize_url(url: str) -> str {
+    url.replace("skola.se/Produkter", "play.se/program")
+}
+
+pub fn urplay_sources_hls(sources: Json) -> Option<str> {
+    match j_obj_get(sources, "sources") {
+        .Some(s) => ec_jget_str(s, "hls"),
+        .None => Option.None,
+    }
+}
+
+pub fn urplay_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !urplay_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(URPLAY_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let page_url: str = urplay_normalize_url(url.clone())
+    let ie: InfoExtractor = InfoExtractor.new(URPLAY_IE_KEY, URPLAY_IE_NAME)
+    let webpage_opt: Option<str> = ie.download_webpage_opts(page_url, video_id.clone(), "webpage", Option.None, false)?
+    let webpage: str = match webpage_opt {
+        .Some(w) => w,
+        .None => "",
+    }
+    let metadata_res: Result<Json, DlpError> = try { ie.search_json_ld_opts(webpage, video_id.clone(), .Some("VideoObject"), false)? }
+    let metadata: Json = match metadata_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            let empty: Info = Info.new()
+            empty.to_json()
+        },
+    }
+    let sources_url: str = "https://media-api.urplay.se/config-streaming/v1/urplay/sources/${video_id}"
+    let req: HttpRequest = HttpRequest.get(sources_url.clone())
+    let fetched: Option<HttpResponse> = try { .Some(HttpClient.fetch(req)?) } catch { DlpError { .. } => Option.None }
+    let resp: HttpResponse = match fetched {
+        .Some(r) => r,
+        .None => fail DlpError.make(.Download, "Unable to download JSON metadata: $sources_url"),
+    }
+    if resp.status == 403u16 {
+        let body_text: str = std.text.from_utf8_lossy(resp.body.view_of())
+        let body_res: Result<Json, DlpError> = try { parse_json_local(body_text, true, true)? }
+        let body_json: Json = match body_res {
+            .Ok(v) => v,
+            .Err(_) => Json.Null,
+        }
+        let message: str = std.text.ascii_lower_str(ec_jget_str(body_json, "message") ?? "")
+        if message.contains("sweden") {
+            ie.raise_geo_restricted("This video is available in Sweden.")?
+        }
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: $sources_url")
+    }
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: $sources_url")
+    }
+    let sources: Json = parse_json_local(std.text.from_utf8_lossy(resp.body.view_of()), true, true)?
+    let hls_url: str = match urplay_sources_hls(sources) {
+        .Some(u) => u,
+        .None => fail DlpError.make(.Extractor, "Unable to extract hls url"),
+    }
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let (formats, subtitles) = ie.extract_m3u8_formats_and_subtitles_opts(hls_url, video_id.clone(), .Some("mp4"), "m3u8_native", Option.None, false, true, no_headers, no_query)?
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    info.set("formats", Json.list(formats_json))
+    info.set("subtitles", subtitles.to_json())
+    match metadata {
+        Json.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if values[i] is Json.Null {
+                    continue
+                }
+                info.set(keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => {},
+    }
+    info
+}

@@ -1,0 +1,219 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="PolskieRadioAudition" name="polskieradio:audition" suitable="polskieradio_audition_suitable" extract="polskieradio_audition_extract" valid_url="https?://(?:[^/]+\\.)?polskieradio\\.pl/audycj[ae]/(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/polskieradio.py (PolskieRadioAuditionIE).
+// Upstream tests: https://jedynka.polskieradio.pl/audycje/5102
+//                 https://jedynka.polskieradio.pl/audycje/5769
+//                 https://trojka.polskieradio.pl/audycja/8906
+//                 https://trojka.polskieradio.pl/audycja/305
+// The next.js pages currently answer a static fallback shell with an empty pageProps object
+// (no episodes/articles data), so the capture produced an empty playlist; covered by
+// canned-HTTP tests. Pagination over the LP3 API is capped at POLSKIERADIO_AUDITION_MAX_PAGES.
+
+pub const POLSKIERADIO_AUDITION_IE_KEY: str = "PolskieRadioAudition"
+pub const POLSKIERADIO_AUDITION_IE_NAME: str = "polskieradio:audition"
+pub const POLSKIERADIO_AUDITION_URL_RE: str = "https?://(?:[^/]+\\.)?polskieradio\\.pl/audycj[ae]/(?P<id>\\d+)"
+pub const POLSKIERADIO_AUDITION_LP3_BASE: str = "https://lp3test.polskieradio.pl"
+pub const POLSKIERADIO_AUDITION_API_KEY: str = "9bf6c5a2-a7d0-4980-9ed7-a3f7291f2a81"
+pub const POLSKIERADIO_AUDITION_MAX_PAGES: u64 = 1000u64
+
+pub fn polskieradio_audition_suitable(url: str) -> bool {
+    re_is_match(POLSKIERADIO_AUDITION_URL_RE, url)
+}
+
+priv fn polskieradio_audition_scalar_str(v: Json) -> Option<str> {
+    match v {
+        Json.Str { v } => .Some(v.clone()),
+        Json.Num { text, .. } => .Some(text.clone()),
+        _ => Option.None,
+    }
+}
+
+priv fn polskieradio_audition_json_i64(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { .. } => j_as_i64(v),
+        Json.Str { v } => ec_parse_i64_opt(v),
+        _ => Option.None,
+    }
+}
+
+pub fn polskieradio_audition_page_props(nextjs_data: Json) -> Json {
+    let props: Json = match j_obj_get(nextjs_data, "props") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let page_props: Json = match j_obj_get(props, "pageProps") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    match j_obj_get(page_props.clone(), "data") {
+        .Some(d) => {
+            if j_is_null(d.clone()) { page_props } else { d }
+        },
+        .None => page_props,
+    }
+}
+
+pub fn polskieradio_audition_page_has_list(page_props: Json, keys: Vec<str>) -> bool {
+    for k in keys {
+        match j_obj_get(page_props.clone(), k.clone()) {
+            .Some(v) => {
+                if ec_json_truthy(v) {
+                    return true
+                }
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+pub fn polskieradio_audition_page_has_data(page: Json) -> bool {
+    match j_obj_get(page, "data") {
+        .Some(v) => ec_json_truthy(v),
+        .None => false,
+    }
+}
+
+pub fn polskieradio_audition_episode_entries(page: Json) -> Vec<Json> fails { DlpError } {
+    let out: Vec<Json> = []
+    for episode in ec_jget_list(page, "data") ?? [] {
+        let ep_id: Option<str> = polskieradio_audition_scalar_str(j_obj_get(episode.clone(), "id") ?? Json.Null)
+        let file: Option<str> = ec_jget_str(episode.clone(), "file")
+        if ep_id.is_none() || file.is_none() {
+            fail DlpError.make(.Extractor, "Unable to extract episode id or file")
+        }
+        let e: Info = Info.new()
+        info_set_str(mut e, "id", ep_id ?? "")
+        info_set_str(mut e, "url", file ?? "")
+        info_set_opt_str(mut e, "title", ec_jget_str(episode.clone(), "title"))
+        let duration: Option<i64> = match j_obj_get(episode.clone(), "duration") {
+            .Some(v) => polskieradio_audition_json_i64(v),
+            .None => Option.None,
+        }
+        info_set_opt_int(mut e, "duration", duration)
+        let ts: Option<i64> = match ec_jget_str(episode, "datePublic") {
+            .Some(s) => parse_iso8601_local(s),
+            .None => Option.None,
+        }
+        info_set_opt_int(mut e, "timestamp", ts)
+        out.push(e.to_json())
+    }
+    out
+}
+
+pub fn polskieradio_audition_article_entries(page: Json) -> Vec<Json> fails { DlpError } {
+    let out: Vec<Json> = []
+    for article in ec_jget_list(page, "data") ?? [] {
+        let article_id: Option<str> = polskieradio_audition_scalar_str(j_obj_get(article.clone(), "id") ?? Json.Null)
+        let article_url: Option<str> = ec_jget_str(article.clone(), "url")
+        if article_id.is_none() || article_url.is_none() {
+            fail DlpError.make(.Extractor, "Unable to extract article id or url")
+        }
+        let e: Info = Info.new()
+        e.set("_type", Json.str("url_transparent"))
+        info_set_str(mut e, "id", article_id ?? "")
+        info_set_str(mut e, "url", article_url ?? "")
+        info_set_opt_str(mut e, "title", ec_jget_str(article.clone(), "shortTitle"))
+        let description: Option<str> = match j_obj_get(article.clone(), "description") {
+            .Some(d) => ec_jget_str(d, "lead"),
+            .None => Option.None,
+        }
+        info_set_opt_str(mut e, "description", description)
+        let ts: Option<i64> = match ec_jget_str(article, "datePublic") {
+            .Some(s) => parse_iso8601_local(s),
+            .None => Option.None,
+        }
+        info_set_opt_int(mut e, "timestamp", ts)
+        out.push(e.to_json())
+    }
+    out
+}
+
+pub fn polskieradio_audition_build_playlist(url: str, page_props: Json, episode_pages: Vec<Json>, article_pages: Vec<Json>) -> Info fails { DlpError } {
+    let playlist_id: str = re_text_named(POLSKIERADIO_AUDITION_URL_RE, url.clone(), "id") ?? ""
+    if playlist_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let entries: Vec<Json> = []
+    for page in episode_pages {
+        for e in polskieradio_audition_episode_entries(page)? {
+            entries.push(e.clone())
+        }
+    }
+    for page in article_pages {
+        for e in polskieradio_audition_article_entries(page)? {
+            entries.push(e.clone())
+        }
+    }
+    let details: Json = match j_obj_get(page_props, "details") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let description: Option<str> = match j_obj_get(details.clone(), "description") {
+        .Some(d) => ec_jget_str(d, "lead"),
+        .None => Option.None,
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", playlist_id)
+    info_set_opt_str(mut info, "title", ec_jget_str(details.clone(), "name"))
+    info_set_opt_str(mut info, "description", description)
+    info_set_opt_str(mut info, "thumbnail", ec_jget_str(details, "photo"))
+    info.set("entries", Json.list(entries))
+    info
+}
+
+priv fn polskieradio_audition_call_lp3(ie: InfoExtractor, path: str, playlist_id: str, page_size: u64, skip: u64, note: str) -> Json needs { HttpClient } fails { DlpError } {
+    let api_url: str = "${POLSKIERADIO_AUDITION_LP3_BASE}/${path}"
+    let headers: Vec<(str, str)> = [("x-api-key", POLSKIERADIO_AUDITION_API_KEY)]
+    let query: Vec<(str, Option<str>)> = [
+        ("categoryId", .Some(playlist_id.clone())),
+        ("PageSize", .Some("${page_size}")),
+        ("skip", .Some("${skip}")),
+        ("format", .Some("400")),
+    ]
+    match ie.download_json_full(api_url, playlist_id, note, Option.None, true, headers, query)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download JSON metadata"),
+    }
+}
+
+pub fn polskieradio_audition_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !polskieradio_audition_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let playlist_id: str = re_text_named(POLSKIERADIO_AUDITION_URL_RE, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(POLSKIERADIO_AUDITION_IE_KEY, POLSKIERADIO_AUDITION_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), playlist_id.clone(), "webpage")?
+    let nextjs: Json = ie.search_nextjs_data(webpage, playlist_id.clone())?
+    let page_props: Json = polskieradio_audition_page_props(nextjs)
+    let has_episodes: bool = polskieradio_audition_page_has_list(page_props.clone(), ["episodes", "audios"])
+    let has_articles: bool = polskieradio_audition_page_has_list(page_props.clone(), ["articles"])
+    let episode_pages: Vec<Json> = []
+    if has_episodes {
+        let i: u64 = 0u64
+        while i < POLSKIERADIO_AUDITION_MAX_PAGES {
+            let page: Json = polskieradio_audition_call_lp3(ie, "AudioArticle/GetListByCategoryId", playlist_id.clone(), 10u64, i, "Downloading episode list page ${i + 1u64}")?
+            if !polskieradio_audition_page_has_data(page.clone()) {
+                break
+            }
+            episode_pages.push(page)
+            i += 1u64
+        }
+    }
+    let article_pages: Vec<Json> = []
+    if has_articles {
+        let i: u64 = 0u64
+        while i < POLSKIERADIO_AUDITION_MAX_PAGES {
+            let page: Json = polskieradio_audition_call_lp3(ie, "Article/GetListByCategoryId", playlist_id.clone(), 9u64, i, "Downloading article list page ${i + 1u64}")?
+            if !polskieradio_audition_page_has_data(page.clone()) {
+                break
+            }
+            article_pages.push(page)
+            i += 1u64
+        }
+    }
+    polskieradio_audition_build_playlist(url, page_props, episode_pages, article_pages)?
+}

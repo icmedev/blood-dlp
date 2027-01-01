@@ -1,0 +1,154 @@
+namespace bdlp
+
+// Offline tests for the Mzaalo extractor.
+// production.mzaalo.com resets connections from this network (the capture failed with
+// ConnectionResetError), so the API payload and HLS responses below are canned.
+
+priv const MZAALO_MOVIE_URL: str = "https://www.mzaalo.com/play/movie/c0958d9f-f90e-4503-a755-44358758921d/Jamun"
+priv const MZAALO_CLIP_URL: str = "https://www.mzaalo.com/play/clip/83cdbcb5-400a-42f1-a1d2-459053cfbda5/Manto-Ki-Kahaaniya"
+priv const MZAALO_MASTER_M3U8: str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n720p.m3u8\n"
+priv const MZAALO_MEDIA_M3U8: str = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+
+priv fn mzaalo_player_json() -> str {
+    "{\"data\":{\"streamURL\":\"https://cdn.mzaalo.com/stream/c0958d9f/master.m3u8\",\"subtitles\":{\"en\":\"https://cdn.mzaalo.com/subs/en.vtt\",\"hi\":\"https://cdn.mzaalo.com/subs/hi.vtt\",\"xx\":null},\"language\":\"HIN\",\"title\":\"Jamun\",\"description\":\"A movie about jamun\",\"duration\":\"5527.0\",\"maturity_rating\":\"13\",\"images\":[{\"url\":\"https://cdn.mzaalo.com/img/1.jpg\"},{\"url\":\"not a url\"},{\"url\":\"https://cdn.mzaalo.com/img/2.jpg\"}],\"genre\":[\"Drama\",\"Family\"]}}"
+}
+
+priv fn mzaalo_clip_json() -> str {
+    "{\"data\":{\"streamURL\":\"https://cdn.mzaalo.com/stream/83cdbcb5/master.m3u8\",\"language\":\"HIN\",\"title\":\"Manto Ki Kahaaniya\",\"description\":\"A clip\",\"duration\":1937.0,\"images\":[],\"genre\":[\"Drama\"]}}"
+}
+
+priv fn mzaalo_stub_response(req: HttpRequest) -> HttpResponse {
+    let url: str = req.url.clone()
+    let body_text: str = "{}"
+    if url.starts_with("https://production.mzaalo.com/platform/api/v2/player/details?assetType=MOVIE&assetId=c0958d9f-f90e-4503-a755-44358758921d") {
+        body_text = mzaalo_player_json()
+    } else if url.starts_with("https://production.mzaalo.com/platform/partner/streamurl?&assetId=83cdbcb5-400a-42f1-a1d2-459053cfbda5&getClipDetails=YES") {
+        body_text = mzaalo_clip_json()
+    } else if url == "https://cdn.mzaalo.com/stream/c0958d9f/master.m3u8" || url == "https://cdn.mzaalo.com/stream/83cdbcb5/master.m3u8" {
+        body_text = MZAALO_MASTER_M3U8.clone()
+    } else if url == "https://cdn.mzaalo.com/stream/c0958d9f/720p.m3u8" || url == "https://cdn.mzaalo.com/stream/83cdbcb5/720p.m3u8" {
+        body_text = MZAALO_MEDIA_M3U8.clone()
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+priv fn mzaalo_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let r: HttpResponse = mzaalo_stub_response(req)
+    r
+}
+
+layer MzaaloTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        mzaalo_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = mzaalo_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = mzaalo_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by MzaaloTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by MzaaloTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by MzaaloTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "mzaalo: URL matching" {
+    assert mzaalo_suitable(MZAALO_MOVIE_URL)
+    assert mzaalo_suitable("https://www.mzaalo.com/play/original/93d42b2b-f373-4c2d-bca4-997412cb069d/Modi-Season-2-CM-TO-PM/Episode-1:Decision,-Not-Promises")
+    assert mzaalo_suitable(MZAALO_CLIP_URL)
+    assert mzaalo_suitable("https://mzaalo.com/watch/MOVIE/389c892d-0b65-4019-bf73-d4edcb1c014f/Chalo-Dilli")
+    assert !mzaalo_suitable("https://www.mzaalo.com/play/movie/")
+    assert !mzaalo_suitable("https://example.com/play/movie/c0958d9f-f90e-4503-a755-44358758921d/Jamun")
+    assert mzaalo_api_path("abc", "movie") == "api/v2/player/details?assetType=MOVIE&assetId=abc"
+    assert mzaalo_api_path("abc", "clip") == "partner/streamurl?&assetId=abc&getClipDetails=YES"
+}
+
+test "mzaalo: metadata parser against canned payload" {
+    let payload: Json = parse_json_local(mzaalo_player_json(), true, true)?
+    let data: Json = j_obj_get(payload, "data") ?? Json.Null
+    let info: Info = mzaalo_metadata_from_data("c0958d9f-f90e-4503-a755-44358758921d", data)
+    assert info.get_str("id") == .Some("c0958d9f-f90e-4503-a755-44358758921d")
+    assert info.get_str("title") == .Some("Jamun")
+    assert info.get_str("description") == .Some("A movie about jamun")
+    assert info.get_f64("duration") == .Some(5527.0)
+    assert info.get_i64("age_limit") == .Some(13i64)
+    match info.get("categories") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            assert j_as_str(items[0].clone()) == .Some("Drama")
+            assert j_as_str(items[1].clone()) == .Some("Family")
+        },
+        _ => assert false,
+    }
+    match info.get("thumbnails") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            let t0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            assert t0.get_str("url") == .Some("https://cdn.mzaalo.com/img/1.jpg")
+            let t1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+            assert t1.get_str("url") == .Some("https://cdn.mzaalo.com/img/2.jpg")
+        },
+        _ => assert false,
+    }
+    match info.get("subtitles") {
+        .Some(Json.Object { keys, .. }) => {
+            assert keys.len() == 2u64
+            assert keys.contains("en")
+            assert keys.contains("hi")
+        },
+        _ => assert false,
+    }
+}
+
+test "mzaalo: extract via canned HTTP" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), MzaaloTestHttp } {
+        let info: Info = mzaalo_extract(MZAALO_MOVIE_URL)?
+        assert info.get_str("id") == .Some("c0958d9f-f90e-4503-a755-44358758921d")
+        assert info.get_str("title") == .Some("Jamun")
+        assert info.get_f64("duration") == .Some(5527.0)
+        assert info.get_i64("age_limit") == .Some(13i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("url") == .Some("https://cdn.mzaalo.com/stream/c0958d9f/720p.m3u8")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_str("language") == .Some("hin")
+            },
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, .. }) => assert keys.contains("en") && keys.contains("hi"),
+            _ => assert false,
+        }
+
+        let clip: Info = mzaalo_extract(MZAALO_CLIP_URL)?
+        assert clip.get_str("id") == .Some("83cdbcb5-400a-42f1-a1d2-459053cfbda5")
+        assert clip.get_str("title") == .Some("Manto Ki Kahaaniya")
+        assert clip.get_f64("duration") == .Some(1937.0)
+    }
+}
+
+test "mzaalo: registry dispatch" {
+    match suitable_extractor(MZAALO_MOVIE_URL) {
+        .Some(d) => assert d.ie_key == "Mzaalo",
+        .None => assert false,
+    }
+}

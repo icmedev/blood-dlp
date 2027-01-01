@@ -1,0 +1,79 @@
+namespace bdlp
+
+// Offline tests for the MedalTV extractor (fixture: fixtures/extractors/medaltv/).
+
+test "medaltv: URL matching" {
+    assert medaltv_suitable("https://medal.tv/games/valorant/clips/jTBFnLKdLy15K")
+    assert medaltv_suitable("https://www.medal.tv/games/cod-cold-war/clips/2um24TWdty0NA")
+    assert medaltv_suitable("https://medal.tv/games/valorant/clips/37rMeFpryCC-9")
+    assert !medaltv_suitable("https://medal.tv/games/valorant/clips/")
+    assert !medaltv_suitable("https://example.com/games/valorant/clips/jTBFnLKdLy15K")
+}
+
+test "medaltv: metadata parser against captured fixture" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/medaltv/req-01.json")?
+        let data: Json = parse_json_local(text, true, true)?
+        let info: Info = medaltv_metadata_from_json("jTBFnLKdLy15K", data)
+        assert info.get_str("id") == .Some("jTBFnLKdLy15K")
+        assert info.get_str("title") == .Some("Mornu's clutch")
+        assert info.get_str("description") == .Some("")
+        assert info.get_i64("timestamp") == .Some(1651628243i64)
+        assert info.get_i64("duration") == .Some(13i64)
+        assert info.get_i64("view_count") == .Some(75808i64)
+        assert info.get_i64("like_count") == .Some(2716i64)
+        assert info.get_i64("comment_count") == .Some(33i64)
+        assert info.get_str("uploader") == .Some("aciel")
+        assert info.get_str("uploader_id") == .Some("19335460")
+        assert info.get_str("uploader_url") == .Some("https://medal.tv/users/19335460")
+        match info.get("tags") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 5u64
+                assert j_as_str(items[0].clone()) == .Some("headshot")
+                assert j_as_str(items[4].clone()) == .Some("mornu")
+            },
+            _ => assert false,
+        }
+        match info.get_str("thumbnail") {
+            .Some(t) => assert t.starts_with("https://cdn.medal.tv/ugcp/content-thumbnail/RX9UI0q6JTe7_t6QvoTipw-0.jpg"),
+            .None => assert false,
+        }
+    }
+}
+
+test "medaltv: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/medaltv") } {
+        let info: Info = medaltv_extract("https://medal.tv/games/valorant/clips/jTBFnLKdLy15K")?
+        assert info.get_str("id") == .Some("jTBFnLKdLy15K")
+        assert info.get_str("title") == .Some("Mornu's clutch")
+        assert info.get_str("uploader") == .Some("aciel")
+        assert info.get_i64("timestamp") == .Some(1651628243i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 6u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("hls-1989")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_i64("height") == .Some(540i64)
+                let f3: Info = Info.from_json(items[3].clone()) ?? Info.new()
+                assert f3.get_str("format_id") == .Some("hls-777")
+                assert f3.get_i64("height") == .Some(240i64)
+                let f5: Info = Info.from_json(items[5].clone()) ?? Info.new()
+                assert f5.get_str("format_id") == .Some("http-source")
+                assert f5.get_i64("quality") == .Some(1i64)
+                match f5.get_str("url") {
+                    .Some(u) => assert u.starts_with("https://cdn.medal.tv/mediap/WstUs58Q6H8J.mp4"),
+                    .None => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "medaltv: registry dispatch" {
+    match suitable_extractor("https://medal.tv/games/valorant/clips/jTBFnLKdLy15K") {
+        .Some(d) => assert d.ie_key == "MedalTV",
+        .None => assert false,
+    }
+}

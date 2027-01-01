@@ -1,0 +1,87 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Slutload" name="Slutload" suitable="slutload_suitable" extract="slutload_extract" valid_url="https?://(?:\\w+\\.)?slutload\\.com/(?:video/[^/]+|embed_player|watch)/(?P<id>[^/]+)"
+//
+// Port of yt_dlp/extractor/slutload.py (SlutloadIE).
+// Upstream test: http://www.slutload.com/video/virginie-baisee-en-cam/TD73btpBqSxc/
+// The host does not resolve from this network; covered by canned-HTTP tests.
+// Regex note: the backreferenced attribute pattern `data-video-<what>=(["'])((?:(?!\1).)+)\1`
+// became `data-video-<what>=["']([^"']+)["']`.
+
+pub const SLUTLOAD_IE_KEY: str = "Slutload"
+pub const SLUTLOAD_IE_NAME: str = "Slutload"
+pub const SLUTLOAD_VALID_URL: str = "https?://(?:\\w+\\.)?slutload\\.com/(?:video/[^/]+|embed_player|watch)/(?P<id>[^/]+)"
+
+pub fn slutload_suitable(url: str) -> bool {
+    re_is_match(SLUTLOAD_VALID_URL, url)
+}
+
+pub fn slutload_embed_attr(embed_page: str, what: str) -> Option<str> {
+    let pat: str = "data-video-${what}=[\"']([^\"']+)[\"']"
+    match re_text_idx(pat, embed_page, 1u64) {
+        .Some(v) => .Some(clean_html_local(v)),
+        .None => Option.None,
+    }
+}
+
+// Pure parser for the embed player page; returns None when no media URL is present.
+pub fn slutload_extract_from_embed_html(video_id: str, embed_page: str) -> Option<Info> fails { DlpError } {
+    let video_url: str = match slutload_embed_attr(embed_page.clone(), "url") {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if video_url.len() == 0u64 {
+        return Option.None
+    }
+    let ie: InfoExtractor = InfoExtractor.new(SLUTLOAD_IE_KEY, SLUTLOAD_IE_NAME)
+    let title: Option<str> = ie.html_search_regex("<title>([^<]+)", embed_page.clone(), "title", Option.Some(video_id.clone()), false)?
+    let thumbnail: Option<str> = slutload_embed_attr(embed_page, "preview")
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "url", video_url)
+    info_set_opt_str(mut info, "title", title)
+    info_set_opt_str(mut info, "thumbnail", thumbnail)
+    info_set_int(mut info, "age_limit", 18i64)
+    .Some(info)
+}
+
+// Pure parser for the fallback video page (HTML5 media tags).
+pub fn slutload_extract_from_html(url: str, video_id: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(SLUTLOAD_IE_KEY, SLUTLOAD_IE_NAME)
+    let raw_title: str = match ie.html_search_regex("<h1><strong>([^<]+)</strong>", webpage.clone(), "title", Option.None, true)? {
+        .Some(t) => t,
+        .None => fail DlpError.make(.Extractor, "Unable to extract title"),
+    }
+    let title: str = raw_title.trim()
+    let entries: Vec<Info> = ie.parse_html5_media_entries(url, webpage, video_id.clone())?
+    if entries.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to extract media entries")
+    }
+    let info: Info = entries[0].clone()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    info_set_int(mut info, "age_limit", 18i64)
+    info
+}
+
+pub fn slutload_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !slutload_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(SLUTLOAD_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(SLUTLOAD_IE_KEY, SLUTLOAD_IE_NAME)
+    let embed_url: str = "http://www.slutload.com/embed_player/${video_id}"
+    let embed_page: Option<str> = ie.download_webpage_opts(embed_url, video_id.clone(), "Downloading embed page", Option.None, false)?
+    match embed_page {
+        .Some(page) => {
+            match slutload_extract_from_embed_html(video_id.clone(), page)? {
+                .Some(info) => return info,
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let page_url: str = "http://www.slutload.com/video/_/${video_id}/"
+    let webpage: str = ie.download_webpage(page_url, video_id.clone(), "webpage")?
+    slutload_extract_from_html(url, video_id, webpage)?
+}

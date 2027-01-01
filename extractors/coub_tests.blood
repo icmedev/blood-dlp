@@ -1,0 +1,106 @@
+namespace bdlp
+
+// Offline tests for the Coub extractor (fixture: fixtures/extractors/coub/).
+
+priv const COUB_URL: str = "http://coub.com/view/5u5n1"
+
+test "coub: URL matching" {
+    assert coub_suitable(COUB_URL)
+    assert coub_suitable("http://c-cdn.coub.com/fb-player.swf?bot_type=vk&coubID=7w5a4")
+    assert coub_suitable("coub:5u5n1")
+    assert coub_suitable("http://coub.com/view/237d5l5h")
+    assert coub_suitable("https://coub.com/embed/5u5n1")
+    assert !coub_suitable("https://coub.com/")
+    assert !coub_suitable("https://example.com/view/5u5n1")
+}
+
+test "coub: extract_from_json against captured fixture" {
+    provide { std.sys.Host } {
+        let raw: str = std.sys.Fs.read_text("fixtures/extractors/coub/req-02.json")?
+        let coub: Json = parse_json_local(raw, true, true)?
+        let info: Info = coub_extract_from_json(COUB_URL, "5u5n1", coub)?
+        assert info.get_str("id") == .Some("5u5n1")
+        assert info.get_str("title") == .Some("The Matrix Moonwalk")
+        assert info.get_str("thumbnail") == .Some("https://attachments-cdn-s.coub.com/coub_storage/coub/simple/cw_image/64ddbf43564/35c05608fe9451df6bcc3/1428527937_00015.jpg")
+        assert info.get_i64("timestamp") == .Some(1428527772i64)
+        assert info.get_str("uploader") == .Some("Artem Loskutnikov")
+        assert info.get_str("uploader_id") == .Some("artyom.loskutnikov")
+        assert info.get_i64("view_count") == .Some(2948514i64)
+        assert info.get_i64("like_count") == .Some(15503i64)
+        assert info.get_i64("repost_count") == .Some(4597i64)
+        assert info.get_i64("age_limit") == .Some(0i64)
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 4.59 && d < 4.61,
+            .None => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 4u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("html5-video-high")
+                assert f0.get_str("acodec") == .Some("none")
+                assert f0.get_i64("quality") == .Some(2i64)
+                assert f0.get_i64("source_preference") == .Some(2i64)
+                assert f0.get_i64("filesize") == .Some(1838688i64)
+                let f3: Info = Info.from_json(items[3].clone()) ?? Info.new()
+                assert f3.get_str("format_id") == .Some("html5-audio-med")
+                assert f3.get_str("vcodec") == .Some("none")
+                assert f3.get_i64("quality") == .Some(1i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "coub: error payload raises Coub said message" {
+    provide { std.sys.Host } {
+        let raw: str = "{\"error\":\"Coub not found\"}"
+        let coub: Json = parse_json_local(raw, true, true)?
+        let failed: bool = try {
+            let _ = coub_extract_from_json(COUB_URL, "5u5n1", coub)?
+            false
+        } catch {
+            DlpError { kind: .Extractor, msg: _ } => true,
+            DlpError { .. } => false,
+        }
+        assert failed
+    }
+}
+
+test "coub: iphone and mobile formats are appended" {
+    provide { std.sys.Host } {
+        let raw: str = "{\"title\":\"T\",\"file_versions\":{\"iphone\":{\"url\":\"https://cdn.example/iphone.mp4\"},\"mobile\":{\"audio_url\":\"https://cdn.example/mobile.mp3\"}},\"age_restricted\":true,\"published_at\":null,\"created_at\":\"2015-04-08T21:16:12Z\"}"
+        let coub: Json = parse_json_local(raw, true, true)?
+        let info: Info = coub_extract_from_json(COUB_URL, "5u5n1", coub)?
+        assert info.get_i64("age_limit") == .Some(18i64)
+        assert info.get_i64("timestamp") == .Some(1428527772i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("iphone")
+                assert f0.get_i64("source_preference") == .Some(1i64)
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                assert f1.get_str("format_id") == .Some("mobile-audio")
+                assert f1.get_i64("source_preference") == .Some(0i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "coub: extract via fixture replay layer and registry dispatch" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/coub") } {
+        let info: Info = coub_extract(COUB_URL)?
+        assert info.get_str("id") == .Some("5u5n1")
+        assert info.get_str("title") == .Some("The Matrix Moonwalk")
+        match info.get("formats") {
+            .Some(Json.List { items }) => assert items.len() == 4u64,
+            _ => assert false,
+        }
+        match suitable_extractor(COUB_URL) {
+            .Some(d) => assert d.ie_key == "Coub",
+            .None => assert false,
+        }
+    }
+}

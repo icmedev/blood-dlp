@@ -1,0 +1,79 @@
+namespace bdlp
+
+// Offline tests for the DVTV extractor (fixture: fixtures/extractors/dvtv/).
+
+priv const DVTV_URL: str = "http://video.aktualne.cz/dvtv/vondra-o-ceskem-stoleti-pri-pohledu-na-havla-mi-bylo-trapne/r~e5efe9ca855511e4833a0025900fea04/"
+
+test "dvtv: URL matching" {
+    assert dvtv_suitable(DVTV_URL)
+    assert dvtv_suitable("http://video.aktualne.cz/dvtv/dvtv-16-12-2014-utok-talibanu-boj-o-kliniku-uprchlici/r~973eb3bc854e11e498be002590604f2e/")
+    assert dvtv_suitable("https://video.aktualne.cz/dvtv/zeman-si-jen-leci-mindraky-sobotku-nenavidi-a-babis-se-mu-te/r~960cdb3a365a11e7a83b0025900fea04/")
+    assert dvtv_suitable("https://video.aktualne.cz/v-cechach-poprve-zazni-zelenkova-zrestaurovana-mse/r~45b4b00483ec11e4883b002590604f2e/")
+    assert !dvtv_suitable("https://example.com/dvtv/vondra/r~e5efe9ca855511e4833a0025900fea04/")
+    assert !dvtv_suitable("https://video.aktualne.cz/dvtv/short/r~1234/")
+}
+
+test "dvtv: parser against captured fixture" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/dvtv") } {
+        let html: str = std.sys.Fs.read_text("fixtures/extractors/dvtv/req-04.html")?
+        let item: str = re_first_group("(?s)BBXPlayer\\.setup\\((.+?)\\);", html) ?? ""
+        assert item.len() > 100u64
+        let info: Info = dvtv_parse_video_metadata(item, "e5efe9ca855511e4833a0025900fea04", .Some(1418792400i64))?
+        assert info.get_str("id") == .Some("dc0768de855511e49e4b0025900fea04")
+        assert info.get_str("title") == .Some("Vondra o Českém století: Při pohledu na Havla mi bylo trapně")
+        assert info.get_i64("duration") == .Some(1484i64)
+        assert info.get_i64("timestamp") == .Some(1418792400i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("http-mp4-720p")
+                assert f0.get_i64("height") == .Some(720i64)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "dvtv: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/dvtv") } {
+        let info: Info = dvtv_extract(DVTV_URL)?
+        assert info.get_str("id") == .Some("dc0768de855511e49e4b0025900fea04")
+        assert info.get_str("title") == .Some("Vondra o Českém století: Při pohledu na Havla mi bylo trapně")
+        assert info.get_i64("duration") == .Some(1484i64)
+        assert info.get_i64("timestamp") == .Some(1418792400i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 3u64
+                let found_180: bool = false
+                let found_720: bool = false
+                for item in items {
+                    let f: Info = Info.from_json(item.clone()) ?? Info.new()
+                    let fid: str = f.get_str("format_id") ?? ""
+                    if fid == "http-mp4-180p" {
+                        assert f.get_i64("height") == .Some(180i64)
+                        found_180 = true
+                    }
+                    if fid == "http-mp4-720p" {
+                        assert f.get_i64("height") == .Some(720i64)
+                        found_720 = true
+                    }
+                }
+                assert found_180
+                assert found_720
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "dvtv: registry dispatch" {
+    match suitable_extractor(DVTV_URL) {
+        .Some(d) => assert d.ie_key == "DVTV",
+        .None => assert false,
+    }
+    match suitable_extractor("https://example.com/watch?v=1") {
+        .Some(d) => assert d.ie_key != "DVTV",
+        .None => assert true,
+    }
+}

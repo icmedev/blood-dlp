@@ -1,0 +1,52 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="EpiconSeries" name="EpiconSeries" suitable="epicon_series_suitable" extract="epicon_series_extract" valid_url="https?://(?:www\\.)?epicon\\.in/tv-shows/(?P<id>[^/?#]+)"
+//
+// Port of yt_dlp/extractor/epicon.py (EpiconSeriesIE).
+// Upstream test: https://www.epicon.in/tv-shows/eco-india-english
+// The upstream `(?!.*season)` lookahead is enforced in `epicon_series_suitable`.
+// Series pages list episodes through `ct-tray-url="tv-shows/<id>/..."` attributes.
+
+pub const EPICON_SERIES_IE_KEY: str = "EpiconSeries"
+pub const EPICON_SERIES_IE_NAME: str = "EpiconSeries"
+pub const EPICON_SERIES_VALID_URL: str = "https?://(?:www\\.)?epicon\\.in/tv-shows/(?P<id>[^/?#]+)"
+
+pub fn epicon_series_suitable(url: str) -> bool {
+    if !re_is_match(EPICON_SERIES_VALID_URL, url.clone()) {
+        return false
+    }
+    !url.contains("season")
+}
+
+// Pure extraction from the series page HTML.
+pub fn epicon_series_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let playlist_id: str = re_text_named(EPICON_SERIES_VALID_URL, url.clone(), "id") ?? ""
+    if playlist_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let pattern: str = "ct-tray-url=\"(tv-shows/$playlist_id/[^\"]+)"
+    let episodes: Vec<str> = re_find_all_group1(pattern, webpage.clone())
+    let entries: Vec<Json> = []
+    for episode in episodes {
+        let e: Info = Info.new()
+        e.set("_type", Json.str("url"))
+        e.set("url", Json.str("https://www.epicon.in/$episode"))
+        e.set("ie_key", Json.str("Epicon"))
+        entries.push(e.to_json())
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", playlist_id)
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn epicon_series_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !epicon_series_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let playlist_id: str = re_text_named(EPICON_SERIES_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(EPICON_SERIES_IE_KEY, EPICON_SERIES_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), playlist_id, "webpage")?
+    epicon_series_extract_from_html(url, webpage)?
+}

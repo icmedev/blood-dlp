@@ -1,0 +1,80 @@
+namespace bdlp
+
+// Offline tests for the RTVS extractor (fixture: fixtures/extractors/rtvs/).
+
+priv const RTVS_URL: str = "http://www.rtvs.sk/radio/archiv/11224/414872"
+
+priv fn rtvs_fixture_html() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/rtvs/req-02.html")?
+}
+
+priv fn rtvs_fixture_iframe() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/rtvs/req-03.html")?
+}
+
+priv fn rtvs_fixture_json() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/extractors/rtvs/req-04.json")?
+}
+
+test "rtvs: URL matching" {
+    assert rtvs_suitable(RTVS_URL)
+    assert rtvs_suitable("http://www.rtvs.sk/televizia/archiv/8249/63118")
+    assert rtvs_suitable("https://www.rtvs.sk/televizia/archiv/18083?utm_source=web&utm_medium=rozcestnik&utm_campaign=Robin")
+    assert rtvs_suitable("https://www.stvr.sk/radio/archiv/11224/414872")
+    assert rtvs_suitable("https://stvr.sk/radio/archiv/11224/414872/")
+    assert !rtvs_suitable("https://www.rtvs.sk/radio/archiv/abc")
+    assert !rtvs_suitable("https://example.com/radio/archiv/11224/414872")
+}
+
+test "rtvs: iframe and json URL parsing against captured fixture" {
+    provide { std.sys.Host } {
+        let page: str = rtvs_fixture_html()?
+        let iframe_id: str = rtvs_iframe_id(page.clone()) ?? ""
+        assert iframe_id == "135331"
+        let iframe_url: str = rtvs_iframe_url(page, iframe_id.clone()) ?? ""
+        assert iframe_url == "https://www.stvr.sk/embed/radio/archive/11224/414872?embed_page_category=archiv%3B"
+        let iframe_html: str = rtvs_fixture_iframe()?
+        let json_url: str = rtvs_json_url(iframe_html) ?? ""
+        assert json_url == "https://www.stvr.sk/json/audio5f.json?id=135331&&b=mozilla&p=win&v=97&f=0&d=1"
+    }
+}
+
+test "rtvs: audio json parser" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/rtvs") } {
+        let raw: str = rtvs_fixture_json()?
+        let data: Json = parse_json_local(raw, true, true)?
+        let info: Info = rtvs_extract_from_data(RTVS_URL, "135331", data)?
+        assert info.get_str("id") == .Some("414872")
+        assert info.get_str("display_id") == .Some("135331")
+        assert info.get_str("title") == .Some("Ostrov pokladov 1 časť.mp3")
+        assert info.get_f64("duration") == .Some(2854.0)
+        assert info.get_str("thumbnail") == .Some("https://www.stvr.sk/media/a501/image/file/2/1548/stvr-placeholder.jpg")
+        assert info.get_i64("timestamp") == .Some(1507569121i64)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("url") == .Some("https://radio-arch-pp.stv.livebox.sk/a520/00/0013/001353/00135320-1.mp3")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "rtvs: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/rtvs") } {
+        let info: Info = rtvs_extract(RTVS_URL)?
+        assert info.get_str("id") == .Some("414872")
+        assert info.get_str("display_id") == .Some("135331")
+        assert info.get_str("title") == .Some("Ostrov pokladov 1 časť.mp3")
+        assert info.get_f64("duration") == .Some(2854.0)
+        assert info.get_i64("timestamp") == .Some(1507569121i64)
+    }
+}
+
+test "rtvs: registry dispatch" {
+    match suitable_extractor(RTVS_URL) {
+        .Some(d) => assert d.ie_key == "RTVS",
+        .None => assert false,
+    }
+}

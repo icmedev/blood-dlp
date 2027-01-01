@@ -1,0 +1,115 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Chilloutzone" name="Chilloutzone" suitable="chilloutzone_suitable" extract="chilloutzone_extract" valid_url="https?://(?:www\\.)?chilloutzone\\.net/video/(?P<id>[\\w-]+)\\.html"
+//
+// Port of yt_dlp/extractor/chilloutzone.py (ChilloutzoneIE).
+// Upstream test: https://www.chilloutzone.net/video/enemene-meck-alle-katzen-weg.html
+// Reads the base64 `cozVidData` blob; native YouTube/Vimeo embeds become url results and
+// otherwise the direct mediaUrl is returned.
+
+pub const CHILLOUTZONE_IE_KEY: str = "Chilloutzone"
+pub const CHILLOUTZONE_IE_NAME: str = "Chilloutzone"
+pub const CHILLOUTZONE_VALID_URL: str = "https?://(?:www\\.)?chilloutzone\\.net/video/(?P<id>[\\w-]+)\\.html"
+
+pub fn chilloutzone_suitable(url: str) -> bool {
+    re_is_match(CHILLOUTZONE_VALID_URL, url)
+}
+
+// yt-dlp's sanitize_url resolves protocol-relative URLs with the http scheme.
+pub fn chilloutzone_abs_url(url: str) -> str {
+    if url.starts_with("//") {
+        "http:$url"
+    } else {
+        url.clone()
+    }
+}
+
+pub fn chilloutzone_url_result(target_url: str, ie_key: str) -> Info {
+    let out: Info = Info.new()
+    out.set("_type", Json.str("url"))
+    out.set("url", Json.str(target_url))
+    out.set("ie_key", Json.str(ie_key))
+    out
+}
+
+// Pure extraction from a captured page; `chilloutzone_extract` fetches it.
+pub fn chilloutzone_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(CHILLOUTZONE_IE_KEY, CHILLOUTZONE_IE_NAME)
+    let video_id: str = re_text_named(CHILLOUTZONE_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let b64_data: str = match ie.html_search_regex("var cozVidData\\s*=\\s*\"([^\"]+)\"", webpage.clone(), "video data", Option.None, true)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract video data"),
+    }
+    let decoded_bytes: Vec<u8> = base64_decode_local(b64_data)
+    let decoded: str = std.text.from_utf8_lossy(decoded_bytes.view_of())
+    let parsed: Result<Json, DlpError> = try { parse_json_local(decoded.clone(), true, true)? }
+    let info_json: Json = match parsed {
+        .Ok(v) => v,
+        .Err(_) => fail DlpError.make(.Extractor, "Unable to parse video data"),
+    }
+    let video_url: str = ec_jget_str(info_json.clone(), "mediaUrl") ?? ""
+    let native_platform: str = ec_jget_str(info_json.clone(), "nativePlatform") ?? ""
+    let source_priority: str = ec_jget_str(info_json.clone(), "sourcePriority") ?? ""
+
+    if native_platform.len() > 0u64 && source_priority == "native" {
+        let native_video_id: str = ec_jget_str(info_json.clone(), "nativeVideoId") ?? ""
+        if native_platform == "youtube" {
+            return chilloutzone_url_result(native_video_id, "Youtube")
+        } else if native_platform == "vimeo" {
+            return chilloutzone_url_result("https://vimeo.com/$native_video_id", "Vimeo")
+        }
+    } else if video_url.len() == 0u64 {
+        return chilloutzone_url_result(url, "Generic")
+    }
+
+    let out: Info = Info.new()
+    info_set_str(mut out, "id", video_id)
+    info_set_str(mut out, "url", chilloutzone_abs_url(video_url))
+    info_set_str(mut out, "ext", "mp4")
+    match ec_jget_str(info_json.clone(), "title") {
+        .Some(t) => info_set_str(mut out, "title", t),
+        .None => {},
+    }
+    match ec_jget_str(info_json.clone(), "description") {
+        .Some(d) => info_set_str(mut out, "description", clean_html_local(d)),
+        .None => {},
+    }
+    match j_obj_get(info_json.clone(), "videoLength") {
+        .Some(v) => match json_int_or_none(v) {
+            .Some(d) => info_set_int(mut out, "duration", d),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(info_json.clone(), "videoWidth") {
+        .Some(v) => match json_int_or_none(v) {
+            .Some(w) => info_set_int(mut out, "width", w),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(info_json.clone(), "videoHeight") {
+        .Some(v) => match json_int_or_none(v) {
+            .Some(h) => info_set_int(mut out, "height", h),
+            .None => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn chilloutzone_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !chilloutzone_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(CHILLOUTZONE_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(CHILLOUTZONE_IE_KEY, CHILLOUTZONE_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), video_id, "webpage")?
+    chilloutzone_extract_from_html(url, webpage)?
+}

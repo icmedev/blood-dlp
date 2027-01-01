@@ -1,0 +1,50 @@
+namespace bdlp
+
+// Offline tests for the ArteTVEmbed extractor.
+// The upstream test video is no longer available in that language edition (ArteTV returns
+// "Video is not available in this language edition of Arte or broadcast rights expired"), so
+// there is no captured fixture; the extractor only resolves the json_url redirect.
+
+priv const ARTE_EMBED_URL: str = "https://www.arte.tv/player/v5/index.php?json_url=https%3A%2F%2Fapi.arte.tv%2Fapi%2Fplayer%2Fv2%2Fconfig%2Fde%2F100605-013-A&lang=de&autoplay=true&mute=0100605-013-A"
+priv const ARTE_EMBED_PLAIN_URL: str = "https://www.arte.tv/player/v3/index.php?json_url=https://api.arte.tv/api/player/v2/config/de/100605-013-A"
+
+test "arte: URL matching" {
+    assert arte_embed_suitable(ARTE_EMBED_URL)
+    assert arte_embed_suitable(ARTE_EMBED_PLAIN_URL)
+    assert !arte_embed_suitable("https://www.arte.tv/de/videos/110203-006-A/zaz/")
+    assert !arte_embed_suitable("https://www.arte.tv/en/videos/088501-000-A/mexico-stealing-petrol-to-survive/")
+    assert !arte_embed_suitable("https://example.com/player/v5/index.php?json_url=x")
+}
+
+test "arte: json_url query extraction" {
+    assert arte_embed_json_url(ARTE_EMBED_URL.clone()) == .Some("https://api.arte.tv/api/player/v2/config/de/100605-013-A")
+    assert arte_embed_json_url(ARTE_EMBED_PLAIN_URL.clone()) == .Some("https://api.arte.tv/api/player/v2/config/de/100605-013-A")
+    assert arte_embed_json_url("https://www.arte.tv/player/v3/index.php?lang=de") is .None
+}
+
+test "arte: video id extraction from json_url" {
+    assert arte_embed_video_id("https://api.arte.tv/api/player/v2/config/de/100605-013-A") == "100605-013-A"
+    assert arte_embed_video_id("https://api.arte.tv/api/player/v2/config/de/LIVE") == "LIVE"
+    assert arte_embed_video_id("https://www.arte.tv/fr/videos/109067-000-A/la-loi-de-teheran/") == "109067-000-A"
+    assert arte_embed_video_id("https://example.com/nope") == ""
+}
+
+test "arte: extract returns a url result for ArteTV" {
+    provide { std.sys.Host } {
+        let info: Info = arte_embed_extract(ARTE_EMBED_URL.clone())?
+        assert info.get_str("_type") == .Some("url")
+        assert info.get_str("url") == .Some("https://api.arte.tv/api/player/v2/config/de/100605-013-A")
+        assert info.get_str("ie_key") == .Some("ArteTV")
+        assert info.get_str("id") == .Some("100605-013-A")
+        let info2: Info = arte_embed_extract(ARTE_EMBED_PLAIN_URL.clone())?
+        assert info2.get_str("url") == .Some("https://api.arte.tv/api/player/v2/config/de/100605-013-A")
+        assert info2.get_str("id") == .Some("100605-013-A")
+    }
+}
+
+test "arte: registry dispatch" {
+    match suitable_extractor(ARTE_EMBED_URL) {
+        .Some(d) => assert d.ie_key == "ArteTVEmbed",
+        .None => assert false,
+    }
+}

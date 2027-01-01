@@ -1,0 +1,133 @@
+namespace bdlp
+
+// Offline tests for the Toggo extractor. production-n.toggo.de answers 404 for the upstream
+// test slugs, so the HTTP path uses a canned-response layer instead of a fixture replay dir.
+
+priv const TOGGO_URL: str = "https://www.toggo.de/weihnachtsmann--co-kg/folge/ein-geschenk-fuer-zwei"
+
+priv fn toggo_asset_json() -> str {
+    "{\"data\":{\"id\":\"VEP2977\",\"title\":\"Ein Geschenk für zwei\",\"language\":\"de\",\"description\":\"Weihnachtsmann & Co. KG Folge 7\",\"earliest_start_date\":1637259179,\"series_title\":\"Weihnachtsmann & Co. KG\",\"season_title\":\"Weihnachtsmann & Co. KG\",\"season_no\":1,\"season_id\":\"VST118\",\"episode_no\":7,\"custom_fields\":[{\"key\":\"other\",\"value\":\"x\"},{\"key\":\"video-cloud-id\",\"value\":\"6229858548001\"}],\"images\":{\"wallpaper\":\"https://example.com/wallpaper.jpg?width=1920&height=1080\",\"tile\":\"https://example.com/tile.png?width=640\"}}}"
+}
+
+priv fn toggo_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let url: str = req.url.clone()
+    let status: u16 = 200u16
+    let body_text: str = if url == "https://production-n.toggo.de/api/assetstore/vod/asset/ein-geschenk-fuer-zwei" {
+        toggo_asset_json()
+    } else {
+        status = 404u16
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: status, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer ToggoTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        toggo_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = toggo_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = toggo_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by ToggoTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by ToggoTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by ToggoTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "toggo: URL matching" {
+    assert toggo_suitable(TOGGO_URL)
+    assert toggo_suitable("https://www.toggo.de/grizzy--die-lemminge/folge/ab-durch-die-wand-vogelfrei-rock'n'lemming")
+    assert toggo_suitable("https://www.toggo.de/toggolino/paw-patrol/folge/der-wetter-zeppelin-der-chili-kochwettbewerb")
+    assert toggo_suitable("https://www.toggo.de/toggolino/paw-patrol/video/paw-patrol-rettung-im-anflug")
+    assert !toggo_suitable("https://www.toggo.de/weihnachtsmann--co-kg/")
+    assert !toggo_suitable("https://example.com/weihnachtsmann--co-kg/folge/ein-geschenk-fuer-zwei")
+}
+
+test "toggo: asset JSON parser" {
+    let payload: Json = parse_json_local(toggo_asset_json(), true, true)?
+    let info: Info = toggo_extract_from_json(TOGGO_URL, payload)?
+    assert info.get_str("_type") == .Some("url")
+    assert info.get_str("url") == .Some("http://players.brightcove.net/6057955896001/default_default/index.html?videoId=6229858548001")
+    assert info.get_str("ie_key") == .Some("BrightcoveNew")
+    assert info.get_str("id") == .Some("VEP2977")
+    assert info.get_str("display_id") == .Some("ein-geschenk-fuer-zwei")
+    assert info.get_str("title") == .Some("Ein Geschenk für zwei")
+    assert info.get_str("episode") == .Some("Ein Geschenk für zwei")
+    assert info.get_str("language") == .Some("de")
+    assert info.get_str("description") == .Some("Weihnachtsmann & Co. KG Folge 7")
+    assert info.get_i64("release_timestamp") == .Some(1637259179)
+    assert info.get_str("series") == .Some("Weihnachtsmann & Co. KG")
+    assert info.get_str("season") == .Some("Weihnachtsmann & Co. KG")
+    assert info.get_i64("season_number") == .Some(1)
+    assert info.get_str("season_id") == .Some("VST118")
+    assert info.get_i64("episode_number") == .Some(7)
+    assert info.get_str("episode_id") == .Some("VEP2977")
+    match info.get("thumbnails") {
+        .Some(Json.List { items }) => {
+            assert items.len() == 2u64
+            let t0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+            let t1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+            assert t0.get_str("id") == .Some("wallpaper")
+            assert t0.get_str("url") == .Some("https://example.com/wallpaper.jpg?width=1920&height=1080")
+            assert t0.get_i64("width") == .Some(1920)
+            assert t1.get_str("id") == .Some("tile")
+            assert t1.get_i64("width") == .Some(640)
+        },
+        _ => assert false,
+    }
+}
+
+test "toggo: brightcove format fixes" {
+    let cenc: Info = Info.new()
+    cenc.set("format_id", Json.str("dash-cenc"))
+    cenc.set("fragment_base_url", Json.str("https://example.com/dash/live/cenc/123/"))
+    cenc.set("manifest_url", Json.str("https://example.com/dash/live/cenc/manifest.mpd"))
+    let fairplay: Info = Info.new()
+    fairplay.set("format_id", Json.str("hls-fairplay"))
+    fairplay.set("manifest_url", Json.str("https://example.com/fairplay/123/playlist.m3u8"))
+    let plain: Info = Info.new()
+    plain.set("format_id", Json.str("hls"))
+    plain.set("manifest_url", Json.str("https://example.com/hls/playlist.m3u8"))
+    let fixed: Vec<Info> = toggo_fix_formats([cenc, fairplay, plain].to_vec())
+    assert fixed.len() == 3u64
+    assert fixed[0].get_str("fragment_base_url") == .Some("https://example.com/dash/live/clear/123/")
+    assert fixed[0].get_bool("has_drm") == .Some(false)
+    assert fixed[1].get_bool("has_drm") == .Some(true)
+    assert fixed[2].get_bool("has_drm") == .None
+}
+
+test "toggo: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), ToggoTestHttp } {
+        let info: Info = toggo_extract(TOGGO_URL)?
+        assert info.get_str("id") == .Some("VEP2977")
+        assert info.get_str("title") == .Some("Ein Geschenk für zwei")
+        assert info.get_str("ie_key") == .Some("BrightcoveNew")
+        assert info.get_str("url") == .Some("http://players.brightcove.net/6057955896001/default_default/index.html?videoId=6229858548001")
+    }
+}
+
+test "toggo: registry dispatch" {
+    match suitable_extractor(TOGGO_URL) {
+        .Some(d) => assert d.ie_key == "Toggo",
+        .None => assert false,
+    }
+}

@@ -1,0 +1,46 @@
+namespace bdlp
+
+// Offline tests for the MirrorCoUK extractor (no fixture: the pages no longer carry the
+// json-placeholder block). Canned-HTML tests cover the placeholder parsing.
+
+test "mirrorcouk: URL matching" {
+    assert mirrorcouk_suitable("https://www.mirror.co.uk/tv/tv-news/love-island-fans-baffled-after-27163139")
+    assert mirrorcouk_suitable("https://www.mirror.co.uk/3am/celebrity-news/michael-jacksons-son-blankets-new-25344890")
+    assert mirrorcouk_suitable("https://www.mirror.co.uk/sport/football/news/antonio-conte-next-tottenham-manager-25346042")
+    assert mirrorcouk_suitable("https://www.mirror.co.uk/3am/celebrity-news/johnny-depp-splashes-50k-curry-27160737")
+    assert mirrorcouk_suitable("https://www.mirror.co.uk/tv/tv-news/love-islands-liam-could-first-27162602")
+    assert mirrorcouk_suitable("https://www.mirror.co.uk/news/uk-news/william-kate-sent-message-george-27160572")
+    assert !mirrorcouk_suitable("https://example.com/tv/tv-news/love-island-27163139")
+    assert !mirrorcouk_suitable("https://www.mirror.co.uk/tv/tv-news/love-island-fans")
+}
+
+test "mirrorcouk: json-placeholder lookup" {
+    let html: str = "<div class=\"json-placeholder\" data-json=\"{&quot;videoData&quot;:{&quot;videoId&quot;:&quot;voyyS7SV&quot;}}\"></div>"
+    match mirrorcouk_json_placeholder(html) {
+        .Some(raw) => assert raw == "{&quot;videoData&quot;:{&quot;videoId&quot;:&quot;voyyS7SV&quot;}}",
+        .None => assert false,
+    }
+    assert mirrorcouk_json_placeholder("<html><body>no placeholder</body></html>") is .None
+}
+
+test "mirrorcouk: url_transparent result from canned page" {
+    let html: str = "<div class=\"json-placeholder\" data-json=\"{&quot;videoData&quot;:{&quot;videoId&quot;:&quot;voyyS7SV&quot;}}\"></div>"
+    let info: Info = mirrorcouk_extract_from_html("https://www.mirror.co.uk/tv/tv-news/love-island-fans-baffled-after-27163139", html)?
+    assert info.get_str("_type") == .Some("url_transparent")
+    assert info.get_str("url") == .Some("jwplatform:voyyS7SV")
+    assert info.get_str("ie_key") == .Some("JWPlatform")
+    assert info.get_str("display_id") == .Some("27163139")
+    let html_no_data: str = "<html><body>no placeholder</body></html>"
+    let failed: bool = try {
+        let _ = mirrorcouk_extract_from_html("https://www.mirror.co.uk/tv/tv-news/love-island-fans-baffled-after-27163139", html_no_data)?
+        false
+    } catch { DlpError { .. } => true }
+    assert failed
+}
+
+test "mirrorcouk: registry dispatch" {
+    match suitable_extractor("https://www.mirror.co.uk/tv/tv-news/love-island-fans-baffled-after-27163139") {
+        .Some(d) => assert d.ie_key == "MirrorCoUK",
+        .None => assert false,
+    }
+}

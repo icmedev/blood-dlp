@@ -1,0 +1,119 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="PhilharmonieDeParis" name="PhilharmonieDeParis" suitable="philharmoniedeparis_suitable" extract="philharmoniedeparis_extract" valid_url="https?://(?:live\\.philharmoniedeparis\\.fr/(?:[Cc]oncert/|embed(?:app)?/|misc/Playlist\\.ashx\\?id=)|pad\\.philharmoniedeparis\\.fr/(?:doc/CIMU/|player\\.aspx\\?id=)|philharmoniedeparis\\.fr/fr/live/concert/|otoplayer\\.philharmoniedeparis\\.fr/fr/embed/)(?P<id>\\d+)"
+//
+// Port of yt_dlp/extractor/philharmoniedeparis.py (PhilharmonieDeParisIE).
+// Upstream test: https://philharmoniedeparis.fr/fr/live/concert/1129666-danses-symphoniques
+// Fetches the otoplayer config JSON; a config with playable files yields one video, otherwise
+// each chapter with an m3u8 stream becomes a playlist entry.
+
+pub const PHILHARMONIEDEPARIS_IE_KEY: str = "PhilharmonieDeParis"
+pub const PHILHARMONIEDEPARIS_IE_NAME: str = "PhilharmonieDeParis"
+pub const PHILHARMONIEDEPARIS_VALID_URL: str = "https?://(?:live\\.philharmoniedeparis\\.fr/(?:[Cc]oncert/|embed(?:app)?/|misc/Playlist\\.ashx\\?id=)|pad\\.philharmoniedeparis\\.fr/(?:doc/CIMU/|player\\.aspx\\?id=)|philharmoniedeparis\\.fr/fr/live/concert/|otoplayer\\.philharmoniedeparis\\.fr/fr/embed/)(?P<id>\\d+)"
+
+pub fn philharmoniedeparis_suitable(url: str) -> bool {
+    re_is_match(PHILHARMONIEDEPARIS_VALID_URL, url)
+}
+
+priv fn philharmoniedeparis_entry(ie: InfoExtractor, video_id: str, source: Json) -> Option<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if j_as_object(source.clone()) is .None {
+        return Option.None
+    }
+    let title: str = ec_jget_str(source.clone(), "title") ?? ""
+    if title.len() == 0u64 {
+        return Option.None
+    }
+    let files: Json = match j_obj_get(source.clone(), "files") {
+        .Some(f) => f,
+        .None => return Option.None,
+    }
+    if j_as_object(files.clone()) is .None {
+        return Option.None
+    }
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let format_urls: Vec<str> = []
+    let formats: Vec<Json> = []
+    let format_ids: Vec<str> = ["mobile", "desktop"].to_vec()
+    for format_id in format_ids {
+        let container: Json = match j_obj_get(files.clone(), format_id) {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let format_url: str = match ec_jget_str(container, "file") {
+            .Some(u) => u,
+            .None => continue,
+        }
+        if format_url.len() == 0u64 || format_urls.contains(format_url.clone()) {
+            continue
+        }
+        format_urls.push(format_url.clone())
+        let pair: (Vec<Info>, Info) = ie.extract_m3u8_formats_and_subtitles_opts(format_url.clone(), video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, false, no_headers.clone(), no_query.clone())?
+        for f in pair.0 {
+            formats.push(f.to_json())
+        }
+    }
+    if formats.len() == 0u64 {
+        return Option.None
+    }
+    let entry: Info = Info.new()
+    info_set_str(mut entry, "title", title)
+    entry.set("formats", Json.list(formats))
+    match ec_jget_str(files.clone(), "thumbnail") {
+        .Some(t) => if t.len() > 0u64 { info_set_str(mut entry, "thumbnail", t) } else { info_set_null(mut entry, "thumbnail") },
+        .None => info_set_null(mut entry, "thumbnail"),
+    }
+    .Some(entry)
+}
+
+pub fn philharmoniedeparis_extract_from_json(video_id: str, config: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(PHILHARMONIEDEPARIS_IE_KEY, PHILHARMONIEDEPARIS_IE_NAME)
+    let first: Option<Info> = philharmoniedeparis_entry(ie.clone(), video_id.clone(), config.clone())?
+    match first {
+        .Some(entry) => {
+            let info: Info = entry
+            info_set_str(mut info, "id", video_id)
+            return info
+        },
+        .None => {},
+    }
+    let entries: Vec<Json> = []
+    let chapters: Vec<Json> = ec_jget_list(config.clone(), "chapters") ?? []
+    let num: u64 = 0u64
+    for chapter in chapters {
+        num += 1u64
+        match philharmoniedeparis_entry(ie.clone(), video_id.clone(), chapter)? {
+            .Some(entry) => {
+                let e: Info = entry
+                info_set_str(mut e, "id", "${video_id}-$num")
+                entries.push(e.to_json())
+            },
+            .None => {},
+        }
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("playlist"))
+    info_set_str(mut info, "id", video_id)
+    info_set_opt_str(mut info, "title", ec_jget_str(config.clone(), "title"))
+    info.set("entries", Json.list(entries))
+    info
+}
+
+pub fn philharmoniedeparis_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !philharmoniedeparis_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(PHILHARMONIEDEPARIS_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(PHILHARMONIEDEPARIS_IE_KEY, PHILHARMONIEDEPARIS_IE_NAME)
+    let api_url: str = "https://otoplayer.philharmoniedeparis.fr/fr/config/$video_id.json"
+    let headers: Vec<(str, str)> = []
+    let query: Vec<(str, Option<str>)> = [("id", Option.Some(video_id.clone())), ("lang", Option.Some("fr-FR"))].to_vec()
+    let config: Json = match ie.download_json_full(api_url, video_id.clone(), "JSON metadata", Option.None, true, headers, query)? {
+        .Some(c) => c,
+        .None => fail DlpError.make(.Download, "Unable to download JSON metadata"),
+    }
+    philharmoniedeparis_extract_from_json(video_id, config)?
+}

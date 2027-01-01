@@ -1,0 +1,161 @@
+namespace bdlp
+
+// Offline tests for the URPlay extractor. media-api.urplay.se answers 403 (Sweden-only
+// geo restriction) from this region, so the HTTP path uses a canned-response layer
+// instead of a fixture replay directory.
+
+priv const URPLAY_URL: str = "https://urplay.se/program/242932-vulkanernas-krafter-fran-kraftfull-till-forgorande"
+priv const URSKOLA_URL: str = "https://urskola.se/Produkter/190031-Tripp-Trapp-Trad-Sovkudde"
+
+priv fn urplay_sample_page() -> str {
+    "<!DOCTYPE html><html><head><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"VideoObject\",\"name\":\"Vulkanernas krafter : Från kraftfull till förgörande\",\"description\":\"Ett program om vulkaner\",\"duration\":\"PT43M33S\",\"thumbnailUrl\":\"https://example.com/urplay-thumb.jpg\",\"uploadDate\":\"2025-11-19T06:00:00+01:00\"}</script></head><body></body></html>"
+}
+
+priv fn urplay_skola_page() -> str {
+    "<!DOCTYPE html><html><head><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"VideoObject\",\"name\":\"Tripp, Trapp, Träd : Sovkudde\",\"description\":\"Sovkudde\",\"duration\":\"PT14M25S\",\"thumbnailUrl\":\"https://example.com/sovkudde.png\",\"uploadDate\":\"2015-08-20T00:00:00+02:00\"}</script></head><body></body></html>"
+}
+
+priv fn urplay_m3u8_doc() -> str {
+    "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720\nhttps://media-api.urplay.se/hls/242932/720p.m3u8\n"
+}
+
+priv fn urplay_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    let url: str = req.url.clone()
+    let status: u16 = 200u16
+    let body_text: str = if url == URPLAY_URL {
+        urplay_sample_page()
+    } else if url == "https://urplay.se/program/190031-Tripp-Trapp-Trad-Sovkudde" {
+        urplay_skola_page()
+    } else if url == "https://media-api.urplay.se/config-streaming/v1/urplay/sources/242932" {
+        "{\"sources\":{\"hls\":\"https://media-api.urplay.se/hls/242932/master.m3u8\"}}"
+    } else if url == "https://media-api.urplay.se/config-streaming/v1/urplay/sources/190031" {
+        "{\"sources\":{\"hls\":\"https://media-api.urplay.se/hls/190031/master.m3u8\"}}"
+    } else if url == "https://media-api.urplay.se/hls/242932/master.m3u8" || url == "https://media-api.urplay.se/hls/190031/master.m3u8" {
+        urplay_m3u8_doc()
+    } else if url == "https://media-api.urplay.se/config-streaming/v1/urplay/sources/999999" {
+        status = 403u16
+        "{\"message\":\"This video is available in Sweden.\"}"
+    } else if url == "https://media-api.urplay.se/config-streaming/v1/urplay/sources/888888" {
+        status = 403u16
+        "{\"message\":\"Forbidden\"}"
+    } else {
+        status = 404u16
+        "{}"
+    }
+    let body: Vec<u8> = std.bytes.of_str(body_text)
+    HttpResponse { status: status, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+}
+
+layer URPlayTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        urplay_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = urplay_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = urplay_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by URPlayTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by URPlayTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by URPlayTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "urplay: URL matching" {
+    assert urplay_suitable("https://urplay.se/program/203704-ur-samtiden-livet-universum-och-rymdens-markliga-musik-om-vetenskap-kritiskt-tankande-och-motstand")
+    assert urplay_suitable(URPLAY_URL)
+    assert urplay_suitable(URSKOLA_URL)
+    assert urplay_suitable("https://www.urplay.se/program/222967-en-foralders-dagbok-mitt-barn-skadar-sig-sjalv")
+    assert !urplay_suitable("https://urplay.se/kanaler")
+    assert !urplay_suitable("https://example.com/program/242932")
+}
+
+test "urplay: URL normalization and sources parser" {
+    assert urplay_normalize_url(URSKOLA_URL) == "https://urplay.se/program/190031-Tripp-Trapp-Trad-Sovkudde"
+    assert urplay_normalize_url(URPLAY_URL) == URPLAY_URL
+    let sources: Json = parse_json_local("{\"sources\":{\"hls\":\"https://media-api.urplay.se/hls/1/master.m3u8\"}}", true, true)?
+    assert urplay_sources_hls(sources) == .Some("https://media-api.urplay.se/hls/1/master.m3u8")
+    assert urplay_sources_hls(parse_json_local("{\"sources\":{}}", true, true)?) == .None
+    assert urplay_sources_hls(Json.Null) == .None
+}
+
+test "urplay: extract via canned HTTP responses" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), URPlayTestHttp } {
+        let info: Info = urplay_extract(URPLAY_URL)?
+        assert info.get_str("id") == .Some("242932")
+        assert info.get_str("title") == .Some("Vulkanernas krafter : Från kraftfull till förgörande")
+        assert info.get_str("description") == .Some("Ett program om vulkaner")
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 2612.9 && d < 2613.1,
+            .None => assert false,
+        }
+        assert info.get_i64("timestamp") == unified_timestamp_local(.Some("2025-11-19T06:00:00+01:00"))
+        match info.get("thumbnails") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let t0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert t0.get_str("url") == .Some("https://example.com/urplay-thumb.jpg")
+            },
+            _ => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("ext") == .Some("mp4")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_str("url") == .Some("https://media-api.urplay.se/hls/242932/720p.m3u8")
+            },
+            _ => assert false,
+        }
+
+        let skola: Info = urplay_extract(URSKOLA_URL)?
+        assert skola.get_str("id") == .Some("190031")
+        assert skola.get_str("title") == .Some("Tripp, Trapp, Träd : Sovkudde")
+
+        let geo_ok: bool = try {
+            let _ = urplay_extract("https://urplay.se/program/999999-geo")?
+            false
+        } catch {
+            DlpError { kind: .Geo, .. } => true,
+            DlpError { .. } => false,
+        }
+        assert geo_ok
+
+        let forbidden_ok: bool = try {
+            let _ = urplay_extract("https://urplay.se/program/888888-forbidden")?
+            false
+        } catch {
+            DlpError { kind: .Download, .. } => true,
+            DlpError { .. } => false,
+        }
+        assert forbidden_ok
+    }
+}
+
+test "urplay: registry dispatch" {
+    match suitable_extractor(URPLAY_URL) {
+        .Some(d) => assert d.ie_key == "URPlay",
+        .None => assert false,
+    }
+    match suitable_extractor(URSKOLA_URL) {
+        .Some(d) => assert d.ie_key == "URPlay",
+        .None => assert false,
+    }
+}

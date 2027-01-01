@@ -1,0 +1,161 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="PeerTubePlaylist" name="PeerTube:Playlist" suitable="peertube_playlist_suitable" extract="peertube_playlist_extract" valid_url="https?://(?P<host>[^/?#]+)/(?P<type>(?:a|c|w/p))/(?P<id>[^/?#]+)"
+//
+// Port of yt_dlp/extractor/peertube.py (PeerTubePlaylistIE).
+// Upstream tests: https://peertube.debian.social/w/p/hFdJoTuyhNJVa1cDWd1d12, https://peertube2.cpy.re/a/chocobozzz/videos
+// Account, channel and playlist pages all map to the PeerTube API; entries are PeerTube video
+// URL results paged 30 at a time. As with PeerTubeIE, the host is checked against the upstream
+// instance list at match time because the full alternation exceeds the regex compiler budget.
+
+pub const PEERTUBE_PLAYLIST_IE_KEY: str = "PeerTubePlaylist"
+pub const PEERTUBE_PLAYLIST_IE_NAME: str = "PeerTube:Playlist"
+pub const PEERTUBE_PLAYLIST_VALID_URL: str = "https?://(?P<host>[^/?#]+)/(?P<type>(?:a|c|w/p))/(?P<id>[^/?#]+)"
+pub const PEERTUBE_PLAYLIST_PAGE_SIZE: u64 = 30u64
+
+pub fn peertube_playlist_suitable(url: str) -> bool {
+    if !re_is_match(PEERTUBE_PLAYLIST_VALID_URL, url.clone()) {
+        return false
+    }
+    match re_text_named(PEERTUBE_PLAYLIST_VALID_URL, url, "host") {
+        .Some(h) => PEERTUBE_INSTANCES.contains("|$h|"),
+        .None => false,
+    }
+}
+
+pub fn peertube_playlist_type_base(playlist_type: str) -> Option<str> {
+    if playlist_type == "a" {
+        .Some("accounts")
+    } else if playlist_type == "c" {
+        .Some("video-channels")
+    } else if playlist_type == "w/p" {
+        .Some("video-playlists")
+    } else {
+        Option.None
+    }
+}
+
+pub fn peertube_playlist_metadata(host: str, playlist_id: str, info: Json) -> Info {
+    let display_name: Option<str> = ec_jget_str(info.clone(), "displayName")
+    let channel: Option<str> = match j_obj_get(info.clone(), "ownerAccount") {
+        .Some(owner) => match ec_jget_str(owner.clone(), "name") {
+            .Some(n) => .Some(n),
+            .None => display_name.clone(),
+        },
+        .None => display_name.clone(),
+    }
+    let owner_id: Option<Json> = match j_obj_get(info.clone(), "ownerAccount") {
+        .Some(owner) => j_obj_get(owner.clone(), "id"),
+        .None => Option.None,
+    }
+    let raw_id: Option<Json> = match owner_id {
+        .Some(v) => .Some(v),
+        .None => j_obj_get(info.clone(), "id"),
+    }
+    let channel_id: Option<str> = match raw_id {
+        .Some(v) => match j_as_str(v.clone()) {
+            .Some(s) => .Some(s),
+            .None => match j_as_i64(v) {
+                .Some(n) => .Some("$n"),
+                .None => Option.None,
+            },
+        },
+        .None => Option.None,
+    }
+    let thumbnail: str = match ec_jget_str(info.clone(), "thumbnailPath") {
+        .Some(p) => if p.len() > 0u64 { "https://$host$p" } else { "" },
+        .None => "",
+    }
+    let created_at: str = ec_jget_str(info.clone(), "createdAt") ?? ""
+    let timestamp: Option<i64> = match unified_timestamp(created_at) {
+        .Some(ts) => .Some(ts.to_i64()),
+        .None => Option.None,
+    }
+    let out: Info = Info.new()
+    out.set("_type", Json.str("playlist"))
+    info_set_str(mut out, "id", playlist_id.clone())
+    info_set_opt_str(mut out, "title", display_name)
+    info_set_opt_str(mut out, "description", ec_jget_str(info.clone(), "description"))
+    info_set_opt_str(mut out, "channel", channel)
+    info_set_opt_str(mut out, "channel_id", channel_id)
+    info_set_str(mut out, "thumbnail", thumbnail)
+    info_set_opt_int(mut out, "timestamp", timestamp)
+    out
+}
+
+pub fn peertube_playlist_entry(host: str, video: Json) -> Option<Json> {
+    let nested: Json = match j_obj_get(video.clone(), "video") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let short_uuid: Option<str> = match ec_jget_str(video.clone(), "shortUUID") {
+        .Some(s) => if s.len() > 0u64 { .Some(s) } else { ec_jget_str(nested.clone(), "shortUUID") },
+        .None => ec_jget_str(nested.clone(), "shortUUID"),
+    }
+    let short_id: str = match short_uuid {
+        .Some(s) => s,
+        .None => return Option.None,
+    }
+    let video_title: Option<str> = match ec_jget_str(video.clone(), "name") {
+        .Some(s) => if s.len() > 0u64 { .Some(s) } else { ec_jget_str(nested.clone(), "name") },
+        .None => ec_jget_str(nested.clone(), "name"),
+    }
+    let e: Info = Info.new()
+    e.set("_type", Json.str("url"))
+    e.set("url", Json.str("https://$host/w/$short_id"))
+    e.set("ie_key", Json.str(PEERTUBE_IE_KEY))
+    e.set("id", Json.str(short_id))
+    info_set_opt_str(mut e, "title", video_title)
+    .Some(e.to_json())
+}
+
+pub fn peertube_playlist_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !peertube_playlist_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let playlist_type: str = re_text_named(PEERTUBE_PLAYLIST_VALID_URL, url.clone(), "type") ?? ""
+    let host: str = re_text_named(PEERTUBE_PLAYLIST_VALID_URL, url.clone(), "host") ?? ""
+    let playlist_id: str = re_text_named(PEERTUBE_PLAYLIST_VALID_URL, url.clone(), "id") ?? ""
+    if host.len() == 0u64 || playlist_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let base: str = match peertube_playlist_type_base(playlist_type) {
+        .Some(b) => b,
+        .None => fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url"),
+    }
+    let ie: InfoExtractor = InfoExtractor.new(PEERTUBE_PLAYLIST_IE_KEY, PEERTUBE_PLAYLIST_IE_NAME)
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let info_url: str = "https://$host/api/v1/$base/$playlist_id"
+    let info_json: Json = match ie.download_json_full(info_url, playlist_id.clone(), "Downloading playlist information", Option.None, false, no_headers.clone(), no_query.clone())? {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let info: Info = peertube_playlist_metadata(host.clone(), playlist_id.clone(), info_json)
+    let entries: Vec<Json> = []
+    let page: u64 = 0u64
+    let done: bool = false
+    while !done && page < 10000u64 {
+        let start: u64 = PEERTUBE_PLAYLIST_PAGE_SIZE * page
+        let page_num: u64 = page + 1u64
+        let page_url: str = "https://$host/api/v1/$base/$playlist_id/videos?sort=-createdAt&start=$start&count=$PEERTUBE_PLAYLIST_PAGE_SIZE&nsfw=both"
+        let page_json: Json = match ie.download_json_full(page_url, playlist_id.clone(), "Downloading page $page_num", Option.None, true, no_headers.clone(), no_query.clone())? {
+            .Some(v) => v,
+            .None => Json.Null,
+        }
+        let videos: Vec<Json> = ec_jget_list(page_json.clone(), "data") ?? []
+        for v in videos.clone() {
+            match peertube_playlist_entry(host.clone(), v) {
+                .Some(e) => entries.push(e),
+                .None => {},
+            }
+        }
+        if videos.len() < PEERTUBE_PLAYLIST_PAGE_SIZE {
+            done = true
+        } else {
+            page = page + 1u64
+        }
+    }
+    info.set("entries", Json.list(entries))
+    info
+}

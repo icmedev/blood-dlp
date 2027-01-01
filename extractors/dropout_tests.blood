@@ -1,0 +1,59 @@
+namespace bdlp
+
+// Offline tests for the DropoutSeason extractor (fixture: fixtures/extractors/dropout/).
+
+priv const DROPOUT_URL: str = "https://watch.dropout.tv/dimension-20-shriek-week"
+
+test "dropout: URL matching" {
+    assert dropout_season_suitable(DROPOUT_URL)
+    assert dropout_season_suitable("https://watch.dropout.tv/dimension-20-fantasy-high/season:1")
+    assert dropout_season_suitable("https://watch.dropout.tv/dimension-20-fantasy-high")
+    assert dropout_season_suitable("https://watch.dropout.tv/breaking-news-no-laugh-newsroom/season:3")
+    assert dropout_season_suitable("https://dropout.tv/dimension-20-shriek-week")
+    assert !dropout_season_suitable("https://watch.dropout.tv/game-changer/season:2/videos/yes-or-no")
+    assert !dropout_season_suitable("https://example.com/dimension-20-shriek-week")
+}
+
+test "dropout: season title casing" {
+    assert dropout_title_case("dimension-20-shriek-week".replace("-", " ")) == "Dimension 20 Shriek Week"
+    assert dropout_title_case("dimension-20-fantasy-high".replace("-", " ")) == "Dimension 20 Fantasy High"
+    assert dropout_title_case("breaking-news-no-laugh-newsroom".replace("-", " ")) == "Breaking News No Laugh Newsroom"
+}
+
+test "dropout: page parser against captured fixture" {
+    provide { std.sys.Host } {
+        let html: str = std.sys.Fs.read_text("fixtures/extractors/dropout/req-01.html")?
+        let urls: Vec<str> = dropout_season_page_urls(html)
+        assert urls.len() == 4u64
+        assert urls[0] == "https://watch.dropout.tv/dimension-20-shriek-week/season:1/videos/the-club-fair"
+        assert urls[1] == "https://watch.dropout.tv/dimension-20-shriek-week/season:1/videos/quandary-on-the-quad"
+        assert urls[2] == "https://watch.dropout.tv/dimension-20-shriek-week/season:1/videos/parents-weekend-1"
+        assert urls[3] == "https://watch.dropout.tv/dimension-20-shriek-week/season:1/videos/van-helsing-s-party"
+        let e: Info = Info.from_json(dropout_season_url_entry(urls[0].clone())) ?? Info.new()
+        assert e.get_str("_type") == .Some("url")
+        assert e.get_str("ie_key") == .Some("Dropout")
+    }
+}
+
+test "dropout: extract via fixture replay layer and registry dispatch" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/dropout") } {
+        let info: Info = dropout_season_extract(DROPOUT_URL)?
+        assert info.get_str("_type") == .Some("playlist")
+        assert info.get_str("id") == .Some("dimension-20-shriek-week-season-1")
+        assert info.get_str("title") == .Some("Dimension 20 Shriek Week - Season 1")
+        match info.get("entries") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 4u64
+                let e0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert e0.get_str("_type") == .Some("url")
+                assert e0.get_str("url") == .Some("https://watch.dropout.tv/dimension-20-shriek-week/season:1/videos/the-club-fair")
+                assert e0.get_str("ie_key") == .Some("Dropout")
+            },
+            _ => assert false,
+        }
+        match suitable_extractor(DROPOUT_URL) {
+            .Some(d) => assert d.ie_key == "DropoutSeason",
+            .None => assert false,
+        }
+    }
+}

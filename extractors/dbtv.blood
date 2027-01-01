@@ -1,0 +1,145 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="DBTV" name="DBTV" suitable="dbtv_suitable" extract="dbtv_extract" valid_url="https?://(?:www\\.)?dagbladet\\.no/video/(?:(?:embed|(?P<display_id>[^/]+))/)?(?P<id>[0-9A-Za-z_-]{11}|[a-zA-Z0-9]{8})"
+//
+// Port of yt_dlp/extractor/dbtv.py (DBTVIE).
+// Upstream test: https://www.dagbladet.no/video/truer-iran-bor-passe-dere/PalfB2Cw
+// 11-character ids are YouTube videos; 8-character ids are JWPlatform media. Upstream returns
+// a url_transparent result for those two players; here the JWPlatform lookup is resolved inline
+// (the registry has no JWPlatform extractor) and YouTube ids are dispatched through extract_with.
+
+pub const DBTV_IE_KEY: str = "DBTV"
+pub const DBTV_IE_NAME: str = "DBTV"
+pub const DBTV_VALID_URL: str = "https?://(?:www\\.)?dagbladet\\.no/video/(?:(?:embed|(?P<display_id>[^/]+))/)?(?P<id>[0-9A-Za-z_-]{11}|[a-zA-Z0-9]{8})"
+
+pub fn dbtv_suitable(url: str) -> bool {
+    re_is_match(DBTV_VALID_URL, url)
+}
+
+// Upstream result before the player-specific lookup.
+pub fn dbtv_extract_from_url(url: str) -> Info fails { DlpError } {
+    let display_id: Option<str> = re_text_named(DBTV_VALID_URL, url.clone(), "display_id")
+    let video_id: str = re_text_named(DBTV_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let info: Info = Info.new()
+    info.set("_type", Json.str("url_transparent"))
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_opt_str(mut info, "display_id", display_id)
+    if video_id.len() == 11u64 {
+        info_set_str(mut info, "url", video_id)
+        info.set("ie_key", Json.str("Youtube"))
+    } else {
+        info_set_str(mut info, "url", "jwplatform:$video_id")
+        info.set("ie_key", Json.str("JWPlatform"))
+    }
+    info
+}
+
+// Formats from JWPlatform sources: HLS manifests are expanded with the shared m3u8 parser,
+// other sources keep the jwplayer format mapping. Order follows the source list.
+pub fn dbtv_jwplayer_formats(ie: InfoExtractor, sources: Vec<Json>, video_id: str) -> Vec<Info> needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let urls: Vec<str> = []
+    let formats: Vec<Info> = []
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    for source in sources {
+        match source.clone() {
+            Json.Object { .. } => {},
+            _ => continue,
+        }
+        let file: str = ec_jget_str(source.clone(), "file") ?? ""
+        let file_p: str = proto_relative_url_local(file)
+        let source_url: str = if has_url_scheme_slash(file_p.clone()) {
+            file_p.clone()
+        } else {
+            ""
+        }
+        if source_url.len() == 0u64 || urls.contains(source_url.clone()) {
+            continue
+        }
+        urls.push(source_url.clone())
+        let source_type: str = ec_jget_str(source.clone(), "type") ?? ""
+        let ext_opt: Option<str> = determine_ext_opt(source_url.clone(), mimetype2ext_local(source_type.clone()))
+        let ext_s: str = ext_opt.clone() ?? ""
+        if source_type == "hls" || ext_s == "m3u8" || source_url.contains("format=m3u8-aapl") {
+            let m3u8_formats: Vec<Info> = ie.extract_m3u8_formats_opts(source_url.clone(), video_id.clone(), .Some("mp4".clone()), "m3u8_native", Option.None, false, false, no_headers, no_query)?
+            for f in m3u8_formats {
+                formats.push(f.clone())
+            }
+            continue
+        }
+        if source_type == "dash" || ext_s == "mpd" || source_url.contains("format=mpd-time-csf") {
+            let mpd_formats: Vec<Info> = ie.extract_mpd_formats_opts(source_url.clone(), video_id.clone(), Option.None, false, no_headers, no_query)?
+            for f in mpd_formats {
+                formats.push(f.clone())
+            }
+            continue
+        }
+        if ext_s == "smil" {
+            continue
+        }
+        let one: Vec<Json> = [source.clone()]
+        let parsed: Vec<Info> = parse_jwplayer_formats(ie.clone(), one, video_id.clone(), Option.None)
+        for f in parsed {
+            formats.push(f.clone())
+        }
+    }
+    formats
+}
+
+// Pure extraction from the JWPlatform media JSON; `dbtv_extract` fetches it.
+pub fn dbtv_jwplayer_extract_from_json(url: str, video_id: str, display_id: Option<str>, data: Json) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let _ = url
+    let ie: InfoExtractor = InfoExtractor.new(DBTV_IE_KEY, DBTV_IE_NAME)
+    let entries: Vec<Info> = ie.parse_jwplayer_data_entries(data.clone(), video_id.clone(), true, Option.None)?
+    if entries.len() == 0u64 {
+        fail DlpError.make(.Extractor, "Unable to parse JWPlayer data")
+    }
+    let entry: Info = entries[0].clone()
+    let sources: Vec<Json> = match ec_jget_list(data.clone(), "playlist") {
+        .Some(items) => if items.len() > 0u64 {
+            ec_jget_list(items[0].clone(), "sources") ?? []
+        } else {
+            ec_jget_list(data.clone(), "sources") ?? []
+        },
+        .None => ec_jget_list(data.clone(), "sources") ?? [],
+    }
+    let formats: Vec<Info> = dbtv_jwplayer_formats(ie.clone(), sources, video_id.clone())?
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    entry.set("formats", Json.list(formats_json))
+    match display_id {
+        .Some(d) => if d.len() > 0u64 {
+            entry.set("display_id", Json.str(d))
+        },
+        .None => {},
+    }
+    entry
+}
+
+pub fn dbtv_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let base: Info = dbtv_extract_from_url(url)?
+    let video_id: str = base.get_str("id") ?? ""
+    let ie_key: str = base.get_str("ie_key") ?? ""
+    let display_id: Option<str> = base.get_str("display_id")
+    if ie_key == "Youtube" {
+        let yt_url: str = "https://www.youtube.com/watch?v=$video_id"
+        let inner: Info = extract_with("Youtube", yt_url)?
+        let merged: Info = inner.clone()
+        match display_id {
+            .Some(d) => if d.len() > 0u64 {
+                merged.set("display_id", Json.str(d))
+            },
+            .None => {},
+        }
+        return merged
+    }
+    let ie: InfoExtractor = InfoExtractor.new(DBTV_IE_KEY, DBTV_IE_NAME)
+    let api_url: str = "https://cdn.jwplayer.com/v2/media/$video_id"
+    let data: Json = ie.download_json(api_url, video_id.clone(), "JSON metadata", Option.None)?
+    dbtv_jwplayer_extract_from_json(url, video_id, display_id, data)?
+}

@@ -1,0 +1,171 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Eporner" name="Eporner" suitable="eporner_suitable" extract="eporner_extract" valid_url="https?://(?:www\\.)?eporner\\.com/(?:(?:hd-porn|embed)/|video-)(?P<id>\\w+)(?:/(?P<display_id>[\\w-]+))?"
+//
+// Port of yt_dlp/extractor/eporner.py (EpornerIE).
+// Upstream test: https://www.eporner.com/video-FJsA19J3Y3H/one-of-the-greats/
+// Reads the page hash, requests the xhr video JSON with a base-36 hash and merges JSON-LD metadata.
+
+pub const EPORNER_IE_KEY: str = "Eporner"
+pub const EPORNER_IE_NAME: str = "Eporner"
+pub const EPORNER_VALID_URL: str = "https?://(?:www\\.)?eporner\\.com/(?:(?:hd-porn|embed)/|video-)(?P<id>\\w+)(?:/(?P<display_id>[\\w-]+))?"
+
+pub fn eporner_suitable(url: str) -> bool {
+    re_is_match(EPORNER_VALID_URL, url)
+}
+
+// Reverse engineered from vjs.js: each 8-hex-digit chunk is converted to base 36.
+pub fn eporner_calc_hash(vid_hash: str) -> str {
+    let out: str = ""
+    let lb: u64 = 0u64
+    while lb + 8u64 <= vid_hash.len() && lb < 32u64 {
+        let n: i64 = 0i64
+        for k in 0..8u64 {
+            n = n * 16i64 + ec_hex_val(vid_hash.byte(lb + k)).to_i64()
+        }
+        match encode_base_n(n, .Some(36u64), Option.None) {
+            .Ok(s) => out = "$out$s",
+            .Err(_) => {},
+        }
+        lb += 8u64
+    }
+    out
+}
+
+pub fn eporner_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !eporner_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(EPORNER_IE_KEY, EPORNER_IE_NAME)
+    let url_id: str = re_text_named(EPORNER_VALID_URL, url.clone(), "id") ?? ""
+    if url_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = match re_text_named(EPORNER_VALID_URL, url.clone(), "display_id") {
+        .Some(d) => if d.len() > 0u64 { d } else { url_id.clone() },
+        .None => url_id.clone(),
+    }
+    let (webpage, resp) = ie.download_webpage_handle(url.clone(), display_id.clone(), "webpage")?
+    let final_url: str = if resp.final_url.len() > 0u64 { resp.final_url.clone() } else { url.clone() }
+    let video_id: str = match re_text_named(EPORNER_VALID_URL, final_url, "id") {
+        .Some(v) => if v.len() > 0u64 { v } else { url_id.clone() },
+        .None => url_id.clone(),
+    }
+    let vid_hash: str = ie.search_regex("hash\\s*[:=]\\s*[\"']([\\da-f]{32})", webpage.clone(), "hash", Option.None, true)? ?? ""
+    let og_title: Option<str> = ie.og_search_title(webpage.clone(), Option.None, false)?
+    let title: str = match og_title {
+        .Some(t) => if t.len() > 0u64 { t } else { ie.html_search_regex("<title>(.+?) - EPORNER", webpage.clone(), "title", Option.None, true)? ?? "" },
+        .None => ie.html_search_regex("<title>(.+?) - EPORNER", webpage.clone(), "title", Option.None, true)? ?? "",
+    }
+    let api_url: str = "http://www.eporner.com/xhr/video/$video_id"
+    let query: Vec<(str, Option<str>)> = [
+        ("hash", .Some(eporner_calc_hash(vid_hash))),
+        ("device", .Some("generic")),
+        ("domain", .Some("www.eporner.com")),
+        ("fallback", .Some("false")),
+    ]
+    let video_opt: Option<Json> = ie.download_json_full(api_url, display_id.clone(), "Downloading video JSON", Option.None, true, [], query)?
+    let video: Json = match video_opt {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download video JSON"),
+    }
+    match ec_jget_bool(video.clone(), "available") {
+        .Some(false) => {
+            let message: str = ec_jget_str(video.clone(), "message") ?? ""
+            fail DlpError.make(.Extractor, "Eporner said: $message")
+        },
+        _ => {},
+    }
+    let has_av1: bool = get_elements_by_class("download-av1", webpage.clone()).len() > 0u64
+    let formats: Vec<Json> = []
+    let sources: Json = match j_obj_get(video.clone(), "sources") {
+        .Some(s) => s,
+        .None => Json.Null,
+    }
+    match j_as_object(sources) {
+        .Some(sources_obj) => {
+            for kind_pair in sources_obj.entries() {
+                let kind: str = kind_pair.0.clone()
+                let formats_dict: Json = kind_pair.1.clone()
+                if j_as_object(formats_dict.clone()) is .None {
+                    continue
+                }
+                let fd_obj: Info = j_as_object(formats_dict.clone()) ?? Info.new()
+                for fmt_pair in fd_obj.entries() {
+                    let format_id: str = fmt_pair.0.clone()
+                    let format_dict: Json = fmt_pair.1.clone()
+                    if j_as_object(format_dict.clone()) is .None {
+                        continue
+                    }
+                    let src: str = match url_or_none_local(ec_jget_str(format_dict.clone(), "src")) {
+                        .Some(u) => u,
+                        .None => continue,
+                    }
+                    if !src.starts_with("http") {
+                        continue
+                    }
+                    if kind == "hls" {
+                        let hls_fmts: Vec<Info> = ie.extract_m3u8_formats_opts(src.clone(), display_id.clone(), .Some("mp4"), "m3u8_native", .Some(kind.clone()), false, false, [], [])?
+                        for f in hls_fmts {
+                            formats.push(f.to_json())
+                        }
+                    } else {
+                        let height: Option<i64> = match ie.search_regex("(\\d+)[pP]", format_id.clone(), "height", Option.None, false)? {
+                            .Some(h) => ec_parse_i64_opt(h),
+                            .None => Option.None,
+                        }
+                        let fps: Option<i64> = match ie.search_regex("(\\d+)fps", format_id.clone(), "fps", Option.None, false)? {
+                            .Some(f) => ec_parse_i64_opt(f),
+                            .None => Option.None,
+                        }
+                        let f: Info = Info.new()
+                        f.set("url", Json.str(src.clone()))
+                        f.set("format_id", Json.str(format_id.clone()))
+                        match height {
+                            .Some(h) => f.set("height", Json.int(h)),
+                            .None => {},
+                        }
+                        match fps {
+                            .Some(v) => f.set("fps", Json.int(v)),
+                            .None => {},
+                        }
+                        formats.push(f.to_json())
+                        if has_av1 {
+                            let av1: Info = Info.new()
+                            av1.set("url", Json.str(src.replace(".mp4", "-av1.mp4")))
+                            av1.set("format_id", Json.str(ec_join_nonempty([.Some("av1".clone()), .Some(format_id.clone())], "-")))
+                            match height {
+                                .Some(h) => av1.set("height", Json.int(h)),
+                                .None => {},
+                            }
+                            match fps {
+                                .Some(v) => av1.set("fps", Json.int(v)),
+                                .None => {},
+                            }
+                            av1.set("vcodec", Json.str("av1"))
+                            formats.push(av1.to_json())
+                        }
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    let ld_json: Json = ie.search_json_ld(webpage.clone(), display_id.clone())
+    let ld_info: Info = Info.from_json(ld_json) ?? Info.new()
+    let duration: Option<f64> = parse_duration_local(ie.html_search_meta("duration", webpage.clone(), Option.None, false)? ?? "")
+    let vc_raw: Option<str> = ie.search_regex("id=[\"']cinemaviews1[\"'][^>]*>\\s*([0-9,]+)", webpage.clone(), "view count", Option.None, false)?
+    let view_count: Option<i64> = match vc_raw {
+        .Some(s) => str_to_int_local(s),
+        .None => Option.None,
+    }
+    let extra: Info = Info.new()
+    info_set_str(mut extra, "id", video_id)
+    info_set_str(mut extra, "display_id", display_id)
+    info_set_str(mut extra, "title", title)
+    info_set_opt_f64(mut extra, "duration", duration)
+    info_set_opt_int(mut extra, "view_count", view_count)
+    extra.set("formats", Json.list(formats))
+    info_set_int(mut extra, "age_limit", 18i64)
+    merge_dicts_ytdlp([ld_info, extra])
+}

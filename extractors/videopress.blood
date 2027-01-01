@@ -1,0 +1,241 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="VideoPress" name="VideoPress" suitable="videopress_suitable" extract="videopress_extract" valid_url="https?://video(?:\\.word)?press\\.com/embed/(?P<id>[\\da-zA-Z]{8})"
+//
+// Port of yt_dlp/extractor/videopress.py (VideoPressIE).
+// Upstream test: https://videopress.com/embed/kUJmAcSf
+// Queries the public WordPress.com video API with a birthday (used only for the age gate on
+// restricted videos) and an explicit field list. yt-dlp samples the birthday at random; the
+// extractor sends a fixed date so requests are reproducible.
+
+pub const VIDEOPRESS_IE_KEY: str = "VideoPress"
+pub const VIDEOPRESS_IE_NAME: str = "VideoPress"
+pub const VIDEOPRESS_VALID_URL: str = "https?://video(?:\\.word)?press\\.com/embed/(?P<id>[\\da-zA-Z]{8})"
+pub const VIDEOPRESS_API_URL: str = "https://public-api.wordpress.com/rest/v1.1/videos/"
+pub const VIDEOPRESS_FIELDS: str = "description,duration,file_url_base,files,height,original,poster,rating,title,upload_date,width"
+pub const VIDEOPRESS_QUALITIES: [str; 3] = ["std", "dvd", "hd"]
+
+pub fn videopress_suitable(url: str) -> bool {
+    re_is_match(VIDEOPRESS_VALID_URL, url)
+}
+
+// Mirrors yt_dlp.utils.parse_age_limit.
+pub fn videopress_parse_age_limit(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { text, is_int } => {
+            if !is_int {
+                return Option.None
+            }
+            match ec_parse_i64_opt(text) {
+                .Some(n) => if n >= 0i64 && n <= 21i64 { .Some(n) } else { Option.None },
+                .None => Option.None,
+            }
+        },
+        Json.Str { v: s } => {
+            match re_text_named("^(?P<age>\\d{1,2})\\+?$", s.clone(), "age") {
+                .Some(a) => match ec_parse_i64_opt(a) {
+                    .Some(n) => return .Some(n),
+                    .None => {},
+                },
+                .None => {},
+            }
+            let up: str = ascii_upper_str(s.clone())
+            if up == "G" {
+                return .Some(0i64)
+            } else if up == "PG" {
+                return .Some(10i64)
+            } else if up == "PG-13" {
+                return .Some(13i64)
+            } else if up == "R" {
+                return .Some(16i64)
+            } else if up == "NC" {
+                return .Some(18i64)
+            }
+            match re_text_named("^TV[_-]?(?P<g>Y7|Y|G|PG|14|MA)$", up, "g") {
+                .Some(g) => {
+                    if g == "Y" || g == "G" || g == "PG" {
+                        return .Some(0i64)
+                    } else if g == "Y7" {
+                        return .Some(7i64)
+                    } else if g == "14" {
+                        return .Some(14i64)
+                    }
+                    return .Some(17i64)
+                },
+                .None => {},
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn videopress_json_f64(v: Json) -> Option<f64> {
+    match v {
+        Json.Num { .. } => j_as_f64(v),
+        Json.Str { v: s } => ec_parse_f64_opt(s.trim()),
+        _ => Option.None,
+    }
+}
+
+priv fn videopress_json_i64(v: Json) -> Option<i64> {
+    match v {
+        Json.Num { .. } => j_as_i64(v),
+        Json.Str { v: s } => match ec_parse_i64_opt(s.trim()) {
+            .Some(n) => .Some(n),
+            .None => match ec_parse_f64_opt(s.trim()) {
+                .Some(f) => .Some(trunc_i64(f)),
+                .None => Option.None,
+            },
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn videopress_quality_index(format_id: str) -> i64 {
+    for i in 0..VIDEOPRESS_QUALITIES.len() {
+        if VIDEOPRESS_QUALITIES[i] == format_id {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+// Pure extraction from the public API JSON response.
+pub fn videopress_extract_from_json(video_id: str, video: Json) -> Info fails { DlpError } {
+    let title: str = match ec_jget_str(video.clone(), "title") {
+        .Some(t) => t,
+        .None => fail DlpError.make(.Extractor, "Unable to extract title"),
+    }
+
+    let base_url: str = ""
+    match j_obj_get(video.clone(), "file_url_base") {
+        .Some(fb) => {
+            match ec_jget_str(fb.clone(), "https") {
+                .Some(u) => if u.len() > 0u64 { base_url = u },
+                .None => {},
+            }
+            if base_url.len() == 0u64 {
+                match ec_jget_str(fb, "http") {
+                    .Some(u) => if u.len() > 0u64 { base_url = u },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let formats: Vec<Json> = []
+    match j_obj_get(video.clone(), "files") {
+        .Some(Json.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                let format_id: str = keys[i].clone()
+                match values[i].clone() {
+                    Json.Object { keys: ext_keys, values: ext_values } => {
+                        for j in 0..ext_keys.len() {
+                            let ext: str = ext_keys[j].clone()
+                            if ext != "mp4" && ext != "ogg" {
+                                continue
+                            }
+                            let path: str = match j_as_str(ext_values[j].clone()) {
+                                .Some(p) => p,
+                                .None => continue,
+                            }
+                            let f: Info = Info.new()
+                            f.set("url", Json.str(urljoin_local(base_url.clone(), path.clone())))
+                            f.set("format_id", Json.str("$format_id-$ext"))
+                            f.set("ext", Json.str(determine_ext_opt(path, .Some(ext.clone())) ?? ext))
+                            f.set("quality", Json.int(videopress_quality_index(format_id.clone())))
+                            formats.push(f.to_json())
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+
+    match ec_jget_str(video.clone(), "original") {
+        .Some(original_url) => if original_url.len() > 0u64 {
+            let f: Info = Info.new()
+            f.set("url", Json.str(original_url))
+            f.set("format_id", Json.str("original"))
+            f.set("quality", Json.int(VIDEOPRESS_QUALITIES.len().to_i64()))
+            match j_obj_get(video.clone(), "width") {
+                .Some(w) => match videopress_json_i64(w) {
+                    .Some(n) => f.set("width", Json.int(n)),
+                    .None => {},
+                },
+                .None => {},
+            }
+            match j_obj_get(video.clone(), "height") {
+                .Some(h) => match videopress_json_i64(h) {
+                    .Some(n) => f.set("height", Json.int(n)),
+                    .None => {},
+                },
+                .None => {},
+            }
+            formats.push(f.to_json())
+        },
+        .None => {},
+    }
+
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    match j_obj_get(video.clone(), "description") {
+        .Some(Json.Str { v: d }) => info_set_str(mut info, "description", d),
+        _ => {},
+    }
+    match j_obj_get(video.clone(), "poster") {
+        .Some(Json.Str { v: p }) => info_set_str(mut info, "thumbnail", p),
+        _ => {},
+    }
+    match j_obj_get(video.clone(), "duration") {
+        .Some(d) => match videopress_json_f64(d) {
+            .Some(ms) => info_set_f64(mut info, "duration", ms / 1000.0),
+            .None => {},
+        },
+        .None => {},
+    }
+    match j_obj_get(video.clone(), "upload_date") {
+        .Some(Json.Str { v: raw }) => match unified_timestamp_local(.Some(raw)) {
+            .Some(ts) => info_set_int(mut info, "timestamp", ts),
+            .None => {},
+        },
+        _ => {},
+    }
+    match j_obj_get(video.clone(), "rating") {
+        .Some(r) => match videopress_parse_age_limit(r) {
+            .Some(a) => info_set_int(mut info, "age_limit", a),
+            .None => {},
+        },
+        .None => {},
+    }
+    info.set("formats", Json.list(formats))
+    info
+}
+
+pub fn videopress_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !videopress_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(VIDEOPRESS_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(VIDEOPRESS_IE_KEY, VIDEOPRESS_IE_NAME)
+    let query: Vec<(str, Option<str>)> = [
+        ("birth_year".clone(), .Some("1981".clone())),
+        ("birth_month".clone(), .Some("5".clone())),
+        ("birth_day".clone(), .Some("19".clone())),
+        ("fields".clone(), .Some(VIDEOPRESS_FIELDS.clone())),
+    ]
+    let no_headers: Vec<(str, str)> = []
+    let video: Json = match ie.download_json_full("${VIDEOPRESS_API_URL}$video_id", video_id.clone(), "JSON metadata", Option.None, true, no_headers, query)? {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to download JSON metadata"),
+    }
+    videopress_extract_from_json(video_id, video)?
+}

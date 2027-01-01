@@ -1,0 +1,54 @@
+namespace bdlp
+
+// Offline tests for the Epoch extractor (fixture: fixtures/extractors/epoch/).
+
+priv const EPOCH_URL: str = "https://www.theepochtimes.com/they-can-do-audio-video-physical-surveillance-on-you-24h-365d-a-year-rex-lee-on-intrusive-apps_4661688.html"
+
+test "epoch: URL matching" {
+    assert epoch_suitable(EPOCH_URL)
+    assert epoch_suitable("https://www.theepochtimes.com/kash-patel-a-6-year-saga-of-government-corruption-from-russiagate-to-mar-a-lago_4690250.html")
+    assert !epoch_suitable("https://www.theepochtimes.com/category/world")
+    assert !epoch_suitable("https://example.com/foo_123.html")
+}
+
+test "epoch: videobox id parser" {
+    let html: str = "<div id=\"wrapper\"><div data-testid=\"postVideo\" id=\"videobox\" data-id=\"a3dd732c-4750-4bc8-8156-69180668bda1\"><span>x</span></div></div>"
+    assert epoch_videobox_id(html) == .Some("a3dd732c-4750-4bc8-8156-69180668bda1")
+    assert epoch_videobox_id("<div id=\"other\"></div>") == Option.None
+    assert epoch_m3u8_url("abc") == "http://vs1.youmaker.com/assets/abc/playlist.m3u8"
+}
+
+test "epoch: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/epoch") } {
+        let info: Info = epoch_extract(EPOCH_URL)?
+        assert info.get_str("id") == .Some("a3dd732c-4750-4bc8-8156-69180668bda1")
+        assert info.get_str("title") == .Some("‘They Can Do Audio, Video, Physical Surveillance on You 24H/365D a Year’: Rex Lee on Intrusive Apps | EpochTV")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 5u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("hls-238")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                assert f0.get_i64("height") == .Some(240i64)
+                let f4: Info = Info.from_json(items[4].clone()) ?? Info.new()
+                assert f4.get_str("format_id") == .Some("hls-2430")
+                assert f4.get_i64("height") == .Some(1080i64)
+            },
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, .. }) => {
+                assert keys.len() == 1u64
+                assert keys.contains("en")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "epoch: registry dispatch" {
+    match suitable_extractor(EPOCH_URL) {
+        .Some(d) => assert d.ie_key == "Epoch",
+        .None => assert false,
+    }
+}

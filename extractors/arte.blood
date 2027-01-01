@@ -1,0 +1,51 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="ArteTVEmbed" name="ArteTVEmbed" suitable="arte_embed_suitable" extract="arte_embed_extract" valid_url="https?://(?:www\\.)?arte\\.tv/player/v\\d+/index\\.php\\?.*?\\bjson_url=.+"
+//
+// Port of yt_dlp/extractor/arte.py (ArteTVEmbedIE).
+// Upstream test: https://www.arte.tv/player/v3/index.php?json_url=https://api.arte.tv/api/player/v2/config/de/100605-013-A
+// Reads the `json_url` query parameter and returns a `url` result for the ArteTV extractor.
+
+pub const ARTE_EMBED_IE_KEY: str = "ArteTVEmbed"
+pub const ARTE_EMBED_IE_NAME: str = "ArteTVEmbed"
+pub const ARTE_EMBED_VALID_URL: str = "https?://(?:www\\.)?arte\\.tv/player/v\\d+/index\\.php\\?.*?\\bjson_url=.+"
+pub const ARTE_VIDEO_VALID_URL: str = "(?:https?://(?:(?:www\\.)?arte\\.tv/(?P<lang>fr|de|en|es|it|pl)/videos|api\\.arte\\.tv/api/player/v\\d+/config/(?P<lang_2>fr|de|en|es|it|pl))|arte://program)/(?P<id>\\d{6}-\\d{3}-[AF]|LIVE)"
+
+pub fn arte_embed_suitable(url: str) -> bool {
+    re_is_match(ARTE_EMBED_VALID_URL, url)
+}
+
+// First `json_url` query parameter value, percent-decoded (Python `parse_qs` semantics).
+pub fn arte_embed_json_url(url: str) -> Option<str> {
+    let parts: UrlParts = parse_url(url.clone())
+    let params: Vec<(str, Vec<str>)> = parse_qs_raw(parts.query, false)
+    for pair in params {
+        if pair.0 == "json_url" && pair.1.len() > 0u64 {
+            return .Some(pair.1[0].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn arte_embed_video_id(json_url: str) -> str {
+    re_text_named(ARTE_VIDEO_VALID_URL, json_url, "id") ?? ""
+}
+
+pub fn arte_embed_extract(url: str) -> Info fails { DlpError } {
+    if !arte_embed_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let json_url: str = match arte_embed_json_url(url.clone()) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract json_url"),
+    }
+    let video_id: str = arte_embed_video_id(json_url.clone())
+    let out: Info = Info.new()
+    out.set("_type", Json.str("url"))
+    out.set("url", Json.str(json_url.clone()))
+    out.set("ie_key", Json.str("ArteTV"))
+    if video_id.len() > 0u64 {
+        out.set("id", Json.str(video_id))
+    }
+    out
+}

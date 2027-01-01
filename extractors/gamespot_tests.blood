@@ -1,0 +1,58 @@
+namespace bdlp
+
+// Offline tests for the GameSpot extractor (canned HTTP responses).
+
+priv const GAMESPOT_URL: str = "http://www.gamespot.com/videos/the-witcher-3-wild-hunt-xbox-one-now-playing/2300-6424837/"
+
+test "gamespot: URL matching" {
+    assert gamespot_suitable(GAMESPOT_URL)
+    assert gamespot_suitable("https://www.gamespot.com/videos/embed/6439218/")
+    assert gamespot_suitable("https://www.gamespot.com/articles/the-last-of-us-2-receives-new-ps4-trailer/1100-6454469/")
+    assert gamespot_suitable("https://www.gamespot.com/reviews/gears-of-war-review/1900-6161188/")
+    assert !gamespot_suitable("https://example.com/videos/embed/6439218/")
+    assert !gamespot_suitable("https://www.gamespot.com/news/something/2300-6410818/")
+}
+
+test "gamespot: extract from canned page and m3u8" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), TestHttpClient } {
+        let page: str = "<html><head><meta name=\"description\" content=\"Join us as we take a look.\"><meta property=\"og:image\" content=\"https://www.gamespot.com/thumb.jpg\"></head><body><div data-video='{\"guid\":\"gs-2300-6424837\",\"title\":\"Now%20Playing%20-%20The%20Witcher%203%3A%20Wild%20Hunt\",\"videoStreams\":{\"adaptive_stream\":\"https://example.com/v/master.m3u8\"}}'></div></body></html>"
+        let m3u8: str = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360,CODECS=\"avc1.4d401f,mp4a.40.2\"\n360p.m3u8\n"
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/videos/the-witcher-3-wild-hunt-xbox-one-now-playing/2300-6424837/" }, 200u16, page)
+        http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/v/master.m3u8" }, 200u16, m3u8)
+        let info: Info = gamespot_extract(GAMESPOT_URL)?
+        assert info.get_str("id") == .Some("gs-2300-6424837")
+        assert info.get_str("display_id") == .Some("6424837")
+        assert info.get_str("title") == .Some("Now Playing - The Witcher 3: Wild Hunt")
+        assert info.get_str("description") == .Some("Join us as we take a look.")
+        assert info.get_str("thumbnail") == .Some("https://www.gamespot.com/thumb.jpg")
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 2u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                let fid0: str = f0.get_str("format_id") ?? ""
+                assert fid0.starts_with("hls-")
+                assert f0.get_str("protocol") == .Some("m3u8_native")
+                let f1: Info = Info.from_json(items[1].clone()) ?? Info.new()
+                let fid1: str = f1.get_str("format_id") ?? ""
+                assert fid1.starts_with("http-")
+                assert f1.get_str("protocol") == .Some("http")
+                let u1: str = f1.get_str("url") ?? ""
+                assert u1.ends_with(".mp4")
+                match f1.get("manifest_url") {
+                    .None => assert true,
+                    .Some(_) => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+    }
+}
+
+test "gamespot: registry dispatch" {
+    match suitable_extractor(GAMESPOT_URL) {
+        .Some(d) => assert d.ie_key == "GameSpot",
+        .None => assert false,
+    }
+}

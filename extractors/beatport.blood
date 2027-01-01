@@ -1,0 +1,151 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Beatport" name="Beatport" suitable="beatport_suitable" extract="beatport_extract" valid_url="https?://(?:www\\.|pro\\.)?beatport\\.com/track/(?P<display_id>[^/]+)/(?P<id>[0-9]+)"
+//
+// Port of yt_dlp/extractor/beatport.py (BeatportIE).
+// Upstream test: https://beatport.com/track/synesthesia-original-mix/5379371
+// Parses the inline `window.Playables` JSON for track metadata, preview formats and artwork.
+
+pub const BEATPORT_IE_KEY: str = "Beatport"
+pub const BEATPORT_IE_NAME: str = "Beatport"
+pub const BEATPORT_VALID_URL: str = "https?://(?:www\\.|pro\\.)?beatport\\.com/track/(?P<display_id>[^/]+)/(?P<id>[0-9]+)"
+
+pub fn beatport_suitable(url: str) -> bool {
+    re_is_match(BEATPORT_VALID_URL, url)
+}
+
+pub fn beatport_playables_json(webpage: str) -> Option<Json> {
+    let raw: Option<str> = re_first_group("(?s)window\\.Playables\\s*=\\s*(\\{.+?\\});", webpage)
+    match raw {
+        .Some(js) => match try parse_json_local(js, true, true) {
+            .Ok(v) => .Some(v),
+            .Err(_) => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn beatport_track_title(track: Json) -> str {
+    let names: Vec<str> = []
+    let artists: Vec<Json> = ec_jget_list(track.clone(), "artists") ?? []
+    for artist in artists {
+        match ec_jget_str(artist, "name") {
+            .Some(n) => names.push(n),
+            .None => names.push("".clone()),
+        }
+    }
+    let artists_part: str = std.text.join(names, ", ")
+    let track_name: str = ec_jget_str(track.clone(), "name") ?? ""
+    let mut_title: str = "$artists_part - $track_name"
+    let mix: str = ec_jget_str(track, "mix") ?? ""
+    if mix.len() > 0u64 {
+        mut_title = "$mut_title ($mix)"
+    }
+    mut_title
+}
+
+pub fn beatport_extract_from_html(url: str, webpage: str) -> Info fails { DlpError } {
+    let track_id: str = re_text_named(BEATPORT_VALID_URL, url.clone(), "id") ?? ""
+    let display_id: str = re_text_named(BEATPORT_VALID_URL, url.clone(), "display_id") ?? ""
+    if track_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let playables: Json = match beatport_playables_json(webpage) {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract playables info"),
+    }
+    let tracks: Vec<Json> = ec_jget_list(playables, "tracks") ?? []
+    let want_id: i64 = ec_parse_i64_opt(track_id.clone()) ?? 0i64
+    let track: Json = match beatport_find_track(tracks, want_id) {
+        .Some(t) => t,
+        .None => fail DlpError.make(.Extractor, "Unable to find track $track_id"),
+    }
+    let title: str = beatport_track_title(track.clone())
+    let formats: Vec<Json> = []
+    let preview: Json = match j_obj_get(track.clone(), "preview") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    for ext in j_obj_keys(preview.clone()) {
+        let info: Json = match j_obj_get(preview.clone(), ext.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let fmt_url: str = ec_jget_str(info, "url") ?? ""
+        if fmt_url.len() == 0u64 {
+            continue
+        }
+        let f: Info = Info.new()
+        f.set("url", Json.str(fmt_url))
+        f.set("ext", Json.str(ext.clone()))
+        f.set("format_id", Json.str(ext.clone()))
+        f.set("vcodec", Json.str("none"))
+        if ext == "mp3" {
+            f.set("acodec", Json.str("mp3"))
+            f.set("abr", Json.int(96i64))
+            f.set("asr", Json.int(44100i64))
+        } else if ext == "mp4" {
+            f.set("acodec", Json.str("aac"))
+            f.set("abr", Json.int(96i64))
+            f.set("asr", Json.int(44100i64))
+        }
+        formats.push(f.to_json())
+    }
+    let images: Vec<Json> = []
+    let track_images: Json = match j_obj_get(track.clone(), "images") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    for name in j_obj_keys(track_images.clone()) {
+        let info: Json = match j_obj_get(track_images.clone(), name.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let image_url: str = ec_jget_str(info.clone(), "url") ?? ""
+        if name == "dynamic" || image_url.len() == 0u64 {
+            continue
+        }
+        let image: Info = Info.new()
+        image.set("id", Json.str(name))
+        image.set("url", Json.str(image_url))
+        info_set_opt_int(mut image, "height", jget_i64(info.clone(), "height"))
+        info_set_opt_int(mut image, "width", jget_i64(info, "width"))
+        images.push(image.to_json())
+    }
+    let id_str: str = match jget_i64(track.clone(), "id") {
+        .Some(n) => "$n",
+        .None => match ec_jget_str(track.clone(), "id") {
+            .Some(s) => if s.len() > 0u64 { s } else { track_id.clone() },
+            .None => track_id.clone(),
+        },
+    }
+    let slug: str = ec_jget_str(track, "slug") ?? ""
+    let out_display_id: str = if slug.len() > 0u64 { slug } else { display_id.clone() }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", id_str)
+    info_set_str(mut info, "display_id", out_display_id)
+    info_set_str(mut info, "title", title)
+    info.set("formats", Json.list(formats))
+    info.set("thumbnails", Json.list(images))
+    info
+}
+
+priv fn beatport_find_track(tracks: Vec<Json>, want_id: i64) -> Option<Json> {
+    for t in tracks {
+        match jget_i64(t.clone(), "id") {
+            .Some(id) => if id == want_id { return .Some(t.clone()) },
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+pub fn beatport_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !beatport_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let display_id: str = re_text_named(BEATPORT_VALID_URL, url.clone(), "display_id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(BEATPORT_IE_KEY, BEATPORT_IE_NAME)
+    let webpage: str = ie.download_webpage(url.clone(), display_id, "webpage")?
+    beatport_extract_from_html(url, webpage)?
+}

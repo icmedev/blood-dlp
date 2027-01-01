@@ -1,0 +1,172 @@
+namespace bdlp
+
+// Offline tests for the ABCIView extractor.
+// The upstream test video now returns an API payload without a `playlist` key (the same
+// KeyError yt-dlp hits), so there is no captured fixture; these tests run the extractor
+// against a canned HTTP layer built from the API shape upstream expects.
+
+priv const ABCIVIEW_URL: str = "https://iview.abc.net.au/show/utopia/series/1/video/CO1211V001S00"
+
+priv const ABCIVIEW_PROGRAM_JSON: str = "{\"title\":\"Series 1 Ep 1 Wood For The Trees\",\"seriesTitle\":\"Utopia\",\"seriesHouseNumber\":\"CO1211V\",\"episodeHouseNumber\":\"CO1211V001S00\",\"description\":\"A planning dispute.\",\"thumbnail\":\"https://cdn.iview.abc.net.au/thumbs/i/co/CO1211V001S00_5ad8353f4df09_1280.jpg\",\"pubDate\":\"2023-07-26 19:55:00\",\"channel\":\"abc1\",\"eventDuration\":1800,\"livestream\":\"0\",\"playlist\":[{\"type\":\"program\",\"streams\":{\"hls\":{\"1080\":\"https://iview.abc.net.au/hls/CO1211V001S00_1080.m3u8\",\"720\":\"https://iview.abc.net.au/hls/CO1211V001S00_720.m3u8\"}},\"captions\":{\"src-vtt\":\"https://iview.abc.net.au/captions/CO1211V001S00.vtt\"}}]}"
+
+priv const ABCIVIEW_MASTER_M3U8: str = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"\n720p.m3u8\n"
+
+priv fn abciview_stub_fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+    if req.url.contains("iview.abc.net.au/api/programs/CO1211V001S00") {
+        let body: Vec<u8> = std.bytes.of_str(ABCIVIEW_PROGRAM_JSON.clone())
+        let headers: Vec<(str, str)> = [("date", "Wed, 26 Jul 2023 19:55:00 GMT")].to_vec()
+        return HttpResponse { status: 200u16, headers: headers, body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    if req.url.contains("iview.abc.net.au/auth/hls/sign") {
+        let body: Vec<u8> = std.bytes.of_str("test-token")
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    if req.url.contains("iview.abc.net.au/hls/CO1211V001S00_1080.m3u8") {
+        let body: Vec<u8> = std.bytes.of_str(ABCIVIEW_MASTER_M3U8.clone())
+        return HttpResponse { status: 200u16, headers: [], body: body, url: req.url.clone(), final_url: req.url.clone() }
+    }
+    fail DlpError.make(.Download, "unexpected request in ABCIView test: ${req.url}")
+}
+
+layer AbciviewTestHttp: HttpClient needs { http.Client } {
+    fn fetch(req: HttpRequest) -> HttpResponse fails { DlpError } {
+        abciview_stub_fetch(req)?
+    }
+    fn fetch_text(req: HttpRequest) -> (HttpResponse, str) fails { DlpError } {
+        let r: HttpResponse = abciview_stub_fetch(req)?
+        let t: str = std.text.from_utf8_lossy(r.body.view_of())
+        (r, t)
+    }
+    fn fetch_json(req: HttpRequest) -> (HttpResponse, Json) fails { DlpError } {
+        let r: HttpResponse = abciview_stub_fetch(req)?
+        (r, Json.Null)
+    }
+    fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
+        let _ = req
+        fail DlpError.make(.Download, "streaming is not supported by AbciviewTestHttp")
+    }
+    fn read_stream(mut stream: HttpStream, max_bytes: u64) -> StreamChunk fails { DlpError } {
+        let _ = max_bytes
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by AbciviewTestHttp")
+    }
+    fn read_stream_all(mut stream: HttpStream) -> Vec<u8> fails { DlpError } {
+        let _ = stream
+        fail DlpError.make(.Download, "streaming is not supported by AbciviewTestHttp")
+    }
+    fn close_stream(move stream: HttpStream) fails { DlpError } {
+        http_stream_discard(move stream)
+    }
+}
+
+test "abciview: URL matching" {
+    assert abciview_suitable(ABCIVIEW_URL)
+    assert abciview_suitable("https://iview.abc.net.au/show/gruen/series/11/video/LE1927H001S00")
+    assert abciview_suitable("https://iview.abc.net.au/video/NC2203H039S00")
+    assert !abciview_suitable("https://www.abc.net.au/news/2023-06-25/wagner-boss-orders-troops-back-to-bases-to-avoid-bloodshed/102520540")
+    assert !abciview_suitable("https://example.com/show/utopia/series/1/video/CO1211V001S00")
+}
+
+test "abciview: HMAC path signature" {
+    let path: str = abciview_auth_path("CO1211V001S00", 1700000000i64)
+    assert path == "/auth/hls/sign?ts=1700000000&hn=CO1211V001S00&d=android-tablet"
+    assert abciview_sign_path(path) == "a0d5fc00d4c26806277ac3b2f0f79825f43f265de6ae2964a1d9afb7b9be0690"
+}
+
+test "abciview: metadata from program JSON" {
+    provide { std.sys.Host } {
+        let data: Json = parse_json_local(ABCIVIEW_PROGRAM_JSON.clone(), true, true)?
+        let info: Info = abciview_metadata_from_json("CO1211V001S00", data.clone(), abciview_house_number("CO1211V001S00", data))
+        assert info.get_str("id") == .Some("CO1211V001S00")
+        assert info.get_str("title") == .Some("Series 1 Ep 1 Wood For The Trees")
+        assert info.get_str("series") == .Some("Utopia")
+        assert info.get_str("series_id") == .Some("CO1211V")
+        assert info.get_i64("season_number") == .Some(1i64)
+        assert info.get_i64("episode_number") == .Some(1i64)
+        assert info.get_str("episode_id") == .Some("CO1211V001S00")
+        assert info.get_str("episode") == .Some("Wood For The Trees")
+        assert info.get_str("uploader_id") == .Some("abc1")
+        assert info.get_i64("duration") == .Some(1800i64)
+        assert info.get_i64("timestamp") == .Some(1690401300i64)
+        assert info.get_bool("is_live") == .Some(false)
+    }
+}
+
+test "abciview: metadata with episode title stripped from title" {
+    provide { std.sys.Host } {
+        let raw: str = "{\"title\":\"Series 1 Ep 1\",\"seriesTitle\":\"Utopia\",\"seriesHouseNumber\":\"CO1211V\",\"episodeHouseNumber\":\"CO1211V001S01\",\"playlist\":[]}"
+        let data: Json = parse_json_local(raw, true, true)?
+        let info: Info = abciview_metadata_from_json("CO1211V001S01", data.clone(), abciview_house_number("CO1211V001S01", data))
+        assert info.get_str("title") == .Some("Series 1 Ep 1")
+        assert info.get_i64("season_number") == .Some(1i64)
+        assert info.get_i64("episode_number") == .Some(1i64)
+        assert info.get_str("episode") is .None
+        assert info.get_i64("timestamp") is .None
+    }
+}
+
+test "abciview: metadata fallbacks for missing episode info" {
+    provide { std.sys.Host } {
+        let raw: str = "{\"title\":\"\",\"seriesTitle\":\"Gruen\",\"pubDate\":\"2019-09-25 20:01:29\",\"playlist\":[]}"
+        let data: Json = parse_json_local(raw, true, true)?
+        let info: Info = abciview_metadata_from_json("LE1927H001S00", data.clone(), abciview_house_number("LE1927H001S00", data))
+        assert info.get_str("title") == .Some("Gruen")
+        assert info.get_str("series_id") == .Some("LE1927H")
+        assert info.get_i64("season_number") is .None
+        assert info.get_i64("episode_number") is .None
+        assert info.get_str("episode") == .Some("Gruen")
+        assert info.get_i64("timestamp") == .Some(1569441689i64)
+    }
+}
+
+test "abciview: extract via canned HTTP layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), AbciviewTestHttp } {
+        let info: Info = abciview_extract(ABCIVIEW_URL)?
+        assert info.get_str("id") == .Some("CO1211V001S00")
+        assert info.get_str("title") == .Some("Series 1 Ep 1 Wood For The Trees")
+        assert info.get_str("description") == .Some("A planning dispute.")
+        assert info.get_str("thumbnail") == .Some("https://cdn.iview.abc.net.au/thumbs/i/co/CO1211V001S00_5ad8353f4df09_1280.jpg")
+        assert info.get_i64("duration") == .Some(1800i64)
+        assert info.get_i64("timestamp") == .Some(1690401300i64)
+        assert info.get_str("series") == .Some("Utopia")
+        assert info.get_str("series_id") == .Some("CO1211V")
+        assert info.get_i64("season_number") == .Some(1i64)
+        assert info.get_i64("episode_number") == .Some(1i64)
+        assert info.get_str("episode_id") == .Some("CO1211V001S00")
+        assert info.get_str("episode") == .Some("Wood For The Trees")
+        assert info.get_str("uploader_id") == .Some("abc1")
+        assert info.get_bool("is_live") == .Some(false)
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 1u64
+                let f: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert (f.get_str("url") ?? "") == "https://iview.abc.net.au/hls/720p.m3u8"
+                assert f.get_str("ext") == .Some("mp4")
+            },
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, values }) => {
+                assert keys.len() == 1u64
+                assert keys[0] == "en"
+                match values[0].clone() {
+                    Json.List { items } => {
+                        assert items.len() == 1u64
+                        let s: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                        assert s.get_str("url") == .Some("https://iview.abc.net.au/captions/CO1211V001S00.vtt")
+                        assert s.get_str("ext") == .Some("vtt")
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "abciview: registry dispatch" {
+    match suitable_extractor(ABCIVIEW_URL) {
+        .Some(d) => assert d.ie_key == "ABCIView",
+        .None => assert false,
+    }
+}

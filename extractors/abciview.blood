@@ -1,0 +1,193 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="ABCIView" name="abc.net.au:iview" suitable="abciview_suitable" extract="abciview_extract" valid_url="https?://iview\\.abc\\.net\\.au/(?:[^/]+/)*video/(?P<id>[^/?#]+)"
+//
+// Port of yt_dlp/extractor/abc.py (ABCIViewIE).
+// Upstream test: https://iview.abc.net.au/show/utopia/series/1/video/CO1211V001S00
+// Fetches the program JSON, signs the HLS auth path with HMAC-SHA256, exchanges it for a
+// token and parses the first working HLS variant with the shared m3u8 parser.
+
+pub const ABCIVIEW_IE_KEY: str = "ABCIView"
+pub const ABCIVIEW_IE_NAME: str = "abc.net.au:iview"
+pub const ABCIVIEW_VALID_URL: str = "https?://iview\\.abc\\.net\\.au/(?:[^/]+/)*video/(?P<id>[^/?#]+)"
+pub const ABCIVIEW_HMAC_KEY: str = "android.content.res.Resources"
+
+pub fn abciview_suitable(url: str) -> bool {
+    re_is_match(ABCIVIEW_VALID_URL, url)
+}
+
+pub fn abciview_sign_path(path: str) -> str {
+    let mut_hmac: std.crypto.HmacSha256 = std.crypto.HmacSha256.new(std.bytes.of_str(ABCIVIEW_HMAC_KEY.clone()))
+    std.crypto.HmacSha256.update(mut mut_hmac, std.bytes.of_str(path))
+    let digest: [u8; 32] = std.crypto.HmacSha256.finish(mut mut_hmac)
+    std.enc.hex_str(digest)
+}
+
+pub fn abciview_auth_path(house_number: str, ts: i64) -> str {
+    "/auth/hls/sign?ts=${ts}&hn=${house_number}&d=android-tablet"
+}
+
+// Fetches the program JSON and reads the response Date header as the signing timestamp
+// (registry dispatch provides HttpClient and Stdio only, not std.sys.Clock).
+priv fn abciview_fetch_program(url: str) -> (Json, Option<i64>) needs { HttpClient } fails { DlpError } {
+    let req: HttpRequest = HttpRequest.get(url.clone())
+    let resp: HttpResponse = HttpClient.fetch(req)?
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail DlpError.make(.Download, "HTTP Error ${resp.status}: $url")
+    }
+    let text: str = std.text.from_utf8_lossy(resp.body.view_of())
+    let data: Json = parse_json_local(text, true, true)?
+    let date_ts: Option<i64> = match HttpResponse.header(resp, "date") {
+        .Some(d) => unified_timestamp_local(.Some(d)),
+        .None => Option.None,
+    }
+    (data, date_ts)
+}
+
+pub fn abciview_house_number(video_id: str, video_params: Json) -> str {
+    match ec_jget_str(video_params, "episodeHouseNumber") {
+        .Some(h) => if h.len() > 0u64 { h } else { video_id.clone() },
+        .None => video_id.clone(),
+    }
+}
+
+priv fn abciview_first7(video_id: str) -> str {
+    let n: u64 = if video_id.len() < 7u64 { video_id.len() } else { 7u64 }
+    video_id[0..n].clone()
+}
+
+pub fn abciview_metadata_from_json(video_id: str, video_params: Json, house_number: str) -> Info {
+    let title_raw: str = match ec_jget_str(video_params.clone(), "title") {
+        .Some(t) => if t.len() > 0u64 { t } else { ec_jget_str(video_params.clone(), "seriesTitle") ?? "" },
+        .None => ec_jget_str(video_params.clone(), "seriesTitle") ?? "",
+    }
+    let title: str = unescape_html(title_raw)
+    let series_opt: Option<str> = match ec_jget_str(video_params.clone(), "seriesTitle") {
+        .Some(s) => .Some(unescape_html(s)),
+        .None => Option.None,
+    }
+    let series_id: str = match ec_jget_str(video_params.clone(), "seriesHouseNumber") {
+        .Some(s) => if s.len() > 0u64 { s } else { abciview_first7(video_id.clone()) },
+        .None => abciview_first7(video_id.clone()),
+    }
+    let season_number: Option<i64> = match re_text_idx("\\bSeries\\s+(\\d+)\\b", title.clone(), 1u64) {
+        .Some(v) => ec_parse_i64_opt(v),
+        .None => Option.None,
+    }
+    let episode_number: Option<i64> = match re_text_idx("\\bEp\\s+(\\d+)\\b", title.clone(), 1u64) {
+        .Some(v) => ec_parse_i64_opt(v),
+        .None => Option.None,
+    }
+    let episode_opt: Option<str> = match re_text_idx("^(?:Series\\s+\\d+)?\\s*(?:Ep\\s+\\d+)?\\s*(.*)$", title.clone(), 1u64) {
+        .Some(v) => if v.len() > 0u64 { .Some(v) } else { Option.None },
+        .None => Option.None,
+    }
+    let is_live: bool = match j_obj_get(video_params.clone(), "livestream") {
+        .Some(Json.Str { v }) => v == "1",
+        _ => false,
+    }
+    let timestamp: Option<i64> = match ec_jget_str(video_params.clone(), "pubDate") {
+        .Some(d) => parse_iso8601_local(d),
+        .None => Option.None,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id.clone())
+    info_set_str(mut info, "title", title.clone())
+    info_set_opt_str(mut info, "description", ec_jget_str(video_params.clone(), "description"))
+    info_set_opt_str(mut info, "thumbnail", ec_jget_str(video_params.clone(), "thumbnail"))
+    info_set_opt_int(mut info, "duration", json_int_or_none_opt(j_obj_get(video_params.clone(), "eventDuration")))
+    info_set_opt_int(mut info, "timestamp", timestamp)
+    info_set_opt_str(mut info, "series", series_opt)
+    info_set_str(mut info, "series_id", series_id)
+    info_set_opt_int(mut info, "season_number", season_number)
+    info_set_opt_int(mut info, "episode_number", episode_number)
+    info_set_str(mut info, "episode_id", house_number)
+    info_set_opt_str(mut info, "episode", episode_opt)
+    info_set_opt_str(mut info, "uploader_id", ec_jget_str(video_params.clone(), "channel"))
+    info_set_bool(mut info, "is_live", is_live)
+    info
+}
+
+priv fn abciview_pick_stream(playlist: Vec<Json>) -> Option<Json> {
+    for s in playlist {
+        let t: str = ec_jget_str(s.clone(), "type") ?? ""
+        if t == "program" || t == "livestream" {
+            return .Some(s.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn abciview_extract_formats(video_id: str, video_params: Json, token: str) -> (Vec<Json>, Info) needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let ie: InfoExtractor = InfoExtractor.new(ABCIVIEW_IE_KEY, ABCIVIEW_IE_NAME)
+    let playlist: Vec<Json> = ec_jget_list(video_params, "playlist") ?? []
+    let stream: Json = match abciview_pick_stream(playlist) {
+        .Some(s) => s,
+        .None => fail DlpError.make(.Extractor, "Unable to extract playlist stream"),
+    }
+    let hls: Json = match j_obj_get(stream.clone(), "streams") {
+        .Some(st) => match j_obj_get(st, "hls") {
+            .Some(h) => h,
+            .None => Json.Null,
+        },
+        .None => Json.Null,
+    }
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let formats: Vec<Info> = []
+    for sd in ["1080", "720", "sd", "sd-low"] {
+        let sd_url: str = ec_jget_str(hls.clone(), sd) ?? ""
+        if sd_url.len() == 0u64 {
+            continue
+        }
+        let tokenized: str = update_url_query(sd_url, [("hdnea", token.clone())].to_vec())
+        let fmts: Vec<Info> = ie.extract_m3u8_formats_opts(tokenized, video_id.clone(), .Some("mp4"), "m3u8_native", .Some("hls"), false, false, no_headers.clone(), no_query.clone())?
+        if fmts.len() > 0u64 {
+            formats = fmts
+            break
+        }
+    }
+    let formats_json: Vec<Json> = []
+    for f in formats {
+        formats_json.push(f.to_json())
+    }
+    let subtitles: Info = Info.new()
+    match j_obj_get(stream.clone(), "captions") {
+        .Some(caps) => match ec_jget_str(caps, "src-vtt") {
+            .Some(vtt) => if vtt.len() > 0u64 {
+                let sub: Info = Info.new()
+                sub.set("url", Json.str(vtt))
+                sub.set("ext", Json.str("vtt"))
+                subtitles.set("en", Json.list([sub.to_json()].to_vec()))
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    (formats_json, subtitles)
+}
+
+pub fn abciview_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !abciview_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(ABCIVIEW_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(ABCIVIEW_IE_KEY, ABCIVIEW_IE_NAME)
+    let (video_params, date_ts) = abciview_fetch_program("https://iview.abc.net.au/api/programs/$video_id")?
+    let house_number: str = abciview_house_number(video_id.clone(), video_params.clone())
+    let ts: i64 = match date_ts {
+        .Some(t) => t,
+        .None => 0i64,
+    }
+    let path: str = abciview_auth_path(house_number.clone(), ts)
+    let sig: str = abciview_sign_path(path.clone())
+    let token: str = ie.download_webpage("http://iview.abc.net.au${path}&sig=${sig}", video_id.clone(), "auth token")?
+    let info: Info = abciview_metadata_from_json(video_id.clone(), video_params.clone(), house_number.clone())
+    let (formats_json, subtitles) = abciview_extract_formats(video_id, video_params, token)?
+    info.set("formats", Json.list(formats_json))
+    info.set("subtitles", subtitles.to_json())
+    info
+}

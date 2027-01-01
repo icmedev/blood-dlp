@@ -1,0 +1,143 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Fptplay" name="fptplay" suitable="fptplay_suitable" extract="fptplay_extract" valid_url="https?://fptplay\\.vn/xem-video/[^/]+\\-(?P<id>\\w+)(?:/tap-(?P<episode>\\d+)?/?(?:[?#]|$)|)"
+//
+// Port of yt_dlp/extractor/fptplay.py (FptplayIE).
+// Upstream test: https://fptplay.vn/xem-video/nhan-duyen-dai-nhan-xin-dung-buoc-621a123016f369ebbde55945
+// The API request needs a signed `st` token derived from the path and a timestamp three hours
+// ahead. The live API answered HTTP 403 during capture, so this port is covered by canned-HTTP
+// unit tests (the token vector matches yt-dlp's Python implementation).
+
+pub const FPTPLAY_IE_KEY: str = "Fptplay"
+pub const FPTPLAY_IE_NAME: str = "fptplay"
+pub const FPTPLAY_VALID_URL: str = "https?://fptplay\\.vn/xem-video/[^/]+\\-(?P<id>\\w+)(?:/tap-(?P<episode>\\d+)?/?(?:[?#]|$)|)"
+
+pub fn fptplay_suitable(url: str) -> bool {
+    re_is_match(FPTPLAY_VALID_URL, url)
+}
+
+pub fn fptplay_api_path(video_id: str, episode: i64) -> str {
+    "/api/v6.2_w/stream/vod/$video_id/$episode/auto_vip"
+}
+
+pub fn fptplay_st_token(path: str, timestamp: i64) -> str {
+    let payload: str = "WEBv6Dkdsad90dasdjlALDDDS$timestamp$path"
+    let digest: [u8; 16] = std.crypto.md5(std.bytes.of_str(payload))
+    std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+}
+
+pub fn fptplay_api_url_at(video_id: str, episode: i64, timestamp: i64) -> str {
+    let path: str = fptplay_api_path(video_id, episode)
+    let token: str = fptplay_st_token(path.clone(), timestamp)
+    let qs: str = urlencode_pairs([("st", token), ("e", std.text.show(timestamp))])
+    "https://api.fptplay.net$path?$qs"
+}
+
+priv fn fptplay_trim_or_none(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() > 0u64 { .Some(t) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+}
+
+// Pure page parsing: title/description and the 0-based episode index for the API path.
+pub fn fptplay_parse_page(url: str, webpage: str) -> Info fails { DlpError } {
+    let video_id: str = re_text_named(FPTPLAY_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(FPTPLAY_IE_KEY, FPTPLAY_IE_NAME)
+    let slug_episode: Option<str> = re_text_named(FPTPLAY_VALID_URL, url.clone(), "episode")
+    let title_raw: Option<str> = ie.search_regex("(?s)<h4\\s+class=\"mb-1 text-2xl text-white\"[^>]*>(.+)</h4>", webpage.clone(), "title", Option.None, false)?
+    let has_title: bool = match title_raw.clone() {
+        .Some(t) => t.len() > 0u64,
+        .None => false,
+    }
+    let real_episode: Option<str> = if !has_title {
+        slug_episode.clone()
+    } else {
+        ie.search_regex("<p.+title=\"(?P<episode>[^\">]+)\"\\s+class=\"epi-title active\"", webpage.clone(), "episode", Option.None, false)?
+    }
+    let title_trimmed: Option<str> = fptplay_trim_or_none(title_raw)
+    let title_meta: Option<str> = match title_trimmed {
+        .Some(_) => title_trimmed,
+        .None => ie.html_search_meta_any(["og:title", "twitter:title"].to_vec(), webpage.clone(), Option.None, false)?,
+    }
+    let title: str = ec_join_nonempty([title_meta, real_episode], " - ")
+    let desc_raw: Option<str> = ie.search_regex("<p\\s+class=\"overflow-hidden\"[^>]*>(.+)</p>", webpage.clone(), "description", Option.None, true)?
+    let desc_clean: str = match desc_raw {
+        .Some(d) => clean_html_local(d),
+        .None => "",
+    }
+    let description: Option<str> = if desc_clean.len() > 0u64 {
+        .Some(desc_clean)
+    } else {
+        ie.html_search_meta_any(["og:description", "twitter:description"].to_vec(), webpage.clone(), Option.None, false)?
+    }
+    let episode_index: i64 = match slug_episode {
+        .Some(ep) => (ec_parse_i64_opt(ep) ?? 0i64) - 1i64,
+        .None => 0i64,
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", title)
+    info_set_opt_str(mut info, "description", description)
+    info_set_int(mut info, "_episode_index", episode_index)
+    info
+}
+
+pub fn fptplay_extract(url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    if !fptplay_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(FPTPLAY_VALID_URL, url.clone(), "id") ?? ""
+    let ie: InfoExtractor = InfoExtractor.new(FPTPLAY_IE_KEY, FPTPLAY_IE_NAME)
+    let webpage: str = ""
+    let server_now: i64 = 0i64
+    match ie.download_webpage_handle_opts(url.clone(), video_id.clone(), "webpage", Option.None, false)? {
+        .Some(pair) => {
+            webpage = pair.0.clone()
+            match HttpResponse.header(pair.1, "date") {
+                .Some(date_header) => match unified_timestamp_local(.Some(date_header)) {
+                    .Some(ts) => server_now = ts,
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let page: Info = fptplay_parse_page(url.clone(), webpage)?
+    let episode_index: i64 = page.get_i64("_episode_index") ?? 0i64
+    let timestamp: i64 = server_now + 10800i64
+    let api_url: str = fptplay_api_url_at(video_id.clone(), episode_index, timestamp)
+    let api_json: Json = ie.download_json(api_url, video_id.clone(), "JSON metadata", Option.None)?
+    let data_obj: Json = match j_obj_get(api_json, "data") {
+        .Some(v) => v,
+        .None => fail DlpError.make(.Extractor, "Unable to extract stream URL"),
+    }
+    let m3u8_url: str = match ec_jget_str(data_obj, "url") {
+        .Some(u) => u,
+        .None => fail DlpError.make(.Extractor, "Unable to extract stream URL"),
+    }
+    let no_headers: Vec<(str, str)> = []
+    let no_query: Vec<(str, Option<str>)> = []
+    let pair: (Vec<Info>, Info) = ie.extract_m3u8_formats_and_subtitles_opts(m3u8_url, video_id.clone(), .Some("mp4"), "m3u8_native", Option.None, false, true, no_headers, no_query)?
+    let formats: Vec<Json> = []
+    for f in pair.0 {
+        formats.push(f.to_json())
+    }
+    let info: Info = Info.new()
+    info_set_str(mut info, "id", video_id)
+    info_set_str(mut info, "title", page.get_str("title") ?? "")
+    match page.get_str("description") {
+        .Some(d) => info_set_str(mut info, "description", d),
+        .None => info_set_null(mut info, "description"),
+    }
+    info.set("formats", Json.list(formats))
+    info.set("subtitles", pair.1.to_json())
+    info
+}

@@ -1,0 +1,113 @@
+namespace bdlp
+
+// Offline tests for the ScrippsNetworks extractor (fixture: fixtures/extractors/scrippsnetworks/).
+
+priv const SCRIPPS_URL: str = "https://www.cookingchanneltv.com/videos/the-best-of-the-best-0260338"
+
+test "scrippsnetworks: URL matching" {
+    assert scrippsnetworks_suitable(SCRIPPS_URL)
+    assert scrippsnetworks_suitable("https://www.diynetwork.com/videos/diy-barnwood-tablet-stand-0265790")
+    assert scrippsnetworks_suitable("https://www.foodnetwork.com/videos/chocolate-strawberry-cake-roll-7524591")
+    assert scrippsnetworks_suitable("https://www.hgtv.com/videos/cookie-decorating-101-0301929")
+    assert scrippsnetworks_suitable("https://www.travelchannel.com/videos/two-climates-one-bag-5302184")
+    assert scrippsnetworks_suitable("https://www.discovery.com/videos/guardians-of-the-glades-cooking-with-tom-cobb-5578368")
+    assert !scrippsnetworks_suitable("https://example.com/videos/foo-0260338")
+    assert !scrippsnetworks_suitable("https://www.cookingchanneltv.com/shows/masterchef-canada")
+}
+
+test "scrippsnetworks: ThePlatform URL builder" {
+    assert scrippsnetworks_account("cookingchanneltv") == .Some(2433005105i64)
+    assert scrippsnetworks_account("hgtv") == .Some(2433004575i64)
+    assert scrippsnetworks_account("travelchannel") == .Some(2433005739i64)
+    assert scrippsnetworks_account("unknown") is .None
+    assert scrippsnetworks_tp_url("cookingchanneltv", "0260338") == .Some("https://link.theplatform.com/s/ip77QC/media/guid/2433005105/0260338?mbr=true")
+}
+
+test "scrippsnetworks: SMIL parser against captured response" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/scrippsnetworks") } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/scrippsnetworks/req-01.bin")?
+        let root_opt: Option<EcXmlNode> = parse_xml_doc(text)
+        let root: EcXmlNode = match root_opt {
+            .Some(r) => r,
+            .None => fail DlpError.make(.Extractor, "parse failed"),
+        }
+        let ie: InfoExtractor = InfoExtractor.new(SCRIPPSNETWORKS_IE_KEY, SCRIPPSNETWORKS_IE_NAME)
+        let pair: (Vec<Json>, Info) = scripps_parse_smil(ie, root, "0260338")?
+        assert pair.0.len() == 6u64
+        let f0: Info = Info.from_json(pair.0[0].clone()) ?? Info.new()
+        assert f0.get_str("format_id") == .Some("http-3178")
+        assert f0.get_str("url") == .Some("https://sniidevices-a.akamaihd.net/0260/0260338_6.mp4")
+        assert f0.get_i64("width") == .Some(1280i64)
+        assert f0.get_i64("height") == .Some(720i64)
+        match f0.get_f64("tbr") {
+            .Some(t) => assert t > 3178.97 && t < 3178.98,
+            .None => assert false,
+        }
+        let f5: Info = Info.from_json(pair.0[5].clone()) ?? Info.new()
+        assert f5.get_str("format_id") == .Some("http-326")
+        assert f5.get_str("ext") == .Some("mp4")
+    }
+}
+
+test "scrippsnetworks: metadata parser against captured preview" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("fixtures/extractors/scrippsnetworks/req-10.txt")?
+        let meta: Json = parse_json_local(text, true, true)?
+        let info: Info = scripps_parse_metadata(meta)
+        assert info.get_str("title") == .Some("The Best of the Best")
+        assert info.get_str("episode") == .Some("The Best of the Best")
+        assert info.get_str("description") == .Some("Catch a new episode of MasterChef Canada Tuedsay at 9/8c.")
+        assert info.get_str("thumbnail") == .Some("https://images.dds.discovery.com/up/tp/Scripps_-_Food_Category_Prod/122/987/0260338_630x355.jpg")
+        assert info.get_str("uploader") == .Some("SCNI-SCND")
+        assert info.get_i64("age_limit") == .Some(0i64)
+        match info.get_f64("duration") {
+            .Some(d) => assert d > 29.99 && d < 30.0,
+            .None => assert false,
+        }
+        match info.get("tags") {
+            .Some(Json.List { items }) => assert items.len() == 10u64,
+            _ => assert false,
+        }
+        match info.get("subtitles") {
+            .Some(Json.Object { keys, values }) => {
+                assert keys.len() == 1u64
+                assert keys[0] == "eng"
+                match values[0].clone() {
+                    Json.List { items } => assert items.len() == 3u64,
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "scrippsnetworks: extract via fixture replay layer" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/extractors/scrippsnetworks") } {
+        let info: Info = scrippsnetworks_extract(SCRIPPS_URL)?
+        assert info.get_str("id") == .Some("0260338")
+        assert info.get_str("title") == .Some("The Best of the Best")
+        assert info.get_str("uploader") == .Some("SCNI-SCND")
+        match info.get_f64("timestamp") {
+            .Some(t) => assert t > 1475678833.9 && t < 1475678834.1,
+            .None => assert false,
+        }
+        match info.get("formats") {
+            .Some(Json.List { items }) => {
+                assert items.len() == 6u64
+                let f0: Info = Info.from_json(items[0].clone()) ?? Info.new()
+                assert f0.get_str("format_id") == .Some("http-3178")
+                let f5: Info = Info.from_json(items[5].clone()) ?? Info.new()
+                assert f5.get_str("format_id") == .Some("http-326")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "scrippsnetworks: registry dispatch" {
+    match suitable_extractor(SCRIPPS_URL) {
+        .Some(d) => assert d.ie_key == "ScrippsNetworks",
+        .None => assert false,
+    }
+}

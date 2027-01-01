@@ -1,0 +1,232 @@
+namespace bdlp
+
+// @bdlp-extractor ie_key="Coub" name="Coub" suitable="coub_suitable" extract="coub_extract" valid_url="(?:coub:|https?://(?:coub\\.com/(?:view|embed|coubs)/|c-cdn\\.coub\\.com/fb-player\\.swf\\?.*\\bcoub(?:ID|id)=))(?P<id>[\\da-z]+)"
+//
+// Port of yt_dlp/extractor/coub.py (CoubIE).
+// Upstream test: http://coub.com/view/5u5n1
+// Reads the coub.com v2 JSON API and builds formats from file_versions (html5/iphone/mobile).
+
+pub const COUB_IE_KEY: str = "Coub"
+pub const COUB_IE_NAME: str = "Coub"
+pub const COUB_VALID_URL: str = "(?:coub:|https?://(?:coub\\.com/(?:view|embed|coubs)/|c-cdn\\.coub\\.com/fb-player\\.swf\\?.*\\bcoub(?:ID|id)=))(?P<id>[\\da-z]+)"
+
+pub fn coub_suitable(url: str) -> bool {
+    re_is_match(COUB_VALID_URL, url)
+}
+
+// yt-dlp qualities(...): returns the index in the list, or None when absent.
+pub fn coub_quality_index(quality: str) -> Option<i64> {
+    if quality == "low" {
+        return .Some(0i64)
+    }
+    if quality == "med" {
+        return .Some(1i64)
+    }
+    if quality == "high" {
+        return .Some(2i64)
+    }
+    if quality == "higher" {
+        return .Some(3i64)
+    }
+    Option.None
+}
+
+pub fn coub_source_preference(source: str) -> Option<i64> {
+    if source == "mobile" {
+        return .Some(0i64)
+    }
+    if source == "iphone" {
+        return .Some(1i64)
+    }
+    if source == "html5" {
+        return .Some(2i64)
+    }
+    Option.None
+}
+
+priv fn coub_truthy(v: Json) -> bool {
+    match v {
+        Json.Null => false,
+        Json.Bool { v } => v,
+        Json.Num { text, .. } => {
+            match ec_parse_f64_opt(text) {
+                .Some(f) => f != 0.0,
+                .None => false,
+            }
+        },
+        Json.Str { v } => v.len() > 0u64,
+        _ => true,
+    }
+}
+
+priv fn coub_int_or_none(v: Json) -> Option<i64> {
+    match v {
+        Json.Null => Option.None,
+        _ => json_int_or_none(v),
+    }
+}
+
+// Pure extraction from the coubs/{id}.json payload; `coub_extract` fetches it.
+pub fn coub_extract_from_json(url: str, video_id: str, coub: Json) -> Info fails { DlpError } {
+    let _ = url
+    match j_obj_get(coub.clone(), "error") {
+        .Some(err) => if coub_truthy(err.clone()) {
+            let msg: str = match j_as_str(err.clone()) {
+                .Some(s) => s,
+                .None => "unknown error",
+            }
+            fail DlpError.make(.Extractor, "Coub said: $msg")
+        },
+        .None => {},
+    }
+    let title: str = ec_jget_str(coub.clone(), "title") ?? ""
+    let file_versions: Json = match j_obj_get(coub.clone(), "file_versions") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let formats: Vec<Json> = []
+
+    let html5: Json = match j_obj_get(file_versions.clone(), "html5") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let html5_keys: Vec<str> = j_obj_keys(html5.clone())
+    for kind in html5_keys {
+        if kind != "video" && kind != "audio" {
+            continue
+        }
+        let items: Json = match j_obj_get(html5.clone(), kind.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        match items.clone() {
+            Json.Object { .. } => {},
+            _ => continue,
+        }
+        for quality in j_obj_keys(items.clone()) {
+            let item: Json = match j_obj_get(items.clone(), quality.clone()) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            match item.clone() {
+                Json.Object { .. } => {},
+                _ => continue,
+            }
+            let item_url: str = ec_jget_str(item.clone(), "url") ?? ""
+            if item_url.len() == 0u64 {
+                continue
+            }
+            let f: Info = Info.new()
+            f.set("url", Json.str(item_url.clone()))
+            f.set("format_id", Json.str("html5-$kind-$quality"))
+            info_set_opt_int(mut f, "filesize", coub_int_or_none(j_obj_get(item.clone(), "size").unwrap_or(Json.Null)))
+            if kind == "audio" {
+                f.set("vcodec", Json.str("none"))
+            } else {
+                f.set("vcodec", Json.Null)
+            }
+            if kind == "video" {
+                f.set("acodec", Json.str("none"))
+            }
+            info_set_opt_int(mut f, "quality", coub_quality_index(quality.clone()))
+            info_set_opt_int(mut f, "source_preference", coub_source_preference("html5"))
+            formats.push(f.to_json())
+        }
+    }
+
+    let iphone_url: str = match j_obj_get(file_versions.clone(), "iphone") {
+        .Some(ip) => ec_jget_str(ip, "url") ?? "",
+        .None => "",
+    }
+    if iphone_url.len() > 0u64 {
+        let f: Info = Info.new()
+        f.set("url", Json.str(iphone_url.clone()))
+        f.set("format_id", Json.str("iphone"))
+        info_set_opt_int(mut f, "source_preference", coub_source_preference("iphone"))
+        formats.push(f.to_json())
+    }
+
+    let mobile_url: str = match j_obj_get(file_versions.clone(), "mobile") {
+        .Some(mob) => ec_jget_str(mob, "audio_url") ?? "",
+        .None => "",
+    }
+    if mobile_url.len() > 0u64 {
+        let f: Info = Info.new()
+        f.set("url", Json.str(mobile_url.clone()))
+        f.set("format_id", Json.str("mobile-audio"))
+        info_set_opt_int(mut f, "source_preference", coub_source_preference("mobile"))
+        formats.push(f.to_json())
+    }
+
+    let thumbnail: Option<str> = ec_jget_str(coub.clone(), "picture")
+    let duration: Option<f64> = match j_obj_get(coub.clone(), "duration") {
+        .Some(v) => parse_float_or_none(v),
+        .None => Option.None,
+    }
+    let mut_pubdate: Option<str> = ec_jget_str(coub.clone(), "published_at")
+    if mut_pubdate is .None || (mut_pubdate ?? "").len() == 0u64 {
+        mut_pubdate = ec_jget_str(coub.clone(), "created_at")
+    }
+    let timestamp: Option<i64> = match mut_pubdate {
+        .Some(p) => if p.len() > 0u64 { parse_iso8601_local(p) } else { Option.None },
+        .None => Option.None,
+    }
+    let channel: Json = match j_obj_get(coub.clone(), "channel") {
+        .Some(v) => v,
+        .None => Json.Null,
+    }
+    let uploader: Option<str> = ec_jget_str(channel.clone(), "title")
+    let uploader_id: Option<str> = ec_jget_str(channel.clone(), "permalink")
+
+    let views_val: Json = j_obj_get(coub.clone(), "views_count").unwrap_or(Json.Null)
+    let views_use: Json = if coub_truthy(views_val.clone()) {
+        views_val
+    } else {
+        j_obj_get(coub.clone(), "views_increase_count").unwrap_or(Json.Null)
+    }
+    let view_count: Option<i64> = coub_int_or_none(views_use)
+    let like_count: Option<i64> = coub_int_or_none(j_obj_get(coub.clone(), "likes_count").unwrap_or(Json.Null))
+    let repost_count: Option<i64> = coub_int_or_none(j_obj_get(coub.clone(), "recoubs_count").unwrap_or(Json.Null))
+
+    let age_val: Json = match j_obj_get(coub.clone(), "age_restricted") {
+        .Some(v) => v,
+        .None => j_obj_get(coub.clone(), "age_restricted_by_admin").unwrap_or(Json.Null),
+    }
+    let mut_age_limit: Option<i64> = Option.None
+    if !j_is_null(age_val.clone()) {
+        if j_as_bool(age_val.clone()) == .Some(true) {
+            mut_age_limit = .Some(18i64)
+        } else {
+            mut_age_limit = .Some(0i64)
+        }
+    }
+
+    let out: Info = Info.new()
+    info_set_str(mut out, "id", video_id)
+    info_set_str(mut out, "title", title)
+    info_set_opt_str(mut out, "thumbnail", thumbnail)
+    info_set_opt_f64(mut out, "duration", duration)
+    info_set_opt_int(mut out, "timestamp", timestamp)
+    info_set_opt_str(mut out, "uploader", uploader)
+    info_set_opt_str(mut out, "uploader_id", uploader_id)
+    info_set_opt_int(mut out, "view_count", view_count)
+    info_set_opt_int(mut out, "like_count", like_count)
+    info_set_opt_int(mut out, "repost_count", repost_count)
+    info_set_opt_int(mut out, "age_limit", mut_age_limit)
+    out.set("formats", Json.list(formats))
+    out
+}
+
+pub fn coub_extract(url: str) -> Info needs { HttpClient } fails { DlpError } {
+    if !coub_suitable(url.clone()) {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let video_id: str = re_text_named(COUB_VALID_URL, url.clone(), "id") ?? ""
+    if video_id.len() == 0u64 {
+        fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
+    }
+    let ie: InfoExtractor = InfoExtractor.new(COUB_IE_KEY, COUB_IE_NAME)
+    let api_url: str = "http://coub.com/api/v2/coubs/$video_id.json"
+    let coub: Json = ie.download_json(api_url, video_id.clone(), "JSON metadata", Option.None)?
+    coub_extract_from_json(url, video_id, coub)?
+}

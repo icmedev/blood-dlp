@@ -70,6 +70,107 @@ test "http_config_from_options loads Netscape cookies and rejects missing files"
     }
 }
 
+test "http_config_from_options loads safari binarycookies store like the exported Netscape file" {
+    provide { std.sys.Host } {
+        let store: str = testdata_path("cookies/safari_cookies.binarycookies")
+        let exported: str = testdata_path("cookies/safari_cookies.txt")
+        let from_safari: Result<HttpClientConfig, str> = http_config_from_options(Options { cookiesfrombrowser_raw: .Some("safari:${store}") })
+        let from_file: Result<HttpClientConfig, str> = http_config_from_options(Options { cookiefile: .Some(exported.clone()) })
+        match (from_safari, from_file) {
+            (.Ok(a), .Ok(b)) => {
+                match (a.cookie_jar, b.cookie_jar) {
+                    (.Some(ja), .Some(jb)) => {
+                        assert ja.cookies.len() == 2u64
+                        assert jb.cookies.len() == 2u64
+                        for i in 0..ja.cookies.len() {
+                            let ca: Cookie = ja.cookies[i].clone()
+                            let cb: Cookie = jb.cookies[i].clone()
+                            assert ca.name == cb.name
+                            assert ca.value == cb.value
+                            assert ca.domain == cb.domain
+                            assert ca.path == cb.path
+                            assert ca.secure == cb.secure
+                            assert ca.expires == cb.expires
+                        }
+                        let yt_url: str = "https://www.youtube.com/watch?v=x"
+                        assert ja.get_cookie_header(yt_url.clone()) == jb.get_cookie_header(yt_url.clone())
+                        assert ja.get_cookie_header(yt_url.clone()) == Option.Some("SAPPHIRE=safari-value")
+                        let ex_url: str = "https://example.test/sub/page"
+                        assert ja.get_cookie_header(ex_url.clone()) == jb.get_cookie_header(ex_url.clone())
+                        assert ja.get_cookie_header(ex_url.clone()) == Option.Some("plain=x")
+                        assert ja.get_cookie_header("http://www.youtube.com/".clone()) == Option.None
+                        assert ja.get_cookie_header("https://example.test/other".clone()) == Option.None
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "http_config_from_options rejects missing or unreadable safari store naming the path" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-safari-cookie")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let missing_path: str = "$dir/missing.binarycookies"
+        match http_config_from_options(Options { cookiesfrombrowser_raw: .Some("safari:${missing_path}") }) {
+            .Ok(_) => assert false,
+            .Err(msg) => {
+                assert msg.contains("safari")
+                assert msg.contains(missing_path)
+            },
+        }
+        let unreadable_path: str = "$dir/store-dir"
+        std.sys.Fs.make_dir_all(unreadable_path.clone())?
+        match http_config_from_options(Options { cookiesfrombrowser_raw: .Some("safari:${unreadable_path}") }) {
+            .Ok(_) => assert false,
+            .Err(msg) => {
+                assert msg.contains("safari")
+                assert msg.contains(unreadable_path)
+            },
+        }
+    }
+}
+
+test "config_for_args wires --cookies-from-browser safari spec into the HttpClientConfig" {
+    provide { std.sys.Host } {
+        let store: str = testdata_path("cookies/safari_cookies.binarycookies")
+        let args: Vec<str> = ["--ignore-config", "--cookies-from-browser", "safari:${store}", "https://www.youtube.com/watch?v=jNQXAC9IVRw"]
+        match config_for_args(args) {
+            .Ok(cfg) => match cfg.cookie_jar {
+                .Some(jar) => assert jar.get_cookie_header("https://www.youtube.com/watch?v=x".clone()) == Option.Some("SAPPHIRE=safari-value"),
+                .None => assert false,
+            },
+            .Err(_) => assert false,
+        }
+        let chrome_args: Vec<str> = ["--ignore-config", "--cookies-from-browser", "chrome", "https://www.youtube.com/watch?v=jNQXAC9IVRw"]
+        match config_for_args(chrome_args) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("--cookies-from-browser"),
+        }
+    }
+}
+
+test "http_config_from_options resolves safari: default location under HOME" {
+    provide { std.sys.Host } {
+        let home: str = std.sys.Env.var("HOME") ?? ""
+        let default_path: str = "$home/Library/Cookies/Cookies.binarycookies"
+        let container_path: str = "$home/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"
+        let has_default: bool = (std.sys.Fs.exists(default_path.clone()) catch { std.sys.IoError { .. } => false }) || (std.sys.Fs.exists(container_path.clone()) catch { std.sys.IoError { .. } => false })
+        if !has_default {
+            match http_config_from_options(Options { cookiesfrombrowser_raw: .Some("safari:".clone()) }) {
+                .Ok(_) => assert false,
+                .Err(msg) => {
+                    assert msg.contains(default_path)
+                    assert msg.contains(container_path)
+                },
+            }
+        }
+    }
+}
+
 @timeout(ms: 20000)
 test "HttpClient.Configured sends Cookie header only for matching domains" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {

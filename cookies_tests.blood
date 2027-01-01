@@ -225,6 +225,82 @@ test "test_safari_cookie_parsing" {
     assert cookie.expires == .Some(expected_expiration)
 }
 
+test "parse_cookies_from_browser_spec parses browser, keyring, profile and container" {
+    match parse_cookies_from_browser_spec("safari".clone()) {
+        .Ok(s) => {
+            assert s.browser == "safari"
+            assert s.keyring.is_none()
+            assert s.profile.is_none()
+            assert s.container.is_none()
+        },
+        .Err(_) => assert false,
+    }
+    match parse_cookies_from_browser_spec("safari:".clone()) {
+        .Ok(s) => {
+            assert s.browser == "safari"
+            assert s.profile.is_none()
+        },
+        .Err(_) => assert false,
+    }
+    match parse_cookies_from_browser_spec("Safari:/tmp/Cookies.binarycookies".clone()) {
+        .Ok(s) => {
+            assert s.browser == "safari"
+            assert s.profile == Option.Some("/tmp/Cookies.binarycookies")
+        },
+        .Err(_) => assert false,
+    }
+    match parse_cookies_from_browser_spec("chrome+gnomekeyring:Default".clone()) {
+        .Ok(s) => {
+            assert s.browser == "chrome"
+            assert s.keyring == Option.Some("GNOMEKEYRING")
+            assert s.profile == Option.Some("Default")
+        },
+        .Err(_) => assert false,
+    }
+    match parse_cookies_from_browser_spec("firefox:prof::work".clone()) {
+        .Ok(s) => {
+            assert s.browser == "firefox"
+            assert s.profile == Option.Some("prof")
+            assert s.container == Option.Some("work")
+        },
+        .Err(_) => assert false,
+    }
+    match parse_cookies_from_browser_spec("safari+basictext".clone()) {
+        .Ok(s) => assert s.keyring == Option.Some("BASICTEXT"),
+        .Err(_) => assert false,
+    }
+    match parse_cookies_from_browser_spec("".clone()) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("invalid cookies from browser arguments"),
+    }
+    match parse_cookies_from_browser_spec("safari+".clone()) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("invalid cookies from browser arguments"),
+    }
+    match parse_cookies_from_browser_spec("safari::".clone()) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("invalid cookies from browser arguments"),
+    }
+    match parse_cookies_from_browser_spec("netscape".clone()) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("unsupported browser"),
+    }
+    match parse_cookies_from_browser_spec("chrome+bogus".clone()) {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("unsupported keyring"),
+    }
+}
+
+test "safari_cookie_paths resolves custom profile or default macOS locations" {
+    let custom: Vec<str> = safari_cookie_paths(Option.Some("/custom/Cookies.binarycookies".clone()), "/Users/me".clone())
+    assert custom.len() == 1u64
+    assert custom[0] == "/custom/Cookies.binarycookies"
+    let defaults: Vec<str> = safari_cookie_paths(Option.None, "/Users/me".clone())
+    assert defaults.len() == 2u64
+    assert defaults[0] == "/Users/me/Library/Cookies/Cookies.binarycookies"
+    assert defaults[1] == "/Users/me/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"
+}
+
 test "test_pbkdf2_sha1" {
     let salt: Vec<u8> = Vec.filled(16u64, 0x20)
     let key: Vec<u8> = pbkdf2_sha1("peanuts", salt, 1, 16)?

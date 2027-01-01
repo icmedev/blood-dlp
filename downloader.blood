@@ -39,7 +39,7 @@ pub struct HttpFD {
     pub max_bytes: u64 = 33_554_432,
     pub resume: bool = false,
     pub nopart: bool = false,
-    pub chunk_size: u64 = 65_536,
+    pub chunk_size: u64 = 262_144,
     pub headers: Vec<(str, str)> = [],
     pub retries: u64 = 0,
 }
@@ -688,9 +688,9 @@ priv fn hls_fetch_job(fd: FragmentFD, job: HlsFragJob) -> Vec<u8> needs { http.C
     }
 }
 
-/// Fetch (and decrypt) one batch of jobs with at most `fd.concurrent_fragments` requests in
-/// flight; results keep job order and the first failure cancels the remaining workers.
-priv fn hls_fetch_jobs(fd: FragmentFD, move jobs: Vec<HlsFragJob>) -> Vec<Vec<u8>> needs { http.Client, std.tasks.Tasks } fails { DlpError } {
+/// Fetch (and decrypt) one batch of jobs through one `http.Client.execute_all` batch with at most
+/// `fd.concurrent_fragments` requests in flight; results keep job order.
+priv fn hls_fetch_jobs(fd: FragmentFD, move jobs: Vec<HlsFragJob>) -> Vec<Vec<u8>> needs { http.Client } fails { DlpError } {
     let n: u64 = jobs.len()
     if n == 0u64 {
         return []
@@ -703,25 +703,39 @@ priv fn hls_fetch_jobs(fd: FragmentFD, move jobs: Vec<HlsFragJob>) -> Vec<Vec<u8
         }
         return out
     }
-    let shared: Shared<Vec<HlsFragJob>> = Shared.new<Vec<HlsFragJob>>(move jobs)
-    let res: Result<Vec<Vec<u8>>, DlpError> = std.tasks.all_n<Vec<u8>, DlpError>(n, workers, |i: u64| -> Result<Vec<u8>, DlpError> {
-        let handle: Shared<Vec<HlsFragJob>> = shared.share()
-        let job: HlsFragJob = Shared.with<Vec<HlsFragJob>, HlsFragJob>(handle, |list: Vec<HlsFragJob>| -> HlsFragJob { list[i].clone() })
-        Shared.release<Vec<HlsFragJob>>(move handle)
-        try { .Ok(hls_fetch_job(fd, job)?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
-    })
-    let released: Shared<Vec<HlsFragJob>> = shared
-    Shared.release<Vec<HlsFragJob>>(move released)
-    match res {
-        .Ok(v) => v,
-        .Err(e) => fail e,
+    let headers: Vec<(str, str)> = frag_headers(fd.headers.clone())
+    let gets: Vec<ClientGet> = Vec.with_capacity(n)
+    for i in 0..n {
+        gets.push(ClientGet {
+            url: jobs[i].url.clone(),
+            headers: headers.clone(),
+            range_start: jobs[i].range_start,
+            range_len: jobs[i].range_len,
+        })
     }
+    let fetched: Vec<Result<Vec<u8>, DlpError>> = net_client_get_bytes_many(move gets, fd.max_bytes, workers)?
+    let out: Vec<Vec<u8>> = Vec.with_capacity(n)
+    let idx: u64 = 0u64
+    Vec.drain_with<Result<Vec<u8>, DlpError>>(move fetched, |move res: Result<Vec<u8>, DlpError>| {
+        let job: HlsFragJob = jobs[idx].clone()
+        let data: Vec<u8> = match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        if job.key_method == "AES-128" {
+            out.push(hls_decrypt_segment(data, job.key.clone(), job.key_iv.clone()))
+        } else {
+            out.push(data)
+        }
+        idx += 1u64
+    })
+    out
 }
 
 priv fn hls_state_write(path: str, written: u64, seen: Vec<str>) needs { std.sys.Fs } {
     let out: str = "${written}\n"
-    for k in seen {
-        out.push("$k\n")
+    for i in 0..seen.len() {
+        out.push("${seen[i]}\n")
     }
     let _ = std.sys.Fs.write(path.clone(), std.bytes.of_str(out)) ?? ()
 }
@@ -779,7 +793,11 @@ priv fn hls_download_media(
     }
     let key_cache: Vec<(str, Vec<u8>)> = []
     let seen_segments: Vec<str> = start_seen.clone()
-    let map_written: bool = seen_segments.contains("__hls_map__")
+    let seen_set: std.Set<str> = std.Set.new<str>()
+    for i in 0..seen_segments.len() {
+        seen_set.insert(seen_segments[i].clone())
+    }
+    let map_written: bool = seen_set.contains_str("__hls_map__")
     let total_written: u64 = start_written
     let reload_errors: u64 = 0u64
     let done: bool = false
@@ -798,8 +816,9 @@ priv fn hls_download_media(
                     }
                     map_written = true
                     seen_segments.push("__hls_map__")
+                    seen_set.insert("__hls_map__".clone())
                     if fd.resume {
-                        hls_state_write(state_path.clone(), total_written, seen_segments.clone())
+                        hls_state_write(state_path.clone(), total_written, seen_segments)
                     }
                 }
             },
@@ -812,29 +831,32 @@ priv fn hls_download_media(
             } else {
                 seg.url.clone()
             }
-            if !seen_segments.contains(seg_key.clone()) {
+            if !seen_set.contains_str(seg_key) {
                 pending.push(seg.clone())
             }
         }
         if pending.len() > 0u64 {
-            for seg in pending.clone() {
-                if seg.key_method == "AES-128" {
-                    if seg.key_uri.len() == 0u64 {
+            for i in 0..pending.len() {
+                if pending[i].key_method == "AES-128" {
+                    if pending[i].key_uri.len() == 0u64 {
                         fail DlpError.make(.Download, "HLS AES-128 key has no URI")
                     }
-                    match hls_lookup_key(key_cache.clone(), seg.key_uri.clone()) {
+                    match hls_lookup_key(key_cache.clone(), pending[i].key_uri.clone()) {
                         .Some(_) => {},
                         .None => {
-                            let fetched: Vec<u8> = hls_fetch_bytes(fd.clone(), seg.key_uri.clone(), 0u64, 0u64)?
-                            key_cache.push((seg.key_uri.clone(), fetched))
+                            let fetched: Vec<u8> = hls_fetch_bytes(fd.clone(), pending[i].key_uri.clone(), 0u64, 0u64)?
+                            key_cache.push((pending[i].key_uri.clone(), fetched))
                         },
                     }
                 }
             }
             let workers: u64 = if fd.concurrent_fragments < 1u64 { 1u64 } else { fd.concurrent_fragments }
+            // One execute_all batch holds at most 256 MiB of bodies, and each request may buffer up to
+            // fd.max_bytes (32 MiB by default), so fetch at most 8 fragments per batch.
+            let batch_width: u64 = if workers > 8u64 { 8u64 } else { workers }
             let i: u64 = 0u64
             while i < pending.len() {
-                let end: u64 = std.num.min<u64>(i + workers, pending.len())
+                let end: u64 = std.num.min<u64>(i + batch_width, pending.len())
                 let jobs: Vec<HlsFragJob> = Vec.with_capacity(end - i)
                 for j in i..end {
                     let seg: HlsSegment = pending[j].clone()
@@ -854,8 +876,8 @@ priv fn hls_download_media(
                     })
                 }
                 let chunks: Vec<Vec<u8>> = hls_fetch_jobs(fd.clone(), move jobs)?
-                for j in 0..chunks.len() {
-                    let data: Vec<u8> = chunks[j].clone()
+                let j: u64 = 0u64
+                Vec.drain_with<Vec<u8>>(move chunks, |move data: Vec<u8>| {
                     if data.len() > 0u64 {
                         let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(out_fd, data.view_of())
                         match wres {
@@ -872,11 +894,13 @@ priv fn hls_download_media(
                     } else {
                         seg.url.clone()
                     }
+                    seen_set.insert(seg_key.clone())
                     seen_segments.push(seg_key)
                     if fd.resume {
-                        hls_state_write(state_path.clone(), total_written, seen_segments.clone())
+                        hls_state_write(state_path.clone(), total_written, seen_segments)
                     }
-                }
+                    j += 1u64
+                })
                 i = end
             }
         }
@@ -1041,9 +1065,10 @@ priv fn dash_fetch_with_retries(fd: FragmentFD, url: str) -> Vec<u8> needs { htt
     }
 }
 
-/// Fetch one batch of DASH fragment URLs with at most `fd.concurrent_fragments` requests in
-/// flight (each with fragment retries); results keep URL order.
-priv fn dash_fetch_batch(fd: FragmentFD, move urls: Vec<str>) -> Vec<Vec<u8>> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { DlpError } {
+/// Fetch one batch of DASH fragment URLs through `http.Client.execute_all` with at most
+/// `fd.concurrent_fragments` requests in flight, retrying failed or empty fragments up to
+/// `fd.fragment_retries` times; results keep URL order.
+priv fn dash_fetch_batch(fd: FragmentFD, move urls: Vec<str>) -> Vec<Vec<u8>> needs { http.Client, std.sys.Clock } fails { DlpError } {
     let n: u64 = urls.len()
     if n == 0u64 {
         return []
@@ -1056,19 +1081,61 @@ priv fn dash_fetch_batch(fd: FragmentFD, move urls: Vec<str>) -> Vec<Vec<u8>> ne
         }
         return out
     }
-    let shared: Shared<Vec<str>> = Shared.new<Vec<str>>(move urls)
-    let res: Result<Vec<Vec<u8>>, DlpError> = std.tasks.all_n<Vec<u8>, DlpError>(n, workers, |i: u64| -> Result<Vec<u8>, DlpError> {
-        let handle: Shared<Vec<str>> = shared.share()
-        let u: str = Shared.with<Vec<str>, str>(handle, |list: Vec<str>| -> str { list[i].clone() })
-        Shared.release<Vec<str>>(move handle)
-        try { .Ok(dash_fetch_with_retries(fd.clone(), u)?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
-    })
-    let released: Shared<Vec<str>> = shared
-    Shared.release<Vec<str>>(move released)
-    match res {
-        .Ok(v) => v,
-        .Err(e) => fail e,
+    let headers: Vec<(str, str)> = frag_headers(fd.headers.clone())
+    let results: std.Map<u64, Vec<u8>> = std.Map.new<u64, Vec<u8>>()
+    let errors: std.Map<u64, DlpError> = std.Map.new<u64, DlpError>()
+    let pending: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        pending.push(i)
     }
+    let attempt: u64 = 0u64
+    while pending.len() > 0u64 && attempt <= fd.fragment_retries {
+        if attempt > 0u64 {
+            std.time.sleep(std.time.millis(200i64))
+        }
+        let gets: Vec<ClientGet> = Vec.with_capacity(pending.len())
+        for k in 0..pending.len() {
+            gets.push(ClientGet { url: urls[pending[k]].clone(), headers: headers.clone() })
+        }
+        let fetched: Vec<Result<Vec<u8>, DlpError>> = net_client_get_bytes_many(move gets, fd.max_bytes, workers)?
+        let still: Vec<u64> = Vec.with_capacity(pending.len())
+        let k: u64 = 0u64
+        Vec.drain_with<Result<Vec<u8>, DlpError>>(move fetched, |move res: Result<Vec<u8>, DlpError>| {
+            let idx: u64 = pending[k]
+            match res {
+                .Ok(data) => {
+                    if data.len() > 0u64 {
+                        results.insert(idx, move data)
+                    } else {
+                        errors.insert(idx, DlpError.make(.Download, "Fragment is empty: ${urls[idx]}"))
+                        still.push(idx)
+                    }
+                },
+                .Err(e) => {
+                    errors.insert(idx, move e)
+                    still.push(idx)
+                },
+            }
+            k += 1u64
+        })
+        pending = still
+        attempt += 1u64
+    }
+    if pending.len() > 0u64 {
+        let idx: u64 = pending[0]
+        match errors.shift_remove(idx) {
+            .Some(e) => fail e,
+            .None => fail DlpError.make(.Download, "Fragment download failed: ${urls[idx]}"),
+        }
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(n)
+    for i in 0..n {
+        match results.shift_remove(i) {
+            .Some(v) => out.push(v),
+            .None => fail DlpError.make(.Download, "Fragment download failed: ${urls[i]}"),
+        }
+    }
+    out
 }
 
 pub fn FragmentFD.download_dash(fd: FragmentFD, info: Info, dest: str) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { DlpError } {
@@ -1079,11 +1146,14 @@ pub fn FragmentFD.download_dash(fd: FragmentFD, info: Info, dest: str) -> u64 ne
     let part: str = "${dest}.part"
     let total: u64 = 0u64
     let workers: u64 = if fd.concurrent_fragments < 1u64 { 1u64 } else { fd.concurrent_fragments }
+    // One execute_all batch holds at most 256 MiB of bodies, and each request may buffer up to
+    // fd.max_bytes (32 MiB by default), so fetch at most 8 fragments per batch.
+    let batch_width: u64 = if workers > 8u64 { 8u64 } else { workers }
     let throttle_start: i64 = std.time.wall_ns()
     let fetched_total: u64 = 0u64
     let i: u64 = 0u64
     while i < urls.len() {
-        let end: u64 = std.num.min<u64>(i + workers, urls.len())
+        let end: u64 = std.num.min<u64>(i + batch_width, urls.len())
         let batch_urls: Vec<str> = Vec.with_capacity(end - i)
         for j in i..end {
             let frag_path: str = "${part}-Frag${j + 1u64}"

@@ -1061,3 +1061,23 @@ test "mark-watched: extract_opts sends watch-state requests only with cookies an
         }
     }
 }
+
+test "mark-watched: URL builder matches yt-dlp query shape" {
+    let base: str = "https://s.youtube.com/api/stats/playback?cl=1&docid=abc&el=detailpage&len=19&fexp="
+    let pb: str = yt_mark_watched_url(base.clone(), "ABCDEFGHIJKLMNOP", false) ?? ""
+    assert pb.starts_with("https://s.youtube.com/api/stats/playback?")
+    assert pb.contains("ver=2")
+    assert pb.contains("cpn=ABCDEFGHIJKLMNOP")
+    assert pb.contains("cmt=18.0")
+    assert pb.contains("el=detailpage")
+    assert pb.contains("len=19")
+    assert !pb.contains("st=")
+    assert !pb.contains("et=")
+    assert !pb.contains("fexp=")
+    let wt: str = yt_mark_watched_url("https://s.youtube.com/api/stats/watchtime?docid=abc&len=10.5".clone(), "ABCDEFGHIJKLMNOP", true) ?? ""
+    assert wt.contains("cmt=9.5")
+    assert wt.contains("st=0")
+    assert wt.contains("et=9.5")
+    let no_len: str = yt_mark_watched_url("https://s.youtube.com/api/stats/playback?docid=abc".clone(), "ABCDEFGHIJKLMNOP", false) ?? ""
+    assert no_len.contains("cmt=0.5")
+}

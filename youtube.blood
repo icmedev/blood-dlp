@@ -2672,6 +2672,125 @@ pub fn yt_caption_params_flag(params: Option<Info>, key: str) -> bool {
     }
 }
 
+priv fn yt_param_str_nonempty(params: Option<Info>, key: str) -> bool {
+    match params {
+        .Some(p) => match p.get(key) {
+            .Some(j) => match j {
+                Json.Str { v } => v.len() > 0u64,
+                _ => false,
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// yt-dlp sends watch-state requests only when mark_watched is set and cookies
+/// or login credentials were passed (InfoExtractor.mark_watched).
+pub fn yt_params_mark_watched(params: Option<Info>) -> bool {
+    if !yt_caption_params_flag(params.clone(), "mark_watched") {
+        return false
+    }
+    yt_param_str_nonempty(params.clone(), "cookiefile") || yt_param_str_nonempty(params, "cookiesfrombrowser")
+}
+
+priv const YT_CPN_ALPHABET: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+
+/// 16-character playback correlation id. yt-dlp accepts a dummy cpn, so the
+/// value is derived from the video id without extra runtime services.
+@overflow(wrap)
+priv fn yt_mark_watched_cpn(video_id: str) -> str {
+    let seed: u64 = 1469598103934665603u64
+    for i in 0..video_id.len() {
+        seed = (seed ^ video_id.byte(i).to_u64()) * 1099511628211u64
+    }
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let out: str = ""
+    for _ in 0..16u64 {
+        let idx: u64 = rng.below(64u64)
+        out.push(YT_CPN_ALPHABET[idx..idx + 1u64].clone())
+    }
+    out
+}
+
+/// Builds the playback or watchtime request URL yt-dlp sends in _mark_watched.
+pub fn yt_mark_watched_url(base_url: str, cpn: str, is_full: bool) -> Option<str> {
+    let qs: Vec<(str, Vec<str>)> = parse_qs_full(base_url.clone(), false)
+    let len_text: str = "1.5"
+    for pair in qs {
+        if pair.0 == "len" && pair.1.len() > 0u64 {
+            len_text = pair.1[0].clone()
+            break
+        }
+    }
+    let parsed: Option<f64> = try {
+        let v: f64 = std.num.parse_f64(len_text)?
+        .Some(v)
+    } catch { std.Malformed { .. } => Option.None }
+    let len_f: f64 = match parsed {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let video_length: str = ytdl_py_float_repr(len_f - 1.0)
+    let q: Vec<(str, Vec<str>)> = []
+    q.push(("ver".clone(), ["2".clone()].to_vec()))
+    q.push(("cpn".clone(), [cpn.clone()].to_vec()))
+    q.push(("cmt".clone(), [video_length.clone()].to_vec()))
+    q.push(("el".clone(), ["detailpage".clone()].to_vec()))
+    if is_full {
+        q.push(("st".clone(), ["0".clone()].to_vec()))
+        q.push(("et".clone(), [video_length.clone()].to_vec()))
+    }
+    match update_url_query_full(base_url, q, "") {
+        .Ok(u) => Option.Some(u),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn yt_mark_watched_base_url(responses: Vec<Json>, key: str) -> Option<str> {
+    for pr in responses {
+        match jget(pr.clone(), "playbackTracking") {
+            .Some(pt) => match jget(pt, key.clone()) {
+                .Some(v) => match jget_str(v, "baseUrl") {
+                    .Some(u) => if u.len() > 0u64 { return Option.Some(u) },
+                    .None => (),
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
+priv fn yt_mark_watched(ie: YoutubeIE, responses: Vec<Json>, cpn: str) needs { HttpClient, std.sys.Stdio } {
+    let keys: Vec<str> = ["videostatsPlaybackUrl".clone(), "videostatsWatchtimeUrl".clone()]
+    for idx in 0..keys.len() {
+        let key: str = keys[idx].clone()
+        let is_full: bool = idx == 1u64
+        let label: str = if is_full { "fully " } else { "" }
+        match yt_mark_watched_base_url(responses.clone(), key.clone()) {
+            .Some(base) => {
+                match yt_mark_watched_url(base, cpn.clone(), is_full) {
+                    .Some(url) => {
+                        let req: HttpRequest = HttpRequest.get(url)
+                        let fetched: Option<(HttpResponse, str)> = try { .Some(HttpClient.fetch_text(req)?) } catch { DlpError { .. } => Option.None }
+                        match fetched {
+                            .Some(_) => (),
+                            .None => ie.base.report_warning("Unable to mark watched"),
+                        }
+                    },
+                    .None => ie.base.report_warning("Unable to mark ${label}watched"),
+                }
+            },
+            .None => {
+                ie.base.report_warning("Unable to mark ${label}watched")
+                return
+            },
+        }
+    }
+}
+
 priv fn yt_pr_meta_score(pr: Json) -> i64 {
     let score: i64 = 0i64
     let status: str = match jget(pr.clone(), "playabilityStatus") {
@@ -2760,17 +2879,22 @@ priv fn yt_pr_fill_video_details(pr: Json, fallback_pr: Json) -> Json {
     }
 }
 
-pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info needs { HttpClient } fails { DlpError } {
+pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
     ie.extract_opts(url, Option.None)?
 }
 
-pub fn YoutubeIE.extract_opts(ie: YoutubeIE, url: str, params: Option<Info>) -> Info needs { HttpClient } fails { DlpError } {
-    let include_translations: bool = yt_caption_params_flag(params.clone(), "writeautomaticsub") || yt_caption_params_flag(params, "listsubtitles")
-    ie.extract_with_clients_opts(url, [], include_translations)?
+pub fn YoutubeIE.extract_opts(ie: YoutubeIE, url: str, params: Option<Info>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    let include_translations: bool = yt_caption_params_flag(params.clone(), "writeautomaticsub") || yt_caption_params_flag(params.clone(), "listsubtitles")
+    let mark_watched: bool = yt_params_mark_watched(params)
+    ie.extract_with_clients_full(url, [], include_translations, mark_watched)?
 }
 
-pub fn YoutubeIE.extract_with_clients(ie: YoutubeIE, url: str, requested_clients: Vec<str>) -> Info needs { HttpClient } fails { DlpError } {
-    ie.extract_with_clients_opts(url, requested_clients, false)?
+pub fn YoutubeIE.extract_with_clients(ie: YoutubeIE, url: str, requested_clients: Vec<str>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    ie.extract_with_clients_full(url, requested_clients, false, false)?
+}
+
+pub fn YoutubeIE.extract_with_clients_opts(ie: YoutubeIE, url: str, requested_clients: Vec<str>, include_translations: bool) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+    ie.extract_with_clients_full(url, requested_clients, include_translations, false)?
 }
 
 priv const YT_WEB_UA: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -2788,7 +2912,7 @@ priv fn yt_download_watch_html(url: str) -> Option<str> needs { HttpClient } {
     }
 }
 
-pub fn YoutubeIE.extract_with_clients_opts(ie: YoutubeIE, url: str, requested_clients: Vec<str>, include_translations: bool) -> Info needs { HttpClient } fails { DlpError } {
+pub fn YoutubeIE.extract_with_clients_full(ie: YoutubeIE, url: str, requested_clients: Vec<str>, include_translations: bool, mark_watched: bool) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
     if !ie.suitable(url) {
         fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
     }
@@ -2998,12 +3122,32 @@ pub fn YoutubeIE.extract_with_clients_opts(ie: YoutubeIE, url: str, requested_cl
                 }
                 info.set("formats", Json.List { items: format_jsons })
                 info = yt_merge_hls_subs(info.clone(), hls_subs)
+                if mark_watched {
+                    let responses: Vec<Json> = []
+                    match html_pr_opt.clone() {
+                        .Some(hpr) => { responses.push(hpr.clone()) },
+                        .None => {},
+                    }
+                    for pr in prs.clone() {
+                        responses.push(pr.0.clone())
+                    }
+                    yt_mark_watched(work.clone(), responses, yt_mark_watched_cpn(id.clone()))
+                }
                 return info
             }
         },
         .None => {},
     }
-    work.extract_from_html_opts(url, html_text, include_translations)?
+    let fallback_info: Info = work.extract_from_html_opts(url, html_text, include_translations)?
+    if mark_watched {
+        let responses: Vec<Json> = []
+        match html_pr_opt {
+            .Some(hpr) => { responses.push(hpr.clone()) },
+            .None => {},
+        }
+        yt_mark_watched(work.clone(), responses, yt_mark_watched_cpn(id.clone()))
+    }
+    fallback_info
 }
 
 // ============================================================================

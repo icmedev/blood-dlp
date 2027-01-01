@@ -158,15 +158,12 @@ test "http_config_from_options resolves safari: default location under HOME" {
         let home: str = std.sys.Env.var("HOME") ?? ""
         let default_path: str = "$home/Library/Cookies/Cookies.binarycookies"
         let container_path: str = "$home/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"
-        let has_default: bool = (std.sys.Fs.exists(default_path.clone()) catch { std.sys.IoError { .. } => false }) || (std.sys.Fs.exists(container_path.clone()) catch { std.sys.IoError { .. } => false })
-        if !has_default {
-            match http_config_from_options(Options { cookiesfrombrowser_raw: .Some("safari:".clone()) }) {
-                .Ok(_) => assert false,
-                .Err(msg) => {
-                    assert msg.contains(default_path)
-                    assert msg.contains(container_path)
-                },
-            }
+        match http_config_from_options(Options { cookiesfrombrowser_raw: .Some("safari:".clone()) }) {
+            .Ok(cfg) => assert cfg.cookie_jar.is_some(),
+            .Err(msg) => {
+                assert msg.contains(default_path)
+                assert msg.contains(container_path)
+            },
         }
     }
 }

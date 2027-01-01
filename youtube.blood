@@ -1534,11 +1534,13 @@ pub fn YtFormatCollectState.add_hls_formats(mut st: YtFormatCollectState, hls_fo
     }
 }
 
-priv fn yt_collect_merged_formats(ie: YoutubeIE, prs: Vec<Json>, video_id: str) -> (Vec<Info>, Info) needs { HttpClient } {
+priv fn yt_collect_merged_formats(prs: Vec<(Json, YoutubeIE)>, video_id: str) -> (Vec<Info>, Info) needs { HttpClient } {
     let st: YtFormatCollectState = YtFormatCollectState.new()
     let hls_subs_all: Info = Info.new()
-    for pr in prs {
-        st.add_https_from_pr_with_ie(pr.clone(), ie)
+    for item in prs {
+        let pr: Json = item.0.clone()
+        let ie: YoutubeIE = item.1.clone()
+        st.add_https_from_pr_with_ie(pr.clone(), ie.clone())
         let hls_opt: Option<str> = match jget(pr, "streamingData") {
             .Some(sd) => jget_str(sd, "hlsManifestUrl"),
             .None => Option.None,
@@ -2570,26 +2572,47 @@ priv fn yt_fetch_player_sts(js_url: str, ua: Option<str>) -> Option<i64> needs {
     }
 }
 
-priv fn yt_fetch_tv_player_sts() -> Option<i64> needs { HttpClient } {
+priv struct YtTvPlayer {
+    pub js: str = "",
+    pub sts: Option<i64> = Option.None,
+}
+
+priv fn yt_fetch_tv_player() -> Option<YtTvPlayer> needs { HttpClient } {
     let req0: HttpRequest = HttpRequest.get("https://www.youtube.com/tv")
     let req1: HttpRequest = req0.with_header("User-Agent", YT_TV_UA)
     let req: HttpRequest = req1.with_header("Accept-Language", "en-us,en;q=0.5")
     let fetched: Option<(HttpResponse, str)> = try { .Some(HttpClient.fetch_text(req)?) } catch { DlpError { .. } => .None }
     match fetched {
-        .Some((_resp, html)) => {
-            match yt_parse_ytcfg_json(html) {
-                .Some(cfg) => {
-                    match jget_int_any(cfg.clone(), "STS") {
-                        .Some(s) => if s > 0i64 { return Option.Some(s) },
-                        .None => {},
-                    }
-                    match yt_extract_player_js_url(cfg) {
-                        .Some(js_url) => yt_fetch_player_sts(js_url, Option.Some(YT_TV_UA.clone())),
-                        .None => Option.None,
-                    }
-                },
-                .None => Option.None,
-            }
+        .Some((_resp, html)) => match yt_parse_ytcfg_json(html) {
+            .Some(cfg) => {
+                let out = YtTvPlayer {}
+                match jget_int_any(cfg.clone(), "STS") {
+                    .Some(s) => if s > 0i64 { out.sts = Option.Some(s) },
+                    .None => {},
+                }
+                match yt_extract_player_js_url(cfg) {
+                    .Some(js_url) => {
+                        let req_js: HttpRequest = HttpRequest.get(js_url).with_header("User-Agent", YT_TV_UA.clone())
+                        let js_fetched: Option<(HttpResponse, str)> = try { .Some(HttpClient.fetch_text(req_js)?) } catch { DlpError { .. } => .None }
+                        match js_fetched {
+                            .Some((_r, js)) => {
+                                out.js = js.clone()
+                                if out.sts.is_none() {
+                                    out.sts = yt_extract_sts_from_player_js(js)
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+                if out.js.len() > 0u64 || out.sts.is_some() {
+                    Option.Some(out)
+                } else {
+                    Option.None
+                }
+            },
+            .None => Option.None,
         },
         .None => Option.None,
     }
@@ -2818,9 +2841,10 @@ pub fn YoutubeIE.extract_with_clients_opts(ie: YoutubeIE, url: str, requested_cl
         queue.push(clients[clients.len() - 1u64 - i].clone())
     }
     let used: Vec<str> = []
-    let prs: Vec<Json> = []
+    let prs: Vec<(Json, YoutubeIE)> = []
     let tv_loaded: bool = false
     let tv_sts: Option<i64> = Option.None
+    let tv_ie: YoutubeIE = ie.clone()
     let web_sts_loaded: bool = false
     let web_sts: Option<i64> = Option.None
     while queue.len() > 0u64 {
@@ -2833,18 +2857,31 @@ pub fn YoutubeIE.extract_with_clients_opts(ie: YoutubeIE, url: str, requested_cl
             continue
         }
         used.push(client.clone())
-        let pr_opt: Option<Json> = if client == "tv_samsung" {
-            let tv_sts_opt: Option<i64> = match html_cfg_sts {
-                .Some(s) => Option.Some(s),
-                .None => {
-                    if !tv_loaded {
-                        tv_loaded = true
-                        tv_sts = yt_fetch_tv_player_sts()
-                    }
-                    tv_sts
-                },
+        let client_ie: YoutubeIE = if client == "tv_samsung" {
+            if !tv_loaded {
+                tv_loaded = true
+                match yt_fetch_tv_player() {
+                    .Some(tvp) => {
+                        if tvp.js.len() > 0u64 {
+                            tv_ie.set_player_js(tvp.js.clone())
+                        }
+                        if tvp.sts.is_some() {
+                            tv_sts = tvp.sts
+                        } else {
+                            tv_sts = html_cfg_sts
+                        }
+                    },
+                    .None => {
+                        tv_sts = html_cfg_sts
+                    },
+                }
             }
-            match tv_sts_opt {
+            tv_ie.clone()
+        } else {
+            work.clone()
+        }
+        let pr_opt: Option<Json> = if client == "tv_samsung" {
+            match tv_sts.clone() {
                 .Some(sts) => ie.extract_player_api_client(id.clone(), client.clone(), visitor.clone(), Option.Some(sts)),
                 .None => Option.None,
             }
@@ -2876,7 +2913,7 @@ pub fn YoutubeIE.extract_with_clients_opts(ie: YoutubeIE, url: str, requested_cl
                     .None => true,
                 }
                 if valid {
-                    prs.push(pr.clone())
+                    prs.push((pr.clone(), client_ie.clone()))
                 }
             },
             .None => {},
@@ -2884,7 +2921,8 @@ pub fn YoutubeIE.extract_with_clients_opts(ie: YoutubeIE, url: str, requested_cl
     }
     let has_streaming: bool = false
     let any_live: bool = html_is_live
-    for pr in prs.clone() {
+    for item in prs.clone() {
+        let pr: Json = item.0.clone()
         if yt_pr_is_live(pr.clone()) {
             any_live = true
         }
@@ -2911,23 +2949,25 @@ pub fn YoutubeIE.extract_with_clients_opts(ie: YoutubeIE, url: str, requested_cl
                     .None => true,
                 }
                 if valid {
-                    prs.push(pr)
+                    prs.push((pr, work.clone()))
                 }
             },
             .None => {},
         }
     }
-    let primary: Option<Json> = Option.None
+    let primary: Option<(Json, YoutubeIE)> = Option.None
     let best_score: i64 = -1i64
-    for pr in prs.clone() {
-        let score: i64 = yt_pr_meta_score(pr.clone())
+    for item in prs.clone() {
+        let score: i64 = yt_pr_meta_score(item.0.clone())
         if score > best_score {
             best_score = score
-            primary = Option.Some(pr.clone())
+            primary = Option.Some(item.clone())
         }
     }
     match primary {
-        .Some(pr0) => {
+        .Some(pitem) => {
+            let pr0: Json = pitem.0.clone()
+            let primary_ie: YoutubeIE = pitem.1.clone()
             let status: str = match jget(pr0.clone(), "playabilityStatus") {
                 .Some(ps) => jget_str(ps, "status") ?? "",
                 .None => "",
@@ -2942,8 +2982,8 @@ pub fn YoutubeIE.extract_with_clients_opts(ie: YoutubeIE, url: str, requested_cl
                     },
                     .None => {},
                 }
-                let info: Info = work.extract_from_player_response_opts(url.clone(), merged_pr.clone(), include_translations)?
-                let (all_formats_base, hls_subs): (Vec<Info>, Info) = yt_collect_merged_formats(work, prs.clone(), id.clone())
+                let info: Info = primary_ie.extract_from_player_response_opts(url.clone(), merged_pr.clone(), include_translations)?
+                let (all_formats_base, hls_subs): (Vec<Info>, Info) = yt_collect_merged_formats(prs.clone(), id.clone())
                 let all_formats: Vec<Info> = all_formats_base.clone()
                 let duration_f: f64 = match info.get("duration") {
                     .Some(v) => v.as_f64() ?? 0.0,

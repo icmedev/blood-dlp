@@ -33,6 +33,8 @@ pub struct JSInterpreter {
     priv named_counter: u64 = 0,
     priv undefined_varnames: Vec<str> = [],
     priv fn_cache: Vec<(str, u64)> = [],
+    priv fn_defs: Vec<(str, u64)> = [],
+    priv fn_defs_built: bool = false,
     priv extracted_objects: Vec<(str, Vec<(str, JsValue)>)> = [],
     priv root_scope: u64 = 0,
     pub debug: bool = false,
@@ -91,7 +93,7 @@ priv fn is_func_name_char(b: u8) -> bool {
 
 priv fn is_op_char(b: u8) -> bool {
     match b {
-        43u8 | 45u8 | 42u8 | 47u8 | 37u8 | 38u8 | 124u8 | 94u8 | 61u8 | 60u8 | 62u8 | 33u8 | 44u8 | 59u8 | 123u8 | 125u8 | 58u8 | 91u8 => true,
+        43u8 | 45u8 | 42u8 | 47u8 | 37u8 | 38u8 | 124u8 | 94u8 | 61u8 | 60u8 | 62u8 | 33u8 | 44u8 | 59u8 | 123u8 | 125u8 | 58u8 | 91u8 | 40u8 | 63u8 | 126u8 => true,
         _ => false,
     }
 }
@@ -457,11 +459,83 @@ priv fn parse_fn_suffix(code: str, after_function: u64) -> Option<(Vec<str>, str
     if p >= n || code.byte(p) != 123u8 {
         return Option.None
     }
-    let brace_str = code[p..n].clone()
-    match separate_at_paren(brace_str, Option.None) {
+    match separate_at_paren(code[p..n], Option.None) {
         .Some(pair) => Option.Some((split_argnames(args_str), pair.0)),
         .None => Option.None,
     }
+}
+
+priv fn fn_index_build(mut interp: JSInterpreter) {
+    if interp.fn_defs_built {
+        return
+    }
+    interp.fn_defs_built = true
+    let code = interp.code
+    let n = code.len()
+    let from: u64 = 0u64
+    while true {
+        let pos = match find_sub(code, "=function", from) {
+            .Some(p) => p,
+            .None => break,
+        }
+        from = pos + 1u64
+        let e = pos
+        let st = e
+        while st > 0u64 && is_ws_byte(code.byte(st - 1u64)) {
+            st -= 1u64
+        }
+        let name_end = st
+        while st > 0u64 {
+            let ch = code.byte(st - 1u64)
+            if is_name_char(ch) || ch == 46u8 {
+                st -= 1u64
+            } else {
+                break
+            }
+        }
+        if st < name_end {
+            let name: str = code[st..name_end].clone()
+            let q = skip_ws(code, pos + 9u64)
+            if q < n && code.byte(q) == 40u8 {
+                interp.fn_defs.push((name, q))
+            }
+        }
+    }
+    let from1: u64 = 0u64
+    while true {
+        let pos = match find_sub(code, "function ", from1) {
+            .Some(p) => p,
+            .None => break,
+        }
+        from1 = pos + 1u64
+        let p = skip_ws(code, pos + 8u64)
+        if p >= n || !is_name_start(code.byte(p)) {
+            continue
+        }
+        let ns = p
+        p += 1u64
+        while p < n && is_name_char(code.byte(p)) {
+            p += 1u64
+        }
+        let name: str = code[ns..p].clone()
+        let q = skip_ws(code, p)
+        if q < n && code.byte(q) == 40u8 {
+            interp.fn_defs.push((name, q))
+        }
+    }
+}
+
+priv fn find_function_def_indexed(mut interp: JSInterpreter, funcname: str) -> Option<(Vec<str>, str)> {
+    fn_index_build(mut interp)
+    for i in 0..interp.fn_defs.len() {
+        if interp.fn_defs[i].0 == funcname {
+            match parse_fn_suffix(interp.code, interp.fn_defs[i].1) {
+                .Some(res) => return Option.Some(res),
+                .None => (),
+            }
+        }
+    }
+    Option.None
 }
 
 priv fn jsi_brace_depth_at(code: str, pos: u64) -> i64 {
@@ -637,9 +711,90 @@ priv fn find_function_def(code: str, funcname: str) -> Option<(Vec<str>, str)> {
     Option.None
 }
 
+priv fn find_function_def_any(code: str, funcname: str) -> Option<(Vec<str>, str)> {
+    let n = code.len()
+    if funcname.contains(".") {
+        let from = 0u64
+        while true {
+            let pos = match find_sub(code, funcname.clone(), from) {
+                .Some(p) => p,
+                .None => break,
+            }
+            from = pos + 1u64
+            let q = pos + funcname.len()
+            let r = skip_ws(code, q)
+            if r < n && code.byte(r) == 61u8 {
+                let s = skip_ws(code, r + 1u64)
+                if std.text.matches_at(code, s, "function") {
+                    match parse_fn_suffix(code.clone(), s + 8u64) {
+                        .Some(res) => return Option.Some(res),
+                        .None => (),
+                    }
+                }
+            }
+        }
+        return Option.None
+    }
+    let from = 0u64
+    while true {
+        let pos = match find_sub(code, funcname.clone(), from) {
+            .Some(p) => p,
+            .None => break,
+        }
+        from = pos + 1u64
+        if pos > 0u64 {
+            let prev = code.byte(pos - 1u64)
+            if is_name_char(prev) || prev == 46u8 || prev == 34u8 || prev == 39u8 {
+                continue
+            }
+        }
+        let q = pos + funcname.len()
+        if q < n && is_name_char(code.byte(q)) {
+            continue
+        }
+        let r = skip_ws(code, q)
+        if r < n && code.byte(r) == 61u8 {
+            let s = skip_ws(code, r + 1u64)
+            if std.text.matches_at(code, s, "function") {
+                match parse_fn_suffix(code.clone(), s + 8u64) {
+                    .Some(res) => return Option.Some(res),
+                    .None => (),
+                }
+            }
+        }
+    }
+    let from1 = 0u64
+    while true {
+        let pos = match find_sub(code, "function", from1) {
+            .Some(p) => p,
+            .None => break,
+        }
+        from1 = pos + 1u64
+        let p = skip_ws(code, pos + 8u64)
+        if !std.text.matches_at(code, p, funcname.clone()) {
+            continue
+        }
+        let q = p + funcname.len()
+        if q < n && is_name_char(code.byte(q)) {
+            continue
+        }
+        match parse_fn_suffix(code.clone(), q) {
+            .Some(res) => return Option.Some(res),
+            .None => (),
+        }
+    }
+    Option.None
+}
+
 priv fn extract_fn(mut interp: JSInterpreter, funcname: str, globals_in: Vec<Vec<(str, JsValue)>>) -> JsFunction fails { JsError } {
-    let code = interp.code.clone()
-    match find_function_def(code, funcname.clone()) {
+    let found: Option<(Vec<str>, str)> = match find_function_def_indexed(mut interp, funcname.clone()) {
+        .Some(d) => Option.Some(d),
+        .None => match find_function_def(interp.code, funcname.clone()) {
+            .Some(d) => Option.Some(d),
+            .None => find_function_def_any(interp.code, funcname.clone()),
+        },
+    }
+    match found {
         .Some(def) => {
             let argnames = def.0
             let body = def.1
@@ -999,12 +1154,44 @@ priv fn jsi_declare_vars(mut interp: JSInterpreter, scope: u64, body: str) {
     }
 }
 
+priv fn snapshot_scope(interp: JSInterpreter, scope: u64) -> Vec<(str, JsValue)> {
+    let snap: Vec<(str, JsValue)> = []
+    for i in 0..interp.var_keys.len() {
+        if interp.var_scopes[i] == scope {
+            snap.push((interp.var_keys[i].clone(), interp.var_values[i].clone()))
+        }
+    }
+    snap
+}
+
+priv fn restore_scope(mut interp: JSInterpreter, scope: u64, snap: Vec<(str, JsValue)>) {
+    let nk: Vec<str> = []
+    let nv: Vec<JsValue> = []
+    let ns: Vec<u64> = []
+    for i in 0..interp.var_keys.len() {
+        if interp.var_scopes[i] != scope {
+            ns.push(interp.var_scopes[i])
+            nk.push(interp.var_keys[i].clone())
+            nv.push(interp.var_values[i].clone())
+        }
+    }
+    for e in snap {
+        ns.push(scope)
+        nk.push(e.0.clone())
+        nv.push(e.1.clone())
+    }
+    interp.var_scopes = ns
+    interp.var_keys = nk
+    interp.var_values = nv
+}
+
 priv fn call_fn_id(mut interp: JSInterpreter, id: u64, args: Vec<JsValue>, kwargs: Vec<(str, JsValue)>, allow_recursion: i64) -> JsValue fails { JsError } {
     let f: JsFunction = match interp.functions.get_cloned(id) {
         .Some(x) => x,
         .None => fail JsError.Runtime { msg: "Unknown function id ${id}" },
     }
     let local_scope = f.local_scope
+    let scope_snapshot = snapshot_scope(interp, local_scope)
     for i in 0..f.params.len() {
         let val: JsValue = if i < args.len() {
             args[i].clone()
@@ -1026,7 +1213,15 @@ priv fn call_fn_id(mut interp: JSInterpreter, id: u64, args: Vec<JsValue>, kwarg
         let s1 = if args.len() >= 2u64 { match args[1].clone() { JsValue.Function { id } => "fnid=${id}", JsValue.List { id } => "list(${interp.heap.list_len(id)})", _ => truncate_mid(js_to_string(interp.heap, args[1].clone()), 12, 12) } } else { "" }
         interp.trace_log.push("CALL ${f.name} id=${f.id} args=${args.len()} [${a0}:${s0}|${a1}:${s1}|${a2}]")
     }
-    let res = interpret_stmt_full(mut interp, body, local_scope, allow_recursion - 1, false)?
+    let outcome: Result<(JsValue, bool), JsError> = try {
+        let rr = interpret_stmt_full(mut interp, body, local_scope, allow_recursion - 1, false)?
+        .Ok(rr)
+    } catch { e => .Err(e) }
+    restore_scope(mut interp, local_scope, scope_snapshot)
+    let res = match outcome {
+        .Ok(rr) => rr,
+        .Err(e) => fail e,
+    }
     if interp.debug {
         interp.trace_log.push("RETFN ${f.name} id=${f.id} = ${js_typeof(res.0)} ${truncate_mid(js_to_string(interp.heap, res.0), 20, 20)}")
     }
@@ -1149,6 +1344,14 @@ priv fn js_index(mut interp: JSInterpreter, obj: JsValue, idx: JsValue, allow_un
                 fail JsError.Runtime { msg: "Cannot get index ${js_to_string(interp.heap, idx)}" }
             }
             interp.heap.list_get(id, i.to_u64())
+        },
+        JsValue.Str { v } => {
+            let i: i64 = js_to_i64_trunc(idx.clone())
+            if i < 0 || i >= v.len().to_i64() {
+                return JsValue.Undefined
+            }
+            let d = std.text.decode_char(v, i.to_u64())
+            JsValue.Str { v: std.text.from_scalar(d.c) }
         },
         JsValue.Object { id } => {
             let key = js_index_key(interp, idx.clone())
@@ -2632,14 +2835,42 @@ priv fn resolve_obj(mut interp: JSInterpreter, scope: u64, variable: str, nullis
             return (0u8, js_object_from_entries(mut interp.heap, entries))
         }
     }
-    match find_function_def(interp.code, variable.clone()) {
-        .Some(_) => {
-            let fid = get_or_extract_fn(mut interp, variable.clone())?
-            let fv = JsValue.Function { id: fid }
-            scope_set(mut interp, scope, variable.clone(), fv.clone())
-            return (0u8, fv)
-        },
-        .None => (),
+    let cached_fid: u64 = 0u64
+    let has_cached: bool = false
+    for i in 0..interp.fn_cache.len() {
+        if interp.fn_cache[i].0 == variable {
+            cached_fid = interp.fn_cache[i].1
+            has_cached = true
+            break
+        }
+    }
+    if !has_cached {
+        fn_index_build(mut interp)
+        let known: bool = false
+        for i in 0..interp.fn_defs.len() {
+            if interp.fn_defs[i].0 == variable {
+                known = true
+                break
+            }
+        }
+        if !known {
+            known = match find_function_def(interp.code, variable.clone()) {
+                .Some(_) => true,
+                .None => match find_function_def_any(interp.code, variable.clone()) {
+                    .Some(_) => true,
+                    .None => false,
+                },
+            }
+        }
+        if known {
+            cached_fid = get_or_extract_fn(mut interp, variable.clone())?
+            has_cached = true
+        }
+    }
+    if has_cached {
+        let fv = JsValue.Function { id: cached_fid }
+        scope_set(mut interp, interp.root_scope, variable.clone(), fv.clone())
+        return (0u8, fv)
     }
     let res: Result<Vec<(str, JsValue)>, JsError> = try {
         let v = extract_obj(mut interp, variable.clone(), Option.Some(scope))?
@@ -4388,14 +4619,18 @@ priv fn interpret_stmt_full(mut interp: JSInterpreter, stmt_in: str, scope: u64,
                     if var_name == "this" {
                         return (JsValue.Undefined, should_return)
                     }
-                    match find_function_def(interp.code, var_name.clone()) {
-                        .Some(_) => {
-                            let fid = get_or_extract_fn(mut interp, var_name.clone())?
-                            let fv = JsValue.Function { id: fid }
-                            scope_set(mut interp, scope, var_name.clone(), fv.clone())
-                            return (fv, should_return)
+                    let is_fn: bool = match find_function_def(interp.code, var_name.clone()) {
+                        .Some(_) => true,
+                        .None => match find_function_def_any(interp.code, var_name.clone()) {
+                            .Some(_) => true,
+                            .None => false,
                         },
-                        .None => (),
+                    }
+                    if is_fn {
+                        let fid = get_or_extract_fn(mut interp, var_name.clone())?
+                        let fv = JsValue.Function { id: fid }
+                        scope_set(mut interp, scope, var_name.clone(), fv.clone())
+                        return (fv, should_return)
                     }
                     add_undefined_varname(mut interp, var_name.clone())
                     return (JsValue.Undefined, should_return)

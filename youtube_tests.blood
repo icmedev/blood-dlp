@@ -976,3 +976,48 @@ test "clients: live detection and videoDetails fill" {
     assert (jget_str(vd.clone(), "author") ?? "") == "jawed"
     assert (jget_str(vd, "videoId") ?? "") == "abc"
 }
+
+test "clients: tv_samsung solves n-sig and sig with the TV player JS" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/youtube_tv") } {
+        let ie: YoutubeIE = YoutubeIE.new()
+        let info: Info = ie.extract_with_clients("https://www.youtube.com/watch?v=jNQXAC9IVRw", ["tv_samsung"])?
+        let fmts: Vec<Json> = match info.get("formats") {
+            .Some(v) => v.as_list() ?? [],
+            .None => [],
+        }
+        assert fmts.len() == 2u64
+        for f in fmts {
+            let fid: str = jget_str(f.clone(), "format_id") ?? ""
+            let url: str = jget_str(f, "url") ?? ""
+            if fid == "251" {
+                assert url.contains("n=321tset")
+                assert !url.contains("n=test123")
+            } else if fid == "140" {
+                assert url.contains("sig=321tset!")
+                assert url.contains("n=321tset")
+            }
+        }
+    }
+}
+
+test "clients: web client keeps watch page player n-sig and sig" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/youtube_tv") } {
+        let ie: YoutubeIE = YoutubeIE.new()
+        let info: Info = ie.extract_with_clients("https://www.youtube.com/watch?v=jNQXAC9IVRw", ["web"])?
+        let fmts: Vec<Json> = match info.get("formats") {
+            .Some(v) => v.as_list() ?? [],
+            .None => [],
+        }
+        assert fmts.len() == 2u64
+        for f in fmts {
+            let fid: str = jget_str(f.clone(), "format_id") ?? ""
+            let url: str = jget_str(f, "url") ?? ""
+            if fid == "251" {
+                assert url.contains("n=321tsetW")
+            } else if fid == "140" {
+                assert url.contains("sig=321tsetS")
+                assert url.contains("n=321tsetW")
+            }
+        }
+    }
+}

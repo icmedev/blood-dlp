@@ -2754,9 +2754,101 @@ pub fn http_client_config_from_options(options: Options) -> HttpClientConfig {
     cfg
 }
 
-priv fn ffmpeg_available_local() -> bool needs { std.sys.Process } {
+priv fn ffmpeg_probe_cache_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("XDG_CACHE_HOME") {
+        .Some(x) => if x.len() > 0u64 { return Option.Some("$x/blood-dlp/ffmpeg_probe") },
+        .None => (),
+    }
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(h) => if h.len() > 0u64 { return Option.Some("$h/.cache/blood-dlp/ffmpeg_probe") },
+        .None => (),
+    }
+    Option.None
+}
+
+priv fn ffmpeg_probe_resolve(exe: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if exe.contains("/") {
+        match try std.sys.Fs.stat(exe.clone()) {
+            .Ok(st) => match st.kind {
+                std.sys.FileKind.File => return Option.Some(exe.clone()),
+                _ => return Option.None,
+            },
+            .Err(_) => return Option.None,
+        }
+    }
+    match std.sys.Env.var_non_empty("PATH") {
+        .Some(path) => {
+            for dir in path.split(":") {
+                let cand: str = if dir.len() == 0u64 { exe.clone() } else { "$dir/$exe" }
+                match try std.sys.Fs.stat(cand.clone()) {
+                    .Ok(st) => match st.kind {
+                        std.sys.FileKind.File => return Option.Some(cand),
+                        _ => (),
+                    },
+                    .Err(_) => (),
+                }
+            }
+            Option.None
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn ffmpeg_probe_key() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let resolved: str = match ffmpeg_probe_resolve("ffmpeg".clone()) { .Some(p) => p, .None => return Option.None }
+    match try std.sys.Fs.stat(resolved.clone()) {
+        .Ok(st) => Option.Some("${resolved}|${st.len}|${st.modified.ns}|${st.inode}|${st.changed.ns}"),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn ffmpeg_probe_cached() -> Option<bool> needs { std.sys.Env, std.sys.Fs } {
+    let key: str = match ffmpeg_probe_key() { .Some(k) => k, .None => return Option.None }
+    let cache_path: str = match ffmpeg_probe_cache_path() { .Some(p) => p, .None => return Option.None }
+    let text: str = std.sys.Fs.read_text(cache_path) ?? ""
+    for line in text.lines() {
+        if line.trim() == key {
+            return Option.Some(true)
+        }
+    }
+    Option.None
+}
+
+priv fn ffmpeg_probe_store() needs { std.sys.Env, std.sys.Fs } {
+    let key: str = match ffmpeg_probe_key() { .Some(k) => k, .None => return () }
+    let cache_path: str = match ffmpeg_probe_cache_path() { .Some(p) => p, .None => return () }
+    let old: str = std.sys.Fs.read_text(cache_path.clone()) ?? ""
+    for line in old.lines() {
+        if line.trim() == key {
+            return ()
+        }
+    }
+    let slash: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    while i < cache_path.len() {
+        if cache_path.byte(i) == 47u8 { slash = i }
+        i += 1u64
+    }
+    if slash != std.u64.MAX && slash > 0u64 {
+        let res: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(cache_path[0u64..slash].clone())
+        let _ = res
+    }
+    let content: str = if old.len() == 0u64 || old.ends_with("\n") { "${old}${key}\n" } else { "${old}\n${key}\n" }
+    let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(cache_path, std.bytes.of_str(content))
+    let _ = wres
+}
+
+priv fn ffmpeg_available_local() -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    match ffmpeg_probe_cached() {
+        .Some(v) => return v,
+        .None => (),
+    }
     let pp: FFmpegPostProcessor = FFmpegPostProcessor.new(Option.None)
-    pp.available()
+    let ok: bool = pp.available()
+    if ok {
+        ffmpeg_probe_store()
+    }
+    ok
 }
 
 pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, HttpClient, http.Client, std.tasks.Tasks } {

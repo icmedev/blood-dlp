@@ -2283,12 +2283,12 @@ priv fn outtmpl_apply_steps(obj: Json, steps: [OuttmplStep], start: u64) -> (boo
     (has_branched, current)
 }
 
-priv fn outtmpl_traverse_path(obj: Json, steps: [OuttmplStep], allow_empty: bool) -> Option<Json> {
+priv fn outtmpl_traverse_path_at(obj: Json, steps: [OuttmplStep], start: u64, allow_empty: bool) -> Option<Json> {
     let last_is_dict: bool = steps.len() > 0u64 && match steps[steps.len() - 1u64] {
         .DictMap { .. } => true,
         _ => false,
     }
-    let (branched, results) = outtmpl_apply_steps(obj, steps, 0u64)
+    let (branched, results) = outtmpl_apply_steps(obj, steps, start)
     let filtered: Vec<Json> = []
     for r in results {
         if !outtmpl_json_is_unhelpful(r) {
@@ -2313,7 +2313,11 @@ priv fn outtmpl_traverse_path(obj: Json, steps: [OuttmplStep], allow_empty: bool
     Option.None
 }
 
-priv fn outtmpl_traverse_fields(fields_str: str, info: Info) -> Option<Json> {
+priv fn outtmpl_traverse_path(obj: Json, steps: [OuttmplStep], allow_empty: bool) -> Option<Json> {
+    outtmpl_traverse_path_at(obj, steps, 0u64, allow_empty)
+}
+
+priv fn outtmpl_traverse_fields_in(fields_str: str, base: Info, overlay: Info, use_overlay: bool) -> Option<Json> {
     let parts: Vec<str> = outtmpl_split_fields(fields_str)
     let steps: Vec<OuttmplStep> = []
     for f in parts {
@@ -2323,14 +2327,61 @@ priv fn outtmpl_traverse_fields(fields_str: str, info: Info) -> Option<Json> {
             steps.push(outtmpl_step_from_input(f))
         }
     }
-    let obj: Json = info.to_json()
+    if steps.len() > 0u64 {
+        match steps[0].clone() {
+            .Key { k } => {
+                let last_is_dict: bool = match steps[steps.len() - 1u64] {
+                    .DictMap { .. } => true,
+                    _ => false,
+                }
+                let v_opt: Option<Json> = if use_overlay && overlay.contains(k.clone()) {
+                    overlay.get(k.clone())
+                } else {
+                    base.get(k.clone())
+                }
+                match v_opt {
+                    .Some(first) => {
+                        if steps.len() == 1u64 {
+                            if outtmpl_json_is_unhelpful(first.clone()) {
+                                return Option.None
+                            }
+                            return Option.Some(first)
+                        }
+                        return outtmpl_traverse_path_at(first, steps, 1u64, true)
+                    },
+                    .None => {
+                        if last_is_dict {
+                            return Option.Some(Json.Object { keys: [], values: [] })
+                        }
+                        return Option.None
+                    },
+                }
+            },
+            _ => (),
+        }
+    }
+    if use_overlay {
+        let full: Info = base.clone()
+        let keys: [str] = overlay.keys_view()
+        let vals: [Json] = overlay.values_view()
+        for i in 0..keys.len() {
+            full.set(keys[i].clone(), vals[i].clone())
+        }
+        let obj: Json = full.to_json()
+        return outtmpl_traverse_path(obj, steps, true)
+    }
+    let obj: Json = base.to_json()
     outtmpl_traverse_path(obj, steps, true)
+}
+
+priv fn outtmpl_traverse_fields(fields_str: str, info: Info) -> Option<Json> {
+    outtmpl_traverse_fields_in(fields_str, info, Info.new(), false)
 }
 
 // ---------- get_value ----------
 
-priv fn outtmpl_get_value(m: InternalMatch, info: Info, sanitize: bool) -> Option<TmplVal> {
-    let value: Option<TmplVal> = match outtmpl_traverse_fields(m.fields_str, info) {
+priv fn outtmpl_get_value(m: InternalMatch, info: Info, overlay: Info, sanitize: bool) -> Option<TmplVal> {
+    let value: Option<TmplVal> = match outtmpl_traverse_fields_in(m.fields_str, info, overlay, true) {
         .Some(j) => Option.Some(outtmpl_val_from_json(j)),
         .None => Option.None,
     }
@@ -2384,7 +2435,7 @@ priv fn outtmpl_get_value(m: InternalMatch, info: Info, sanitize: bool) -> Optio
             }
             let off_opt: Option<f64> = outtmpl_parse_float_opt(item)
             if off_opt.is_none() {
-                match outtmpl_traverse_fields(item, info) {
+                match outtmpl_traverse_fields_in(item, info, overlay, true) {
                     .Some(j) => off_opt = outtmpl_json_to_float(j),
                     .None => (),
                 }
@@ -2994,7 +3045,43 @@ pub fn outtmpl_prepare_info(info: Info, cfg: OuttmplConfig, sanitize: bool) -> I
     work
 }
 
-priv fn outtmpl_eval_key(key: str, fmt: str, info: Info, cfg: OuttmplConfig, sanitize: bool, cs: CompatSizes) -> str {
+priv fn outtmpl_prepare_overlay(info: Info, cfg: OuttmplConfig, sanitize: bool) -> Info needs { std.sys.Clock } {
+    let work: Info = Info.new()
+    let has_epoch: bool = match info.get("epoch") {
+        .Some(j) => match j { Json.Null => false, _ => true },
+        .None => false,
+    }
+    if !has_epoch {
+        let ns: i64 = std.time.wall_ns()
+        let epoch: i64 = ns / 1000000000i64
+        work.set("epoch", Json.int(epoch))
+    }
+    let dur: Option<f64> = match info.get("duration") {
+        .Some(j) => outtmpl_json_to_float(j),
+        .None => Option.None,
+    }
+    match dur {
+        .Some(d) => work.set("duration_string", Json.str(outtmpl_format_seconds(d, if sanitize { "-" } else { ":" }, false))),
+        .None => work.set("duration_string", Json.Null),
+    }
+    let start: i64 = cfg.autonumber_start.to_i64()
+    let an: i64 = start - 1i64 + cfg.num_downloads.to_i64()
+    work.set("autonumber", Json.int(an))
+    work.set("video_autonumber", Json.int(cfg.num_videos.to_i64()))
+    let has_res: bool = match info.get("resolution") {
+        .Some(j) => match j { Json.Null => false, _ => true },
+        .None => false,
+    }
+    if !has_res {
+        match outtmpl_format_resolution(info) {
+            .Some(s) => work.set("resolution", Json.str(s)),
+            .None => work.set("resolution", Json.Null),
+        }
+    }
+    work
+}
+
+priv fn outtmpl_eval_key(key: str, fmt: str, info: Info, overlay: Info, cfg: OuttmplConfig, sanitize: bool, cs: CompatSizes) -> str {
     let na: str = cfg.na_placeholder.clone()
     let value_opt: Option<TmplVal> = Option.None
     let replacement: Option<str> = Option.None
@@ -3011,7 +3098,7 @@ priv fn outtmpl_eval_key(key: str, fmt: str, info: Info, cfg: OuttmplConfig, san
                     .Some(d) => default = d,
                     .None => (),
                 }
-                value_opt = outtmpl_get_value(m, info, sanitize)
+                value_opt = outtmpl_get_value(m, info, overlay, sanitize)
                 last_field = m.fields_str.clone()
                 replacement = m.replacement.clone()
                 if value_opt.is_none() {
@@ -3219,10 +3306,10 @@ priv fn outtmpl_eval_key(key: str, fmt: str, info: Info, cfg: OuttmplConfig, san
 }
 
 priv fn outtmpl_render(tmpl: str, info: Info, cfg: OuttmplConfig, sanitize: bool) -> str needs { std.sys.Clock } {
-    let work: Info = outtmpl_prepare_info(info, cfg, sanitize)
+    let overlay: Info = outtmpl_prepare_overlay(info, cfg, sanitize)
     let cs: CompatSizes = CompatSizes {
-        playlist_index: outtmpl_decimal_len(outtmpl_int_value(work.get("__last_playlist_index"))),
-        playlist_autonumber: outtmpl_decimal_len(outtmpl_int_value(work.get("n_entries"))),
+        playlist_index: outtmpl_decimal_len(outtmpl_int_value(info.get("__last_playlist_index"))),
+        playlist_autonumber: outtmpl_decimal_len(outtmpl_int_value(info.get("n_entries"))),
         autonumber: if cfg.autonumber_size == 0u64 { 5u64 } else { cfg.autonumber_size },
     }
     let out: str = ""
@@ -3288,7 +3375,7 @@ priv fn outtmpl_render(tmpl: str, info: Info, cfg: OuttmplConfig, sanitize: bool
                     }
                     if valid {
                         let fmt: str = tmpl[fstart..fpos + 1u64].clone()
-                        let rendered: str = outtmpl_eval_key(key, fmt, work, cfg, sanitize, cs)
+                        let rendered: str = outtmpl_eval_key(key, fmt, info, overlay, cfg, sanitize, cs)
                         out.push(rendered)
                         i = fpos + 1u64
                         continue

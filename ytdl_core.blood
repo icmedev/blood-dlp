@@ -2039,23 +2039,27 @@ pub struct YoutubeDL {
     pub deprecated_is_error: bool = false,
     pub verbose: bool = false,
     pub fmt_cache: FormatSelectCache = FormatSelectCache.new(),
+    pub outtmpl_cfg: Option<OuttmplConfig> = .None,
 }
 
 pub fn YoutubeDL.new(options: Options) -> YoutubeDL {
     let params: Info = Info.new()
     params.set("format", Json.str(options.format ?? ""))
-    YoutubeDL { options: options.clone(), params: params }
+    let outtmpl_cfg: OuttmplConfig = OuttmplConfig.from_params(params.clone())
+    YoutubeDL { options: options.clone(), params: params, outtmpl_cfg: Option.Some(outtmpl_cfg) }
 }
 
 pub fn YoutubeDL.from_params(params: Info) -> YoutubeDL {
-    let ydl: YoutubeDL = YoutubeDL { params: params.clone() }
+    let outtmpl_cfg: OuttmplConfig = OuttmplConfig.from_params(params.clone())
+    let ydl: YoutubeDL = YoutubeDL { params: params.clone(), outtmpl_cfg: Option.Some(outtmpl_cfg) }
     ydl.load_plugins()
     ydl.load_http_header_cookies()
     ydl
 }
 
 pub fn YoutubeDL.with_plugins(params: Info, plugins: PluginLoader) -> YoutubeDL {
-    let ydl: YoutubeDL = YoutubeDL { params: params.clone(), plugins: plugins.clone() }
+    let outtmpl_cfg: OuttmplConfig = OuttmplConfig.from_params(params.clone())
+    let ydl: YoutubeDL = YoutubeDL { params: params.clone(), plugins: plugins.clone(), outtmpl_cfg: Option.Some(outtmpl_cfg) }
     if !plugins.is_loaded() {
         ydl.load_plugins()
     }
@@ -5161,7 +5165,7 @@ pub fn YoutubeDL.render_print(ydl: YoutubeDL, spec: str, info: Info) -> str need
         return ""
     }
     if tmpl.contains("%") {
-        return outtmpl_evaluate(tmpl.clone(), info, OuttmplConfig.from_params(ydl.params.clone()))?
+        return outtmpl_evaluate(tmpl.clone(), info, ydl.outtmpl_config())?
     }
     if tmpl.contains(".") || tmpl.contains(",") || tmpl.contains("[") {
         match ytdl_info_path(info.clone(), tmpl.clone()) {
@@ -5175,16 +5179,23 @@ pub fn YoutubeDL.render_print(ydl: YoutubeDL, spec: str, info: Info) -> str need
     }
 }
 
+pub fn YoutubeDL.outtmpl_config(ydl: YoutubeDL) -> OuttmplConfig {
+    match ydl.outtmpl_cfg.clone() {
+        .Some(c) => c,
+        .None => OuttmplConfig.from_params(ydl.params.clone()),
+    }
+}
+
 pub fn YoutubeDL.prepare_filename(ydl: YoutubeDL, info: Info) -> str needs { std.sys.Clock, std.sys.Env } fails { DlpError } {
-    outtmpl_prepare_filename(info, OuttmplConfig.from_params(ydl.params.clone()))?
+    outtmpl_prepare_filename(info, ydl.outtmpl_config())?
 }
 
 pub fn YoutubeDL.prepare_filename_type(ydl: YoutubeDL, info: Info, tmpl_type: str) -> str needs { std.sys.Clock, std.sys.Env } fails { DlpError } {
-    outtmpl_prepare_filename_type(info, OuttmplConfig.from_params(ydl.params.clone()), tmpl_type)?
+    outtmpl_prepare_filename_type(info, ydl.outtmpl_config(), tmpl_type)?
 }
 
 pub fn YoutubeDL.evaluate_outtmpl(ydl: YoutubeDL, tmpl: str, info: Info) -> str needs { std.sys.Clock } fails { DlpError } {
-    outtmpl_evaluate(tmpl.clone(), info, OuttmplConfig.from_params(ydl.params.clone()))?
+    outtmpl_evaluate(tmpl.clone(), info, ydl.outtmpl_config())?
 }
 
 pub fn YoutubeDL.validate_outtmpl(ydl: YoutubeDL, tmpl: str) -> Option<str> needs { std.sys.Env } {

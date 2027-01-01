@@ -137,11 +137,12 @@ priv fn load_safari_cookies(profile: Option<str>) -> Result<YoutubeDLCookieJar, 
         .Ok(b) => b,
         .Err(_) => return .Err("unable to read safari cookies database: ${path}"),
     }
-    if raw.len() < 4u64 || raw[0] != 0x63u8 || raw[1] != 0x6Fu8 || raw[2] != 0x6Fu8 || raw[3] != 0x6Bu8 {
-        return .Err("invalid safari cookies database: ${path}")
+    let parsed_res: Result<Vec<Cookie>, str> = safari_cookie_parse(raw)
+    let parsed: Vec<Cookie> = match parsed_res {
+        .Ok(c) => c,
+        .Err(detail) => return .Err("invalid safari cookies database: ${path}: ${detail}"),
     }
     let jar: YoutubeDLCookieJar = YoutubeDLCookieJar.new()
-    let parsed: Vec<Cookie> = safari_cookie_parse(raw)
     for c in parsed {
         jar.cookies.push(c.clone())
     }

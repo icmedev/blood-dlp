@@ -20,15 +20,23 @@ namespace bdlp
 // execute the real player functions with the JSInterpreter.  See NOTES.md.
 // ============================================================================
 
+pub struct NsigStep {
+    pub fn_name: str = "",
+    pub a: i64 = 0,
+    pub b: i64 = 0,
+}
+
 pub struct NsigPlayer {
     pub ok: bool = false,
     pub pool: Vec<str> = [],
+    pub pool_var: str = "g.d",
     pub n_fn: str = "",
     pub n_a: i64 = 0,
     pub n_b: i64 = 0,
     pub sig_fn: str = "",
     pub sig_a: i64 = 0,
     pub sig_b: i64 = 0,
+    pub sig_chain: Vec<NsigStep> = [],
     pub ota_name: str = "",
     pub ota_val: f64 = 0.0,
 }
@@ -138,11 +146,15 @@ priv struct NsigPoolRef {
 /// Parses a pool reference `g.d[<var>^<num>]` or `g.d[<num>]` at `pos` (which
 /// must point at the `g`).  `end` is the position right after the closing `]`.
 priv fn nsig_parse_pool_ref(js: str, pos: u64) -> NsigPoolRef {
+    nsig_parse_pool_ref_var(js, pos, "g.d".clone())
+}
+
+priv fn nsig_parse_pool_ref_var(js: str, pos: u64, pool_var: str) -> NsigPoolRef {
     let out = NsigPoolRef {}
-    if !std.text.matches_at(js, pos, "g.d[") {
+    if pool_var.len() == 0u64 || !std.text.matches_at(js, pos, "${pool_var}[") {
         return out
     }
-    let p = pos + 4u64
+    let p = pos + pool_var.len() + 1u64
     if p < js.len() && nsig_is_digit(js.byte(p)) {
         match nsig_scan_number(js, p) {
             .Some(pair) => {
@@ -352,18 +364,7 @@ priv fn nsig_find_prev_call(js: str, close_pos: u64) -> Option<(str, Vec<str>)> 
     Option.Some((name, args))
 }
 
-/// Parses the pool literal `g.d='...'.split("{")` into its strings.
-pub fn nsig_parse_pool(js: str) -> Option<Vec<str>> {
-    let start = match nsig_find_opt(js, "g.d='", 0u64) {
-        .Some(p) => p,
-        .None => return Option.None,
-    }
-    let cstart = start + 5u64
-    let end = match nsig_find_opt(js, "'.split(\"{\")", cstart) {
-        .Some(p) => p,
-        .None => return Option.None,
-    }
-    let raw: str = js[cstart..end].clone()
+priv fn nsig_decode_pool_raw(raw: str) -> Vec<str> {
     let dec: Vec<u8> = []
     let i = 0u64
     while i < raw.len() {
@@ -380,7 +381,81 @@ pub fn nsig_parse_pool(js: str) -> Option<Vec<str>> {
         i += 1u64
     }
     let dec_str: str = std.text.from_utf8(dec) ?? ""
-    Option.Some(dec_str.split("{"))
+    dec_str.split("{")
+}
+
+pub struct NsigPoolInfo {
+    pub var: str = "g.d",
+    pub pool: Vec<str> = [],
+}
+
+/// Finds the pool literal `<var>='...'.split("{")` (or double-quoted / `var x=`)
+/// and returns its variable name and decoded strings.
+pub fn nsig_parse_pool_info(js: str) -> Option<NsigPoolInfo> {
+    let out = NsigPoolInfo {}
+    let split_pos = match nsig_find_opt(js.clone(), ".split(\"{\")", 0u64) {
+        .Some(p) => p,
+        .None => return Option.None,
+    }
+    if split_pos == 0u64 {
+        return Option.None
+    }
+    let quote_close = split_pos - 1u64
+    let qch = js.byte(quote_close)
+    if qch != 39u8 && qch != 34u8 {
+        return Option.None
+    }
+    let quote_open = std.u64.MAX
+    let i = quote_close
+    while i > 0u64 {
+        i -= 1u64
+        if js.byte(i) == qch {
+            let bs = 0u64
+            let j = i
+            while j > 0u64 && js.byte(j - 1u64) == 92u8 {
+                bs += 1u64
+                j -= 1u64
+            }
+            if bs % 2u64 == 0u64 {
+                quote_open = i
+                break
+            }
+        }
+    }
+    if quote_open == std.u64.MAX {
+        return Option.None
+    }
+    let p = quote_open
+    while p > 0u64 && nsig_is_ws(js.byte(p - 1u64)) {
+        p -= 1u64
+    }
+    if p == 0u64 || js.byte(p - 1u64) != 61u8 {
+        return Option.None
+    }
+    let e = p - 1u64
+    let st = e
+    while st > 0u64 {
+        let b = js.byte(st - 1u64)
+        if nsig_is_ident_char(b) || b == 46u8 {
+            st -= 1u64
+        } else {
+            break
+        }
+    }
+    if st == e {
+        return Option.None
+    }
+    out.var = js[st..e].clone()
+    out.pool = nsig_decode_pool_raw(js[quote_open + 1u64..quote_close].clone())
+    Option.Some(out)
+}
+
+/// Parses the pool literal `g.d='...'.split("{")` into its strings.
+pub fn nsig_parse_pool(js: str) -> Option<Vec<str>> {
+    match nsig_parse_pool_info(js) {
+        .Some(info) => Option.Some(info.pool),
+        .None => Option.None,
+    }
 }
 
 /// Matches a `{` at `open_pos` to its closing `}` (quote aware); returns the
@@ -516,11 +591,929 @@ priv fn nsig_fn_body(js: str, name: str) -> Option<str> {
     Option.None
 }
 
+priv struct NsigCallInfo {
+    pub ok: bool = false,
+    pub name: str = "",
+    pub args: Vec<str> = [],
+}
+
+priv struct NsigFnDef {
+    pub ok: bool = false,
+    pub name: str = "",
+    pub params: Vec<str> = [],
+    pub body_start: u64 = 0,
+    pub body_end: u64 = 0,
+}
+
+priv fn nsig_match_paren(js: str, open_pos: u64) -> Option<u64> {
+    let depth: i64 = 0i64
+    let in_q: u8 = 0u8
+    let esc = false
+    let i = open_pos
+    while i < js.len() {
+        let ch = js.byte(i)
+        if in_q != 0u8 {
+            if esc {
+                esc = false
+            } else if ch == 92u8 {
+                esc = true
+            } else if ch == in_q {
+                in_q = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if ch == 34u8 || ch == 39u8 || ch == 96u8 {
+            in_q = ch
+            i += 1u64
+            continue
+        }
+        if ch == 40u8 {
+            depth += 1i64
+        } else if ch == 41u8 {
+            depth -= 1i64
+            if depth == 0i64 {
+                return Option.Some(i + 1u64)
+            }
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn nsig_find_last_before(js: str, needle: str, limit: u64) -> Option<u64> {
+    let last: i64 = -1i64
+    let frm = 0u64
+    while true {
+        match nsig_find_opt(js, needle.clone(), frm) {
+            .Some(x) => {
+                if x >= limit {
+                    break
+                }
+                last = x.to_i64()
+                frm = x + 1u64
+            },
+            .None => break,
+        }
+    }
+    if last < 0i64 {
+        Option.None
+    } else {
+        Option.Some(last.to_u64())
+    }
+}
+
+priv fn nsig_parse_fn_at(js: str, fpos: u64) -> NsigFnDef {
+    let out = NsigFnDef {}
+    if fpos + 8u64 > js.len() {
+        return out
+    }
+    let mut_p = fpos + 8u64
+    while mut_p < js.len() && nsig_is_ws(js.byte(mut_p)) {
+        mut_p += 1u64
+    }
+    if mut_p >= js.len() {
+        return out
+    }
+    if nsig_is_ident_start(js.byte(mut_p)) {
+        let ns = mut_p
+        mut_p += 1u64
+        while mut_p < js.len() && nsig_is_ident_char(js.byte(mut_p)) {
+            mut_p += 1u64
+        }
+        out.name = js[ns..mut_p].clone()
+        while mut_p < js.len() && nsig_is_ws(js.byte(mut_p)) {
+            mut_p += 1u64
+        }
+    }
+    if mut_p >= js.len() || js.byte(mut_p) != 40u8 {
+        return out
+    }
+    let ps = mut_p + 1u64
+    let pe = ps
+    while pe < js.len() && js.byte(pe) != 41u8 {
+        pe += 1u64
+    }
+    if pe >= js.len() {
+        return out
+    }
+    let raw_params: str = js[ps..pe].clone()
+    if raw_params.trim().len() > 0u64 {
+        for a in raw_params.split(",") {
+            let t: str = a.trim().clone()
+            if t.len() > 0u64 {
+                out.params.push(t)
+            }
+        }
+    }
+    let b = pe + 1u64
+    while b < js.len() && nsig_is_ws(js.byte(b)) {
+        b += 1u64
+    }
+    if b >= js.len() || js.byte(b) != 123u8 {
+        return out
+    }
+    match nsig_match_brace(js, b) {
+        .Some(bend) => {
+            out.body_start = b
+            out.body_end = bend
+            out.ok = true
+            if out.name.len() == 0u64 {
+                let q = fpos
+                while q > 0u64 && nsig_is_ws(js.byte(q - 1u64)) {
+                    q -= 1u64
+                }
+                if q > 0u64 && js.byte(q - 1u64) == 61u8 {
+                    let e = q - 1u64
+                    let st = e
+                    while st > 0u64 {
+                        let cb = js.byte(st - 1u64)
+                        if nsig_is_ident_char(cb) || cb == 46u8 {
+                            st -= 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    out.name = js[st..e].clone()
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn nsig_fn_at(js: str, pos: u64) -> NsigFnDef {
+    let out = NsigFnDef {}
+    let cur = pos
+    while cur > 0u64 {
+        let fpos = match nsig_find_last_before(js, "function".clone(), cur) {
+            .Some(x) => x,
+            .None => break,
+        }
+        let def = nsig_parse_fn_at(js, fpos)
+        if def.ok && def.body_start < pos && pos < def.body_end {
+            return def
+        }
+        cur = fpos
+    }
+    out
+}
+
+priv fn nsig_fn_by_name(js: str, name: str) -> NsigFnDef {
+    let out = NsigFnDef {}
+    let pat: str = "${name}=function"
+    let frm = 0u64
+    while true {
+        match nsig_find_opt(js, pat.clone(), frm) {
+            .Some(x) => {
+                frm = x + 1u64
+                if x > 0u64 {
+                    let prev = js.byte(x - 1u64)
+                    if nsig_is_ident_char(prev) || prev == 46u8 {
+                        continue
+                    }
+                }
+                let def = nsig_parse_fn_at(js, x + name.len() + 1u64)
+                if def.ok {
+                    return def
+                }
+            },
+            .None => break,
+        }
+    }
+    let pat2: str = "function ${name}"
+    let frm2 = 0u64
+    while true {
+        match nsig_find_opt(js, pat2.clone(), frm2) {
+            .Some(x) => {
+                frm2 = x + 1u64
+                let def = nsig_parse_fn_at(js, x)
+                if def.ok && def.name == name {
+                    return def
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn nsig_rhs_at(js: str, start_in: u64, limit: u64) -> (str, u64) {
+    let start = start_in
+    while start < limit && nsig_is_ws(js.byte(start)) {
+        start += 1u64
+    }
+    if start >= limit {
+        return ("", start)
+    }
+    let b0 = js.byte(start)
+    if nsig_is_ident_start(b0) {
+        let p = start + 1u64
+        while p < limit && nsig_is_ident_char(js.byte(p)) {
+            p += 1u64
+        }
+        let name: str = js[start..p].clone()
+        let q = p
+        while q < limit && nsig_is_ws(js.byte(q)) {
+            q += 1u64
+        }
+        if q < limit && js.byte(q) == 40u8 {
+            match nsig_match_paren(js, q) {
+                .Some(after) => if after <= limit {
+                    return (js[start..after].clone(), after)
+                },
+                .None => (),
+            }
+        }
+        return (name, p)
+    }
+    let depth: i64 = 0i64
+    let in_q: u8 = 0u8
+    let esc = false
+    let i = start
+    while i < limit {
+        let ch = js.byte(i)
+        if in_q != 0u8 {
+            if esc {
+                esc = false
+            } else if ch == 92u8 {
+                esc = true
+            } else if ch == in_q {
+                in_q = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if ch == 34u8 || ch == 39u8 || ch == 96u8 {
+            in_q = ch
+            i += 1u64
+            continue
+        }
+        if ch == 40u8 || ch == 91u8 || ch == 123u8 {
+            depth += 1i64
+        } else if ch == 41u8 || ch == 93u8 || ch == 125u8 {
+            if depth == 0i64 {
+                break
+            }
+            depth -= 1i64
+        } else if ch == 44u8 || ch == 59u8 {
+            if depth == 0i64 {
+                break
+            }
+        }
+        i += 1u64
+    }
+    (js[start..i].trim().clone(), i)
+}
+
+priv fn nsig_collect_assigns(js: str, start: u64, end: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i = start
+    while i < end {
+        let b = js.byte(i)
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            let q = b
+            i += 1u64
+            while i < end {
+                let c = js.byte(i)
+                if c == 92u8 {
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+                if c == q {
+                    break
+                }
+            }
+            continue
+        }
+        if nsig_is_ident_start(b) {
+            let s = i
+            i += 1u64
+            while i < end && nsig_is_ident_char(js.byte(i)) {
+                i += 1u64
+            }
+            let name: str = js[s..i].clone()
+            if s > start && js.byte(s - 1u64) == 46u8 {
+                continue
+            }
+            let p = i
+            while p < end && nsig_is_ws(js.byte(p)) {
+                p += 1u64
+            }
+            if p < end && js.byte(p) == 61u8 {
+                let nx: u8 = if p + 1u64 < end { js.byte(p + 1u64) } else { 0u8 }
+                if nx == 61u8 || nx == 62u8 {
+                    i = p + 1u64
+                    continue
+                }
+                if name == "var" || name == "let" || name == "const" || name == "if" || name == "return" || name == "new" || name == "typeof" || name == "function" {
+                    i = p + 1u64
+                    continue
+                }
+                let pair = nsig_rhs_at(js, p + 1u64, end)
+                if pair.0.len() > 0u64 {
+                    out.push((name, pair.0.clone()))
+                }
+                i = if pair.1 > p + 1u64 { pair.1 } else { p + 1u64 }
+                continue
+            }
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn nsig_parse_call_expr(expr: str) -> NsigCallInfo {
+    let out = NsigCallInfo {}
+    let s: str = expr.trim().clone()
+    if s.len() < 3u64 || s.byte(s.len() - 1u64) != 41u8 {
+        return out
+    }
+    match nsig_find_prev_call(s.clone(), s.len() - 1u64) {
+        .Some(c) => {
+            if c.0.len() > 0u64 {
+                out.ok = true
+                out.name = c.0.clone()
+                out.args = c.1.clone()
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn nsig_eval_arg_int(arg: str, key_var: str, key_val: i64) -> Option<i64> {
+    let s: str = arg.trim().clone()
+    if s.len() == 0u64 {
+        return Option.None
+    }
+    match nsig_scan_number(s.clone(), 0u64) {
+        .Some(pair) => if pair.1 == s.len() {
+            return Option.Some(pair.0)
+        },
+        .None => (),
+    }
+    if nsig_is_ident_start(s.byte(0)) {
+        let p = 1u64
+        while p < s.len() && nsig_is_ident_char(s.byte(p)) {
+            p += 1u64
+        }
+        let name: str = s[0..p].clone()
+        if p == s.len() {
+            if key_var.len() > 0u64 && name == key_var {
+                return Option.Some(key_val)
+            }
+            return Option.None
+        }
+        if s.byte(p) != 94u8 {
+            return Option.None
+        }
+        let q = p + 1u64
+        while q < s.len() && nsig_is_ws(s.byte(q)) {
+            q += 1u64
+        }
+        match nsig_scan_number(s.clone(), q) {
+            .Some(pair) => if pair.1 == s.len() && key_var.len() > 0u64 && name == key_var {
+                return Option.Some(key_val ^ pair.0)
+            },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
+priv fn nsig_resolve_chain(expr: str, sig_param: str, key_var: str, key_val: i64, assigns: Vec<(str, str)>, depth: u64) -> Option<Vec<NsigStep>> {
+    if depth == 0u64 {
+        return Option.None
+    }
+    let s: str = expr.trim().clone()
+    if s.len() == 0u64 {
+        return Option.None
+    }
+    if nsig_is_ident_start(s.byte(0)) {
+        let p = 1u64
+        while p < s.len() && nsig_is_ident_char(s.byte(p)) {
+            p += 1u64
+        }
+        if p == s.len() {
+            let found: i64 = -1i64
+            for i in 0..assigns.len() {
+                if assigns[i].0 == s {
+                    found = i.to_i64()
+                }
+            }
+            if found >= 0i64 {
+                let fi = found.to_u64()
+                let sub: Vec<(str, str)> = []
+                for i in 0..fi {
+                    sub.push((assigns[i].0.clone(), assigns[i].1.clone()))
+                }
+                match nsig_resolve_chain(assigns[fi].1.clone(), sig_param.clone(), key_var.clone(), key_val, sub, depth - 1u64) {
+                    .Some(ch) => return Option.Some(ch),
+                    .None => (),
+                }
+            }
+            if sig_param.len() > 0u64 && s == sig_param {
+                return Option.Some([])
+            }
+            return Option.None
+        }
+    }
+    let call = nsig_parse_call_expr(s.clone())
+    if call.ok && call.args.len() >= 3u64 {
+        match nsig_eval_arg_int(call.args[0].clone(), key_var.clone(), key_val) {
+            .Some(a) => match nsig_eval_arg_int(call.args[1].clone(), key_var.clone(), key_val) {
+                .Some(b) => match nsig_resolve_chain(call.args[2].clone(), sig_param.clone(), key_var.clone(), key_val, assigns.clone(), depth - 1u64) {
+                    .Some(inner) => {
+                        let steps: Vec<NsigStep> = []
+                        for st in inner {
+                            steps.push(st.clone())
+                        }
+                        steps.push(NsigStep { fn_name: call.name.clone(), a: a, b: b })
+                        return Option.Some(steps)
+                    },
+                    .None => return Option.None,
+                },
+                .None => return Option.None,
+            },
+            .None => return Option.None,
+        }
+    }
+    Option.None
+}
+
+priv fn nsig_pool_index(pool: Vec<str>, name: str) -> i64 {
+    for i in 0..pool.len() {
+        if pool[i] == name {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn nsig_fn_keyvar(js: str, fdef: NsigFnDef, a0: i64, a1: i64) -> Option<(str, i64)> {
+    let from = fdef.body_start
+    while from < fdef.body_end {
+        let pos = match nsig_find_opt(js, "var ", from) {
+            .Some(x) => x,
+            .None => break,
+        }
+        from = pos + 1u64
+        if pos >= fdef.body_end {
+            break
+        }
+        let p = pos + 4u64
+        while p < fdef.body_end && nsig_is_ws(js.byte(p)) {
+            p += 1u64
+        }
+        if p >= fdef.body_end || !nsig_is_ident_start(js.byte(p)) {
+            continue
+        }
+        let ks = p
+        p += 1u64
+        while p < fdef.body_end && nsig_is_ident_char(js.byte(p)) {
+            p += 1u64
+        }
+        let kv: str = js[ks..p].clone()
+        while p < fdef.body_end && nsig_is_ws(js.byte(p)) {
+            p += 1u64
+        }
+        if p >= fdef.body_end || js.byte(p) != 61u8 {
+            continue
+        }
+        p += 1u64
+        while p < fdef.body_end && nsig_is_ws(js.byte(p)) {
+            p += 1u64
+        }
+        if p >= fdef.body_end || !nsig_is_ident_start(js.byte(p)) {
+            continue
+        }
+        let p1s = p
+        p += 1u64
+        while p < fdef.body_end && nsig_is_ident_char(js.byte(p)) {
+            p += 1u64
+        }
+        let p1: str = js[p1s..p].clone()
+        while p < fdef.body_end && nsig_is_ws(js.byte(p)) {
+            p += 1u64
+        }
+        if p >= fdef.body_end || js.byte(p) != 94u8 {
+            continue
+        }
+        p += 1u64
+        while p < fdef.body_end && nsig_is_ws(js.byte(p)) {
+            p += 1u64
+        }
+        if p >= fdef.body_end || !nsig_is_ident_start(js.byte(p)) {
+            continue
+        }
+        let p2s = p
+        p += 1u64
+        while p < fdef.body_end && nsig_is_ident_char(js.byte(p)) {
+            p += 1u64
+        }
+        let p2: str = js[p2s..p].clone()
+        let p1a: bool = fdef.params.len() > 0u64 && p1 == fdef.params[0]
+        let p1b: bool = fdef.params.len() > 1u64 && p1 == fdef.params[1]
+        let p2a: bool = fdef.params.len() > 0u64 && p2 == fdef.params[0]
+        let p2b: bool = fdef.params.len() > 1u64 && p2 == fdef.params[1]
+        if (p1a || p1b) && (p2a || p2b) {
+            let v1: i64 = if p1a { a0 } else { a1 }
+            let v2: i64 = if p2a { a0 } else { a1 }
+            return Option.Some((kv, v1 ^ v2))
+        }
+    }
+    Option.None
+}
+
+priv fn nsig_sig_from_fn_setcall(js: str, fdef: NsigFnDef, pool_var: str, pool: Vec<str>, key_var: str, key_val: i64) -> Vec<NsigStep> {
+    let from = fdef.body_start
+    while from < fdef.body_end {
+        let pos = match nsig_find_opt(js, "${pool_var}[", from) {
+            .Some(x) => x,
+            .None => break,
+        }
+        from = pos + 1u64
+        if pos >= fdef.body_end {
+            break
+        }
+        let r1 = nsig_parse_pool_ref_var(js, pos, pool_var.clone())
+        if !r1.ok {
+            continue
+        }
+        if r1.end + 1u64 >= fdef.body_end || js.byte(r1.end) != 93u8 || js.byte(r1.end + 1u64) != 40u8 {
+            continue
+        }
+        let midx: i64 = if r1.var.len() == 0u64 {
+            r1.val
+        } else if r1.var == key_var {
+            key_val ^ r1.val
+        } else {
+            -1i64
+        }
+        if midx < 0i64 || midx >= pool.len().to_i64() {
+            continue
+        }
+        if pool[midx.to_u64()] != "set" {
+            continue
+        }
+        match nsig_match_paren(js, r1.end + 1u64) {
+            .Some(close) => {
+                if close > fdef.body_end {
+                    continue
+                }
+                let args = nsig_split_args(js[r1.end + 2u64..close - 1u64].clone())
+                if args.len() < 2u64 {
+                    continue
+                }
+                let keyarg: str = args[0].trim().clone()
+                let assigns = nsig_collect_assigns(js, fdef.body_start, pos)
+                let mut_kp: i64 = -1i64
+                for pi in 0..fdef.params.len() {
+                    if fdef.params[pi] == keyarg {
+                        mut_kp = pi.to_i64()
+                    }
+                }
+                if mut_kp < 0i64 {
+                    let found: i64 = -1i64
+                    for ai in 0..assigns.len() {
+                        if assigns[ai].0 == keyarg {
+                            found = ai.to_i64()
+                        }
+                    }
+                    if found >= 0i64 {
+                        let rhs: str = assigns[found.to_u64()].1.trim().clone()
+                        for pi in 0..fdef.params.len() {
+                            if fdef.params[pi] == rhs {
+                                mut_kp = pi.to_i64()
+                            }
+                        }
+                    }
+                }
+                if mut_kp < 0i64 {
+                    continue
+                }
+                let spi: u64 = mut_kp.to_u64() + 1u64
+                if spi >= fdef.params.len() {
+                    continue
+                }
+                let sig_param: str = fdef.params[spi].clone()
+                match nsig_resolve_chain(args[1].clone(), sig_param, key_var.clone(), key_val, assigns, 10u64) {
+                    .Some(ch) => if ch.len() > 0u64 {
+                        return ch
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    []
+}
+
+priv fn nsig_sig_from_literal_wrapper(js: str, wdef: NsigFnDef, pool_var: str, pool: Vec<str>) -> Vec<NsigStep> {
+    let from = wdef.body_start
+    while from < wdef.body_end {
+        let pos = match nsig_find_opt(js, "${pool_var}[", from) {
+            .Some(x) => x,
+            .None => break,
+        }
+        from = pos + 1u64
+        if pos >= wdef.body_end {
+            break
+        }
+        let r1 = nsig_parse_pool_ref_var(js, pos, pool_var.clone())
+        if !r1.ok {
+            continue
+        }
+        if r1.end + 1u64 >= wdef.body_end || js.byte(r1.end) != 93u8 || js.byte(r1.end + 1u64) != 40u8 {
+            continue
+        }
+        let midx: i64 = if r1.var.len() == 0u64 { r1.val } else { -1i64 }
+        if midx < 0i64 || midx >= pool.len().to_i64() {
+            continue
+        }
+        if pool[midx.to_u64()] != "set" {
+            continue
+        }
+        match nsig_match_paren(js, r1.end + 1u64) {
+            .Some(close) => {
+                if close > wdef.body_end {
+                    continue
+                }
+                let args = nsig_split_args(js[r1.end + 2u64..close - 1u64].clone())
+                if args.len() < 2u64 {
+                    continue
+                }
+                let keyarg: str = args[0].trim().clone()
+                let mut_kp: i64 = -1i64
+                for pi in 0..wdef.params.len() {
+                    if wdef.params[pi] == keyarg {
+                        mut_kp = pi.to_i64()
+                    }
+                }
+                if mut_kp < 0i64 {
+                    continue
+                }
+                let spi: u64 = mut_kp.to_u64() + 1u64
+                if spi >= wdef.params.len() {
+                    continue
+                }
+                let sig_param: str = wdef.params[spi].clone()
+                let assigns = nsig_collect_assigns(js, wdef.body_start, pos)
+                match nsig_resolve_chain(args[1].clone(), sig_param, "".clone(), 0i64, assigns, 10u64) {
+                    .Some(ch) => if ch.len() > 0u64 {
+                        return ch
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    []
+}
+
+priv fn nsig_sig_from_pool_wrapper(js: str, wdef: NsigFnDef, pool_var: str, pool: Vec<str>, wkey_var: str, wkey_val: i64) -> Vec<NsigStep> {
+    let i = wdef.body_start
+    while i < wdef.body_end {
+        let b = js.byte(i)
+        let at_boundary: bool = i == wdef.body_start || (!nsig_is_ident_char(js.byte(i - 1u64)) && js.byte(i - 1u64) != 46u8)
+        if nsig_is_ident_start(b) && at_boundary {
+            let ns = i
+            let p = i + 1u64
+            while p < wdef.body_end && nsig_is_ident_char(js.byte(p)) {
+                p += 1u64
+            }
+            let name: str = js[ns..p].clone()
+            let skip_kw = name == "if" || name == "for" || name == "while" || name == "switch" || name == "catch" || name == "function" || name == "return" || name == "new" || name == "typeof"
+            let op = p
+            while op < wdef.body_end && nsig_is_ws(js.byte(op)) {
+                op += 1u64
+            }
+            if !skip_kw && op < wdef.body_end && js.byte(op) == 40u8 {
+                match nsig_match_paren(js, op) {
+                    .Some(close) => {
+                        if close <= wdef.body_end {
+                            let args = nsig_split_args(js[op + 1u64..close - 1u64].clone())
+                            if args.len() >= 4u64 {
+                                let a2: str = args[2].trim().clone()
+                                let a3: str = args[3].trim().clone()
+                                if wdef.params.contains(a2.clone()) && wdef.params.contains(a3.clone()) {
+                                    match nsig_eval_arg_int(args[0].clone(), wkey_var.clone(), wkey_val) {
+                                        .Some(a0) => match nsig_eval_arg_int(args[1].clone(), wkey_var.clone(), wkey_val) {
+                                            .Some(a1) => {
+                                                let cdef = nsig_fn_by_name(js, name.clone())
+                                                if cdef.ok {
+                                                    match nsig_fn_keyvar(js, cdef.clone(), a0, a1) {
+                                                        .Some(kv) => {
+                                                            let chain = nsig_sig_from_fn_setcall(js, cdef.clone(), pool_var.clone(), pool.clone(), kv.0.clone(), kv.1)
+                                                            if chain.len() > 0u64 {
+                                                                return chain
+                                                            }
+                                                        },
+                                                        .None => (),
+                                                    }
+                                                }
+                                            },
+                                            .None => (),
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                            }
+                        }
+                        i = close
+                        continue
+                    },
+                    .None => (),
+                }
+            }
+            i = p
+            continue
+        }
+        i += 1u64
+    }
+    []
+}
+
+priv fn nsig_find_sig_chain(js: str, pool_var: str, pool: Vec<str>) -> Vec<NsigStep> {
+    let marker: str = ".set(\"alr\",\"yes\")"
+    let from_m: u64 = 0u64
+    while from_m < js.len() {
+        let pos = match nsig_find_opt(js, marker.clone(), from_m) {
+            .Some(x) => x,
+            .None => break,
+        }
+        from_m = pos + 1u64
+        let wdef = nsig_fn_at(js, pos)
+        if !wdef.ok {
+            continue
+        }
+        let chain = nsig_sig_from_literal_wrapper(js, wdef.clone(), pool_var.clone(), pool.clone())
+        if chain.len() > 0u64 {
+            return chain
+        }
+        let chain2 = nsig_sig_from_fn_setcall(js, wdef.clone(), pool_var.clone(), pool.clone(), "".clone(), 0i64)
+        if chain2.len() > 0u64 {
+            return chain2
+        }
+    }
+    let set_idx = nsig_pool_index(pool.clone(), "set".clone())
+    let alr_idx = nsig_pool_index(pool.clone(), "alr".clone())
+    let yes_idx = nsig_pool_index(pool.clone(), "yes".clone())
+    if set_idx < 0i64 || alr_idx < 0i64 || yes_idx < 0i64 {
+        return []
+    }
+    let from = 0u64
+    while from < js.len() {
+        let pos = match nsig_find_opt(js, "${pool_var}[", from) {
+            .Some(x) => x,
+            .None => break,
+        }
+        from = pos + 1u64
+        let r1 = nsig_parse_pool_ref_var(js, pos, pool_var.clone())
+        if !r1.ok || r1.var.len() == 0u64 {
+            continue
+        }
+        if r1.end + 1u64 >= js.len() || js.byte(r1.end) != 93u8 || js.byte(r1.end + 1u64) != 40u8 {
+            continue
+        }
+        let r2 = nsig_parse_pool_ref_var(js, r1.end + 2u64, pool_var.clone())
+        if !r2.ok || r2.var != r1.var {
+            continue
+        }
+        if r2.end >= js.len() || js.byte(r2.end) != 44u8 {
+            continue
+        }
+        let r3 = nsig_parse_pool_ref_var(js, r2.end + 1u64, pool_var.clone())
+        if !r3.ok || r3.var != r1.var {
+            continue
+        }
+        if r3.end >= js.len() || js.byte(r3.end) != 41u8 {
+            continue
+        }
+        let cand: i64 = set_idx ^ r1.val
+        let i2: i64 = cand ^ r2.val
+        let i3: i64 = cand ^ r3.val
+        if i2 < 0i64 || i2 >= pool.len().to_i64() || i3 < 0i64 || i3 >= pool.len().to_i64() {
+            continue
+        }
+        if pool[i2.to_u64()] != "alr" || pool[i3.to_u64()] != "yes" {
+            continue
+        }
+        let wdef = nsig_fn_at(js, pos)
+        if !wdef.ok {
+            continue
+        }
+        let chain = nsig_sig_from_pool_wrapper(js, wdef, pool_var.clone(), pool.clone(), r1.var.clone(), cand)
+        if chain.len() > 0u64 {
+            return chain
+        }
+    }
+    []
+}
+
+priv fn nsig_find_n_general(js: str, pool_var: str, pool: Vec<str>) -> Option<(str, i64, i64)> {
+    let plen: i64 = pool.len().to_i64()
+    let from = 0u64
+    while from < js.len() {
+        let pos = match nsig_find_opt(js, "${pool_var}[", from) {
+            .Some(x) => x,
+            .None => break,
+        }
+        from = pos + 1u64
+        let r1 = nsig_parse_pool_ref_var(js, pos, pool_var.clone())
+        if !r1.ok || r1.var.len() == 0u64 {
+            continue
+        }
+        if r1.end + 1u64 >= js.len() || js.byte(r1.end) != 93u8 || js.byte(r1.end + 1u64) != 40u8 {
+            continue
+        }
+        let r2 = nsig_parse_pool_ref_var(js, r1.end + 2u64, pool_var.clone())
+        if !r2.ok || r2.var != r1.var {
+            continue
+        }
+        if r2.end >= js.len() || js.byte(r2.end) != 44u8 {
+            continue
+        }
+        let fval: i64 = -1i64
+        for pi in 0..pool.len() {
+            if pool[pi] == "set" {
+                let cand: i64 = pi.to_i64() ^ r1.val
+                let ib: i64 = cand ^ r2.val
+                if ib >= 0i64 && ib < plen {
+                    if pool[ib.to_u64()] == "n" {
+                        fval = cand
+                        break
+                    }
+                }
+            }
+        }
+        if fval < 0i64 {
+            continue
+        }
+        match nsig_match_paren(js, r1.end + 1u64) {
+            .Some(close) => {
+                let args = nsig_split_args(js[r2.end + 1u64..close - 1u64].clone())
+                if args.len() < 1u64 {
+                    continue
+                }
+                let arg2: str = args[0].trim().clone()
+                // argument is a variable assigned to the transform call
+                if arg2.len() == 0u64 || !nsig_is_ident_start(arg2.byte(0)) {
+                    continue
+                }
+                let p = 1u64
+                while p < arg2.len() && nsig_is_ident_char(arg2.byte(p)) {
+                    p += 1u64
+                }
+                if p != arg2.len() {
+                    continue
+                }
+                let fdef = nsig_fn_at(js, pos)
+                if !fdef.ok {
+                    continue
+                }
+                let assigns = nsig_collect_assigns(js, fdef.body_start, pos)
+                let found: i64 = -1i64
+                for ai in 0..assigns.len() {
+                    if assigns[ai].0 == arg2 {
+                        found = ai.to_i64()
+                    }
+                }
+                if found < 0i64 {
+                    continue
+                }
+                let call = nsig_parse_call_expr(assigns[found.to_u64()].1.clone())
+                if !call.ok || call.args.len() < 3u64 {
+                    continue
+                }
+                match nsig_eval_arg_int(call.args[0].clone(), r1.var.clone(), fval) {
+                    .Some(a) => match nsig_eval_arg_int(call.args[1].clone(), r1.var.clone(), fval) {
+                        .Some(b) => return Option.Some((call.name.clone(), a, b)),
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
 /// Analyses a player script and locates its n / sig transforms and constants.
 pub fn nsig_player(js: str) -> NsigPlayer {
     let p = NsigPlayer {}
-    match nsig_parse_pool(js) {
-        .Some(pl) => p.pool = pl,
+    match nsig_parse_pool_info(js) {
+        .Some(info) => {
+            p.pool = info.pool.clone()
+            p.pool_var = info.var.clone()
+        },
         .None => return p,
     }
     if p.pool.len() < 2u64 {
@@ -621,6 +1614,16 @@ pub fn nsig_player(js: str) -> NsigPlayer {
                         .None => (),
                     }
                 }
+            },
+            .None => (),
+        }
+    }
+    if p.n_fn.len() == 0u64 {
+        match nsig_find_n_general(js, p.pool_var.clone(), p.pool.clone()) {
+            .Some(found) => {
+                p.n_fn = found.0.clone()
+                p.n_a = found.1
+                p.n_b = found.2
             },
             .None => (),
         }
@@ -804,7 +1807,16 @@ pub fn nsig_player(js: str) -> NsigPlayer {
             .None => (),
         }
     }
-    p.ok = p.n_fn.len() > 0u64 && p.sig_fn.len() > 0u64
+    if p.sig_fn.len() == 0u64 {
+        let chain = nsig_find_sig_chain(js, p.pool_var.clone(), p.pool.clone())
+        if chain.len() > 0u64 {
+            p.sig_fn = chain[0].fn_name.clone()
+            p.sig_a = chain[0].a
+            p.sig_b = chain[0].b
+            p.sig_chain = chain
+        }
+    }
+    p.ok = p.n_fn.len() > 0u64 && (p.sig_fn.len() > 0u64 || p.sig_chain.len() > 0u64)
     p
 }
 
@@ -858,6 +1870,12 @@ pub fn nsig_build_g(mut interp: JSInterpreter, pool: Vec<str>) -> JsValue fails 
     }
     let c_list = interp.heap.new_list(c_items)
     entries.push(("C", c_list))
+    let e_items: Vec<JsValue> = []
+    for _ in 0..300 {
+        e_items.push(JsValue.Number { v: 0.0 })
+    }
+    let e_list = interp.heap.new_list(e_items)
+    entries.push(("E", e_list))
     js_object_from_entries(mut interp.heap, entries)
 }
 
@@ -867,6 +1885,14 @@ pub fn nsig_exec_player(js: str, p: NsigPlayer, fn_name: str, a: i64, b: i64, in
         let interp = JSInterpreter.new(js.clone())
         let gval: JsValue = nsig_build_g(mut interp, p.pool.clone())?
         interp.set_global("g", gval)
+        if p.pool_var.len() > 0u64 && p.pool_var != "g.d" {
+            let items: Vec<JsValue> = []
+            for s in p.pool.clone() {
+                items.push(JsValue.Str { v: s.clone() })
+            }
+            let plist: JsValue = interp.heap.new_list(items)
+            interp.set_global(p.pool_var.clone(), plist)
+        }
         interp.set_global("Date", JsValue.Str { v: "__Date__" })
         if p.ota_name.len() > 0u64 {
             interp.set_global(p.ota_name.clone(), JsValue.Number { v: p.ota_val })
@@ -896,6 +1922,19 @@ pub fn nsig_solve_n(js: str, p: NsigPlayer, input: str) -> Option<str> {
 
 /// Runs the player's signature transform on `input`.
 pub fn nsig_solve_sig(js: str, p: NsigPlayer, input: str) -> Option<str> {
+    if p.sig_chain.len() > 0u64 {
+        let cur = input.clone()
+        for step in p.sig_chain.clone() {
+            match nsig_exec_player(js.clone(), p.clone(), step.fn_name.clone(), step.a, step.b, cur.clone()) {
+                .Some(v) => cur = v,
+                .None => return Option.None,
+            }
+        }
+        if cur.len() > 0u64 {
+            return Option.Some(cur)
+        }
+        return Option.None
+    }
     if p.sig_fn.len() == 0u64 {
         return Option.None
     }

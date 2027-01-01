@@ -240,7 +240,7 @@ test "example: parser against captured fixture" {
 - `needs-base`: subclasses another extractor (`base=<Class>`); port the base first.
 - `base`: abstract base class (`*BaseIE`).
 
-Snapshot (yt-dlp 2026.12.12): 2042 IE classes across 943 modules, 1775 `_VALID_URL` patterns, 6204 module test cases and 14 `test_all_urls.py` methods; 695 framework-ready, 267 partial, 798 needs-base, 282 base; 5 ported and fixture-validated.
+Snapshot (yt-dlp 2026.12.12): 2042 IE classes across 943 modules, 1775 `_VALID_URL` patterns, 6204 module test cases and 14 `test_all_urls.py` methods; 742 framework-ready, 220 partial, 798 needs-base, 282 base; 194 ported and 87 fixture-validated (89 fixtures captured).
 
 ## 6. Porting recipe
 

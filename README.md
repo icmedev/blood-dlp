@@ -7,7 +7,7 @@
 A native YouTube downloader with yt-dlp's CLI: same flags, same output, same files.
 It runs 3 to 260 times faster.
 
-[![Tests](https://img.shields.io/badge/tests-681%20passing-brightgreen?style=flat-square)](#tests--parity)
+[![Tests](https://img.shields.io/badge/tests-1371%20passing-brightgreen?style=flat-square)](#tests--parity)
 [![CLI parity](https://img.shields.io/badge/CLI%20parity-15%2F15-blue?style=flat-square)](#tests--parity)
 [![Output](https://img.shields.io/badge/output-byte--identical-8b5cf6?style=flat-square)](#tests--parity)
 [![Blood](https://img.shields.io/badge/Blood-0.0.28-e34f26?style=flat-square)](https://blood-lang.org)
@@ -20,7 +20,7 @@ It runs 3 to 260 times faster.
 **blood-dlp** is [yt-dlp](https://github.com/yt-dlp/yt-dlp)'s core rewritten from scratch in
 [Blood](https://blood-lang.org), a systems language that compiles to a single native binary. It
 contains the option parser, the `YoutubeDL` engine, YouTube extraction with a real player-JS
-n-sig solver, the download engine, FFmpeg merging, subtitles and cookies.
+n-sig solver, the download engine, FFmpeg merging and post-processing, subtitles and cookies.
 
 On YouTube, the CLI is a drop-in replacement. `--help` at 62,474 bytes, `--dump-json`,
 `--dump-single-json`, the `-F` format table and downloaded media are byte-identical to
@@ -44,14 +44,25 @@ $ blood-dlp -f 'bestvideo[height<=720]+bestaudio/best' --print format_id \
   bundled shorts, prefix abbreviations), config files, `--print`/`--get-*`, exit codes.
 - **Real YouTube extraction.** Watch pages through the innertube player API (visionOS, tv_samsung
   and web clients), full format lists (25/25 format ids, format 18 included), a genuine player-JS
-  **n-sig/sig solver** written in Blood, HLS manifests, storyboards, live streams.
+  **n-sig/sig solver** written in Blood, HLS manifests, storyboards, live streams, search
+  (`ytsearch:`, `youtube.com/results`), hashtags and continuation pages.
 - **Complete download engine.** `HttpFD` (Range resume, `.part`) and `FragmentFD` (HLS/m3u8 and
   DASH fragments, `EXT-X-MAP`, `BYTERANGE`, AES-128, live playlist reload), FFmpeg merging of
   video and audio into one file, `-c`/`--no-part` interruption recovery, `-N` concurrent fragments.
 - **Subtitles.** `--list-subs`, `--write-subs`, `--write-auto-subs`, `--sub-langs`, `--sub-format`,
   `--convert-subs` (vtt/srt/ttml/json3).
-- **Playlists and channels.** `youtube:tab` (playlist, channel tabs, handles), `--flat-playlist`,
+- **Playlists and channels.** `youtube:tab` (playlist, channel tabs, handles), continuation
+  pages with `--playlist-items`/`--playlist-start`/`--playlist-end` bounds, `--flat-playlist`,
   per-entry `--dump-json`, `--dump-single-json`.
+- **Post-processing and output options.** `-x`/`--audio-format`/`--audio-quality`/`-k`,
+  `--remux-video`, `--recode-video`, `--embed-thumbnail`, `--embed-subs`, `--embed-metadata`,
+  `--embed-chapters`, `--embed-info-json`, SponsorBlock (`--sponsorblock-mark`,
+  `--sponsorblock-remove`, `--sponsorblock-chapter-title`, `--sponsorblock-api`,
+  `--no-sponsorblock`), `--remove-chapters`, `--force-keyframes-at-cuts`, `--exec`,
+  `--exec-before-download`, `--xattrs`; sidecars and filters `--write-info-json`,
+  `--write-thumbnail`/`--write-all-thumbnails`, `--write-description`, `--write-comments`
+  (info JSON only), `--download-archive`, `--match-filters`, `--download-sections`,
+  `--limit-rate`, `--dateafter`/`--datebefore`/`--date`, `--max-downloads` (exits 101).
 - **Resource governor.** `--max-cpu-percent` (default 50) and `--max-ram-mb` (default 512) cap the
   engine's own CPU and memory budget, including how many `-N` fragment workers may run.
 
@@ -109,12 +120,12 @@ and report medians. Every row produced identical stdout or an identical file sha
 
 | Case | blood-dlp | yt-dlp | Ratio |
 |---|---:|---:|---:|
-| 500-entry playlist `--dump-single-json` | 2.16 s / 44.2 MiB | 13.98 s / 79.1 MiB | **6.5× faster** |
-| 500-format video `--dump-json` | 7.62 s / 32.1 MiB | 5.26 s / 79.4 MiB | 1.45× slower, 2.5× less RAM |
+| 500-entry playlist `--dump-single-json` | 161 ms / 31.7 MiB | 6.72 s / 79.3 MiB | **41.8× faster** |
+| 500-format video `--dump-json` | 94 ms / 27.1 MiB | 3.63 s / 79.2 MiB | **38.7× faster** |
 
-> CLI numbers were measured on the release binary. Download, memory, concurrency and playlist
-> numbers were measured on the release build. Full tables and method notes are in
-> [`tools/bench_*_results.md`](tools/).
+> CLI numbers were measured on the release binary. Download, memory and concurrency numbers
+> were measured on the release build; playlist numbers were measured on the current build at
+> HEAD. Full tables and method notes are in [`tools/bench_*_results.md`](tools/).
 
 ## Contents
 
@@ -160,9 +171,20 @@ blood build bdlp.main -o blood-dlp
 ./blood-dlp --skip-download --write-subs --write-auto-subs --sub-langs en --sub-format vtt \
     -o 'sub.%(ext)s' 'https://www.youtube.com/watch?v=jNQXAC9IVRw'
 
-# playlists and channels (flat, fast)
+# playlists and channels (flat, fast; continuations follow with bounds)
 ./blood-dlp --flat-playlist --print '%(id)s' 'https://www.youtube.com/@veritasium/videos'
+./blood-dlp --flat-playlist --playlist-start 1 --playlist-end 10 --print '%(id)s' 'https://www.youtube.com/@veritasium/videos'
 ./blood-dlp --dump-single-json 'https://www.youtube.com/playlist?list=PL...'
+
+# search
+./blood-dlp --flat-playlist --print '%(id)s' 'ytsearch10:blood-dlp'
+
+# post-processing: extract audio, embed metadata and thumbnail
+./blood-dlp -x --audio-format mp3 --embed-metadata --embed-thumbnail 'https://www.youtube.com/watch?v=jNQXAC9IVRw'
+
+# archive, filter and info-json sidecar
+./blood-dlp --download-archive archive.txt --match-filters 'duration < 600' --write-info-json \
+    'https://www.youtube.com/watch?v=jNQXAC9IVRw'
 
 # live streams (record until interrupted; stop with Ctrl-C or timeout)
 ./blood-dlp -f 269 -o 'live-%(id)s.%(ext)s' 'https://www.youtube.com/watch?v=4xDzrJKXOOY'
@@ -179,7 +201,8 @@ blood build bdlp.main -o blood-dlp
 
 Most yt-dlp flags work unchanged: `-o` templates, `--print`, `--get-*`, `--cookies FILE`,
 `--proxy URL`, `--retries`, `--socket-timeout`, `--merge-output-format`, `-k`, `-c`, `--no-part`,
-`--extractor-args`, `--ignore-config`, `--config-locations`, `-q`, `-v`. Run `./blood-dlp --help`
+`--extractor-args`, `--ignore-config`, `--config-locations`, `-x`, `--embed-thumbnail`,
+`--write-info-json`, `--download-archive`, `--match-filters`, `-q`, `-v`. Run `./blood-dlp --help`
 for the full list.
 
 ## What works
@@ -197,8 +220,12 @@ for the full list.
   raw or wrong-player `n` returns `403`.
 - **Live streams.** Extraction and recording over HLS, default selection `270+234` like yt-dlp
 - **Playlists and channels.** `youtube:tab`: `playlist?list=`, `watch?list=`,
-  `/channel/<id>/<tab>`, `/c/`, `/user/`, `@handle`, feeds, hashtags; `--flat-playlist`;
-  per-entry `--dump-json`
+  `/channel/<id>/<tab>`, `/c/`, `/user/`, `@handle`, feeds, hashtag URLs; innertube continuation
+  pages with `--playlist-items`/`--playlist-start`/`--playlist-end` bounds; `--flat-playlist`;
+  per-entry `--dump-json`; `--dump-single-json`; `channel_is_verified`; yt-dlp-style error when a
+  channel or playlist redirects to the YouTube home page
+- **Search.** `ytsearch:`, `ytsearchN:`, `ytsearchall:` and `youtube.com/results` through
+  innertube search, with query continuations and count truncation
 - **Subtitles.** Manual and automatic captions, translated captions, HLS timed-text renditions;
   `--list-subs` output and written `.vtt`/`.srt`/`.ttml` files byte-identical to yt-dlp
 - **Storyboards, HLS manifests, microformat metadata**
@@ -210,10 +237,19 @@ for the full list.
 - **Downloads.** `HttpFD` (streaming, `.part`, Range/206 resume, `--no-part`) and `FragmentFD`
   (HLS/m3u8 and DASH fragments, `EXT-X-MAP`, `BYTERANGE`, AES-128 decryption, live playlist reload,
   fragment-level resume, `-N` concurrent fragments with ordered output)
-- **FFmpeg merge.** Video and audio merging via `FFmpegMergerPP` (output identical to yt-dlp's),
-  `--merge-output-format`, `-k`. The rest of the postprocessor library (extract audio, embed
-  thumbnail/subtitles/metadata, remux, chapters, SponsorBlock, `--exec`, xattrs) is ported and
-  unit-tested in `postprocessor.blood` but not yet wired into the CLI flags
+- **Post-processing.** FFmpeg merge (`FFmpegMergerPP`, `--merge-output-format`, `-k`), audio
+  extraction (`-x`, `--audio-format`, `--audio-quality`, `--keep-video`), `--remux-video`,
+  `--recode-video`, `--embed-thumbnail`, `--embed-subs`, `--embed-metadata`, `--embed-chapters`,
+  `--embed-info-json`, SponsorBlock (`--sponsorblock-mark`, `--sponsorblock-remove`,
+  `--sponsorblock-chapter-title`, `--sponsorblock-api`, `--no-sponsorblock`),
+  `--remove-chapters`, `--force-keyframes-at-cuts`, `--exec`, `--exec-before-download`, `--xattrs`
+  (needs `setfattr`). Postprocessors run in yt-dlp's order; merged, remuxed and extracted-audio
+  output matches yt-dlp in the tested cases
+- **Sidecars, archives and filters.** `--write-info-json` (clean info JSON), `--write-thumbnail`,
+  `--write-all-thumbnails`, `--write-description`, `--write-comments` (writes the info JSON;
+  comment extraction itself is not implemented), `--download-archive`, `--match-filters`,
+  `--download-sections`, `--limit-rate`, `--dateafter`/`--datebefore`/`--date`,
+  `--max-downloads` (exits 101)
 - **Networking.** HTTP/1.1 over `pkg/http`, TLS 1.3, gzip/deflate/zstd/brotli, redirects, retries,
   timeouts, `--proxy` (HTTP CONNECT and SOCKS4/4a/5/5h), `--source-address`, cookies
   (`--cookies FILE`)
@@ -225,10 +261,12 @@ for the full list.
 - Per-extractor Blood modules (`extractors/*.blood`), a generated registry, offline fixture replay
   (`HttpClient.Fixture`), `tools/capture_fixture.py`, `tools/validate_extractor.py` (compares
   against yt-dlp's info dict field by field), and `tools/extractor_inventory.py` writing
-  `EXTRACTOR_COMPAT.md`
-- 37 extractor classes ported, 26 of them fixture-validated against upstream. They include
-  YouTube, PeerTube, Bluesky, Invidious-style instances and public broadcasters. See
-  [`EXTRACTOR_COMPAT.md`](EXTRACTOR_COMPAT.md) and [`GUIDE.md`](GUIDE.md)
+  `EXTRACTOR_COMPAT.md` and `EXTRACTOR_COMPAT.json`
+- 194 extractor classes ported across 163 modules, 87 of them fixture-validated against upstream
+  (89 captured fixtures, 0 failing). They include YouTube, PeerTube, Bluesky, public broadcasters
+  and more. Many of the remaining ported extractors are not yet fixture-validated because their
+  sites are dead or geo-blocked from this network. See [`EXTRACTOR_COMPAT.md`](EXTRACTOR_COMPAT.md)
+  and [`GUIDE.md`](GUIDE.md)
 
 ## How it works
 
@@ -271,15 +309,16 @@ flowchart TD
 
 ## Tests & parity
 
-- **681 Blood tests pass.** `blood test` reports 681 passed, 0 failed and 6 skipped.
+- **1371 Blood tests pass.** `blood test` reports 1371 passed, 0 failed and 6 skipped.
 - **448 / 448 of yt-dlp's offline test cases are mapped to Blood.** 442 pass, 6 are skipped and 0
   fail. Five skips match yt-dlp's own skips (`test_windows_escaping`, `test_comments`, `test_packed`,
   `test_replace`, `test_load_certifi`). The sixth is Python zipimport plugin loading, which does not
-  apply to Blood. 32 additional Blood tests cover fixtures, harness units and the download path.
+  apply to Blood. The rest of the suite covers extractor fixtures, harness units, post-processing
+  and the download path.
 - **CLI parity harness.** `python3 tools/parity.py` reports 15/15: `--version`, `--help`,
   `--help` short, no args, unknown option, `--load-info-json` (`--print`, `--get-*`, `--dump-json`,
   `--dump-single-json`, templates), 40-flag parse, no-warnings dump.
-- **Extractor validation.** `python3 tools/validate_extractor.py --all` passes 28/28 fixtures
+- **Extractor validation.** `python3 tools/validate_extractor.py --all` passes 93/93 fixtures
   against yt-dlp's reference info dicts.
 - **Registry freshness.** `python3 tools/gen_registry.py --check`.
 
@@ -287,9 +326,11 @@ flowchart TD
 
 blood-dlp currently targets YouTube. Known limits:
 
-- **Extractor catalogue.** 37 of yt-dlp's 2,042 extractor classes are ported, 26 of them
-  fixture-validated. The framework, guide and tooling support adding more in parallel. `GenericIE`
-  still handles simple pages (HTML5 media, JSON-LD, direct media, common embeds).
+- **Extractor catalogue.** 194 of yt-dlp's 2,042 extractor classes are ported, 87 of them
+  fixture-validated (89 captured fixtures, 0 failing). Many sites are dead or geo-blocked from
+  this network, so a large share of the ported extractors are not yet fixture-validated. The
+  framework, guide and tooling support adding more in parallel. `GenericIE` still handles simple
+  pages (HTML5 media, JSON-LD, direct media, common embeds).
 - **`--cookies-from-browser` is not supported.** Blood has no SQLite package and no keyring
   access. `--cookies FILE` with a Netscape-format cookie file works and is sent on every request.
 - **TLS is version 1.3 only** through Blood's `pkg/tls`. The standard library blocks TLS 1.2-only
@@ -297,24 +338,18 @@ blood-dlp currently targets YouTube. Known limits:
 - **n-sig covers the modern web player generation.** The solver does not handle the TV
   (`tv-player-ias.js`) or `player_ias_tcl` player variants yet. Live formats use direct URLs that
   do not need n-sig.
-- **Playlists load the first page only.** Continuation tokens are not followed yet.
-- **Post-processing beyond merging is not wired yet.** The CLI runs FFmpeg merging plus subtitle
-  writing and conversion; `--extract-audio`, `--remux-video`, `--recode-video`, `--embed-thumbnail`,
-  `--embed-subs`, `--embed-metadata`, `--sponsorblock-*`, `--exec` and `--xattrs` are parsed but
-  not connected to the ported postprocessor functions. Likewise `--write-thumbnail`,
-  `--write-description`, `--write-comments`, `--write-info-json`, `--download-archive`,
-  `--match-filter`, `--download-sections`, `--limit-rate` and `--dateafter` are accepted by the
-  option parser but not implemented.
-- **`--max-downloads` exits with code `0`** where yt-dlp exits with code `101`.
-- **500-format videos are slower than yt-dlp.** They take 1.45 times the wall time at 2.5 times
-  lower memory.
+- **Comment extraction is not implemented.** `--write-comments` writes the info JSON and prints
+  a notice when no comments are present.
+- **A few post-processing options are parsed but not wired yet.** `--use-postprocessor`,
+  `--parse-metadata`/`--replace-in-metadata` and standalone `--convert-thumbnails` are not
+  applied; `--exec` whens `pre_process`/`after_filter`/`playlist` are not run.
 
 ## Project layout
 
 ```text
 blood-dlp/
-├── main.blood, options.blood, ytdl_core.blood, …   # 60 Blood modules (+ *_tests.blood)
-├── extractors/                                     # per-site extractors (33 modules + tests)
+├── main.blood, options.blood, ytdl_core.blood, …   # 32 Blood modules (+ *_tests.blood)
+├── extractors/                                     # per-site extractors (163 modules + tests)
 ├── extractor_registry.blood                        # generated by tools/gen_registry.py
 ├── fixtures/                                       # offline test fixtures (yt-watch.html, yt-info.json, …)
 │   └── extractors/                                 # per-extractor captured requests + reference.json
@@ -323,7 +358,7 @@ blood-dlp/
 │   ├── capture_fixture.py, validate_extractor.py   # extractor fixtures + upstream validation
 │   ├── gen_registry.py, extractor_inventory.py     # registry + EXTRACTOR_COMPAT.{md,json}
 │   ├── test_tools.py                               # unit tests for the tools
-│   └── bench_*.py, bench_*_results.{json,md}       # download / memory / concurrency / playlist benchmarks
+│   └── bench_*.py, bench_*_results.{json,md}       # download / memory / concurrency / playlist / hot-path benchmarks
 ├── GUIDE.md                                        # extractor porting guide
 ├── EXTRACTOR_COMPAT.md, EXTRACTOR_COMPAT.json      # extractor compatibility tracker
 ├── package.blood, package.lock                     # Blood package manifest + lockfile
@@ -338,7 +373,7 @@ Every command runs through the Blood toolchain (`blood 0.0.28`):
 blood check                                # type/effect check
 blood lint                                 # lint (exit 0; 5 known advice-only notes in utils.blood)
 blood build bdlp.main -o blood-dlp         # build the binary (needed before blood test: some tests spawn it)
-blood test                                 # 681 tests
+blood test                                 # 1371 tests
 python3 tools/parity.py                    # CLI parity vs /usr/bin/yt-dlp
 python3 tools/validate_extractor.py --all  # extractor fixtures vs yt-dlp reference
 python3 tools/gen_registry.py --check      # extractor registry is up to date

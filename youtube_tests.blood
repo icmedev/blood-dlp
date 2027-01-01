@@ -469,8 +469,9 @@ test "YoutubeTabIE: playlist fixture extraction from ytInitialData" {
             assert ytdl_info_i_or(e0.clone(), "duration", 0i64) == 517i64
             assert ytdl_info_i_or(e0.clone(), "view_count", 0i64) == 4000i64
             let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
-            assert sent.len() == 1u64
+            assert sent.len() == 2u64
             assert sent[0].url == "https://www.youtube.com/playlist?list=PL6IaIsEjSbf96XFRuNccS_RuEXwNdsoEu"
+            assert sent[1].url.contains("/youtubei/v1/browse")
         }
     }
 }
@@ -530,12 +531,13 @@ test "YoutubeTabIE: channel and watch?list URL forms route to tab requests" {
             let e: Info = ie.extract("https://www.youtube.com/watch?v=yN-Q-tFFElc&list=PL6IaIsEjSbf96XFRuNccS_RuEXwNdsoEu")?
             assert yt_tab_entry_ids(e).len() == 4u64
             let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
-            assert sent.len() == 5u64
+            assert sent.len() == 6u64
             assert sent[0].url == "https://www.youtube.com/channel/UCEI1-PVPcYXjB73Hfelbmaw/streams"
             assert sent[1].url == "https://www.youtube.com/c/milan5503/playlists"
             assert sent[2].url == "https://www.youtube.com/user/milan5503/videos"
             assert sent[3].url == "https://www.youtube.com/@milan5503/videos"
             assert sent[4].url == "https://www.youtube.com/playlist?list=PL6IaIsEjSbf96XFRuNccS_RuEXwNdsoEu"
+            assert sent[5].url.contains("/youtubei/v1/browse")
         }
     }
 }
@@ -608,6 +610,157 @@ test "YoutubeTabIE: playlist lockup entries become YoutubeTab url results" {
             assert ytdl_info_s_or(e0.clone(), "url", "") == "https://www.youtube.com/playlist?list=PLotherPlaylist00000000"
         }
     }
+}
+
+test "YoutubeTabIE: playlist reload includes unavailable videos" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            let initial: str = "{\"metadata\":{\"playlistMetadataRenderer\":{\"title\":\"Reload List\"}},\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"selected\":true,\"content\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"playlistVideoListRenderer\":{\"contents\":[{\"playlistVideoRenderer\":{\"videoId\":\"first000001\",\"title\":{\"runs\":[{\"text\":\"First\"}]}}}]}}]}}]}}}}]}}}"
+            let reloaded: str = "{\"metadata\":{\"playlistMetadataRenderer\":{\"title\":\"Reload List\"}},\"sidebar\":{\"playlistSidebarRenderer\":{\"items\":[{\"playlistSidebarPrimaryInfoRenderer\":{\"stats\":[{\"runs\":[{\"text\":\"2\"},{\"text\":\" videos\"}]}]}}]}},\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"selected\":true,\"content\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"playlistVideoListRenderer\":{\"contents\":[{\"playlistVideoRenderer\":{\"videoId\":\"first000001\",\"title\":{\"runs\":[{\"text\":\"First\"}]}}},{\"playlistVideoRenderer\":{\"videoId\":\"private0002\",\"title\":{\"runs\":[{\"text\":\"[Private video]\"}]}}}]}}]}}]}}}}]}}}"
+            http.ClientStubCtrl.on_get("/playlist", 200u16, "<html><script>var ytInitialData = ${initial};</script></html>")
+            http.ClientStubCtrl.on_post("/youtubei/v1/browse", 200u16, reloaded.clone())
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let info: Info = ie.extract("https://www.youtube.com/playlist?list=PLreload000000000000000")?
+            assert yt_tab_entry_ids(info.clone()) == ["first000001", "private0002"]
+            assert ytdl_info_i_or(info.clone(), "playlist_count", 0i64) == 2i64
+            let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent.len() == 2u64
+            assert sent[1].url.contains("/youtubei/v1/browse")
+        }
+    }
+}
+
+test "YoutubeTabIE: channel continuation pages append entries" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            let initial: str = "{\"metadata\":{\"channelMetadataRenderer\":{\"title\":\"Chan\",\"externalId\":\"UCchan000000000000000000\"}},\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"selected\":true,\"title\":\"Videos\",\"content\":{\"richGridRenderer\":{\"contents\":[{\"richItemRenderer\":{\"content\":{\"videoRenderer\":{\"videoId\":\"vid00000001\",\"title\":{\"runs\":[{\"text\":\"One\"}]}}}}},{\"continuationItemRenderer\":{\"continuationEndpoint\":{\"continuationCommand\":{\"token\":\"TOKEN_ONE\"}}}}]}}}}]}}}"
+            let cont: str = "{\"onResponseReceivedActions\":[{\"appendContinuationItemsAction\":{\"continuationItems\":[{\"richItemRenderer\":{\"content\":{\"videoRenderer\":{\"videoId\":\"vid00000002\",\"title\":{\"runs\":[{\"text\":\"Two\"}]}}}}},{\"richItemRenderer\":{\"content\":{\"videoRenderer\":{\"videoId\":\"vid00000003\",\"title\":{\"runs\":[{\"text\":\"Three\"}]}}}}}]}}]}"
+            http.ClientStubCtrl.on_get("/@chan/videos", 200u16, "<html><script>var ytInitialData = ${initial};</script></html>")
+            http.ClientStubCtrl.on_post("/youtubei/v1/browse", 200u16, cont.clone())
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let info: Info = ie.extract("https://www.youtube.com/@chan/videos")?
+            let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent.len() == 2u64
+            assert sent[1].url.contains("/youtubei/v1/browse")
+            assert yt_tab_entry_ids(info.clone()) == ["vid00000001", "vid00000002", "vid00000003"]
+            assert ytdl_info_s_or(info.clone(), "title", "") == "Chan - Videos"
+        }
+    }
+}
+
+test "YoutubeTabIE: redirect to home page is reported as missing channel or playlist" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            let home: str = "{\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"selected\":true,\"tabIdentifier\":\"FEwhat_to_watch\",\"title\":\"Home\",\"content\":{}}}]}}}"
+            http.ClientStubCtrl.on_get("/feed/trending", 200u16, "<html><script>var ytInitialData = ${home};</script></html>")
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let failed: bool = try { let _ = ie.extract("https://www.youtube.com/feed/trending")?; false } catch { DlpError { .. } => true }
+            assert failed
+        }
+    }
+}
+
+test "YoutubeTabIE: continuation honors playlist items limit and repeated tokens" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            let initial: str = "{\"metadata\":{\"channelMetadataRenderer\":{\"title\":\"Chan2\",\"externalId\":\"UCchan000000000000000002\"}},\"contents\":{\"twoColumnBrowseResultsRenderer\":{\"tabs\":[{\"tabRenderer\":{\"selected\":true,\"title\":\"Videos\",\"content\":{\"richGridRenderer\":{\"contents\":[{\"richItemRenderer\":{\"content\":{\"videoRenderer\":{\"videoId\":\"vid00000011\",\"title\":{\"runs\":[{\"text\":\"One\"}]}}}}},{\"continuationItemRenderer\":{\"continuationEndpoint\":{\"continuationCommand\":{\"token\":\"TOKEN_ONE\"}}}}]}}}}]}}}"
+            let cont: str = "{\"onResponseReceivedActions\":[{\"appendContinuationItemsAction\":{\"continuationItems\":[{\"richItemRenderer\":{\"content\":{\"videoRenderer\":{\"videoId\":\"vid00000012\",\"title\":{\"runs\":[{\"text\":\"Two\"}]}}}}},{\"richItemRenderer\":{\"content\":{\"videoRenderer\":{\"videoId\":\"vid00000013\",\"title\":{\"runs\":[{\"text\":\"Three\"}]}}}}},{\"continuationItemRenderer\":{\"continuationEndpoint\":{\"continuationCommand\":{\"token\":\"TOKEN_ONE\"}}}}]}}]}"
+            http.ClientStubCtrl.on_get("/@chan2/videos", 200u16, "<html><script>var ytInitialData = ${initial};</script></html>")
+            http.ClientStubCtrl.on_post("/youtubei/v1/browse", 200u16, cont.clone())
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let params1: Info = Info.new()
+            params1.set("playlist_items", Json.str("1"))
+            let a: Info = ie.extract_opts("https://www.youtube.com/@chan2/videos", Option.Some(params1))?
+            assert yt_tab_entry_ids(a.clone()).len() == 1u64
+            assert http.ClientStubCtrl.requests().len() == 1u64
+            http.ClientStubCtrl.clear_requests()
+            let params2: Info = Info.new()
+            params2.set("playlist_items", Json.str("2"))
+            let b: Info = ie.extract_opts("https://www.youtube.com/@chan2/videos", Option.Some(params2))?
+            assert yt_tab_entry_ids(b.clone()).len() == 3u64
+            assert http.ClientStubCtrl.requests().len() == 2u64
+        }
+    }
+}
+
+test "YoutubeSearchIE: ytsearch parses video search results and honors count" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            let search_json: str = "{\"contents\":{\"twoColumnSearchResultsRenderer\":{\"primaryContents\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"videoRenderer\":{\"videoId\":\"sresult0001\",\"title\":{\"runs\":[{\"text\":\"Result One\"}]},\"lengthText\":{\"simpleText\":\"3:05\"},\"ownerText\":{\"runs\":[{\"text\":\"Chan A\",\"navigationEndpoint\":{\"browseEndpoint\":{\"browseId\":\"UCsearch0000000000000001\",\"canonicalBaseUrl\":\"/@chana\"}}}]},\"viewCountText\":{\"simpleText\":\"1.2K views\"}}},{\"videoRenderer\":{\"videoId\":\"sresult0002\",\"title\":{\"runs\":[{\"text\":\"Result Two\"}]}}},{\"videoRenderer\":{\"videoId\":\"sresult0003\",\"title\":{\"runs\":[{\"text\":\"Result Three\"}]}}}]}}]}}}}}"
+            http.ClientStubCtrl.on_post("/youtubei/v1/search", 200u16, search_json.clone())
+            let ie: YoutubeSearchIE = YoutubeSearchIE.new()
+            let info: Info = ie.extract("ytsearch2:youtube-dl test video")?
+            assert ytdl_info_s_or(info.clone(), "_type", "") == "playlist"
+            assert ytdl_info_s_or(info.clone(), "id", "") == "youtube-dl test video"
+            assert yt_tab_entry_ids(info.clone()) == ["sresult0001", "sresult0002"]
+            let entries: Vec<Json> = ytdl_info_l(info.clone(), "entries") ?? []
+            let e0: Info = entries[0].as_object() ?? Info.new()
+            assert ytdl_info_s_or(e0.clone(), "title", "") == "Result One"
+            assert ytdl_info_s_or(e0.clone(), "channel", "") == "Chan A"
+            assert ytdl_info_i_or(e0.clone(), "duration", 0i64) == 185i64
+            assert ytdl_info_i_or(e0.clone(), "view_count", 0i64) == 1200i64
+            let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent.len() == 1u64
+            assert sent[0].url.contains("/youtubei/v1/search")
+        }
+    }
+}
+
+test "YoutubeSearchIE: search URL follows continuations with query and sp" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            let search_json: str = "{\"contents\":{\"twoColumnSearchResultsRenderer\":{\"primaryContents\":{\"sectionListRenderer\":{\"contents\":[{\"itemSectionRenderer\":{\"contents\":[{\"videoRenderer\":{\"videoId\":\"urlres00001\",\"title\":{\"runs\":[{\"text\":\"A\"}]}}},{\"videoRenderer\":{\"videoId\":\"urlres00002\",\"title\":{\"runs\":[{\"text\":\"B\"}]}}}]}},{\"continuationItemRenderer\":{\"continuationEndpoint\":{\"continuationCommand\":{\"token\":\"SEARCH_TOK\"}}}}]}}}},\"onResponseReceivedCommands\":[{\"appendContinuationItemsAction\":{\"continuationItems\":[{\"videoRenderer\":{\"videoId\":\"urlres00003\",\"title\":{\"runs\":[{\"text\":\"C\"}]}}},{\"videoRenderer\":{\"videoId\":\"urlres00004\",\"title\":{\"runs\":[{\"text\":\"D\"}]}}}]}}]}"
+            http.ClientStubCtrl.on_post("/youtubei/v1/search", 200u16, search_json.clone())
+            let ie: YoutubeSearchIE = YoutubeSearchIE.new()
+            let info: Info = ie.extract("https://www.youtube.com/results?search_query=making+mustard&sp=EgIQAg%253D%253D")?
+            assert ytdl_info_s_or(info.clone(), "id", "") == "making mustard"
+            assert yt_tab_entry_ids(info.clone()) == ["urlres00001", "urlres00002", "urlres00003", "urlres00004"]
+            let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent.len() == 2u64
+            assert sent[0].url.contains("/youtubei/v1/search")
+            http.ClientStubCtrl.clear_requests()
+            let params: Info = Info.new()
+            params.set("playlist_items", Json.str("1"))
+            let bounded: Info = ie.extract_opts("https://www.youtube.com/results?search_query=making+mustard", Option.Some(params))?
+            assert yt_tab_entry_ids(bounded.clone()).len() == 2u64
+            assert http.ClientStubCtrl.requests().len() == 1u64
+        }
+    }
+}
+
+test "yt_params_prefix_limit: positive selections bound continuation fetch" {
+    let p1: Info = Info.new()
+    p1.set("playlist_items", Json.str("2-4"))
+    assert yt_params_prefix_limit(Option.Some(p1.clone())) == Option.Some(4u64)
+    let p2: Info = Info.new()
+    p2.set("playlist_items", Json.str("1,3,5"))
+    assert yt_params_prefix_limit(Option.Some(p2.clone())) == Option.Some(5u64)
+    let p3: Info = Info.new()
+    p3.set("playlist_items", Json.str("0"))
+    assert yt_params_prefix_limit(Option.Some(p3.clone())) == Option.Some(0u64)
+    let p4: Info = Info.new()
+    p4.set("playlist_items", Json.str("-1:"))
+    assert yt_params_prefix_limit(Option.Some(p4.clone())).is_none()
+    let p5: Info = Info.new()
+    p5.set("playlist_items", Json.str("::-1"))
+    assert yt_params_prefix_limit(Option.Some(p5.clone())).is_none()
+    let p6: Info = Info.new()
+    p6.set("playlist_items", Json.str("1-:2"))
+    assert yt_params_prefix_limit(Option.Some(p6.clone())).is_none()
+    let p7: Info = Info.new()
+    p7.set("playliststart", Json.int(1i64))
+    p7.set("playlistend", Json.int(10i64))
+    assert yt_params_prefix_limit(Option.Some(p7.clone())) == Option.Some(10u64)
+    let p8: Info = Info.new()
+    p8.set("playliststart", Json.int(5i64))
+    assert yt_params_prefix_limit(Option.Some(p8.clone())).is_none()
+    assert yt_params_prefix_limit(Option.None).is_none()
 }
 
 test "clients: contexts, headers, resolution and extractor args" {

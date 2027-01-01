@@ -1383,8 +1383,31 @@ priv fn resolve_playlist_entries(params: Info, info: Info, depth: u64) -> Info n
     let out: Info = info.clone()
     match out.get("entries") {
         .Some(Json.List { items }) => {
+            let infos: Vec<Info> = []
+            for item in items.clone() {
+                match item.as_object() {
+                    .Some(o) => infos.push(o),
+                    .None => infos.push(Info.new()),
+                }
+            }
+            let src: LazyEntries = LazyEntries.from_list(infos)
+            let req_res: Result<Vec<(i64, Info)>, DlpError> = try { .Ok(src.requested_items(params.clone())?) } catch { err => .Err(err) }
+            let req: Vec<(i64, Info)> = match req_res {
+                .Ok(v) => v,
+                .Err(_) => return out.clone(),
+            }
+            let selected: Vec<i64> = []
+            for r in req {
+                selected.push(r.0)
+            }
             let new_items: Vec<Json> = []
+            let idx: i64 = 0i64
             for item in items {
+                idx += 1i64
+                if !selected.contains(idx) {
+                    new_items.push(item.clone())
+                    continue
+                }
                 match item.clone() {
                     Json.Object { .. } => {
                         let o: Info = item.as_object() ?? Info.new()

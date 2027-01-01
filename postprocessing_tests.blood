@@ -1123,3 +1123,253 @@ test "cli: local download runs extract-audio, exec and xattrs" {
         assert (jget_str(fmt, "format_name") ?? "").contains("mp3")
     }
 }
+
+priv fn pt_cli(args: Vec<str>) -> (u8, str, str) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, HttpClient, http.Client } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let code: u8 = run_cli(args)
+    let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+    let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+    (code, out, err)
+}
+
+priv fn pt_make_video_only(dir: str, name: str, secs: f64) -> str needs { std.sys.Process } {
+    let path: str = "$dir/$name"
+    let (ok, _out, _err) = pt_run([
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=duration=${std.text.show(secs)}:size=64x64:rate=10",
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        path.clone(),
+    ])
+    assert ok
+    path
+}
+
+priv fn pt_serve_optional(listener: std.os.Fd, count: u64, wait_ms: u64, video_body: Vec<u8>, audio_body: Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let served: u64 = 0u64
+    let deadline: u64 = std.sys.Clock.now() + wait_ms * 1_000_000u64
+    while served < count && std.sys.Clock.now() < deadline {
+        let acc: Option<std.os.Fd> = try { Option.Some(std.sys.Net.accept_nonblocking(listener)?) } catch { std.sys.IoError { .. } => Option.None }
+        match acc {
+            .Some(conn) => {
+                defer std.sys.Net.close_quiet(move conn)
+                let r: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(conn, false)
+                let _ = r
+                let head: str = pt_read_head(conn)?
+                let ctype: str = if head.contains("/v.mp4") { "video/mp4" } else { "audio/mp4" }
+                let body: Vec<u8> = if head.contains("/v.mp4") { video_body.clone() } else { audio_body.clone() }
+                let resp_head: str = "HTTP/1.1 200 OK\r\nContent-Type: $ctype\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                out.push_str(resp_head)
+                out.push_bytes(body.view_of())
+                std.sys.Net.send(conn, out.view_of())?
+                served += 1u64
+            },
+            .None => {
+                std.time.sleep(std.time.millis(5i64))
+            },
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "cli: repeat -x download skips existing extracted audio and --force-overwrites re-downloads" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-rerun-x")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let media: str = pt_make_audio(dir.clone(), "source.m4a", 1.0)
+        let body: Vec<u8> = std.sys.Fs.read(media.clone())?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let info: Info = Info.new()
+        info.set("id", Json.str("rerunx"))
+        info.set("title", Json.str("Rerun X"))
+        info.set("url", Json.str("http://127.0.0.1:$port/media.m4a"))
+        info.set("ext", Json.str("m4a"))
+        info.set("protocol", Json.str("http"))
+        info.set("format_id", Json.str("0"))
+        info.set("format", Json.str("0 - audio only"))
+        info.set("vcodec", Json.str("none"))
+        info.set("acodec", Json.str("aac"))
+        info.set("duration", Json.int(1i64))
+        info.set("extractor", Json.str("generic"))
+        info.set("extractor_key", Json.str("Generic"))
+        let info_path: str = "$dir/info.json"
+        std.sys.write_text(info_path.clone(), info.dump_json())?
+        let out_opus: str = "$dir/out.opus"
+        let out_m4a: str = "$dir/out.m4a"
+        let args: Vec<str> = ["--ignore-config", "-o", "$dir/out.%(ext)s", "--load-info-json", info_path.clone(), "-x", "--audio-format", "opus"]
+        let run1: bool = scope {
+            let r: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(listener, true)
+            let _ = r
+            let srv = fork { pt_serve_optional(listener, 1u64, 5000u64, body.clone(), body.clone())? }
+            let ok: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+                let (code, out, err) = pt_cli(args.clone())
+                assert code == 0u8
+                assert err == ""
+                assert out.contains("[download] Destination: $out_m4a")
+                assert out.contains("[ExtractAudio] Destination: $out_opus")
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            ok
+        }
+        assert run1
+        assert path_exists(out_opus.clone())
+        assert !path_exists(out_m4a.clone())
+        let run2: bool = scope {
+            let srv = fork { pt_serve_optional(listener, 1u64, 400u64, body.clone(), body.clone())? }
+            let ok: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+                let (code, out, err) = pt_cli(args.clone())
+                assert code == 0u8
+                assert err == ""
+                assert out.contains("[download] $out_opus has already been downloaded")
+                assert !out.contains("[download] Destination:")
+                assert !out.contains("[ExtractAudio] Destination:")
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            ok
+        }
+        assert run2
+        assert path_exists(out_opus.clone())
+        assert !path_exists(out_m4a.clone())
+        let force_args: Vec<str> = ["--ignore-config", "--force-overwrites", "-o", "$dir/out.%(ext)s", "--load-info-json", info_path.clone(), "-x", "--audio-format", "opus"]
+        let run3: bool = scope {
+            let srv = fork { pt_serve_optional(listener, 1u64, 5000u64, body.clone(), body.clone())? }
+            let ok: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+                let (code, out, err) = pt_cli(force_args.clone())
+                assert code == 0u8
+                assert err == ""
+                assert out.contains("[download] Destination: $out_m4a")
+                assert out.contains("[ExtractAudio] Destination: $out_opus")
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            ok
+        }
+        assert run3
+        assert path_exists(out_opus.clone())
+        assert !path_exists(out_m4a.clone())
+    }
+}
+
+@timeout(ms: 40000)
+test "cli: repeat merged download skips existing merged file and --force-overwrites re-downloads" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pp-rerun-merge")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let vpath: str = pt_make_video_only(dir.clone(), "source.mp4", 1.0)
+        let apath: str = pt_make_audio(dir.clone(), "source.m4a", 1.0)
+        let vbody: Vec<u8> = std.sys.Fs.read(vpath.clone())?
+        let abody: Vec<u8> = std.sys.Fs.read(apath.clone())?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let info: Info = Info.new()
+        info.set("id", Json.str("rerunmerge"))
+        info.set("title", Json.str("Rerun Merge"))
+        info.set("ext", Json.str("mp4"))
+        info.set("protocol", Json.str("http"))
+        info.set("format_id", Json.str("v"))
+        info.set("format", Json.str("v - video"))
+        info.set("vcodec", Json.str("h264"))
+        info.set("acodec", Json.str("none"))
+        info.set("duration", Json.int(1i64))
+        info.set("extractor", Json.str("generic"))
+        info.set("extractor_key", Json.str("Generic"))
+        info.set("url", Json.str("http://127.0.0.1:$port/v.mp4"))
+        let fv: Info = Info.new()
+        fv.set("format_id", Json.str("v"))
+        fv.set("format", Json.str("v - video"))
+        fv.set("url", Json.str("http://127.0.0.1:$port/v.mp4"))
+        fv.set("ext", Json.str("mp4"))
+        fv.set("protocol", Json.str("http"))
+        fv.set("vcodec", Json.str("h264"))
+        fv.set("acodec", Json.str("none"))
+        let fa: Info = Info.new()
+        fa.set("format_id", Json.str("a"))
+        fa.set("format", Json.str("a - audio"))
+        fa.set("url", Json.str("http://127.0.0.1:$port/a.m4a"))
+        fa.set("ext", Json.str("m4a"))
+        fa.set("protocol", Json.str("http"))
+        fa.set("vcodec", Json.str("none"))
+        fa.set("acodec", Json.str("aac"))
+        info.set("formats", Json.list([fv.to_json(), fa.to_json()]))
+        let info_path: str = "$dir/info.json"
+        std.sys.write_text(info_path.clone(), info.dump_json())?
+        let merged: str = "$dir/merged.mp4"
+        let args: Vec<str> = ["--ignore-config", "-f", "v+a", "-o", "$dir/merged.%(ext)s", "--load-info-json", info_path.clone()]
+        let run1: bool = scope {
+            let r: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(listener, true)
+            let _ = r
+            let srv = fork { pt_serve_optional(listener, 2u64, 5000u64, vbody.clone(), abody.clone())? }
+            let ok: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+                let (code, out, err) = pt_cli(args.clone())
+                assert code == 0u8
+                assert err == ""
+                assert out.contains("[Merger] Merging formats into $merged")
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            ok
+        }
+        assert run1
+        assert path_exists(merged.clone())
+        let run2: bool = scope {
+            let srv = fork { pt_serve_optional(listener, 2u64, 400u64, vbody.clone(), abody.clone())? }
+            let ok: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+                let (code, out, err) = pt_cli(args.clone())
+                assert code == 0u8
+                assert err == ""
+                assert out.contains("[download] $merged has already been downloaded")
+                assert !out.contains("[download] Destination:")
+                assert !out.contains("[Merger]")
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            ok
+        }
+        assert run2
+        assert path_exists(merged.clone())
+        let force_args: Vec<str> = ["--ignore-config", "--force-overwrites", "-f", "v+a", "-o", "$dir/merged.%(ext)s", "--load-info-json", info_path.clone()]
+        let run3: bool = scope {
+            let srv = fork { pt_serve_optional(listener, 2u64, 2500u64, vbody.clone(), abody.clone())? }
+            let ok: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+                let (code, out, err) = pt_cli(force_args.clone())
+                assert code == 0u8
+                assert err == ""
+                assert out.contains("[download] Destination: $dir/merged.temp.fv.mp4")
+                assert out.contains("[download] Destination: $dir/merged.temp.fa.m4a")
+                assert out.contains("[Merger] Merging formats into $merged")
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            ok
+        }
+        assert run3
+        assert path_exists(merged.clone())
+    }
+}

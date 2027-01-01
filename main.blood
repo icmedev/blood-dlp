@@ -1577,17 +1577,90 @@ priv fn file_size_or_zero(path: str) -> u64 needs { std.sys.Fs } {
     }
 }
 
-priv fn run_merged_download(ydl: YoutubeDL, options: Options, info: Info, req_formats: Vec<Info>) -> Result<(), str> needs { HttpClient, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+priv fn media_final_ext(options: Options, cfg: PostprocessConfig) -> Option<str> {
+    match cfg.recode_video {
+        .Some(fmt) => {
+            if FFmpegVideoConvertorPP.supported_exts().contains(fmt.clone()) {
+                return .Some(fmt.clone())
+            }
+        },
+        .None => {},
+    }
+    match cfg.remux_video {
+        .Some(fmt) => {
+            if FFmpegVideoConvertorPP.supported_exts().contains(fmt.clone()) {
+                return .Some(fmt.clone())
+            }
+        },
+        .None => {},
+    }
+    if options.extractaudio && FFmpegExtractAudioPP.supported_exts().contains(options.audioformat.clone()) {
+        return .Some(options.audioformat.clone())
+    }
+    Option.None
+}
+
+priv fn media_ext_of(path: str) -> str {
+    let (_, real_ext) = pp_split_ext(path.clone())
+    if real_ext.len() > 1u64 {
+        return real_ext[1..real_ext.len()].clone()
+    }
+    ""
+}
+
+/// Returns the post-processed file when it already exists, or the original
+/// download name when only that exists. With --force-overwrites the existing
+/// candidates are removed and None is returned so the download runs again.
+priv fn existing_media_path(options: Options, cfg: PostprocessConfig, fname: str) -> Option<str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = []
+    match media_final_ext(options.clone(), cfg.clone()) {
+        .Some(final_ext) => {
+            let orig_ext: str = media_ext_of(fname.clone())
+            let converted: str = pp_replace_extension(fname.clone(), final_ext.clone(), .Some(orig_ext))
+            if converted != fname {
+                candidates.push(converted)
+            }
+        },
+        .None => {},
+    }
+    candidates.push(fname.clone())
+    let found: Option<str> = Option.None
+    for c in candidates.clone() {
+        if found is .None {
+            if path_exists(c.clone()) {
+                found = .Some(c.clone())
+            }
+        }
+    }
+    match found {
+        .Some(p) => {
+            if !options.force_overwrites {
+                return .Some(p)
+            }
+            for c in candidates {
+                if path_exists(c.clone()) {
+                    let _ = std.sys.Fs.remove(c.clone()) ?? ()
+                }
+            }
+            Option.None
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn run_merged_download(ydl: YoutubeDL, options: Options, cfg: PostprocessConfig, info: Info, req_formats: Vec<Info>) -> Result<Option<str>, str> needs { HttpClient, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let full_res: Result<str, DlpError> = try { .Ok(ydl.prepare_filename(info.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Io, msg)) }
     let full_filename: str = match full_res {
         .Ok(f) => f,
         .Err(e) => return .Err(e.msg),
     }
     ensure_parent_dir(full_filename.clone())
-    let full_exists: bool = std.sys.Fs.exists(full_filename.clone()) ?? false
-    if full_exists {
-        print_out("[download] $full_filename has already been downloaded")
-        return .Ok(())
+    match existing_media_path(options.clone(), cfg.clone(), full_filename.clone()) {
+        .Some(existing) => {
+            print_out("[download] $existing has already been downloaded")
+            return .Ok(.Some(existing))
+        },
+        .None => {},
     }
     let merged_ext: str = match info.get("ext") {
         .Some(v) => v.as_str() ?? "",
@@ -1632,9 +1705,13 @@ priv fn run_merged_download(ydl: YoutubeDL, options: Options, info: Info, req_fo
         comp_infos.push(new_info.clone())
         let exists: bool = std.sys.Fs.exists(fname.clone()) ?? false
         if exists {
-            print_out("[download] $fname has already been downloaded")
-            downloaded.push(fname)
-            continue
+            if options.force_overwrites {
+                let _ = std.sys.Fs.remove(fname.clone()) ?? ()
+            } else {
+                print_out("[download] $fname has already been downloaded")
+                downloaded.push(fname)
+                continue
+            }
         }
         let proto: str = match new_info.get("protocol") {
             .Some(p) => p.as_str() ?? "https",
@@ -1651,7 +1728,7 @@ priv fn run_merged_download(ydl: YoutubeDL, options: Options, info: Info, req_fo
         downloaded.push(fname)
     }
     if !can_merge {
-        return .Ok(())
+        return .Ok(Option.None)
     }
     let merge_info: Info = info.clone()
     merge_info.set("filepath", Json.str(full_filename.clone()))
@@ -1681,7 +1758,7 @@ priv fn run_merged_download(ydl: YoutubeDL, options: Options, info: Info, req_fo
             }
             let total: u64 = file_size_or_zero(full_filename.clone())
             print_out("[download] 100% of ${total} bytes in $full_filename")
-            .Ok(())
+            .Ok(Option.None)
         },
         .Err(msg) => .Err(msg),
     }
@@ -2614,10 +2691,11 @@ priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info, list_only: b
         .None => {},
     }
     let downloaded_path: Option<str> = Option.None
+    let downloaded_ext: Option<str> = Option.None
     if secs.active && is_video_info {
         let ranges: Vec<DownloadRange> = sec_ranges.clone()
         if req_formats.len() > 1u64 {
-            match run_merged_download(ydl.clone(), options.clone(), cur_info.clone(), req_formats.clone()) {
+            match run_merged_download(ydl.clone(), options.clone(), cfg.clone(), cur_info.clone(), req_formats.clone()) {
                 .Ok(_) => {},
                 .Err(msg) => return .Err(msg),
             }
@@ -2680,9 +2758,17 @@ priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info, list_only: b
             downloaded_path = .Some(fname.clone())
         }
     } else if req_formats.len() > 1u64 {
-        match run_merged_download(ydl.clone(), options.clone(), cur_info.clone(), req_formats) {
-            .Ok(_) => {
-                downloaded_path = .Some(full_filename.clone())
+        match run_merged_download(ydl.clone(), options.clone(), cfg.clone(), cur_info.clone(), req_formats) {
+            .Ok(existing) => {
+                match existing {
+                    .Some(p) => {
+                        downloaded_path = .Some(p.clone())
+                        downloaded_ext = .Some(media_ext_of(p))
+                    },
+                    .None => {
+                        downloaded_path = .Some(full_filename.clone())
+                    },
+                }
             },
             .Err(msg) => return .Err(msg),
         }
@@ -2711,11 +2797,14 @@ priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info, list_only: b
                 .Err(e) => return .Err(e.msg),
             }
             ensure_parent_dir(fname.clone())
-            let exists: bool = std.sys.Fs.exists(fname.clone()) ?? false
-            if exists {
-                print_out("[download] $fname has already been downloaded")
-                downloaded_path = .Some(fname.clone())
-                continue
+            match existing_media_path(options.clone(), cfg.clone(), fname.clone()) {
+                .Some(existing) => {
+                    print_out("[download] $existing has already been downloaded")
+                    downloaded_path = .Some(existing.clone())
+                    downloaded_ext = .Some(media_ext_of(existing))
+                    continue
+                },
+                .None => {},
             }
             print_out("[download] Destination: $fname")
             match download_target(options.clone(), merged.clone(), fname.clone()) {
@@ -2734,6 +2823,10 @@ priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info, list_only: b
                 let pp_info: Info = cur_info.clone()
                 pp_info.set("filepath", Json.str(path.clone()))
                 pp_info.set("_filename", Json.str(path.clone()))
+                match downloaded_ext.clone() {
+                    .Some(e) => pp_info.set("ext", Json.str(e)),
+                    .None => {},
+                }
                 let out_info: Info = run_post_processors(ydl.clone(), options.clone(), cfg.clone(), mut pp_info)?
                 return .Ok(out_info)
             }

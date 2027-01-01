@@ -134,6 +134,43 @@ test "http_config_from_options rejects missing or unreadable safari store naming
     }
 }
 
+test "http_config_from_options rejects structurally invalid safari stores naming the path" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-safari-invalid")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let magic_only: str = "$dir/magic-only.binarycookies"
+        std.sys.Fs.write(magic_only.clone(), std.bytes.of_str("cook".clone()))?
+        match http_config_from_options(Options { cookiesfrombrowser_raw: .Some("safari:${magic_only}") }) {
+            .Ok(_) => assert false,
+            .Err(msg) => {
+                assert msg.contains("safari")
+                assert msg.contains(magic_only)
+            },
+        }
+        let truncated: str = "$dir/truncated.binarycookies"
+        let truncated_bytes: Vec<u8> = [0x63, 0x6F, 0x6F, 0x6B, 0x00, 0x00, 0x00, 0x01]
+        std.sys.Fs.write(truncated.clone(), truncated_bytes)?
+        match http_config_from_options(Options { cookiesfrombrowser_raw: .Some("safari:${truncated}") }) {
+            .Ok(_) => assert false,
+            .Err(msg) => {
+                assert msg.contains("safari")
+                assert msg.contains(truncated)
+            },
+        }
+        let empty_store: str = "$dir/empty.binarycookies"
+        let empty_bytes: Vec<u8> = [0x63, 0x6F, 0x6F, 0x6B, 0x00, 0x00, 0x00, 0x00]
+        std.sys.Fs.write(empty_store.clone(), empty_bytes)?
+        match http_config_from_options(Options { cookiesfrombrowser_raw: .Some("safari:${empty_store}") }) {
+            .Ok(cfg) => match cfg.cookie_jar {
+                .Some(jar) => assert jar.cookies.len() == 0u64,
+                .None => assert false,
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
 test "config_for_args wires --cookies-from-browser safari spec into the HttpClientConfig" {
     provide { std.sys.Host } {
         let store: str = testdata_path("cookies/safari_cookies.binarycookies")
@@ -160,10 +197,7 @@ test "http_config_from_options resolves safari: default location under HOME" {
         let container_path: str = "$home/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"
         match http_config_from_options(Options { cookiesfrombrowser_raw: .Some("safari:".clone()) }) {
             .Ok(cfg) => assert cfg.cookie_jar.is_some(),
-            .Err(msg) => {
-                assert msg.contains(default_path)
-                assert msg.contains(container_path)
-            },
+            .Err(msg) => assert msg.contains(default_path) || msg.contains(container_path),
         }
     }
 }

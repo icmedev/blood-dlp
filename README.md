@@ -129,6 +129,7 @@ and report medians. Every row produced identical stdout or an identical file sha
 
 ## Contents
 
+- [Install](#install)
 - [Quick start](#quick-start)
 - [Usage](#usage)
 - [What works](#what-works)
@@ -139,9 +140,24 @@ and report medians. Every row produced identical stdout or an identical file sha
 - [Development](#development)
 - [Credits & license](#credits--license)
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/icmedev/blood-dlp/main/install.sh | sh
+```
+
+The script picks the release binary for Linux x86_64 or macOS arm64, verifies its SHA-256
+against the release's `SHA256SUMS.txt`, and installs it to `~/.local/bin/blood-dlp`. Set
+`BLOOD_DLP_VERSION=v2026.12.06` to pin a release, or `BLOOD_DLP_INSTALL_DIR=/usr/local/bin` to
+change the target directory. `ffmpeg` on `PATH` is still needed for merging and post-processing.
+
+Binaries are published to [Releases](https://github.com/icmedev/blood-dlp/releases) by the
+release workflow when a `v*` tag is pushed. The Linux binary needs glibc 2.39 or newer
+(Ubuntu 24.04+, Debian 13+, Fedora 40+).
+
 ## Quick start
 
-Requirements: [Blood](https://blood-lang.org) 0.0.28 or newer and `ffmpeg` on `PATH` for
+To build from source: [Blood](https://blood-lang.org) 0.0.28 or newer and `ffmpeg` on `PATH` for
 video and audio merging or other post-processing. Blood is pre-alpha and moves fast, and
 `package.lock` pins this project to `v0.0.28`. blood-dlp needs no Python and has no runtime
 dependencies.

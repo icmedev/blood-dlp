@@ -3137,6 +3137,7 @@ priv fn yt_tab_parse_url(url: str) -> Option<YtTabTarget> {
         }
         target.item_id = pid.clone()
         target.playlist_id = pid.clone()
+        target.video_id = video_id ?? ""
         target.not_channel_kind = "playlist".clone()
         target.request_url = "https://www.youtube.com/playlist?list=${pid}"
         return Option.Some(target)
@@ -5054,6 +5055,18 @@ pub fn YoutubeTabIE.extract_opts(ie: YoutubeTabIE, url: str, params: Option<Info
     let target: YtTabTarget = match target_opt {
         .Some(t) => t,
         .None => fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url"),
+    }
+    let noplaylist: bool = match params.clone() {
+        .Some(p) => ytdl_info_b_or(p, "noplaylist", false),
+        .None => false,
+    }
+    if noplaylist && target.playlist_id.len() > 0u64 && target.video_id.len() > 0u64 {
+        let entry: Info = Info.new()
+        entry.set("_type", Json.str("url"))
+        entry.set("ie_key", Json.str("Youtube"))
+        entry.set("id", Json.str(target.video_id.clone()))
+        entry.set("url", Json.str("https://www.youtube.com/watch?v=${target.video_id}"))
+        return entry
     }
     let html_res: Option<str> = try {
         .Some(ie.base.download_webpage(target.request_url.clone(), target.item_id.clone(), "webpage")?)

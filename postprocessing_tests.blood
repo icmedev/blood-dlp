@@ -1373,3 +1373,162 @@ test "cli: repeat merged download skips existing merged file and --force-overwri
         assert path_exists(merged.clone())
     }
 }
+
+test "FFmpegPostProcessor resolves ffmpeg-location directory, file and plain-name forms" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-ffloc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let tools: str = "$dir/tools"
+        std.sys.Fs.make_dir_all(tools.clone())?
+        let pp_dir: FFmpegPostProcessor = FFmpegPostProcessor.new(.Some(tools.clone()))
+        assert pp_dir.ffmpeg_path() == Option.Some("$tools/ffmpeg")
+        assert pp_dir.ffprobe_path() == Option.Some("$tools/ffprobe")
+        let empty_dir: str = "$dir/empty"
+        std.sys.Fs.make_dir_all(empty_dir.clone())?
+        let pp_empty: FFmpegPostProcessor = FFmpegPostProcessor.new(.Some(empty_dir.clone()))
+        assert pp_empty.ffmpeg_path() == Option.Some("$empty_dir/ffmpeg")
+        assert pp_empty.ffprobe_path() == Option.Some("$empty_dir/ffprobe")
+        assert !pp_empty.available()
+        match try pp_empty.check_version() {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.msg == "ffmpeg not found. Please install or provide the path using --ffmpeg-location",
+        }
+        let bin_dir: str = "$dir/bin"
+        std.sys.Fs.make_dir_all(bin_dir.clone())?
+        let ff: str = "$bin_dir/ffmpeg"
+        std.sys.write_text(ff.clone(), "")?
+        let pp_file: FFmpegPostProcessor = FFmpegPostProcessor.new(.Some(ff.clone()))
+        assert pp_file.ffmpeg_path() == Option.Some(ff.clone())
+        assert pp_file.ffprobe_path() == Option.Some("$bin_dir/ffprobe")
+        let my_ff: str = "$bin_dir/my-ffmpeg"
+        std.sys.write_text(my_ff.clone(), "")?
+        let pp_custom: FFmpegPostProcessor = FFmpegPostProcessor.new(.Some(my_ff.clone()))
+        assert pp_custom.ffmpeg_path() == Option.Some(my_ff.clone())
+        assert pp_custom.ffprobe_path() == Option.Some("$bin_dir/ffprobe")
+        let my_fp: str = "$bin_dir/my-ffprobe"
+        std.sys.write_text(my_fp.clone(), "")?
+        assert pp_custom.ffprobe_path() == Option.Some(my_fp.clone())
+        let pp_none: FFmpegPostProcessor = FFmpegPostProcessor.new(Option.None)
+        assert pp_none.ffmpeg_path() == Option.Some("ffmpeg")
+        assert pp_none.ffprobe_path() == Option.Some("ffprobe")
+        let pp_missing: FFmpegPostProcessor = FFmpegPostProcessor.new(.Some("$dir/does-not-exist"))
+        assert pp_missing.ffmpeg_path() == Option.None
+        assert pp_missing.ffprobe_path() == Option.None
+        if !pp_exists("ffmpeg".clone()) {
+            let pp_plain: FFmpegPostProcessor = FFmpegPostProcessor.new(.Some("ffmpeg".clone()))
+            assert pp_plain.ffmpeg_path() == Option.None
+            assert pp_plain.ffprobe_path() == Option.None
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "cli: extract-audio through an ffmpeg-location directory wrapper" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host } {
+        let (which_ok, ff_out, _) = pt_run(["which", "ffmpeg"])
+        assert which_ok
+        let real_ff: str = ff_out.trim().clone()
+        let (whichp_ok, fp_out, _) = pt_run(["which", "ffprobe"])
+        assert whichp_ok
+        let real_fp: str = fp_out.trim().clone()
+        let td = std.r#test.TempDir.with_prefix("bdlp-ffloc-cli")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let tools: str = "$dir/tools"
+        std.sys.Fs.make_dir_all(tools.clone())?
+        let script: str = "#!/bin/sh\nexec $real_ff \"$@\"\n"
+        std.sys.write_text("$tools/ffmpeg".clone(), script.clone())?
+        let (chmod_ok, _, _) = pt_run(["chmod", "755", "$tools/ffmpeg".clone()])
+        assert chmod_ok
+        let (ln_ok, _, _) = pt_run(["ln", "-s", real_fp.clone(), "$tools/ffprobe".clone()])
+        assert ln_ok
+        let media: str = pt_make_audio(dir.clone(), "source.m4a", 1.0)
+        let body: Vec<u8> = std.sys.Fs.read(media.clone())?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let info: Info = Info.new()
+        info.set("id", Json.str("ffloc"))
+        info.set("title", Json.str("FFmpeg Location"))
+        info.set("url", Json.str("http://127.0.0.1:$port/media.m4a"))
+        info.set("ext", Json.str("m4a"))
+        info.set("protocol", Json.str("http"))
+        info.set("format_id", Json.str("0"))
+        info.set("format", Json.str("0 - audio only (tiny)"))
+        info.set("vcodec", Json.str("none"))
+        info.set("acodec", Json.str("aac"))
+        info.set("duration", Json.int(1i64))
+        info.set("extractor", Json.str("generic"))
+        info.set("extractor_key", Json.str("Generic"))
+        let info_path: str = "$dir/info.json"
+        std.sys.write_text(info_path.clone(), info.dump_json())?
+        let dir_ok: bool = scope {
+            let srv = fork { pt_serve_once(listener, "audio/mp4", body.clone())? }
+            let ok: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                let args: Vec<str> = [
+                    "--ignore-config",
+                    "-o",
+                    "$dir/dirform.%(ext)s",
+                    "--load-info-json",
+                    info_path.clone(),
+                    "-x",
+                    "--audio-format",
+                    "opus",
+                    "--ffmpeg-location",
+                    tools.clone(),
+                ]
+                let code: u8 = run_cli(args)
+                let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+                let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+                assert code == 0u8
+                assert err == ""
+                assert out.contains("[ExtractAudio] Destination: $dir/dirform.opus")
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            ok
+        }
+        assert dir_ok
+        assert path_exists("$dir/dirform.opus".clone())
+        assert !path_exists("$dir/dirform.m4a".clone())
+        let probe: Json = pt_ffprobe("$dir/dirform.opus".clone())
+        let fmt: Json = jget(probe, "format") ?? Json.Null
+        assert (jget_str(fmt, "format_name") ?? "").contains("ogg")
+        let bin_ok: bool = scope {
+            let srv = fork { pt_serve_once(listener, "audio/mp4", body.clone())? }
+            let ok: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                let args: Vec<str> = [
+                    "--ignore-config",
+                    "-o",
+                    "$dir/binform.%(ext)s",
+                    "--load-info-json",
+                    info_path.clone(),
+                    "-x",
+                    "--audio-format",
+                    "opus",
+                    "--ffmpeg-location",
+                    "$tools/ffmpeg".clone(),
+                ]
+                let code: u8 = run_cli(args)
+                let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+                let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+                assert code == 0u8
+                assert err == ""
+                assert out.contains("[ExtractAudio] Destination: $dir/binform.opus")
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            ok
+        }
+        assert bin_ok
+        assert path_exists("$dir/binform.opus".clone())
+        assert !path_exists("$dir/binform.m4a".clone())
+    }
+}

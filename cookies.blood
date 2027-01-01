@@ -949,6 +949,101 @@ pub fn get_linux_desktop_environment(env: Vec<(str, str)>) -> LinuxDesktopEnviro
     .Other
 }
 
+pub struct CookiesFromBrowserSpec {
+    pub browser: str,
+    pub keyring: Option<str> = .None,
+    pub profile: Option<str> = .None,
+    pub container: Option<str> = .None,
+}
+
+priv fn is_supported_browser(name: str) -> bool {
+    match name {
+        "brave" | "chrome" | "chromium" | "edge" | "firefox" | "opera" | "safari" | "vivaldi" | "whale" => true,
+        _ => false,
+    }
+}
+
+priv fn is_supported_keyring(name: str) -> bool {
+    match name {
+        "BASICTEXT" | "GNOMEKEYRING" | "KWALLET" | "KWALLET5" | "KWALLET6" => true,
+        _ => false,
+    }
+}
+
+/// Parses `BROWSER[+KEYRING][:PROFILE][::CONTAINER]` like yt-dlp's
+/// `_parse_browser_specification` plus the option callback. An empty profile
+/// after the colon selects the browser default.
+pub fn parse_cookies_from_browser_spec(spec: str) -> Result<CookiesFromBrowserSpec, str> {
+    let invalid: str = "invalid cookies from browser arguments: ${spec}"
+    let text: str = spec.trim()
+    if text.len() == 0u64 {
+        return .Err(invalid)
+    }
+    let main_part: str = text.clone()
+    let container: Option<str> = Option.None
+    let sep: u64 = std.bytes.find(std.bytes.of_str(text.clone()), 0u64, text.len(), "::")
+    if sep < text.len() {
+        let cont: str = text[sep + 2u64..text.len()].trim()
+        if cont.len() == 0u64 {
+            return .Err(invalid)
+        }
+        container = .Some(cont.clone())
+        main_part = text[0u64..sep].trim()
+    }
+    if main_part.len() == 0u64 {
+        return .Err(invalid)
+    }
+    let browser_part: str = main_part.clone()
+    let profile: Option<str> = Option.None
+    let colon: u64 = std.bytes.find(std.bytes.of_str(main_part.clone()), 0u64, main_part.len(), ":")
+    if colon < main_part.len() {
+        let prof: str = main_part[colon + 1u64..main_part.len()].trim()
+        if prof.len() > 0u64 {
+            profile = .Some(prof.clone())
+        }
+        browser_part = main_part[0u64..colon].trim()
+    }
+    let name_part: str = browser_part.clone()
+    let keyring: Option<str> = Option.None
+    let plus: u64 = std.bytes.find(std.bytes.of_str(browser_part.clone()), 0u64, browser_part.len(), "+")
+    if plus < browser_part.len() {
+        let raw_keyring: str = browser_part[plus + 1u64..browser_part.len()].trim()
+        if raw_keyring.len() == 0u64 {
+            return .Err(invalid)
+        }
+        keyring = .Some(std.text.ascii_upper_str(raw_keyring.clone()))
+        name_part = browser_part[0u64..plus].trim()
+    }
+    let browser: str = std.text.ascii_lower_str(name_part.clone())
+    if browser.len() == 0u64 {
+        return .Err(invalid)
+    }
+    if !is_supported_browser(browser.clone()) {
+        return .Err("unsupported browser specified for cookies: \"${browser}\". Supported browsers are: brave, chrome, chromium, edge, firefox, opera, safari, vivaldi, whale")
+    }
+    match keyring.clone() {
+        .Some(k) => {
+            if !is_supported_keyring(k.clone()) {
+                return .Err("unsupported keyring specified for cookies: \"${k}\". Supported keyrings are: BASICTEXT, GNOMEKEYRING, KWALLET, KWALLET5, KWALLET6")
+            }
+        },
+        .None => {},
+    }
+    .Ok(CookiesFromBrowserSpec { browser: browser, keyring: keyring, profile: profile, container: container })
+}
+
+/// Candidate Safari binarycookies paths: the given profile path, or the two
+/// default macOS locations under `home`.
+pub fn safari_cookie_paths(profile: Option<str>, home: str) -> Vec<str> {
+    match profile {
+        .Some(p) => [p.clone()].to_vec(),
+        .None => [
+            "${home}/Library/Cookies/Cookies.binarycookies",
+            "${home}/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+        ].to_vec(),
+    }
+}
+
 pub fn safari_cookie_parse(raw: Vec<u8>) -> Vec<Cookie> {
     let out: Vec<Cookie> = []
     if raw.len() < 12 {

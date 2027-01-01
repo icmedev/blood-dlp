@@ -65,7 +65,7 @@ $ blood-dlp -f 'bestvideo[height<=720]+bestaudio/best' --print format_id \
   `--write-thumbnail`/`--write-all-thumbnails`, `--write-description`, `--write-comments`
   (info JSON only), `--download-archive`, `--match-filters`, `--download-sections`,
   `--limit-rate`, `--dateafter`/`--datebefore`/`--date`, `--max-downloads` (exits 101).
-- **Resource governor.** `--max-cpu-percent` (default 50) and `--max-ram-mb` (default 512) cap the
+- **Resource governor.** `--max-cpu-percent` (default 100) and `--max-ram-mb` (default 512) cap the
   engine's own CPU and memory budget, including how many `-N` fragment workers may run.
 
 ## Benchmarks
@@ -112,11 +112,13 @@ and report medians. Every row produced identical stdout or an identical file sha
 
 | Case | Wall time | Speedup | Peak RSS |
 |---|---:|---:|---:|
-| blood-dlp `-N 1` | 993.8 ms | 1.00× | 7.5 MiB |
-| blood-dlp `-N 2` | 510.1 ms | 1.95× | 8.1 MiB |
-| blood-dlp `-N 4` | 270.1 ms | **3.68×** | 8.7 MiB |
-| blood-dlp `-N 8` (governor clamps to 2 workers at default 50%) | 510.5 ms | 1.95× | 8.1 MiB |
-| yt-dlp `-N 1` and `-N 8` | 4,873 ms and 2,584 ms | 1.00× and 1.89× | 79.3 MiB |
+| blood-dlp `-N 1` | 1035.4 ms | 1.00× | 13.0 MiB |
+| blood-dlp `-N 2` | 529.5 ms | 1.96× | 13.8 MiB |
+| blood-dlp `-N 4` | 281.7 ms | 3.68× | 15.2 MiB |
+| blood-dlp `-N 8` (`--max-cpu-percent 200`) | 158.9 ms | **6.52×** | 15.8 MiB |
+| blood-dlp `-N 8` (governor clamps to 4 workers at default 100%) | 276.2 ms | 3.75× | 14.5 MiB |
+| yt-dlp `-N 1` | 4,272.8 ms | 1.00× | 79.3 MiB |
+| yt-dlp `-N 8` | 4,241.6 ms | 1.01× | 79.4 MiB |
 
 ### Large playlists and large info-json
 
@@ -125,8 +127,8 @@ and report medians. Every row produced identical stdout or an identical file sha
 | 500-entry playlist `--dump-single-json` | 161 ms / 31.7 MiB | 6.72 s / 79.3 MiB | **41.8× faster** |
 | 500-format video `--dump-json` | 94 ms / 27.1 MiB | 3.63 s / 79.2 MiB | **38.7× faster** |
 
-> CLI numbers were measured on the release binary. Download, memory and concurrency numbers
-> were measured on the release build; playlist numbers were measured on the current build at
+> CLI numbers were measured on the release binary. Download and memory numbers were measured
+> on the release build; playlist and concurrency numbers were measured on the current build at
 > HEAD. Full tables and method notes are in [`tools/bench_*_results.md`](tools/).
 
 ## Contents

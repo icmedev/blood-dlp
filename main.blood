@@ -1175,7 +1175,6 @@ priv fn print_formats_table(info: Info, quiet: bool) needs { std.sys.Stdio } {
 
 priv fn emit_video_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
     let is_url_result: bool = ytdl_info_s_or(info, "_type", "video") == "url"
-    let print_info: Info = info.clone()
     let prints: Vec<str> = []
     let has_forceprint: bool = options.forceprint.len() > 0u64
     if has_forceprint {
@@ -1193,60 +1192,73 @@ priv fn emit_video_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Resu
         }
     }
     let needs_filename: bool = prints.len() > 0u64 || options.get_filename || options.dumpjson || options.forcejson
-    if needs_filename && (!print_info.contains("filename") || print_info.get("filename") is .Some(Json.Null)) {
+    let fname_opt: Option<str> = match info.get_view("filename") {
+        .Some(Json.Str { v }) => .Some(v.clone()),
+        _ => Option.None,
+    }
+    let have_fname: bool = fname_opt.is_some()
+    if needs_filename && !have_fname {
         let fname_res: Result<str, DlpError> = try {
-            .Ok(ydl.prepare_filename(print_info)?)
+            .Ok(ydl.prepare_filename(info)?)
         } catch {
             DlpError { kind: _, msg } => .Err(DlpError.make(.Io, msg)),
         }
         match fname_res {
-            .Ok(fname) => print_info.set("filename", Json.str(fname)),
+            .Ok(fname) => fname_opt = .Some(fname),
             .Err(_) => {},
         }
     }
-    for tmpl in prints {
-        let rendered: Result<str, DlpError> = try {
-            .Ok(ydl.render_print(tmpl.clone(), print_info)?)
-        } catch {
-            DlpError { kind: _, msg } => .Err(DlpError.make(.Usage, msg)),
+    if prints.len() > 0u64 {
+        let print_info: Info = info.clone()
+        match fname_opt {
+            .Some(fname) => print_info.set("filename", Json.str(fname)),
+            .None => (),
         }
-        match rendered {
-            .Ok(line) => print_out(line),
-            .Err(err) => {
-                print_err("ERROR: ${err.msg}")
-                return .Err(err.msg)
-            },
+        for tmpl in prints {
+            let rendered: Result<str, DlpError> = try {
+                .Ok(ydl.render_print(tmpl.clone(), print_info)?)
+            } catch {
+                DlpError { kind: _, msg } => .Err(DlpError.make(.Usage, msg)),
+            }
+            match rendered {
+                .Ok(line) => print_out(line),
+                .Err(err) => {
+                    print_err("ERROR: ${err.msg}")
+                    return .Err(err.msg)
+                },
+            }
         }
     }
     if options.get_title {
-        print_optional_field(print_info, "title")
+        print_optional_field(info, "title")
     }
     if options.get_id {
-        print_optional_field(print_info, "id")
+        print_optional_field(info, "id")
     }
     if options.get_url {
-        print_optional_field(print_info, "url")
+        print_optional_field(info, "url")
     }
     if options.get_thumbnail {
-        print_optional_field(print_info, "thumbnail")
+        print_optional_field(info, "thumbnail")
     }
     if options.get_description {
-        print_optional_field(print_info, "description")
+        print_optional_field(info, "description")
     }
     if options.get_filename {
-        print_optional_field(print_info, "filename")
+        match fname_opt {
+            .Some(fname) => print_out(fname),
+            .None => (),
+        }
     }
     if options.get_duration {
-        match print_info.get("duration") {
-            .Some(v) => match v {
-                Json.Null => (),
-                _ => {
-                    let d: Option<f64> = v.as_f64()
-                    match d {
-                        .Some(secs) => print_out(ytdl_format_seconds(secs)),
-                        .None => (),
-                    }
-                },
+        match info.get_view("duration") {
+            .Some(Json.Null) => (),
+            .Some(v) => {
+                let d: Option<f64> = v.as_f64()
+                match d {
+                    .Some(secs) => print_out(ytdl_format_seconds(secs)),
+                    .None => (),
+                }
             },
             .None => (),
         }
@@ -1255,13 +1267,10 @@ priv fn emit_video_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Resu
         let out_info: Info = info.clone()
         let _ = out_info.remove("requested_downloads")
         if !is_url_result && !out_info.contains("_filename") {
-            match print_info.get("filename") {
-                .Some(v) => match v {
-                    Json.Str { v: fname } => {
-                        out_info.set("_filename", Json.str(fname.clone()))
-                        out_info.set("filename", Json.str(fname.clone()))
-                    },
-                    _ => {},
+            match fname_opt {
+                .Some(fname) => {
+                    out_info.set("_filename", Json.str(fname.clone()))
+                    out_info.set("filename", Json.str(fname))
                 },
                 .None => {},
             }
@@ -1274,22 +1283,62 @@ priv fn emit_video_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Resu
 priv fn emit_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
     let t: str = ytdl_info_s_or(info, "_type", "video")
     if t == "playlist" || t == "multi_video" {
-        let entries: Vec<Json> = match info.get("entries") {
-            .Some(Json.List { items }) => items,
-            _ => [],
+        let per_entry: bool = options.dumpjson || options.forcejson || options.get_title || options.get_id || options.get_url || options.get_thumbnail || options.get_description || options.get_filename || options.get_duration || options.print_specs.len() > 0u64
+        let need_entries: bool = per_entry || {
+            let nested: bool = false
+            for entry in options.forceprint.clone() {
+                let when: str = entry.0.clone()
+                if when == "video" || when == "pre_process" || when == "after_filter" || when == "before_dl" {
+                    nested = true
+                }
+            }
+            nested
         }
-        for e in entries {
-            match e {
-                Json.Object { .. } => {
-                    let eo: Info = e.as_object() ?? Info.new()
-                    let et: str = ytdl_info_s_or(eo, "_type", "video")
-                    if et == "playlist" || et == "multi_video" {
-                        emit_outputs(ydl, options, eo)?;
-                    } else {
-                        emit_video_outputs(ydl, options, eo)?;
+        let need_entries2: bool = need_entries || {
+            let nested: bool = false
+            match info.get_view("entries") {
+                .Some(Json.List { items }) => {
+                    for i in 0..items.len() {
+                        match items[i] {
+                            Json.Object { keys, values } => {
+                                for ki in 0..keys.len() {
+                                    if keys[ki] == "_type" {
+                                        match values[ki] {
+                                            Json.Str { v } => if v == "playlist" || v == "multi_video" {
+                                                nested = true
+                                            },
+                                            _ => (),
+                                        }
+                                    }
+                                }
+                            },
+                            _ => (),
+                        }
                     }
                 },
-                _ => {},
+                _ => (),
+            }
+            nested
+        }
+        if need_entries2 {
+            match info.get_view("entries") {
+                .Some(Json.List { items }) => {
+                    for i in 0..items.len() {
+                        match items[i] {
+                            Json.Object { .. } => {
+                                let eo: Info = items[i].as_object() ?? Info.new()
+                                let et: str = ytdl_info_s_or(eo, "_type", "video")
+                                if et == "playlist" || et == "multi_video" {
+                                    emit_outputs(ydl, options, eo)?;
+                                } else {
+                                    emit_video_outputs(ydl, options, eo)?;
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                },
+                _ => (),
             }
         }
         let playlist_prints: Vec<str> = []

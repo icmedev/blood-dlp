@@ -61,8 +61,8 @@ pub fn Json.is_null(value: Json) -> bool {
 }
 
 pub fn Json.as_str(value: Json) -> Option<str> {
-    match value.clone() {
-        Json.Str { v } => .Some(v),
+    match value {
+        Json.Str { v } => .Some(v.clone()),
         _ => .None,
     }
 }
@@ -75,7 +75,7 @@ pub fn Json.as_bool(value: Json) -> Option<bool> {
 }
 
 pub fn Json.as_i64(value: Json) -> Option<i64> {
-    match value.clone() {
+    match value {
         Json.Num { text, is_int } => {
             if is_int {
                 try { Option.Some(std.num.parse_i64(text)?) } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None }
@@ -88,7 +88,7 @@ pub fn Json.as_i64(value: Json) -> Option<i64> {
 }
 
 pub fn Json.as_f64(value: Json) -> Option<f64> {
-    match value.clone() {
+    match value {
         Json.Num { text, .. } => {
             if text == "NaN" {
                 return .Some(std.f64.NAN)
@@ -109,22 +109,38 @@ pub fn Json.as_f64(value: Json) -> Option<f64> {
 }
 
 pub fn Json.as_list(value: Json) -> Option<Vec<Json>> {
-    match value.clone() {
-        Json.List { items } => .Some(items),
+    match value {
+        Json.List { items } => .Some(items.view_of().to_vec()),
         _ => .None,
     }
 }
 
 pub fn Json.as_object(value: Json) -> Option<Info> {
-    match value.clone() {
+    match value {
         Json.Object { keys, values } => {
             let info: Info = Info.new()
             for i in 0..keys.len() {
-                info.set(keys[i].clone(), values[i].clone())
+                info.set_owned(keys[i].clone(), values[i].clone())
             }
             .Some(info)
         },
         _ => .None,
+    }
+}
+
+pub fn Json.as_info_list(value: Json) -> Option<Vec<Info>> {
+    match value {
+        Json.List { items } => {
+            let out: Vec<Info> = []
+            for i in 0..items.len() {
+                match items[i].as_object() {
+                    .Some(o) => out.push(o),
+                    .None => (),
+                }
+            }
+            .Some(out)
+        },
+        _ => Option.None,
     }
 }
 
@@ -268,6 +284,14 @@ pub fn Info.remove(mut info: Info, key: str) -> Option<Json> {
 
 pub fn Info.keys(info: Info) -> Vec<str> {
     info.keys.clone()
+}
+
+pub fn Info.keys_view(info: Info) -> [str] {
+    info.keys.view_of()
+}
+
+pub fn Info.values_view(info: Info) -> [Json] {
+    info.values.view_of()
 }
 
 pub fn Info.entries(info: Info) -> Vec<(str, Json)> {

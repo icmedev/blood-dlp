@@ -112,23 +112,23 @@ pub fn ytdl_info_eq(a: Info, b: Info) -> bool {
 }
 
 pub fn ytdl_info_s(info: Info, key: str) -> Option<str> {
-    match info.get(key) {
-        .Some(Json.Str { v }) => .Some(v),
+    match info.get_view(key) {
+        .Some(Json.Str { v }) => .Some(v.clone()),
         _ => Option.None,
     }
 }
 
 pub fn ytdl_info_b(info: Info, key: str) -> Option<bool> {
-    match info.get(key) {
+    match info.get_view(key) {
         .Some(Json.Bool { v }) => .Some(v),
         _ => Option.None,
     }
 }
 
 pub fn ytdl_info_i(info: Info, key: str) -> Option<i64> {
-    match info.get(key) {
+    match info.get_view(key) {
         .Some(Json.Num { text, .. }) => {
-            let n: Option<i64> = ytdl_parse_i64(text.clone())
+            let n: Option<i64> = ytdl_parse_i64(text)
             match n {
                 .Some(x) => .Some(x),
                 .None => match ytdl_parse_f64(text) {
@@ -142,25 +142,25 @@ pub fn ytdl_info_i(info: Info, key: str) -> Option<i64> {
 }
 
 pub fn ytdl_info_f(info: Info, key: str) -> Option<f64> {
-    match info.get(key) {
+    match info.get_view(key) {
         .Some(Json.Num { text, .. }) => ytdl_parse_f64(text),
         _ => Option.None,
     }
 }
 
 pub fn ytdl_info_l(info: Info, key: str) -> Option<Vec<Json>> {
-    match info.get(key) {
-        .Some(Json.List { items }) => .Some(items),
+    match info.get_view(key) {
+        .Some(Json.List { items }) => .Some(items.view_of().to_vec()),
         _ => Option.None,
     }
 }
 
 pub fn ytdl_info_o(info: Info, key: str) -> Option<Info> {
-    match info.get(key) {
+    match info.get_view(key) {
         .Some(Json.Object { keys, values }) => {
             let out: Info = Info.new()
             for i in 0..keys.len() {
-                out.set(keys[i].clone(), values[i].clone())
+                out.set_owned(keys[i].clone(), values[i].clone())
             }
             .Some(out)
         },
@@ -198,13 +198,26 @@ pub fn ytdl_info_f_or(info: Info, key: str, default: f64) -> f64 {
 
 pub fn ytdl_info_merge_missing(dst: Info, src: Info) -> Info {
     let out: Info = dst.clone()
-    let entries: Vec<(str, Json)> = src.entries()
-    for e in entries {
-        if !out.contains(e.0.clone()) {
-            out.set(e.0.clone(), e.1.clone())
+    ytdl_info_merge_missing_in_place(mut out, src)
+    out
+}
+
+pub fn ytdl_info_merge_missing_in_place(mut dst: Info, src: Info) {
+    let keys: [str] = src.keys_view()
+    let values: [Json] = src.values_view()
+    for i in 0..keys.len() {
+        if !dst.contains(keys[i]) {
+            dst.set_owned(keys[i].clone(), values[i].clone())
         }
     }
-    out
+}
+
+pub fn ytdl_info_merge_in_place(mut dst: Info, src: Info) {
+    let keys: [str] = src.keys_view()
+    let values: [Json] = src.values_view()
+    for i in 0..keys.len() {
+        dst.set_owned(keys[i].clone(), values[i].clone())
+    }
 }
 
 pub fn ytdl_info_merge(dst: Info, src: Info) -> Info {
@@ -321,16 +334,38 @@ priv fn ytdl_jparse_hex4(text: str, at: u64) -> u32 fails { DlpError } {
 }
 
 priv fn ytdl_jparse_string(text: str, start: u64) -> (str, u64) fails { DlpError } {
+    let src: [u8] = text
+    let scan: u64 = start
+    while scan < src.len {
+        let b: u8 = src[scan]
+        if b == 34u8 {
+            return (ytdl_own(text[start..scan]), scan + 1u64)
+        }
+        if b == 92u8 {
+            break
+        }
+        scan += 1u64
+    }
+    if scan >= src.len {
+        fail DlpError.make(.Json, "unterminated string")
+    }
     let out: Vec<u8> = []
     let p: u64 = start
-    while p < text.len {
-        let b: u8 = text.byte(p)
+    let run: u64 = start
+    while p < src.len {
+        let b: u8 = src[p]
         if b == 34u8 {
+            if p > run {
+                out.push_bytes(src[run..p])
+            }
             let s: str = std.text.from_utf8(out) ?? ""
             return (s, p + 1u64)
         }
         if b == 92u8 {
-            if p + 1u64 >= text.len {
+            if p > run {
+                out.push_bytes(src[run..p])
+            }
+            if p + 1u64 >= src.len {
                 fail DlpError.make(.Json, "truncated escape")
             }
             let e: u8 = text.byte(p + 1u64)
@@ -375,10 +410,10 @@ priv fn ytdl_jparse_string(text: str, start: u64) -> (str, u64) fails { DlpError
             } else {
                 fail DlpError.make(.Json, "bad escape")
             }
-        } else {
-            out.push(b)
-            p += 1u64
+            run = p
+            continue
         }
+        p += 1u64
     }
     fail DlpError.make(.Json, "unterminated string")
 }
@@ -408,7 +443,7 @@ priv fn ytdl_jparse_number(text: str, start: u64) -> (Json, u64) fails { DlpErro
     if raw.len() == 0 {
         fail DlpError.make(.Json, "bad number")
     }
-    let parsed: Option<f64> = ytdl_parse_f64(raw.clone())
+    let parsed: Option<f64> = ytdl_parse_f64(raw)
     if parsed is .None {
         fail DlpError.make(.Json, "bad number $raw")
     }
@@ -519,29 +554,50 @@ pub fn ytdl_info_from_json_object(v: Json) -> Option<Info> {
 
 // ---------- JSON dumping (Python json.dumps defaults) ----------
 
-pub fn ytdl_dumps_json_str(s: str, ensure_ascii: bool) -> str {
-    let out: str = "\""
-    for c in s.chars() {
-        let cp: u32 = c
-        let n: u64 = cp.to_u64()
-        if n == 34u64 {
+priv fn ytdl_dumps_json_str_into(mut out: str, s: str, ensure_ascii: bool) {
+    out.push("\"")
+    let src: [u8] = s
+    let i: u64 = 0u64
+    let run: u64 = 0u64
+    while i < src.len {
+        let b: u8 = src[i]
+        let escape: bool = b == 34u8 || b == 92u8 || b < 32u8 || (ensure_ascii && b >= 128u8)
+        if !escape {
+            i += 1u64
+            continue
+        }
+        if i > run {
+            out.push(s[run..i])
+        }
+        if b == 34u8 {
             out.push("\\\"")
-        } else if n == 92u64 {
+            i += 1u64
+        } else if b == 92u8 {
             out.push("\\\\")
-        } else if n == 8u64 {
+            i += 1u64
+        } else if b == 8u8 {
             out.push("\\b")
-        } else if n == 12u64 {
+            i += 1u64
+        } else if b == 12u8 {
             out.push("\\f")
-        } else if n == 10u64 {
+            i += 1u64
+        } else if b == 10u8 {
             out.push("\\n")
-        } else if n == 13u64 {
+            i += 1u64
+        } else if b == 13u8 {
             out.push("\\r")
-        } else if n == 9u64 {
+            i += 1u64
+        } else if b == 9u8 {
             out.push("\\t")
-        } else if n < 32u64 {
+            i += 1u64
+        } else if b < 32u8 {
             out.push("\\u")
-            std.text.push_hex_u64(mut out, n, 4u64)
-        } else if ensure_ascii && n >= 128u64 {
+            std.text.push_hex_u64(mut out, b.to_u64(), 4u64)
+            i += 1u64
+        } else {
+            let d = std.text.decode_char(s, i)
+            let cp: u32 = d.c
+            let n: u64 = cp.to_u64()
             if n < 65536u64 {
                 out.push("\\u")
                 std.text.push_hex_u64(mut out, n, 4u64)
@@ -554,37 +610,126 @@ pub fn ytdl_dumps_json_str(s: str, ensure_ascii: bool) -> str {
                 out.push("\\u")
                 std.text.push_hex_u64(mut out, lo, 4u64)
             }
-        } else {
-            std.text.push_scalar(mut out, cp)
+            i += d.len
         }
+        run = i
+    }
+    if run < src.len {
+        out.push(s[run..src.len])
     }
     out.push("\"")
+}
+
+pub fn ytdl_dumps_json_str(s: str, ensure_ascii: bool) -> str {
+    let out: str = ""
+    ytdl_dumps_json_str_into(mut out, s, ensure_ascii)
     out
 }
 
-pub fn ytdl_dumps_json(v: Json, ensure_ascii: bool) -> str {
-    match v.clone() {
-        Json.Null => "null",
-        Json.Bool { v } => if v { "true" } else { "false" },
-        Json.Num { text, .. } => text.clone(),
-        Json.Str { v } => ytdl_dumps_json_str(v, ensure_ascii),
+priv fn ytdl_dumps_json_into(mut out: str, v: Json, ensure_ascii: bool) {
+    match v {
+        Json.Null => out.push("null"),
+        Json.Bool { v: b } => out.push(if b { "true" } else { "false" }),
+        Json.Num { text, .. } => out.push(text),
+        Json.Str { v: sv } => ytdl_dumps_json_str_into(mut out, sv, ensure_ascii),
         Json.List { items } => {
-            let parts: Vec<str> = []
-            for item in move items {
-                parts.push(ytdl_dumps_json(item, ensure_ascii))
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0u64 {
+                    out.push(", ")
+                }
+                ytdl_dumps_json_into(mut out, items[i], ensure_ascii)
             }
-            "[${std.text.join(parts, ", ")}]"
+            out.push("]")
         },
         Json.Object { keys, values } => {
-            let parts: Vec<str> = []
+            out.push("{")
             for i in 0..keys.len() {
-                let k: str = ytdl_dumps_json_str(keys[i], ensure_ascii)
-                let val: str = ytdl_dumps_json(values[i].clone(), ensure_ascii)
-                parts.push("$k: $val")
+                if i > 0u64 {
+                    out.push(", ")
+                }
+                ytdl_dumps_json_str_into(mut out, keys[i], ensure_ascii)
+                out.push(": ")
+                ytdl_dumps_json_into(mut out, values[i], ensure_ascii)
             }
-            "{${std.text.join(parts, ", ")}}"
+            out.push("}")
         },
     }
+}
+
+pub fn ytdl_dumps_json(v: Json, ensure_ascii: bool) -> str {
+    let out: str = ""
+    ytdl_dumps_json_into(mut out, v, ensure_ascii)
+    out
+}
+
+pub fn ytdl_dumps_info_into(mut out: str, info: Info, ensure_ascii: bool) {
+    out.push("{")
+    let keys: [str] = info.keys_view()
+    let values: [Json] = info.values_view()
+    for i in 0..keys.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        ytdl_dumps_json_str_into(mut out, keys[i], ensure_ascii)
+        out.push(": ")
+        ytdl_dumps_json_into(mut out, values[i], ensure_ascii)
+    }
+    out.push("}")
+}
+
+pub fn ytdl_dumps_info(info: Info, ensure_ascii: bool) -> str {
+    let out: str = ""
+    ytdl_dumps_info_into(mut out, info, ensure_ascii)
+    out
+}
+
+pub fn ytdl_dumps_info_sanitized(info: Info, ensure_ascii: bool) -> str needs { std.sys.Clock } {
+    let out: str = ""
+    out.push("{")
+    let keys: [str] = info.keys_view()
+    let values: [Json] = info.values_view()
+    let count: u64 = 0u64
+    for i in 0..keys.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        ytdl_dumps_json_str_into(mut out, keys[i], ensure_ascii)
+        out.push(": ")
+        ytdl_dumps_json_into(mut out, values[i], ensure_ascii)
+        count += 1u64
+    }
+    if !info.contains("epoch") {
+        if count > 0u64 {
+            out.push(", ")
+        }
+        out.push("\"epoch\": ")
+        let ns: i64 = std.time.wall_ns()
+        std.text.push_i64(mut out, ns / 1_000_000_000i64)
+        count += 1u64
+    }
+    if !info.contains("_type") {
+        if count > 0u64 {
+            out.push(", ")
+        }
+        out.push("\"_type\": \"video\"")
+        count += 1u64
+    }
+    if !info.contains("_version") {
+        if count > 0u64 {
+            out.push(", ")
+        }
+        out.push("\"_version\": ")
+        let ver: Info = Info.new()
+        ver.set("version", Json.str(YTDL_VERSION))
+        ver.set("current_git_head", Json.Null)
+        ver.set("release_git_head", Json.str(""))
+        ver.set("repository", Json.str("yt-dlp/yt-dlp"))
+        ytdl_dumps_json_into(mut out, ver.to_json(), ensure_ascii)
+        count += 1u64
+    }
+    out.push("}")
+    out
 }
 
 // ---------- parsing helpers used by filters / format preprocessing ----------
@@ -1544,10 +1689,13 @@ priv fn ytdl_cookie_path_match(req_path: str, cookie_path: str) -> bool {
 }
 
 pub fn YdlCookieJar.get_cookies_for_url(jar: YdlCookieJar, url: str) -> Vec<YdlCookie> {
+    let out: Vec<YdlCookie> = []
+    if jar.cookies.len() == 0 {
+        return out
+    }
     let host: str = ytdl_url_host(url)
     let path: str = ytdl_url_path(url)
     let https: bool = ytdl_url_is_https(url)
-    let out: Vec<YdlCookie> = []
     for c in jar.cookies {
         if !ytdl_cookie_domain_match(host, c.domain) {
             continue
@@ -1579,6 +1727,9 @@ pub fn YdlCookieJar.get_cookie_header(jar: YdlCookieJar, url: str) -> Option<str
 }
 
 pub fn YdlCookieJar.cookie_summary(jar: YdlCookieJar, url: str) -> Option<str> {
+    if jar.cookies.len() == 0 {
+        return Option.None
+    }
     let cs: Vec<YdlCookie> = jar.get_cookies_for_url(url)
     if cs.len() == 0 {
         return Option.None
@@ -1887,6 +2038,7 @@ pub struct YoutubeDL {
     pub num_videos: u64 = 0,
     pub deprecated_is_error: bool = false,
     pub verbose: bool = false,
+    pub fmt_cache: FormatSelectCache = FormatSelectCache.new(),
 }
 
 pub fn YoutubeDL.new(options: Options) -> YoutubeDL {
@@ -1978,54 +2130,55 @@ pub fn YoutubeDL.sanitize_info(ydl: YoutubeDL, info: Info) -> Info needs { std.s
 
 pub fn YoutubeDL.dump_json(ydl: YoutubeDL, info: Info) -> str needs { std.sys.Clock } {
     let _ = ydl
-    ytdl_dumps_json(ytdl_sanitize_info(info, false).to_json(), true)
+    ytdl_dumps_info_sanitized(info, true)
 }
 
 pub fn YoutubeDL.load_info_json(ydl: YoutubeDL, path: str) -> Info needs { std.sys.Fs } fails { DlpError, std.sys.IoError, std.Malformed } {
     let _ = ydl
     let text: str = std.sys.Fs.read_text(path)?
     let json: Json = ytdl_json_parse(text)?
-    match json {
-        Json.Object { keys, values } => {
-            let info: Info = Info.new()
-            for i in 0..keys.len() {
-                info.set(keys[i].clone(), values[i].clone())
-            }
-            info
-        },
-        _ => fail DlpError.make(.Json, "info json must be an object"),
+    match json.as_object() {
+        .Some(info) => info,
+        .None => fail DlpError.make(.Json, "info json must be an object"),
     }
 }
 
 // ---------- sanitize_info ----------
 
 pub fn ytdl_sanitize_value(v: Json, remove_private_keys: bool) -> Json needs { std.sys.Clock } {
-    match v.clone() {
+    match v {
+        Json.Null => Json.Null,
+        Json.Bool { v: b } => Json.Bool { v: b },
+        Json.Num { text, is_int } => Json.Num { text: text.clone(), is_int: is_int },
+        Json.Str { v: sv } => Json.Str { v: sv.clone() },
+        Json.List { items } => {
+            let out: Vec<Json> = []
+            for i in 0..items.len() {
+                out.push(ytdl_sanitize_value(items[i], remove_private_keys))
+            }
+            Json.List { items: out }
+        },
         Json.Object { keys, values } => {
             let out_keys: Vec<str> = []
             let out_values: Vec<Json> = []
             for i in 0..keys.len() {
-                let k: str = keys[i].clone()
+                let k: str = keys[i]
+                let is_null: bool = match values[i] {
+                    Json.Null => true,
+                    _ => false,
+                }
                 let reject: bool = if remove_private_keys {
-                    (values[i].clone() is Json.Null) || k.starts_with("__") || ytdl_sanitize_reject_key(k.clone())
+                    is_null || k.starts_with("__") || ytdl_sanitize_reject_key(k)
                 } else {
                     false
                 }
                 if !reject {
-                    out_keys.push(k)
-                    out_values.push(ytdl_sanitize_value(values[i].clone(), remove_private_keys))
+                    out_keys.push(k.clone())
+                    out_values.push(ytdl_sanitize_value(values[i], remove_private_keys))
                 }
             }
             Json.Object { keys: out_keys, values: out_values }
         },
-        Json.List { items } => {
-            let out: Vec<Json> = []
-            for item in items {
-                out.push(ytdl_sanitize_value(item, remove_private_keys))
-            }
-            Json.List { items: out }
-        },
-        other => other,
     }
 }
 
@@ -2036,36 +2189,55 @@ priv fn ytdl_sanitize_reject_key(k: str) -> bool {
 }
 
 pub fn ytdl_sanitize_info(info: Info, remove_private_keys: bool) -> Info needs { std.sys.Clock } {
-    let copy: Info = info.clone()
-    if !copy.contains("epoch") {
+    if !remove_private_keys {
+        let copy: Info = info.clone()
+        if !copy.contains("epoch") {
+            let ns: i64 = std.time.wall_ns()
+            copy.set("epoch", Json.int(ns / 1_000_000_000i64))
+        }
+        if !copy.contains("_type") {
+            copy.set("_type", Json.str("video"))
+        }
+        if !copy.contains("_version") {
+            let ver: Info = Info.new()
+            ver.set("version", Json.str(YTDL_VERSION))
+            ver.set("current_git_head", Json.Null)
+            ver.set("release_git_head", Json.str(""))
+            ver.set("repository", Json.str("yt-dlp/yt-dlp"))
+            copy.set("_version", ver.to_json())
+        }
+        return copy
+    }
+    let out: Info = Info.new()
+    let keys: [str] = info.keys_view()
+    let values: [Json] = info.values_view()
+    for i in 0..keys.len() {
+        let k: str = keys[i]
+        let is_null: bool = match values[i] {
+            Json.Null => true,
+            _ => false,
+        }
+        let reject: bool = is_null || k.starts_with("__") || ytdl_sanitize_reject_key(k)
+        if !reject {
+            out.set_owned(k.clone(), ytdl_sanitize_value(values[i], true))
+        }
+    }
+    if !info.contains("epoch") {
         let ns: i64 = std.time.wall_ns()
-        copy.set("epoch", Json.int(ns / 1_000_000_000i64))
+        out.set("epoch", Json.int(ns / 1_000_000_000i64))
     }
-    if !copy.contains("_type") {
-        copy.set("_type", Json.str("video"))
+    if !info.contains("_type") {
+        out.set("_type", Json.str("video"))
     }
-    if !copy.contains("_version") {
+    if !info.contains("_version") {
         let ver: Info = Info.new()
         ver.set("version", Json.str(YTDL_VERSION))
         ver.set("current_git_head", Json.Null)
         ver.set("release_git_head", Json.str(""))
         ver.set("repository", Json.str("yt-dlp/yt-dlp"))
-        copy.set("_version", ver.to_json())
+        out.set("_version", ytdl_sanitize_value(ver.to_json(), true))
     }
-    if !remove_private_keys {
-        return copy
-    }
-    let cleaned: Json = ytdl_sanitize_value(copy.to_json(), remove_private_keys)
-    match cleaned {
-        Json.Object { keys, values } => {
-            let out: Info = Info.new()
-            for i in 0..keys.len() {
-                out.set(keys[i].clone(), values[i].clone())
-            }
-            out
-        },
-        _ => copy,
-    }
+    out
 }
 
 pub fn YoutubeDL._write_info_json(mut ydl: YoutubeDL, label: str, ie_result: Info, infofn: str, overwrite: Option<bool>) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } {
@@ -2100,8 +2272,8 @@ pub fn YoutubeDL._write_info_json(mut ydl: YoutubeDL, label: str, ie_result: Inf
         .None => (),
     }
     let clean: bool = ytdl_info_b_or(ydl.params, "clean_infojson", true)
-    let clean_info: Info = ytdl_sanitize_info(ie_result.clone(), clean)
-    let text: str = ytdl_dumps_json(clean_info.to_json(), false)
+    let clean_info: Info = ytdl_sanitize_info(ie_result, clean)
+    let text: str = ytdl_dumps_info(clean_info, false)
     let ok: bool = try {
         std.sys.write_text(infofn.clone(), text.clone())?
         true
@@ -2220,35 +2392,29 @@ pub fn YoutubeDL.cookiejar_header(ydl: YoutubeDL, url: str) -> str {
 
 pub fn YoutubeDL.calc_headers(mut ydl: YoutubeDL, mut info: Info, load_cookies: bool) -> Info fails { DlpError } {
     let out: Info = Info.new()
-    let params_headers: Option<Info> = ytdl_info_o(ydl.params, "http_headers")
-    match params_headers {
-        .Some(h) => {
-            let entries: Vec<(str, Json)> = h.entries()
-            for e in entries {
-                out.set(e.0.clone(), e.1.clone())
+    match ydl.params.get_view("http_headers") {
+        .Some(Json.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                out.set_owned(keys[i].clone(), values[i].clone())
             }
         },
-        .None => (),
+        _ => (),
     }
-    match ytdl_info_o(info, "http_headers") {
-        .Some(h) => {
-            let entries: Vec<(str, Json)> = h.entries()
-            for e in entries {
-                out.set(e.0.clone(), e.1.clone())
+    match info.get_view("http_headers") {
+        .Some(Json.Object { keys, values }) => {
+            for i in 0..keys.len() {
+                out.set_owned(keys[i].clone(), values[i].clone())
             }
         },
-        .None => (),
+        _ => (),
     }
     let url: str = ytdl_info_s_or(info, "url", "")
     if load_cookies {
-        match ytdl_get_ci(out.clone(), "Cookie") {
+        match ytdl_get_ci(out, "Cookie") {
             .Some(c) => {
-                let ck: str = match c.clone() {
-                    Json.Str { v } => v,
-                    _ => "",
-                }
-                if ck.len() > 0 {
-                    ydl.load_cookies(.Some(ck), 2u8, url.clone())?
+                match c {
+                    Json.Str { v } => if v.len() > 0 { ydl.load_cookies(.Some(v), 2u8, url.clone())? },
+                    _ => (),
                 }
             },
             .None => (),
@@ -2263,7 +2429,7 @@ pub fn YoutubeDL.calc_headers(mut ydl: YoutubeDL, mut info: Info, load_cookies: 
         }
     }
     let out2: Info = ytdl_info_remove_ci(out, "Cookie")
-    match ydl.cookie_jar.cookie_summary(url.clone()) {
+    match ydl.cookie_jar.cookie_summary(url) {
         .Some(summary) => {
             info.set("cookies", Json.str(summary))
         },
@@ -2273,39 +2439,40 @@ pub fn YoutubeDL.calc_headers(mut ydl: YoutubeDL, mut info: Info, load_cookies: 
 }
 
 pub fn ytdl_get_ci(info: Info, name: str) -> Option<Json> {
-    let entries: Vec<(str, Json)> = info.entries()
-    for e in entries {
-        if e.0.eq_ignore_ascii_case(name) {
-            return .Some(e.1.clone())
+    let keys: [str] = info.keys_view()
+    let values: [Json] = info.values_view()
+    for i in 0..keys.len() {
+        if keys[i].eq_ignore_ascii_case(name) {
+            return .Some(values[i].clone())
         }
     }
     Option.None
 }
 
 pub fn ytdl_info_remove_ci(info_in: Info, name: str) -> Info {
-    let info: Info = info_in.clone()
-    let keys: Vec<str> = info.keys()
-    for k in keys {
-        if k.eq_ignore_ascii_case(name) {
-            let _ = info.remove(k.clone())
+    let out: Info = Info.new()
+    let keys: [str] = info_in.keys_view()
+    let values: [Json] = info_in.values_view()
+    for i in 0..keys.len() {
+        if !keys[i].eq_ignore_ascii_case(name) {
+            out.set_owned(keys[i].clone(), values[i].clone())
         }
     }
-    info
+    out
 }
 
 pub fn ytdl_info_headers_clean(info: Info) -> Option<Info> {
-    match ytdl_info_o(info, "http_headers") {
-        .Some(h) => {
+    match info.get_view("http_headers") {
+        .Some(Json.Object { keys, values }) => {
             let out: Info = Info.new()
-            let entries: Vec<(str, Json)> = h.entries()
-            for e in entries {
-                if !e.0.eq_ignore_ascii_case("Cookie") {
-                    out.set(e.0.clone(), e.1.clone())
+            for i in 0..keys.len() {
+                if !keys[i].eq_ignore_ascii_case("Cookie") {
+                    out.set_owned(keys[i].clone(), values[i].clone())
                 }
             }
             .Some(out)
         },
-        .None => Option.None,
+        _ => Option.None,
     }
 }
 
@@ -2313,6 +2480,11 @@ pub fn ytdl_info_headers_clean(info: Info) -> Option<Info> {
 
 pub fn ytdl_fill_common_fields(info_in: Info, final: bool) -> Info {
     let info: Info = info_in.clone()
+    ytdl_fill_common_fields_in_place(mut info, final)
+    info
+}
+
+pub fn ytdl_fill_common_fields_in_place(mut info: Info, final: bool) {
     if final {
         let title: Option<str> = ytdl_info_s(info, "title")
         match title {
@@ -2453,7 +2625,6 @@ pub fn ytdl_fill_common_fields(info_in: Info, final: bool) -> Info {
             info.set(old_key.clone(), Json.str(std.text.join(parts, ", ")))
         }
     }
-    info
 }
 
 pub fn YoutubeDL.fill_common_fields(ydl: YoutubeDL, info: Info) -> Info {
@@ -2888,6 +3059,11 @@ pub fn ytdl_round2(x: f64) -> f64 {
 
 pub fn ytdl_fill_sorting_fields(fmt_in: Info) -> Info {
     let fmt: Info = fmt_in.clone()
+    ytdl_fill_sorting_fields_in_place(mut fmt)
+    fmt
+}
+
+pub fn ytdl_fill_sorting_fields_in_place(mut fmt: Info) {
     if !fmt.contains("protocol") {
         let url: str = ytdl_info_s_or(fmt, "url", "")
         let low: str = std.text.ascii_lower_str(url.clone())
@@ -2977,7 +3153,6 @@ pub fn ytdl_fill_sorting_fields(fmt_in: Info) -> Info {
     if ac_ok && fmt.contains("language_preference") {
         // keep
     }
-    fmt
 }
 
 pub fn ytdl_num_f64_json(v: f64) -> Json {
@@ -3499,7 +3674,11 @@ pub fn YoutubeDL.match_entry(ydl: YoutubeDL, info: Info, incomplete_kind: u8, si
 // ---------- format preprocessing + process_video_result ----------
 
 pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, download: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
-    let info: Info = info_in.clone()
+    ydl.process_video_result_owned(info_in.clone(), download)?
+}
+
+pub fn YoutubeDL.process_video_result_owned(mut ydl: YoutubeDL, move info_in: Info, download: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { DlpError } {
+    let info: Info = info_in
     let _type: str = ytdl_info_s_or(info, "_type", "video")
     if _type != "video" {
         fail DlpError.make(.Extractor, "Only video result can be processed here")
@@ -3523,7 +3702,7 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
         info.set("playlist_index", Json.Null)
     }
     // thumbnails
-    info = ytdl_sanitize_thumbnails(info)
+    ytdl_sanitize_thumbnails_in_place(mut info)
     match ytdl_info_s(info, "thumbnail") {
         .Some(t) => {
             if t.len() > 0 {
@@ -3563,7 +3742,7 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
             .None => (),
         }
     }
-    info = ytdl_fill_common_fields(info, true)
+    ytdl_fill_common_fields_in_place(mut info, true)
     // subtitles normalize
     for cc_kind in ["subtitles", "automatic_captions"] {
         match ytdl_info_o(info, cc_kind.clone()) {
@@ -3574,15 +3753,14 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
                         .Some(Json.List { items }) => {
                             let out: Vec<Json> = []
                             for item in items {
-                                match item.clone().as_object() {
-                                    .Some(sf0) => {
-                                        let sf: Info = sf0.clone()
-                                        match ytdl_info_s(sf.clone(), "url") {
+                                match item.as_object() {
+                                    .Some(sf) => {
+                                        match ytdl_info_s(sf, "url") {
                                             .Some(u) => sf.set("url", Json.str(ytdl_sanitize_url(u))),
                                             .None => (),
                                         }
                                         if !sf.contains("ext") || sf.get("ext") is .Some(Json.Null) {
-                                            let u: str = ytdl_info_s_or(sf.clone(), "url", "")
+                                            let u: str = ytdl_info_s_or(sf, "url", "")
                                             sf.set("ext", Json.str(std.text.ascii_lower_str(ytdl_determine_ext(u))))
                                         }
                                         out.push(sf.to_json())
@@ -3611,26 +3789,17 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
     // formats
     let single_is_info: bool = false
     let formats: Vec<Info> = []
-    match info.get("formats") {
-        .Some(v) => match v.clone() {
-            Json.List { items } => {
-                for item in items {
-                    match item.as_object() {
-                        .Some(o) => formats.push(o),
-                        .None => (),
-                    }
+    match info.get_view("formats") {
+        .Some(Json.List { items }) => {
+            for i in 0..items.len() {
+                match items[i].as_object() {
+                    .Some(o) => formats.push(o),
+                    .None => (),
                 }
-            },
-            _ => {
-                // formats is null or not list
-                let has_url: bool = ytdl_info_s(info, "url") is .Some(_)
-                if has_url {
-                    formats.push(info.clone())
-                    single_is_info = true
-                }
-            },
+            }
         },
-        .None => {
+        _ => {
+            // formats is null or not list
             let has_url: bool = ytdl_info_s(info, "url") is .Some(_)
             if has_url {
                 formats.push(info.clone())
@@ -3640,8 +3809,8 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
     }
     // DRM
     let has_drm_val: bool = false
-    for f in formats.clone() {
-        match ytdl_info_b(f.clone(), "has_drm") {
+    for fi in 0..formats.len() {
+        match ytdl_info_b(formats[fi], "has_drm") {
             .Some(true) => has_drm_val = true,
             _ => (),
         }
@@ -3651,25 +3820,34 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
     } else {
         info.set("_has_drm", Json.Null)
     }
-    if !ytdl_info_b_or(ydl.params, "allow_unplayable_formats", false) {
+    if has_drm_val && !ytdl_info_b_or(ydl.params, "allow_unplayable_formats", false) {
         let filtered: Vec<Info> = []
-        for f in formats.clone() {
-            match ytdl_info_b(f.clone(), "has_drm") {
+        for fi in 0..formats.len() {
+            match ytdl_info_b(formats[fi], "has_drm") {
                 .Some(true) => (),
-                _ => filtered.push(f.clone()),
+                _ => filtered.push(formats[fi].clone()),
             }
         }
         formats = filtered
     }
     // wellformed
-    let wf: Vec<Info> = []
-    for f in formats.clone() {
-        match ytdl_info_s(f.clone(), "url") {
-            .Some(u) => if u.len() > 0 { wf.push(f.clone()) },
-            .None => (),
+    let all_wf: bool = true
+    for fi in 0..formats.len() {
+        match ytdl_info_s(formats[fi], "url") {
+            .Some(u) => if u.len() == 0 { all_wf = false },
+            .None => all_wf = false,
         }
     }
-    formats = wf
+    if !all_wf {
+        let wf: Vec<Info> = []
+        for fi in 0..formats.len() {
+            match ytdl_info_s(formats[fi], "url") {
+                .Some(u) => if u.len() > 0 { wf.push(formats[fi].clone()) },
+                .None => (),
+            }
+        }
+        formats = wf
+    }
     if formats.len() == 0 {
         if ytdl_info_b_or(ydl.params, "ignore_no_formats_error", false) {
             ydl.msgs.push("WARNING: No video formats found!")
@@ -3682,7 +3860,7 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
     // sanitize each format
     let info_duration: Option<f64> = ytdl_info_f(info, "duration")
     for fi in 0..formats.len() {
-        let fmt: Info = formats[fi].clone()
+        let fmt: Info = std.mem.replace(mut formats[fi], Info.new())
         // format_id string
         if fmt.contains("format_id") {
             match fmt.get("format_id") {
@@ -3690,7 +3868,7 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
                 _ => (),
             }
         }
-        fmt = ytdl_fill_sorting_fields(fmt)
+        ytdl_fill_sorting_fields_in_place(mut fmt)
         let ext: str = ytdl_info_s_or(fmt, "ext", "unknown_video")
         let vcodec: str = ytdl_info_s_or(fmt, "vcodec", "")
         if (ext == "aac" || ext == "opus" || ext == "mp3" || ext == "flac" || ext == "vorbis") && !fmt.contains("acodec") {
@@ -3727,14 +3905,13 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
         // headers + cookies (calc_headers only reads http_headers/url/cookies from the merged view)
         let view: Info = Info.new()
         for vk in ["http_headers", "url", "cookies"] {
-            match info.get_view(vk) {
-                .Some(vv) => view.set(vk, vv.to_owned()),
-                .None => (),
+            match fmt.get_view(vk) {
+                .Some(vv) => view.set_owned(vk, vv.to_owned()),
+                .None => match info.get_view(vk) {
+                    .Some(iv) => view.set_owned(vk, iv.to_owned()),
+                    .None => (),
+                },
             }
-        }
-        let entries: Vec<(str, Json)> = fmt.entries()
-        for e in entries {
-            view.set(e.0.clone(), e.1.clone())
         }
         let headers: Info = ydl.calc_headers(mut view, true)?
         fmt.set("http_headers", headers.to_json())
@@ -3742,11 +3919,10 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
         match ydl.cookie_jar.cookie_summary(view_url) {
             .Some(summary) => fmt.set("cookies", Json.str(summary)),
             .None => {
-                match view.get("cookies") {
-                    .Some(cv) => {
-                        if !(cv is Json.Null) {
-                            fmt.set("cookies", cv)
-                        }
+                match view.get_view("cookies") {
+                    .Some(cv) => match cv {
+                        Json.Null => (),
+                        _ => fmt.set_owned("cookies", cv.to_owned()),
                     },
                     .None => (),
                 }
@@ -3755,42 +3931,17 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
         formats[fi] = fmt
     }
     // clean info http_headers
-    match ytdl_info_o(info, "http_headers") {
-        .Some(_) => {
-            match ytdl_info_headers_clean(info) {
-                .Some(h) => info.set("http_headers", h.to_json()),
-                .None => (),
-            }
-        },
+    match ytdl_info_headers_clean(info) {
+        .Some(h) => info.set("http_headers", h.to_json()),
         .None => (),
     }
     let _ = info.remove("__x_forwarded_for_ip")
-    // sort (format_sort_info only reads formats and _format_sort_fields)
-    let sort_probe: Info = Info.new()
-    match info.get_view("_format_sort_fields") {
-        .Some(v) => sort_probe.set("_format_sort_fields", v.to_owned()),
-        .None => (),
-    }
-    sort_probe.set("formats", ytdl_info_list_json(formats.clone()))
-    let sorted_probe: Info = format_sort_info(sort_probe, FormatSelectOptions.from_params(ydl.params.clone()))
-    match sorted_probe.get("formats") {
-        .Some(Json.List { items }) => {
-            let sorted_formats: Vec<Info> = []
-            for item in items {
-                match item.as_object() {
-                    .Some(o) => sorted_formats.push(o),
-                    .None => (),
-                }
-            }
-            if sorted_formats.len() == formats.len() {
-                formats = sorted_formats
-            }
-        },
-        _ => (),
-    }
+    // sort (in-memory format sort with cached config)
+    let fopts: FormatSelectOptions = FormatSelectOptions.from_params(ydl.params)
+    formats = format_sort_formats_cached(formats, info, fopts, mut ydl.fmt_cache)
     // format ids
     for fi in 0..formats.len() {
-        let fmt: Info = formats[fi].clone()
+        let fmt: Info = std.mem.replace(mut formats[fi], Info.new())
         let id_opt: Option<str> = ytdl_info_s(fmt, "format_id")
         let missing: bool = true
         match id_opt {
@@ -3833,7 +3984,7 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
         let ambiguous: bool = group.len() > 1u64
         for gi in 0..group.len() {
             let fi: u64 = group[gi]
-            let fmt: Info = formats[fi].clone()
+            let fmt: Info = std.mem.replace(mut formats[fi], Info.new())
             if ambiguous {
                 fmt.set("format_id", Json.str("${id}-${gi}"))
             }
@@ -3889,18 +4040,14 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
     }
     ydl.num_videos += 1
     // select formats
-    let fopts: FormatSelectOptions = FormatSelectOptions.from_params(ydl.params)
     let sel_info: Info = Info.new()
     for sk in ["duration", "_format_sort_fields", "is_live"] {
         match info.get_view(sk) {
-            .Some(sv) => sel_info.set(sk, sv.to_owned()),
+            .Some(sv) => sel_info.set_owned(sk, sv.to_owned()),
             .None => (),
         }
     }
-    if formats.len() > 0u64 {
-        sel_info.set("formats", ytdl_info_list_json(formats))
-    }
-    let sel_res: Result<Vec<Info>, DlpError> = try select_formats(sel_info, fopts)
+    let sel_res: Result<Vec<Info>, DlpError> = try select_formats_prepared(formats, sel_info, fopts, mut ydl.fmt_cache)
     let selected: Vec<Info> = match sel_res {
         .Ok(v) => v,
         .Err(err) => {
@@ -3913,20 +4060,20 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
             }
         },
     }
-    let formats_to_download: Vec<Info> = selected.clone()
+    let formats_to_download: Vec<Info> = selected
     if formats_to_download.len() == 0 {
         formats_to_download.push(Info.new())
     }
     let best_format: Info = formats_to_download[formats_to_download.len() - 1u64].clone()
     let downloaded_formats: Vec<Info> = []
     if download {
-        for fmt in formats_to_download.clone() {
+        for fmt in move formats_to_download {
             let new_info: Info = info.clone()
             let _ = new_info.remove("__postprocessors")
             let _ = new_info.remove("__pending_error")
             let entries: Vec<(str, Json)> = fmt.entries()
-            for e in entries {
-                new_info.set(e.0.clone(), e.1.clone())
+            for e in move entries {
+                new_info.set_owned(e.0, e.1)
             }
             ydl.process_info(new_info)?
             let fname_res: Result<str, DlpError> = try ydl.prepare_filename(new_info)
@@ -3962,27 +4109,32 @@ pub fn YoutubeDL.process_video_result(mut ydl: YoutubeDL, info_in: Info, downloa
         }
     }
     let best_entries: Vec<(str, Json)> = best_format.entries()
-    for e in best_entries {
-        info.set(e.0.clone(), e.1.clone())
+    for e in move best_entries {
+        info.set_owned(e.0, e.1)
     }
     info
 }
 
 pub fn ytdl_sanitize_thumbnails(info_in: Info) -> Info {
     let info: Info = info_in.clone()
+    ytdl_sanitize_thumbnails_in_place(mut info)
+    info
+}
+
+pub fn ytdl_sanitize_thumbnails_in_place(mut info: Info) {
     let thumbs: Vec<Info> = []
     let has_key: bool = false
-    match ytdl_info_l(info, "thumbnails") {
-        .Some(items) => {
+    match info.get_view("thumbnails") {
+        .Some(Json.List { items }) => {
             has_key = true
-            for j in items {
-                match j.as_object() {
+            for i in 0..items.len() {
+                match items[i].as_object() {
                     .Some(o) => thumbs.push(o),
                     .None => (),
                 }
             }
         },
-        .None => (),
+        _ => (),
     }
     if !has_key {
         match ytdl_info_s(info, "thumbnail") {
@@ -3998,7 +4150,7 @@ pub fn ytdl_sanitize_thumbnails(info_in: Info) -> Info {
         }
     }
     if !has_key || thumbs.len() == 0 {
-        return info
+        return
     }
     // sort by preference, width, height, id, url
     let n: u64 = thumbs.len()
@@ -4007,8 +4159,7 @@ pub fn ytdl_sanitize_thumbnails(info_in: Info) -> Info {
         let key: Info = thumbs[i].clone()
         let j: i64 = i.to_i64() - 1i64
         while j >= 0i64 {
-            let cur: Info = thumbs[j.to_u64()].clone()
-            let less: bool = ytdl_thumb_less(key, cur)
+            let less: bool = ytdl_thumb_less(key, thumbs[j.to_u64()])
             if less {
                 thumbs[j.to_u64() + 1u64] = thumbs[j.to_u64()].clone()
                 thumbs[j.to_u64()] = key.clone()
@@ -4020,24 +4171,23 @@ pub fn ytdl_sanitize_thumbnails(info_in: Info) -> Info {
         i += 1u64
     }
     for ti in 0..thumbs.len() {
-        let t: Info = thumbs[ti].clone()
+        let t: Info = std.mem.replace(mut thumbs[ti], Info.new())
         if !t.contains("id") || t.get("id") is .Some(Json.Null) {
             t.set("id", Json.str(std.text.show(ti)))
         }
-        match (ytdl_info_i(t.clone(), "width"), ytdl_info_i(t.clone(), "height")) {
+        match (ytdl_info_i(t, "width"), ytdl_info_i(t, "height")) {
             (.Some(w), .Some(h)) => if w > 0 && h > 0 {
                 t.set("resolution", Json.str("${w}x${h}"))
             },
             _ => (),
         }
-        match ytdl_info_s(t.clone(), "url") {
+        match ytdl_info_s(t, "url") {
             .Some(u) => t.set("url", Json.str(ytdl_sanitize_url(u))),
             .None => (),
         }
         thumbs[ti] = t
     }
-    info.set("thumbnails", ytdl_info_list_json(thumbs))
-    info
+    info.set_owned("thumbnails", ytdl_info_list_json(thumbs))
 }
 
 priv fn ytdl_thumb_less(a: Info, b: Info) -> bool {
@@ -4108,9 +4258,10 @@ pub struct LazyEntries {
     pub full_len: Option<u64> = .None,
 }
 
-pub fn LazyEntries.from_list(items: Vec<Info>) -> LazyEntries {
-    let src: LazyEntries = LazyEntries { kind: 0u8, items: items.clone(), exhausted: true, full_len: .Some(items.len()) }
-    for i in 0..items.len() {
+pub fn LazyEntries.from_list(move items: Vec<Info>) -> LazyEntries {
+    let n: u64 = items.len()
+    let src: LazyEntries = LazyEntries { kind: 0u8, items: items, exhausted: true, full_len: .Some(n) }
+    for i in 0..n {
         src.evaluated.push(i + 1u64)
     }
     src
@@ -4434,47 +4585,47 @@ pub fn LazyEntries.requested_items(mut src: LazyEntries, params: Info) -> Vec<(i
 pub fn YoutubeDL.playlist_infodict(ydl: YoutubeDL, ie_result: Info, strict: bool, n_entries: Option<u64>) -> Info {
     let _ = ydl
     let info: Info = Info.new()
-    match ie_result.get("playlist_count") {
-        .Some(v) => info.set("playlist_count", v),
+    match ie_result.get_view("playlist_count") {
+        .Some(v) => info.set_owned("playlist_count", v.to_owned()),
         .None => info.set("playlist_count", Json.Null),
     }
-    let title_or_id: str = match ytdl_info_s(ie_result.clone(), "title") {
-        .Some(t) => if t.len() > 0 { t } else { ytdl_info_s_or(ie_result.clone(), "id", "") },
-        .None => ytdl_info_s_or(ie_result.clone(), "id", ""),
+    let title_or_id: str = match ytdl_info_s(ie_result, "title") {
+        .Some(t) => if t.len() > 0 { t } else { ytdl_info_s_or(ie_result, "id", "") },
+        .None => ytdl_info_s_or(ie_result, "id", ""),
     }
     info.set("playlist", Json.str(title_or_id))
-    match ie_result.get("id") {
-        .Some(v) => info.set("playlist_id", v),
+    match ie_result.get_view("id") {
+        .Some(v) => info.set_owned("playlist_id", v.to_owned()),
         .None => info.set("playlist_id", Json.Null),
     }
-    match ie_result.get("title") {
-        .Some(v) => info.set("playlist_title", v),
+    match ie_result.get_view("title") {
+        .Some(v) => info.set_owned("playlist_title", v.to_owned()),
         .None => info.set("playlist_title", Json.Null),
     }
-    match ie_result.get("uploader") {
-        .Some(v) => info.set("playlist_uploader", v),
+    match ie_result.get_view("uploader") {
+        .Some(v) => info.set_owned("playlist_uploader", v.to_owned()),
         .None => info.set("playlist_uploader", Json.Null),
     }
-    match ie_result.get("uploader_id") {
-        .Some(v) => info.set("playlist_uploader_id", v),
+    match ie_result.get_view("uploader_id") {
+        .Some(v) => info.set_owned("playlist_uploader_id", v.to_owned()),
         .None => info.set("playlist_uploader_id", Json.Null),
     }
-    match ie_result.get("channel") {
-        .Some(v) => info.set("playlist_channel", v),
+    match ie_result.get_view("channel") {
+        .Some(v) => info.set_owned("playlist_channel", v.to_owned()),
         .None => info.set("playlist_channel", Json.Null),
     }
-    match ie_result.get("channel_id") {
-        .Some(v) => info.set("playlist_channel_id", v),
+    match ie_result.get_view("channel_id") {
+        .Some(v) => info.set_owned("playlist_channel_id", v.to_owned()),
         .None => info.set("playlist_channel_id", Json.Null),
     }
-    match ie_result.get("webpage_url") {
-        .Some(v) => info.set("playlist_webpage_url", v),
+    match ie_result.get_view("webpage_url") {
+        .Some(v) => info.set_owned("playlist_webpage_url", v.to_owned()),
         .None => info.set("playlist_webpage_url", Json.Null),
     }
     if strict {
         return info
     }
-    match ytdl_info_s(ie_result.clone(), "webpage_url") {
+    match ytdl_info_s(ie_result, "webpage_url") {
         .Some(wu) => {
             if wu.len() > 0 {
                 info.set("webpage_url", Json.str(wu.clone()))
@@ -4486,29 +4637,24 @@ pub fn YoutubeDL.playlist_infodict(ydl: YoutubeDL, ie_result: Info, strict: bool
     }
     info.set("playlist_index", Json.int(0))
     let last_idx: i64 = 0i64
-    let requested: Vec<i64> = []
-    let _ = requested
-    match ie_result.get("requested_entries") {
-        .Some(v) => match v.as_list() {
-            .Some(items) => {
-                for j in items {
-                    match j.as_i64() {
-                        .Some(x) => if x > last_idx { last_idx = x },
-                        .None => (),
-                    }
+    match ie_result.get_view("requested_entries") {
+        .Some(Json.List { items }) => {
+            for i in 0..items.len() {
+                match items[i].as_i64() {
+                    .Some(x) => if x > last_idx { last_idx = x },
+                    .None => (),
                 }
-            },
-            .None => (),
+            }
         },
-        .None => (),
+        _ => (),
     }
     info.set("__last_playlist_index", Json.int(last_idx))
-    match ie_result.get("extractor") {
-        .Some(v) => info.set("extractor", v),
+    match ie_result.get_view("extractor") {
+        .Some(v) => info.set_owned("extractor", v.to_owned()),
         .None => (),
     }
-    match ie_result.get("extractor_key") {
-        .Some(v) => info.set("extractor_key", v),
+    match ie_result.get_view("extractor_key") {
+        .Some(v) => info.set_owned("extractor_key", v.to_owned()),
         .None => (),
     }
     match n_entries {
@@ -4519,7 +4665,7 @@ pub fn YoutubeDL.playlist_infodict(ydl: YoutubeDL, ie_result: Info, strict: bool
 }
 
 pub fn ytdl_extract_flat_active(params: Info, extra: Info) -> bool {
-    match ytdl_info_s(params.clone(), "extract_flat") {
+    match ytdl_info_s(params, "extract_flat") {
         .Some(v) => if v == "in_playlist" { extra.contains("playlist") } else { false },
         .None => ytdl_info_b_or(params, "extract_flat", false),
     }
@@ -4527,12 +4673,12 @@ pub fn ytdl_extract_flat_active(params: Info, extra: Info) -> bool {
 
 pub fn YoutubeDL.process_playlist(mut ydl: YoutubeDL, ie_result_in: Info, download: bool, source_opt: Option<LazyEntries>) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, HttpClient } fails { DlpError } {
     let ie_result: Info = ie_result_in.clone()
-    let common_info: Info = ydl.playlist_infodict(ie_result.clone(), true, Option.None)
-    let _title: str = match ytdl_info_s(common_info.clone(), "playlist") {
+    let common_info: Info = ydl.playlist_infodict(ie_result, true, Option.None)
+    let _title: str = match ytdl_info_s(common_info, "playlist") {
         .Some(t) => if t.len() > 0 { t } else { "<Untitled>" },
         .None => "<Untitled>",
     }
-    let match_r: Option<str> = ydl.match_entry(common_info.clone(), 1u8, false)
+    let match_r: Option<str> = ydl.match_entry(common_info, 1u8, false)
     match match_r {
         .Some(r) => {
             ydl.msgs.push("[download] $r")
@@ -4544,16 +4690,16 @@ pub fn YoutubeDL.process_playlist(mut ydl: YoutubeDL, ie_result_in: Info, downlo
         .Some(s) => s,
         .None => {
             let items: Vec<Info> = []
-            match ytdl_info_l(ie_result.clone(), "entries") {
-                .Some(list) => {
-                    for j in list {
-                        match j.as_object() {
+            match ie_result.get_view("entries") {
+                .Some(Json.List { items: list }) => {
+                    for i in 0..list.len() {
+                        match list[i].as_object() {
                             .Some(o) => items.push(o),
                             .None => (),
                         }
                     }
                 },
-                .None => (),
+                _ => (),
             }
             LazyEntries.from_list(items)
         },
@@ -4571,7 +4717,7 @@ pub fn YoutubeDL.process_playlist(mut ydl: YoutubeDL, ie_result_in: Info, downlo
         selected = rev
     }
     // common extra fields
-    let extra: Info = ydl.playlist_infodict(ie_result.clone(), false, .Some(n_entries))
+    let extra: Info = ydl.playlist_infodict(ie_result, false, .Some(n_entries))
     // last playlist index = max selected index
     let max_idx: i64 = 0i64
     for si in 0..selected.len() {
@@ -4589,7 +4735,7 @@ pub fn YoutubeDL.process_playlist(mut ydl: YoutubeDL, ie_result_in: Info, downlo
         entry_view.set("n_entries", Json.int(n_entries.to_i64()))
         entry_view.set("playlist_index", Json.int(playlist_index))
         entry_view.set("playlist_autonumber", Json.int((i + 1u64).to_i64()))
-        entry_view = ytdl_info_merge(entry_view, entry.clone())
+        ytdl_info_merge_in_place(mut entry_view, entry)
         let mr: Option<str> = ydl.match_entry(entry_view, 1u8, false)
         match mr {
             .Some(r) => {
@@ -4602,7 +4748,7 @@ pub fn YoutubeDL.process_playlist(mut ydl: YoutubeDL, ie_result_in: Info, downlo
         let extra_info: Info = extra.clone()
         extra_info.set("playlist_index", Json.int(playlist_index))
         extra_info.set("playlist_autonumber", Json.int((i + 1u64).to_i64()))
-        let res: Result<Info, DlpError> = try ydl.process_ie_result_info(entry.clone(), download, extra_info.clone())
+        let res: Result<Info, DlpError> = try ydl.process_ie_result_info(entry, download, extra_info)
         match res {
             .Ok(entry_result) => {
                 if entry_result.is_empty() {
@@ -4619,7 +4765,7 @@ pub fn YoutubeDL.process_playlist(mut ydl: YoutubeDL, ie_result_in: Info, downlo
                 }
             },
             .Err(err) => {
-                if ytdl_info_b_or(ydl.params.clone(), "ignoreerrors", false) {
+                if ytdl_info_b_or(ydl.params, "ignoreerrors", false) {
                     ydl.msgs.push("ERROR: ${err.msg}")
                     failures += 1u64
                     resolved.push(Option.None)
@@ -4815,35 +4961,42 @@ pub fn YoutubeDL.process_ie_result(mut ydl: YoutubeDL, result: IeResult, downloa
 }
 
 pub fn YoutubeDL.process_ie_result_info(mut ydl: YoutubeDL, ie_result_in: Info, download: bool, extra: Info) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, HttpClient } fails { DlpError } {
+    let result_type: str = ytdl_info_s_or(ie_result_in, "_type", "video")
+    if result_type == "video" {
+        let ie_result: Info = ie_result_in.clone()
+        if !extra.is_empty() {
+            ytdl_info_merge_missing_in_place(mut ie_result, extra)
+        }
+        return ydl.process_video_result_owned(ie_result, download)?
+    }
     let ie_result: Info = ie_result_in.clone()
     let extra_info: Info = extra.clone()
-    let result_type: str = ytdl_info_s_or(ie_result.clone(), "_type", "video")
     if result_type == "url" || result_type == "url_transparent" {
-        let url: str = ytdl_info_s_or(ie_result.clone(), "url", "")
+        let url: str = ytdl_info_s_or(ie_result, "url", "")
         ie_result.set("url", Json.str(ytdl_sanitize_url(url)))
-        let has_orig: bool = ytdl_info_s(ie_result.clone(), "original_url") is .Some(_)
-        let extra_has_orig: bool = ytdl_info_s(extra_info.clone(), "original_url") is .Some(_)
+        let has_orig: bool = ytdl_info_s(ie_result, "original_url") is .Some(_)
+        let extra_has_orig: bool = ytdl_info_s(extra_info, "original_url") is .Some(_)
         if has_orig && !extra_has_orig {
-            let orig: str = ytdl_info_s_or(ie_result.clone(), "original_url", "")
+            let orig: str = ytdl_info_s_or(ie_result, "original_url", "")
             let ne: Info = Info.new()
             ne.set("original_url", Json.str(orig))
-            extra_info = ytdl_info_merge(ne, extra_info.clone())
+            extra_info = ytdl_info_merge(ne, extra_info)
         }
     }
-    if (result_type == "url" || result_type == "url_transparent") && ytdl_extract_flat_active(ydl.params.clone(), extra_info.clone()) {
+    if (result_type == "url" || result_type == "url_transparent") && ytdl_extract_flat_active(ydl.params, extra_info) {
         let info_copy: Info = ie_result.clone()
-        let flat_url: str = ytdl_info_s_or(info_copy.clone(), "url", "")
+        let flat_url: str = ytdl_info_s_or(info_copy, "url", "")
         if flat_url.len() > 0u64 {
             let ex1: Info = Info.new()
             ex1.set("webpage_url", Json.str(flat_url.clone()))
             ex1.set("original_url", Json.str(flat_url.clone()))
-            info_copy = ytdl_info_merge_missing(info_copy, ex1)
+            ytdl_info_merge_missing_in_place(mut info_copy, ex1)
             let ex2: Info = Info.new()
             ex2.set("webpage_url_basename", Json.str(ytdl_url_basename(flat_url.clone())))
             ex2.set("webpage_url_domain", Json.str(ytdl_domain(flat_url.clone())))
-            info_copy = ytdl_info_merge_missing(info_copy, ex2)
+            ytdl_info_merge_missing_in_place(mut info_copy, ex2)
         }
-        let iek_opt: Option<str> = ytdl_info_s(info_copy.clone(), "ie_key")
+        let iek_opt: Option<str> = ytdl_info_s(info_copy, "ie_key")
         match iek_opt {
             .Some(iek) => {
                 match get_info_extractor(iek.clone()) {
@@ -4851,30 +5004,25 @@ pub fn YoutubeDL.process_ie_result_info(mut ydl: YoutubeDL, ie_result_in: Info, 
                         let ex3: Info = Info.new()
                         ex3.set("extractor", Json.str(def.name.clone()))
                         ex3.set("extractor_key", Json.str(def.ie_key.clone()))
-                        info_copy = ytdl_info_merge_missing(info_copy, ex3)
+                        ytdl_info_merge_missing_in_place(mut info_copy, ex3)
                     },
                     .None => {},
                 }
             },
             .None => {},
         }
-        info_copy = ytdl_info_merge_missing(info_copy, extra_info.clone())
-        info_copy = ytdl_fill_common_fields(info_copy, false)
+        ytdl_info_merge_missing_in_place(mut info_copy, extra_info)
+        ytdl_fill_common_fields_in_place(mut info_copy, false)
         return info_copy
     }
-    if result_type == "video" {
-        ie_result = ytdl_info_merge_missing(ie_result, extra_info.clone())
-        let out: Info = ydl.process_video_result(ie_result, download)?
-        return out
-    }
     if result_type == "url" {
-        let url: str = ytdl_info_s_or(ie_result.clone(), "url", "")
-        let iek: Option<str> = ytdl_info_s(ie_result.clone(), "ie_key")
-        let res: Result<Info, DlpError> = try ydl.extract_info_full(url.clone(), download, iek, extra_info.clone(), true)
+        let url: str = ytdl_info_s_or(ie_result, "url", "")
+        let iek: Option<str> = ytdl_info_s(ie_result, "ie_key")
+        let res: Result<Info, DlpError> = try ydl.extract_info_full(url.clone(), download, iek, extra_info, true)
         match res {
             .Ok(v) => return v,
             .Err(err) => {
-                if ytdl_info_b_or(ydl.params.clone(), "ignoreerrors", false) {
+                if ytdl_info_b_or(ydl.params, "ignoreerrors", false) {
                     ydl.msgs.push("ERROR: ${err.msg}")
                     return Info.new()
                 }
@@ -4883,13 +5031,13 @@ pub fn YoutubeDL.process_ie_result_info(mut ydl: YoutubeDL, ie_result_in: Info, 
         }
     }
     if result_type == "url_transparent" {
-        let url: str = ytdl_info_s_or(ie_result.clone(), "url", "")
-        let iek: Option<str> = ytdl_info_s(ie_result.clone(), "ie_key")
-        let inner_res: Result<Info, DlpError> = try ydl.extract_info_full(url.clone(), false, iek, extra_info.clone(), false)
+        let url: str = ytdl_info_s_or(ie_result, "url", "")
+        let iek: Option<str> = ytdl_info_s(ie_result, "ie_key")
+        let inner_res: Result<Info, DlpError> = try ydl.extract_info_full(url.clone(), false, iek, extra_info, false)
         let inner: Info = match inner_res {
             .Ok(v) => v,
             .Err(err) => {
-                if ytdl_info_b_or(ydl.params.clone(), "ignoreerrors", false) {
+                if ytdl_info_b_or(ydl.params, "ignoreerrors", false) {
                     ydl.msgs.push("ERROR: ${err.msg}")
                     return Info.new()
                 }
@@ -4899,44 +5047,44 @@ pub fn YoutubeDL.process_ie_result_info(mut ydl: YoutubeDL, ie_result_in: Info, 
         if inner.is_empty() {
             return Info.new()
         }
-        let new_result: Info = inner.clone()
-        let exempt_id: bool = !ytdl_info_b_or(ie_result.clone(), "section_end", false) &&
-            (ytdl_info_s(ie_result.clone(), "section_start") is .None || ie_result.get("section_start") is .Some(Json.Null))
+        let new_result: Info = inner
+        let exempt_id: bool = !ytdl_info_b_or(ie_result, "section_end", false) &&
+            (ytdl_info_s(ie_result, "section_start") is .None || ie_result.get("section_start") is .Some(Json.Null))
         let entries: Vec<(str, Json)> = ie_result.entries()
-        for e in entries {
-            if e.1.clone() is Json.Null {
+        for e in move entries {
+            let (k, v) = e
+            if v is Json.Null {
                 continue
             }
-            let k: str = e.0.clone()
             if k == "_type" || k == "url" || k == "ie_key" {
                 continue
             }
             if exempt_id && (k == "id" || k == "extractor" || k == "extractor_key") {
                 continue
             }
-            new_result.set(k, e.1.clone())
+            new_result.set_owned(k, v)
         }
-        if ytdl_info_s_or(new_result.clone(), "_type", "") == "url" {
+        if ytdl_info_s_or(new_result, "_type", "") == "url" {
             new_result.set("_type", Json.str("url_transparent"))
         }
         return ydl.process_ie_result_info(new_result, download, extra_info)?
     }
     if result_type == "playlist" || result_type == "multi_video" {
-        match ytdl_info_s(ie_result.clone(), "webpage_url") {
+        match ytdl_info_s(ie_result, "webpage_url") {
             .Some(wu) => {
-                if wu.len() > 0 && ydl.playlist_urls.contains(wu.clone()) {
+                if wu.len() > 0 && ydl.playlist_urls.contains(wu) {
                     return Info.new()
                 }
             },
             .None => (),
         }
         ydl.playlist_level += 1u64
-        match ytdl_info_s(ie_result.clone(), "webpage_url") {
+        match ytdl_info_s(ie_result, "webpage_url") {
             .Some(wu) => if wu.len() > 0 { ydl.playlist_urls.push(wu) },
             .None => (),
         }
-        ie_result = ytdl_fill_common_fields(ie_result, false)
-        let res: Result<Info, DlpError> = try ydl.process_playlist(ie_result.clone(), download, Option.None)
+        ytdl_fill_common_fields_in_place(mut ie_result, false)
+        let res: Result<Info, DlpError> = try ydl.process_playlist(ie_result, download, Option.None)
         ydl.playlist_level -= 1u64
         if ydl.playlist_level == 0u64 {
             ydl.playlist_urls.clear()
@@ -4947,8 +5095,8 @@ pub fn YoutubeDL.process_ie_result_info(mut ydl: YoutubeDL, ie_result_in: Info, 
 }
 
 pub fn YoutubeDL.process_playlist_source(mut ydl: YoutubeDL, ie_result: Info, source: LazyEntries, download: bool) -> Info needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, HttpClient } fails { DlpError } {
-    let pl: Info = ytdl_fill_common_fields(ie_result.clone(), false)
-    ydl.process_playlist(pl, download, .Some(source.clone()))?.clone()
+    let pl: Info = ytdl_fill_common_fields(ie_result, false)
+    ydl.process_playlist(pl, download, .Some(source.clone()))?
 }
 
 // ---------- print rendering / --get-* / --dump-json ----------

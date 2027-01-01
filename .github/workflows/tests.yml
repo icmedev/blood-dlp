@@ -1,0 +1,49 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install ffmpeg and attr
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg attr
+      - name: Install Blood 0.0.28
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Install yt-dlp 2026.12.06
+        run: |
+          curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp -o "$RUNNER_TEMP/yt-dlp"
+          chmod +x "$RUNNER_TEMP/yt-dlp"
+          echo "YTDLP=$RUNNER_TEMP/yt-dlp" >> "$GITHUB_ENV"
+      - name: Fetch packages
+        run: blood pkg fetch
+      - name: Check
+        run: blood check
+      - name: Lint
+        run: blood lint
+      - name: Build
+        run: blood build bdlp.main -o blood-dlp
+      - name: Test
+        run: blood test < /dev/null
+      - name: CLI parity
+        run: python3 tools/parity.py --yt-dlp "$YTDLP"
+      - name: Extractor validation
+        run: python3 tools/validate_extractor.py --all
+      - name: Tooling tests
+        run: python3 tools/test_tools.py

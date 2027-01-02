@@ -3278,58 +3278,36 @@ pub fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std.
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let fixture_dir: Option<str> = std.sys.Env.var("BDLP_FIXTURE_DIR")
-        match fixture_dir {
-            .Some(dir) => provide { http.Client.Host, tls.Unaudited, HttpClient.Fixture(dir) } {
-                let args: Vec<str> = std.os.args()
-                run_cli(args)
+        let args: Vec<str> = std.os.args()
+        if std.sys.Env.var("BDLP_FIXTURE_DIR") is .Some(dir) {
+            provide { http.Client.Host, tls.Unaudited, HttpClient.Fixture(dir) } {
+                return run_cli(args)
+            }
+        }
+
+        let parsed: Result<ParseOutcome, DlpError> = try parse_args(args.view_of())
+        let config: HttpClientConfig = match parsed {
+            .Ok(outcome) => match http_config_from_options(outcome.options) {
+                .Ok(cfg) => cfg,
+                .Err(msg) => {
+                    print_err("ERROR: $msg")
+                    return 1u8
+                },
             },
-            .None => {
-                let args: Vec<str> = std.os.args()
-                let parsed: Result<ParseOutcome, DlpError> = try parse_args(args.view_of())
-                match move parsed {
-                    .Ok(outcome) => {
-                        let cfg_res: Result<HttpClientConfig, str> = http_config_from_options(outcome.options)
-                        match cfg_res {
-                            .Ok(config) => {
-                                let allow_loopback: bool = match std.sys.Env.var("BLOOD_DLP_ALLOW_LOOPBACK_HTTP") {
-                                    .Some(v) => v == "1",
-                                    .None => false,
-                                }
-                                if allow_loopback {
-                                    provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 262_144u64 }), tls.Unaudited, http.tls.Live, HttpClient.Configured(config) } {
-                                        run_cli_parsed(.Ok(outcome))
-                                    }
-                                } else {
-                                    provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { read_chunk_bytes: 262_144u64 }), tls.Unaudited, http.tls.Live, HttpClient.Configured(config) } {
-                                        run_cli_parsed(.Ok(outcome))
-                                    }
-                                }
-                            },
-                            .Err(msg) => {
-                                print_err("ERROR: $msg")
-                                1u8
-                            },
-                        }
-                    },
-                    .Err(err) => {
-                        let config: HttpClientConfig = HttpClientConfig.default()
-                        let allow_loopback: bool = match std.sys.Env.var("BLOOD_DLP_ALLOW_LOOPBACK_HTTP") {
-                            .Some(v) => v == "1",
-                            .None => false,
-                        }
-                        if allow_loopback {
-                            provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 262_144u64 }), tls.Unaudited, http.tls.Live, HttpClient.Configured(config) } {
-                                run_cli_parsed(.Err(err))
-                            }
-                        } else {
-                            provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { read_chunk_bytes: 262_144u64 }), tls.Unaudited, http.tls.Live, HttpClient.Configured(config) } {
-                                run_cli_parsed(.Err(err))
-                            }
-                        }
-                    },
+            .Err(_) => HttpClientConfig.default(),
+        }
+        // Allowing loopback changes the destination policy only. All live TLS uses AWS-LC.
+        let allow_loopback = (std.sys.Env.var("BLOOD_DLP_ALLOW_LOOPBACK_HTTP") ?? "") == "1"
+        provide { std.tasks.PoolTasks, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.tls.Live } {
+            if allow_loopback {
+                provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 262_144u64 }), HttpClient.Configured(config) } {
+                    run_cli_parsed(parsed)
                 }
-            },
+            } else {
+                provide { http.Client.Reactor(http.ClientReactorConfig { read_chunk_bytes: 262_144u64 }), HttpClient.Configured(config) } {
+                    run_cli_parsed(parsed)
+                }
+            }
         }
     }
 }

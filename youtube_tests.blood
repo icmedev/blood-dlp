@@ -581,6 +581,141 @@ test "YoutubeTabIE: --no-playlist selects the referenced video without fetching 
     }
 }
 
+priv fn yt_tab_mix_panel(id: str, title: str, index: i64) -> str {
+    "{\"playlistPanelVideoRenderer\":{\"videoId\":\"${id}\",\"title\":{\"simpleText\":\"${title}\"},\"lengthText\":{\"simpleText\":\"3:00\"},\"shortBylineText\":{\"runs\":[{\"text\":\"Artist\"}]},\"navigationEndpoint\":{\"watchEndpoint\":{\"videoId\":\"${id}\",\"playlistId\":\"RDdQw4w9WgXcQ\",\"index\":${index},\"params\":\"OAE%3D\"}}}}"
+}
+
+priv fn yt_tab_mix_html(contents: str, is_infinite: bool) -> str {
+    let inf: str = if is_infinite { "true" } else { "false" }
+    "<html><script>var ytInitialData = {\"contents\":{\"twoColumnWatchNextResults\":{\"playlist\":{\"playlist\":{\"title\":\"Mix - Test Mix\",\"playlistId\":\"RDdQw4w9WgXcQ\",\"isInfinite\":${inf},\"contents\":[${contents}]}}}}};</script></html>"
+}
+
+priv fn yt_tab_mix_next(contents: str, is_infinite: bool) -> str {
+    let inf: str = if is_infinite { "true" } else { "false" }
+    "{\"contents\":{\"twoColumnWatchNextResults\":{\"playlist\":{\"playlist\":{\"title\":\"Mix - Test Mix\",\"playlistId\":\"RDdQw4w9WgXcQ\",\"isInfinite\":${inf},\"contents\":[${contents}]}}}}}"
+}
+
+test "YoutubeTabIE: RD mix expands inline playlist from watch URL and paginates" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            let e1: str = yt_tab_mix_panel("mixvid00001", "Mix One", 0i64)
+            let e2: str = yt_tab_mix_panel("mixvid00002", "Mix Two", 1i64)
+            let e3: str = yt_tab_mix_panel("mixvid00003", "Mix Three", 2i64)
+            let watch_html: str = yt_tab_mix_html("${e1},${e2}", false)
+            let next_html: str = yt_tab_mix_next("${e2},${e3}", false)
+            http.ClientStubCtrl.on_get("/watch", 200u16, watch_html.clone())
+            http.ClientStubCtrl.on_post("/youtubei/v1/next", 200u16, next_html.clone())
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let info: Info = ie.extract("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ")?
+            assert ytdl_info_s_or(info.clone(), "_type", "") == "playlist"
+            assert ytdl_info_s_or(info.clone(), "id", "") == "RDdQw4w9WgXcQ"
+            assert ytdl_info_s_or(info.clone(), "title", "") == "Mix - Test Mix"
+            assert yt_tab_entry_ids(info.clone()) == ["mixvid00001", "mixvid00002", "mixvid00003"]
+            let entries: Vec<Json> = ytdl_info_l(info.clone(), "entries") ?? []
+            let e0: Info = entries[0].as_object() ?? Info.new()
+            assert ytdl_info_s_or(e0.clone(), "title", "") == "Mix One"
+            assert ytdl_info_s_or(e0.clone(), "url", "") == "https://www.youtube.com/watch?v=mixvid00001"
+            let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent.len() == 3u64
+            assert sent[0].url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ"
+            assert sent[1].url.contains("/youtubei/v1/next")
+            assert sent[2].url.contains("/youtubei/v1/next")
+        }
+    }
+}
+
+test "YoutubeTabIE: RD mix expands from /playlist?list=RD URL" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            let e1: str = yt_tab_mix_panel("mixvid00001", "Mix One", 0i64)
+            let e2: str = yt_tab_mix_panel("mixvid00002", "Mix Two", 1i64)
+            let watch_html: str = yt_tab_mix_html("${e1},${e2}", true)
+            http.ClientStubCtrl.on_get("/watch", 200u16, watch_html.clone())
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let info: Info = ie.extract("https://www.youtube.com/playlist?list=RDdQw4w9WgXcQ")?
+            assert ytdl_info_s_or(info.clone(), "_type", "") == "playlist"
+            assert ytdl_info_s_or(info.clone(), "id", "") == "RDdQw4w9WgXcQ"
+            assert ytdl_info_s_or(info.clone(), "title", "") == "Mix - Test Mix"
+            assert yt_tab_entry_ids(info.clone()) == ["mixvid00001", "mixvid00002"]
+            let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert sent.len() == 1u64
+            assert sent[0].url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ"
+        }
+    }
+}
+
+test "YoutubeTabIE: infinite RD mix stops after first page unless playlist items need more" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            let e1: str = yt_tab_mix_panel("mixvid00001", "Mix One", 0i64)
+            let e2: str = yt_tab_mix_panel("mixvid00002", "Mix Two", 1i64)
+            let e3: str = yt_tab_mix_panel("mixvid00003", "Mix Three", 2i64)
+            let watch_html: str = yt_tab_mix_html(e1.clone(), true)
+            let next_html: str = yt_tab_mix_next("${e1},${e2},${e3}", true)
+            http.ClientStubCtrl.on_get("/watch", 200u16, watch_html.clone())
+            http.ClientStubCtrl.on_post("/youtubei/v1/next", 200u16, next_html.clone())
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let plain: Info = ie.extract("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ")?
+            assert yt_tab_entry_ids(plain.clone()) == ["mixvid00001"]
+            assert http.ClientStubCtrl.requests().len() == 1u64
+            http.ClientStubCtrl.clear_requests()
+            let params: Info = Info.new()
+            params.set("playlist_items", Json.str("2"))
+            let bounded: Info = ie.extract_opts("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ", Option.Some(params))?
+            assert yt_tab_entry_ids(bounded.clone()) == ["mixvid00001", "mixvid00002", "mixvid00003"]
+            assert http.ClientStubCtrl.requests().len() == 2u64
+        }
+    }
+}
+
+test "YoutubeTabIE: --no-playlist selects the video from an RD mix watch URL without fetching" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            let e1: str = yt_tab_mix_panel("mixvid00001", "Mix One", 0i64)
+            let watch_html: str = yt_tab_mix_html(e1.clone(), true)
+            http.ClientStubCtrl.on_get("/watch", 200u16, watch_html.clone())
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let no_pl: Info = Info.new()
+            no_pl.set("noplaylist", Json.bool(true))
+            let url: str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ"
+            let single: Info = ie.extract_opts(url.clone(), Option.Some(no_pl))?
+            assert ytdl_info_s_or(single.clone(), "_type", "") == "url"
+            assert ytdl_info_s_or(single.clone(), "ie_key", "") == "Youtube"
+            assert ytdl_info_s_or(single.clone(), "id", "") == "dQw4w9WgXcQ"
+            assert ytdl_info_s_or(single.clone(), "url", "") == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            assert http.ClientStubCtrl.requests().len() == 0u64
+            http.ClientStubCtrl.clear_requests()
+            let yes_pl: Info = Info.new()
+            yes_pl.set("noplaylist", Json.bool(false))
+            let mix: Info = ie.extract_opts(url.clone(), Option.Some(yes_pl))?
+            assert ytdl_info_s_or(mix.clone(), "_type", "") == "playlist"
+            assert yt_tab_entry_ids(mix.clone()) == ["mixvid00001"]
+            assert http.ClientStubCtrl.requests().len() == 1u64
+        }
+    }
+}
+
+test "YoutubeTabIE: refused playlist pages report YouTube's alert reason" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg) } {
+            let unviewable: str = "<html><script>var ytInitialData = {\"alerts\":[{\"alertRenderer\":{\"type\":\"ERROR\",\"text\":{\"runs\":[{\"text\":\"This playlist type is unviewable.\"}]}}}]};</script></html>"
+            let missing: str = "<html><script>var ytInitialData = {\"alerts\":[{\"alertRenderer\":{\"type\":\"ERROR\",\"text\":{\"runs\":[{\"text\":\"The playlist does not exist.\"}]}}}]};</script></html>"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/playlist?list=RDMM" }, 200u16, unviewable.clone())
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/playlist?list=PLlasNc1TxbyRV_Y9JrrBEM6b2dp8S3itI" }, 200u16, missing.clone())
+            let ie: YoutubeTabIE = YoutubeTabIE.new()
+            let msg1: str = try { let _ = ie.extract("https://www.youtube.com/playlist?list=RDMM")?; "" } catch { DlpError { msg, .. } => msg }
+            assert msg1 == "YouTube said: This playlist type is unviewable."
+            let msg2: str = try { let _ = ie.extract("https://www.youtube.com/playlist?list=PLlasNc1TxbyRV_Y9JrrBEM6b2dp8S3itI")?; "" } catch { DlpError { msg, .. } => msg }
+            assert msg2 == "YouTube said: The playlist does not exist."
+        }
+    }
+}
+
 test "YoutubeTabIE: innertube browse fallback when webpage has no ytInitialData" {
     provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let cfg: HttpClientConfig = HttpClientConfig.default()

@@ -473,6 +473,39 @@ test "CLI --no-playlist selects the referenced video and composes with --flat-pl
     }
 }
 
+test "CLI expands RD mix with --playlist-items and honors --no-playlist" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let watch_html: str = load_fixture("yt-watch.html")?
+        let pr_json: str = load_fixture("yt-player-response.json")?
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            let e1: str = "{\"playlistPanelVideoRenderer\":{\"videoId\":\"mixvid00001\",\"title\":{\"simpleText\":\"Mix One\"},\"lengthText\":{\"simpleText\":\"3:00\"},\"shortBylineText\":{\"runs\":[{\"text\":\"Artist\"}]}}}"
+            let e2: str = "{\"playlistPanelVideoRenderer\":{\"videoId\":\"mixvid00002\",\"title\":{\"simpleText\":\"Mix Two\"},\"lengthText\":{\"simpleText\":\"4:00\"},\"shortBylineText\":{\"runs\":[{\"text\":\"Artist\"}]}}}"
+            let e3: str = "{\"playlistPanelVideoRenderer\":{\"videoId\":\"mixvid00003\",\"title\":{\"simpleText\":\"Mix Three\"},\"lengthText\":{\"simpleText\":\"2:00\"},\"shortBylineText\":{\"runs\":[{\"text\":\"Artist\"}]}}}"
+            let mix_html: str = "<html><script>var ytInitialData = {\"contents\":{\"twoColumnWatchNextResults\":{\"playlist\":{\"playlist\":{\"title\":\"Mix - Test Mix\",\"playlistId\":\"RDdQw4w9WgXcQ\",\"isInfinite\":true,\"contents\":[${e1},${e2},${e3}]}}}}};</script></html>"
+            http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Target { target: "/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ" }, 200u16, mix_html.clone())
+            http.ClientStubCtrl.on_get("/watch", 200u16, watch_html.clone())
+            http.ClientStubCtrl.on_post("/youtubei/v1/player", 200u16, pr_json.clone())
+            let url: str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ"
+            let a1: Vec<str> = ["--ignore-config", "--simulate", "--flat-playlist", "--print", "%(id)s", "--yes-playlist", "--playlist-items", "1-2", url.clone()]
+            let (c1, o1, e1out) = mt_run_cli_capture(a1)?
+            assert c1 == 0u8
+            assert e1out == ""
+            assert mt_nonempty_lines(o1) == ["mixvid00001", "mixvid00002"]
+            let a2: Vec<str> = ["--ignore-config", "--simulate", "--ignore-no-formats-error", "--flat-playlist", "--print", "%(id)s", "--no-playlist", url.clone()]
+            let (c2, o2, e2out) = mt_run_cli_capture(a2)?
+            assert c2 == 0u8
+            assert e2out == ""
+            assert mt_nonempty_lines(o2) == ["dQw4w9WgXcQ"]
+            let a3: Vec<str> = ["--ignore-config", "--simulate", "--flat-playlist", "--print", "%(title)s", "https://www.youtube.com/playlist?list=RDdQw4w9WgXcQ"]
+            let (c3, o3, e3out) = mt_run_cli_capture(a3)?
+            assert c3 == 0u8
+            assert e3out == ""
+            assert mt_nonempty_lines(o3) == ["Mix One", "Mix Two", "Mix Three"]
+        }
+    }
+}
+
 // ---------- mark-watched request wiring ----------
 
 priv fn mt_query_first(url: str, key: str) -> Option<str> {

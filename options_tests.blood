@@ -316,6 +316,30 @@ test "test_config_early_exit_commandline" {
     let _ = early_exit_run(env_defaults(), TEST_EXE_DIR.clone(), TEST_HOME_FALLBACK.clone(), args, 0u64)?
 }
 
+test "version exits before config discovery" {
+    let reads: u64 = 0
+    let outcome: ParseOutcome = parse_opts_mock(
+        Option.None,
+        Option.Some(vec_str(["--version"])),
+        false,
+        { _name => Option.None },
+        { _filename => {
+            reads += 1u64
+            .Ok(Option.None)
+        } },
+        { _path => false },
+        { _path => false },
+        { path => path.clone() },
+        { => Option.None },
+        TEST_EXE_DIR.clone(),
+        TEST_HOME_FALLBACK.clone(),
+    )?
+    assert reads == 0u64
+    assert outcome.early_exit is .Some(0u8)
+    assert outcome.early_output == "${version_line()}\n"
+    assert outcome.values is .None
+}
+
 test "test_config_early_exit_files" {
     let env: Vec<(str, Option<str>)> = env_defaults()
     let total: u64 = make_expected(env.clone(), TEST_EXE_DIR.clone(), TEST_HOME_FALLBACK.clone()).len()
@@ -337,6 +361,16 @@ test "test_config_override_files" {
         let outcome: ParseOutcome = override_run(env, TEST_EXE_DIR, TEST_HOME_FALLBACK, index, Vec.new<str>())?
         assert kv_get(outcome.options.outtmpl.clone(), "default") == .Some("pass")
     }
+}
+
+test "test_governor_default_workers" {
+    let outcome: ParseOutcome = verbose_run(Vec.new<str>())?
+    assert outcome.options.max_cpu == 100u64
+    assert Limits.from_options(outcome.options.clone()).workers() == 4u64
+    let limited_args: Vec<str> = vec_str(["--ignore-config", "--max-cpu-percent", "50"])
+    let limited: ParseOutcome = verbose_run(limited_args)?
+    assert limited.options.max_cpu == 50u64
+    assert Limits.from_options(limited.options.clone()).workers() == 2u64
 }
 
 test "test_private_info_arg" {

@@ -83,7 +83,7 @@ and report medians. Every row produced identical stdout or an identical file sha
 | `--dump-json --load-info-json` | 11.94 ms | 2,595.85 ms | **217.5×** |
 | `--print title --load-info-json` | 12.76 ms | 2,537.07 ms | **198.9×** |
 | Format selection (`-f … --print format_id`) | 12.70 ms | 2,406.47 ms | **189.5×** |
-| URL matching (per URL) | 6.74 ms | 1.88 ms | **0.28×** |
+| URL matching (per URL) | 0.88 ms | 1.88 ms | **2.14×** |
 
 ### Live YouTube downloads
 

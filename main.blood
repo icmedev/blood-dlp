@@ -1252,7 +1252,7 @@ priv fn print_formats_table(info: Info, quiet: bool) needs { std.sys.Stdio } {
     }
 }
 
-priv fn emit_video_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+priv fn emit_video_outputs(ydl: YoutubeDL, options: Options, mut info: Info) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
     let is_url_result: bool = ytdl_info_s_or(info, "_type", "video") == "url"
     let prints: Vec<str> = []
     let has_forceprint: bool = options.forceprint.len() > 0u64
@@ -1343,23 +1343,22 @@ priv fn emit_video_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Resu
         }
     }
     if options.dumpjson || options.forcejson {
-        let out_info: Info = info.clone()
-        let _ = out_info.remove("requested_downloads")
-        if !is_url_result && !out_info.contains("_filename") {
+        let _ = info.remove("requested_downloads")
+        if !is_url_result && !info.contains("_filename") {
             match fname_opt {
                 .Some(fname) => {
-                    out_info.set("_filename", Json.str(fname.clone()))
-                    out_info.set("filename", Json.str(fname))
+                    info.set_owned("_filename", Json.str(fname.clone()))
+                    info.set_owned("filename", Json.str_owned(fname))
                 },
                 .None => {},
             }
         }
-        print_out(ydl.dump_json(out_info))
+        print_out(ydl.dump_json(info))
     }
     .Ok(())
 }
 
-priv fn emit_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+priv fn emit_outputs(ydl: YoutubeDL, options: Options, mut info: Info) -> Result<(), str> needs { std.sys.Stdio, std.sys.Clock, std.sys.Env } {
     let t: str = ytdl_info_s_or(info, "_type", "video")
     if t == "playlist" || t == "multi_video" {
         let per_entry: bool = options.dumpjson || options.forcejson || options.get_title || options.get_id || options.get_url || options.get_thumbnail || options.get_description || options.get_filename || options.get_duration || options.print_specs.len() > 0u64
@@ -1373,7 +1372,9 @@ priv fn emit_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(),
             }
             nested
         }
-        let need_entries2: bool = need_entries || {
+        let need_entries2: bool = need_entries || if ydl.playlist_processed && !ydl.has_nested_playlist_entry {
+            false
+        } else {
             let nested: bool = false
             match info.get_view("entries") {
                 .Some(Json.List { items }) => {
@@ -1408,9 +1409,9 @@ priv fn emit_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(),
                                 let eo: Info = items[i].as_object() ?? Info.new()
                                 let et: str = ytdl_info_s_or(eo, "_type", "video")
                                 if et == "playlist" || et == "multi_video" {
-                                    emit_outputs(ydl, options, eo)?;
+                                    emit_outputs(ydl, options, mut eo)?;
                                 } else {
-                                    emit_video_outputs(ydl, options, eo)?;
+                                    emit_video_outputs(ydl, options, mut eo)?;
                                 }
                             },
                             _ => {},
@@ -1447,9 +1448,12 @@ priv fn emit_outputs(ydl: YoutubeDL, options: Options, info: Info) -> Result<(),
         }
         .Ok(())
     } else {
-        emit_video_outputs(ydl, options, info)?;
         if options.dump_single_json {
+            let copy: Info = info.clone()
+            emit_video_outputs(ydl, options, mut copy)?;
             print_out(ydl.dump_json(info))
+        } else {
+            emit_video_outputs(ydl, options, mut info)?;
         }
         .Ok(())
     }
@@ -2087,7 +2091,7 @@ priv fn write_info_json_file(ydl: YoutubeDL, info: Info, label: str, infofn: str
         print_out("[info] Writing ${label} metadata as JSON to: ${infofn}")
     }
     let clean: bool = ytdl_info_b_or(ydl.params.clone(), "clean_infojson", true)
-    let clean_info: Info = ytdl_sanitize_info(info.clone(), clean)
+    let clean_info: Info = ytdl_sanitize_info_owned(info.clone(), clean)
     let text: str = ytdl_dumps_json(clean_info.to_json(), false)
     let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write(infofn.clone(), std.bytes.of_str(text.clone()))
     match wr {
@@ -2689,8 +2693,8 @@ pub fn write_thumbnails(ydl: YoutubeDL, options: Options, info: Info) -> Result<
     .Ok(out_info)
 }
 
-priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info, list_only: bool, eff_simulate: bool, eff_quiet: bool, cfg: PostprocessConfig) -> Result<Info, str> needs { HttpClient, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
-    let cur_info: Info = info.clone()
+priv fn run_downloads(ydl: YoutubeDL, options: Options, move info: Info, list_only: bool, eff_simulate: bool, eff_quiet: bool, cfg: PostprocessConfig) -> Result<Info, str> needs { HttpClient, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let cur_info: Info = info
     if options.sponsorblock && !options.no_sponsorblock && !list_only {
         cur_info = run_sponsorblock_stage(ydl.clone(), options.clone(), mut cur_info.clone())?
     }
@@ -2704,7 +2708,6 @@ priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info, list_only: b
             .Err(msg) => return .Err(msg),
         }
     }
-    let ywork: YoutubeDL = ydl.clone()
     // --download-sections
     let secs_res: Result<DownloadSections, str> = parse_download_sections(options.download_sections.clone())
     let secs: DownloadSections = match secs_res {
@@ -2712,13 +2715,13 @@ priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info, list_only: b
         .Err(msg) => return .Err(msg),
     }
     let sec_ranges: Vec<DownloadRange> = []
-    let is_video_info: bool = ytdl_info_s_or(cur_info.clone(), "_type", "video") == "video"
+    let is_video_info: bool = ytdl_info_s_or(cur_info, "_type", "video") == "video"
     if secs.active && is_video_info {
         sec_ranges = resolve_download_sections(secs.clone(), cur_info.clone())
         if sec_ranges.len() == 0u64 {
             if !eff_quiet {
-                let vid: str = ytdl_info_s_or(cur_info.clone(), "id", "")
-                let chapters: Vec<Json> = ytdl_info_l(cur_info.clone(), "chapters") ?? []
+                let vid: str = ytdl_info_s_or(cur_info, "id", "")
+                let chapters: Vec<Json> = ytdl_info_l(cur_info, "chapters") ?? []
                 if chapters.len() == 0u64 {
                     print_out("[info] ${vid}: Cannot match chapters since chapter information is unavailable")
                 } else {
@@ -2728,7 +2731,7 @@ priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info, list_only: b
             return .Ok(cur_info)
         }
         if !eff_quiet {
-            let vid: str = ytdl_info_s_or(cur_info.clone(), "id", "")
+            let vid: str = ytdl_info_s_or(cur_info, "id", "")
             let parts: Vec<str> = []
             for r in sec_ranges.clone() {
                 parts.push("${fmt_one_decimal(r.start)}-${fmt_one_decimal(r.end)}")
@@ -2739,6 +2742,7 @@ priv fn run_downloads(ydl: YoutubeDL, options: Options, info: Info, list_only: b
     if !should_download(options.clone(), list_only) {
         return .Ok(cur_info)
     }
+    let ywork: YoutubeDL = ydl.clone()
     match run_exec_stage(ydl.clone(), options.clone(), "video", cur_info.clone()) {
         .Ok(_) => (),
         .Err(msg) => return .Err(msg),
@@ -3153,7 +3157,7 @@ pub fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std.
                     }
                     match load_info_file(ydl, path.clone()) {
                         .Ok(raw) => {
-                            let cleaned: Info = ytdl_sanitize_info(raw, clean_info)
+                            let cleaned: Info = ytdl_sanitize_info_owned(raw, clean_info)
                             let res: Result<Info, DlpError> = try {
                                 .Ok(ydl.process_ie_result_info(cleaned, download, Info.new())?)
                             } catch {
@@ -3161,7 +3165,7 @@ pub fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std.
                             }
                             match res {
                                 .Ok(info) => {
-                                    let filtered: bool = ytdl_info_b_or(info.clone(), "__filtered", false)
+                                    let filtered: bool = ytdl_info_b_or(info, "__filtered", false)
                                     let msgs_now: Vec<str> = std.mem.take(mut ydl.msgs)
                                     if !eff_quiet {
                                         for m in msgs_now {
@@ -3177,19 +3181,18 @@ pub fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std.
                                     if !list_only && (!options.listformats || explicit_sim) {
                                         print_downloading_line(ydl, options, eff_quiet, info)
                                     }
-                                    let out_info: Info = info.clone()
-                                    match run_downloads(ydl, options, info, list_only, eff_simulate, eff_quiet, ppcfg) {
-                                        .Ok(ni) => {
-                                            out_info = ni
-                                        },
+                                    let err_copy: Option<Info> = if options.ignoreerrors { .Some(info.clone()) } else { Option.None }
+                                    let out_info: Info = match run_downloads(ydl, options, info, list_only, eff_simulate, eff_quiet, ppcfg) {
+                                        .Ok(ni) => ni,
                                         .Err(msg) => {
                                             print_err("ERROR: $msg")
                                             if !options.ignoreerrors {
                                                 return 1u8
                                             }
+                                            err_copy ?? Info.new()
                                         },
                                     }
-                                    match emit_outputs(ydl, options, out_info) {
+                                    match emit_outputs(ydl, options, mut out_info) {
                                         .Ok(_) => {},
                                         .Err(_) => return 1u8,
                                     }
@@ -3216,7 +3219,7 @@ pub fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std.
                     for url in outcome.urls {
                         match process_one_url(mut ydl, options.clone(), url.clone(), download) {
                             .Ok(info) => {
-                                let filtered: bool = ytdl_info_b_or(info.clone(), "__filtered", false)
+                                let filtered: bool = ytdl_info_b_or(info, "__filtered", false)
                                 let msgs_now: Vec<str> = std.mem.take(mut ydl.msgs)
                                 if !eff_quiet {
                                     for m in msgs_now {
@@ -3232,19 +3235,18 @@ pub fn run_cli_parsed(parsed: Result<ParseOutcome, DlpError>) -> u8 needs { std.
                                 if !list_only && (!options.listformats || explicit_sim) {
                                     print_downloading_line(ydl, options, eff_quiet, info)
                                 }
-                                let out_info: Info = info.clone()
-                                match run_downloads(ydl, options, info, list_only, eff_simulate, eff_quiet, ppcfg) {
-                                    .Ok(ni) => {
-                                        out_info = ni
-                                    },
+                                let err_copy: Option<Info> = if options.ignoreerrors { .Some(info.clone()) } else { Option.None }
+                                let out_info: Info = match run_downloads(ydl, options, info, list_only, eff_simulate, eff_quiet, ppcfg) {
+                                    .Ok(ni) => ni,
                                     .Err(msg) => {
                                         print_err("ERROR: $msg")
                                         if !options.ignoreerrors {
                                             return 1u8
                                         }
+                                        err_copy ?? Info.new()
                                     },
                                 }
-                                match emit_outputs(ydl, options, out_info) {
+                                match emit_outputs(ydl, options, mut out_info) {
                                     .Ok(_) => (),
                                     .Err(_) => {
                                         if !options.ignoreerrors {

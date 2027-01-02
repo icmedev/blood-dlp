@@ -8,6 +8,8 @@ namespace bdlp
 // socks4/socks4a/socks5/socks5h (raw-socket handshakes), --source-address,
 // socket timeouts, and GET/HEAD retries over pkg/http's HttpStream. Proxied
 // responses are buffered (bounded by max_bytes); the direct path stays streaming.
+// Streaming responses (open_stream) carry no total deadline and no byte cap when
+// the request sets max_bytes = 0; buffered responses keep both.
 //
 // TLS gaps (documented, not faked): pkg/tls is TLS 1.3 only, there is no
 // skip-verify / custom CA per request / client certificate, and pkg/http's
@@ -1241,7 +1243,8 @@ pub struct HttpRequest {
     pub method: str = "GET",
     pub headers: Vec<(str, str)> = [],
     pub body: Option<Vec<u8>> = .None,
-    pub timeout_ms: u64 = 20_000,
+    /// Per-request timeout override in ms; 0 uses HttpClientConfig.timeout_ms (--socket-timeout).
+    pub timeout_ms: u64 = 0,
     pub max_bytes: u64 = 33_554_432,
     pub follow_redirects: bool = true,
     pub max_redirects: u32 = 10,
@@ -1531,7 +1534,7 @@ pub fn net_error_retryable(msg: str) -> bool {
             return net_is_retryable_status(c.to_u16())
         }
     }
-    msg.contains("timed out") || msg.contains("connection failed") || msg.contains("connection reset") || msg.contains("transport error") || msg.contains("DNS lookup failed") || msg.contains("proxy closed connection") || msg.contains("proxy read failed")
+    msg.contains("timed out") || msg.contains("connection failed") || msg.contains("connection reset") || msg.contains("transport error") || msg.contains("DNS lookup failed") || msg.contains("proxy closed connection") || msg.contains("proxy read failed") || msg.contains("unexpected EOF") || msg.contains("body read error")
 }
 
 /// Attempts for a request: `1 + retries` for idempotent methods (capped at 11), else 1.
@@ -1917,7 +1920,10 @@ priv fn http_prepare_request(
     }
     let buffered_cap: u64 = if effective_max == 0 { std.u64.MAX } else { effective_max }
     let connect_ms: u64 = if effective_timeout < 10_000u64 { effective_timeout } else { 10_000u64 }
-    let timeout: http.ClientTimeout = http.ClientTimeout { connect_ms: connect_ms, headers_ms: effective_timeout, total_ms: effective_timeout, idle_ms: effective_timeout }
+    // Streaming media has no total deadline; the socket timeout bounds connect, headers, and
+    // idle gaps between reads. Buffered responses keep the total deadline.
+    let total_ms: u64 = if streaming { 0u64 } else { effective_timeout }
+    let timeout: http.ClientTimeout = http.ClientTimeout { connect_ms: connect_ms, headers_ms: effective_timeout, total_ms: total_ms, idle_ms: effective_timeout }
     let max_redirects: u32 = if req.max_redirects == 0 { config.max_redirects } else { req.max_redirects }
     PreparedRequest {
         method: method_raw,
@@ -2292,7 +2298,8 @@ priv fn net_stream_read(mut stream: HttpStream, max_bytes: u64) -> StreamChunk n
                 break
             }
         }
-        let decoded: Vec<u8> = net_decode_body(stream.encoding, raw, stream.max_bytes)?
+        let decode_cap: u64 = if stream.max_bytes == 0 { std.u64.MAX } else { stream.max_bytes }
+        let decoded: Vec<u8> = net_decode_body(stream.encoding, raw, decode_cap)?
         stream.buffered = decoded
         stream.buffered_ready = true
         stream.buffered_pos = 0u64
@@ -2724,8 +2731,9 @@ priv fn net_proxy_exchange_core(
     config: HttpClientConfig,
     jar: view std.sync.Mutex<YoutubeDLCookieJar>,
     req: HttpRequest,
+    streaming: bool,
 ) -> HttpResponse needs { http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup, std.sys.Clock } fails { DlpError } {
-    let prepared: PreparedRequest = http_prepare_request(config, jar, req, false)?
+    let prepared: PreparedRequest = http_prepare_request(config, jar, req, streaming)?
     let raw_proxy: str = config.proxy ?? ""
     let proxy: ProxyUrl = parse_proxy_url(raw_proxy.trim())?
     let original_url: str = prepared.url.clone()
@@ -2819,7 +2827,7 @@ priv fn net_configured_fetch_core(
     loop (n: u64 = 0u64) {
         let res: Result<HttpResponse, DlpError> = try {
             if net_proxy_enabled(config) {
-                let resp: HttpResponse = net_proxy_exchange_core(config, jar, req)?
+                let resp: HttpResponse = net_proxy_exchange_core(config, jar, req, false)?
                 .Ok(HttpResponse.check_status(resp, config.fail_on_http_error, allow_error)?)
             } else {
                 .Ok(http_client_fetch_core(config, jar, req)?)
@@ -2913,7 +2921,7 @@ pub layer HttpClient.Configured(config: HttpClientConfig): HttpClient needs { ht
     fn open_stream(req: HttpRequest) -> HttpStream fails { DlpError } {
         net_check_tls_options(config)?
         if net_proxy_enabled(config) {
-            let resp: HttpResponse = net_proxy_exchange_core(config, jar, req)?
+            let resp: HttpResponse = net_proxy_exchange_core(config, jar, req, true)?
             let HttpResponse { status, headers, body, url, final_url, reason: _ } = resp
             return HttpStream {
                 status: status,

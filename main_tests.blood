@@ -492,11 +492,15 @@ test "CLI expands RD mix with --playlist-items and honors --no-playlist" {
             assert c1 == 0u8
             assert e1out == ""
             assert mt_nonempty_lines(o1) == ["mixvid00001", "mixvid00002"]
-            let a2: Vec<str> = ["--ignore-config", "--simulate", "--ignore-no-formats-error", "--flat-playlist", "--print", "%(id)s", "--no-playlist", url.clone()]
+            http.ClientStubCtrl.clear_requests()
+            let a2: Vec<str> = ["--ignore-config", "--simulate", "--ignore-no-formats-error", "--flat-playlist", "--print", "%(id)s", "--no-playlist", "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=RDjNQXAC9IVRw"]
             let (c2, o2, e2out) = mt_run_cli_capture(a2)?
             assert c2 == 0u8
             assert e2out == ""
-            assert mt_nonempty_lines(o2) == ["dQw4w9WgXcQ"]
+            assert mt_nonempty_lines(o2) == ["jNQXAC9IVRw"]
+            for req in http.ClientStubCtrl.requests() {
+                assert !req.url.contains("list=RD")
+            }
             let a3: Vec<str> = ["--ignore-config", "--simulate", "--flat-playlist", "--print", "%(title)s", "https://www.youtube.com/playlist?list=RDdQw4w9WgXcQ"]
             let (c3, o3, e3out) = mt_run_cli_capture(a3)?
             assert c3 == 0u8

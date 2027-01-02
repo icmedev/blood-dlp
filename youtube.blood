@@ -681,6 +681,17 @@ pub struct YoutubeIE {
     pub base: InfoExtractor = InfoExtractor {},
     pub player_js: str = "",
     pub nsig: NsigPlayer = NsigPlayer {},
+    pub auth: YtCookieAuth = YtCookieAuth {},
+}
+
+pub struct YtCookieAuth {
+    pub sapisid: str = "",
+    pub sapisid_1p: str = "",
+    pub sapisid_3p: str = "",
+    pub user_session_id: str = "",
+    pub delegated_session_id: str = "",
+    pub session_index: Option<i64> = .None,
+    pub logged_in: bool = false,
 }
 
 pub fn YoutubeIE.new() -> YoutubeIE {
@@ -690,6 +701,116 @@ pub fn YoutubeIE.new() -> YoutubeIE {
 pub fn YoutubeIE.set_player_js(mut ie: YoutubeIE, js: str) {
     ie.nsig = nsig_player(js.clone())
     ie.player_js = js.clone()
+}
+
+priv fn yt_cookie_value(jar: YoutubeDLCookieJar, name: str) -> str {
+    for c in jar.cookies {
+        if c.name == name && c.domain.contains("youtube.com") {
+            return c.value.clone()
+        }
+    }
+    ""
+}
+
+priv fn yt_auth_from_params(params: Option<Info>) -> YtCookieAuth needs { std.sys.Fs } {
+    let out: YtCookieAuth = YtCookieAuth {}
+    let path: str = match params {
+        .Some(p) => match p.get("cookiefile") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        },
+        .None => "",
+    }
+    if path.len() == 0u64 {
+        return out
+    }
+    let jar: YoutubeDLCookieJar = YoutubeDLCookieJar.with_filename(path.clone())
+    let loaded: bool = try { jar.load(path.clone())?; true } catch {
+        DlpError { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+    if !loaded {
+        return out
+    }
+    let sapisid: str = yt_cookie_value(jar.clone(), "SAPISID")
+    let one: str = yt_cookie_value(jar.clone(), "__Secure-1PAPISID")
+    let three: str = yt_cookie_value(jar.clone(), "__Secure-3PAPISID")
+    out.sapisid = if sapisid.len() > 0u64 { sapisid } else { three.clone() }
+    out.sapisid_1p = one
+    out.sapisid_3p = three
+    out
+}
+
+priv fn yt_auth_apply_ytcfg(mut auth: YtCookieAuth, cfg: Option<Json>) {
+    match cfg {
+        .Some(c) => {
+            match jget_int_any(c.clone(), "SESSION_INDEX") {
+                .Some(i) => if i >= 0i64 { auth.session_index = .Some(i) },
+                .None => {},
+            }
+            if jget_bool(c.clone(), "LOGGED_IN") ?? false {
+                auth.logged_in = true
+            }
+            match jget_str(c, "DATASYNC_ID") {
+                .Some(ds) => {
+                    if ds.len() > 0u64 {
+                        match yt_find_opt(ds.clone(), "||") {
+                            .Some(sep) => {
+                                let first: str = ds[0u64..sep].clone()
+                                let second: str = ds[sep + 2u64..].clone()
+                                if second.len() > 0u64 {
+                                    auth.delegated_session_id = first
+                                    auth.user_session_id = second
+                                } else {
+                                    auth.user_session_id = first
+                                }
+                            },
+                            .None => auth.user_session_id = ds,
+                        }
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn yt_sid_hash_token(scheme: str, sid: str, origin: str, ts: str, user_session_id: str) -> str {
+    let input: str = if user_session_id.len() > 0u64 {
+        "${user_session_id} ${ts} ${sid} ${origin}"
+    } else {
+        "${ts} ${sid} ${origin}"
+    }
+    let digest: str = std.enc.hex_str(std.crypto.sha1(std.bytes.of_str(input)))
+    if user_session_id.len() > 0u64 {
+        "${scheme} ${ts}_${digest}_${user_session_id}"
+    } else {
+        "${scheme} ${ts}_${digest}"
+    }
+}
+
+pub fn yt_sapisid_authorization(auth: YtCookieAuth, origin: str) -> Option<str> needs { std.sys.Clock } {
+    if auth.sapisid.len() == 0u64 && auth.sapisid_1p.len() == 0u64 && auth.sapisid_3p.len() == 0u64 {
+        return Option.None
+    }
+    let now_ns: i64 = std.time.wall_ns()
+    let secs: i64 = (now_ns + 500_000_000i64) / 1_000_000_000i64
+    let ts: str = "${secs}"
+    let parts: Vec<str> = []
+    if auth.sapisid.len() > 0u64 {
+        parts.push(yt_sid_hash_token("SAPISIDHASH", auth.sapisid.clone(), origin.clone(), ts.clone(), auth.user_session_id.clone()))
+    }
+    if auth.sapisid_1p.len() > 0u64 {
+        parts.push(yt_sid_hash_token("SAPISID1PHASH", auth.sapisid_1p.clone(), origin.clone(), ts.clone(), auth.user_session_id.clone()))
+    }
+    if auth.sapisid_3p.len() > 0u64 {
+        parts.push(yt_sid_hash_token("SAPISID3PHASH", auth.sapisid_3p.clone(), origin.clone(), ts.clone(), auth.user_session_id.clone()))
+    }
+    if parts.len() == 0u64 {
+        return Option.None
+    }
+    Option.Some(std.text.join(parts, " "))
 }
 
 pub fn YoutubeIE.suitable(ie: YoutubeIE, url: str) -> bool {
@@ -2413,8 +2534,7 @@ pub fn yt_player_clients_from_extractor_args(args: Vec<(str, Vec<(str, Vec<str>)
     out
 }
 
-pub fn YoutubeIE.extract_player_api_client(ie: YoutubeIE, video_id: str, client: str, visitor_data: Option<str>, sts: Option<i64>) -> Option<Json> needs { HttpClient } {
-    let _ = ie
+pub fn YoutubeIE.extract_player_api_client(ie: YoutubeIE, video_id: str, client: str, visitor_data: Option<str>, sts: Option<i64>) -> Option<Json> needs { HttpClient, std.sys.Clock } {
     let frag: str = match yt_client_context_fragment(client.clone()) {
         .Some(f) => f,
         .None => return Option.None,
@@ -2436,9 +2556,31 @@ pub fn YoutubeIE.extract_player_api_client(ie: YoutubeIE, video_id: str, client:
     }
     let req6: HttpRequest = req5.with_header("Accept-Language", "en-us,en;q=0.5")
     let req7: HttpRequest = req6.with_text_body(body)
-    let req: HttpRequest = match visitor_data {
-        .Some(v) => req7.with_header("X-Goog-Visitor-Id", v),
+    let auth: YtCookieAuth = ie.auth.clone()
+    let origin: str = "https://www.youtube.com"
+    let req8: HttpRequest = match yt_sapisid_authorization(auth.clone(), origin.clone()) {
+        .Some(a) => req7.with_header("Authorization", a).with_header("X-Origin", origin.clone()),
         .None => req7,
+    }
+    let req9: HttpRequest = if auth.delegated_session_id.len() > 0u64 || auth.session_index.is_some() {
+        let idx: i64 = auth.session_index ?? 0i64
+        let with_user: HttpRequest = req8.with_header("X-Goog-AuthUser", "${idx}")
+        if auth.delegated_session_id.len() > 0u64 {
+            with_user.with_header("X-Goog-PageId", auth.delegated_session_id.clone())
+        } else {
+            with_user
+        }
+    } else {
+        req8
+    }
+    let req10: HttpRequest = if auth.logged_in {
+        req9.with_header("X-Youtube-Bootstrap-Logged-In", "true")
+    } else {
+        req9
+    }
+    let req: HttpRequest = match visitor_data {
+        .Some(v) => req10.with_header("X-Goog-Visitor-Id", v),
+        .None => req10,
     }
     let fetched: Option<(HttpResponse, str)> = try { .Some(HttpClient.fetch_text(req)?) } catch { DlpError { .. } => .None }
     match fetched {
@@ -2453,7 +2595,7 @@ pub fn YoutubeIE.extract_player_api_client(ie: YoutubeIE, video_id: str, client:
     }
 }
 
-pub fn YoutubeIE.extract_player_api(ie: YoutubeIE, video_id: str, visitor_data: Option<str>) -> Option<Json> needs { HttpClient } {
+pub fn YoutubeIE.extract_player_api(ie: YoutubeIE, video_id: str, visitor_data: Option<str>) -> Option<Json> needs { HttpClient, std.sys.Clock } {
     ie.extract_player_api_client(video_id, "visionos", visitor_data, Option.None)
 }
 
@@ -2932,22 +3074,22 @@ priv fn yt_pr_fill_video_details(pr: Json, fallback_pr: Json) -> Json {
     }
 }
 
-pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info needs { HttpClient, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     ie.extract_opts(url, Option.None)?
 }
 
-pub fn YoutubeIE.extract_opts(ie: YoutubeIE, url: str, params: Option<Info>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+pub fn YoutubeIE.extract_opts(ie: YoutubeIE, url: str, params: Option<Info>) -> Info needs { HttpClient, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     let include_translations: bool = yt_caption_params_flag(params.clone(), "writeautomaticsub") || yt_caption_params_flag(params.clone(), "listsubtitles")
     let mark_watched: bool = yt_params_mark_watched(params.clone())
-    let no_warnings: bool = yt_caption_params_flag(params, "no_warnings")
-    ie.extract_with_clients_full(url, [], include_translations, mark_watched, no_warnings)?
+    let no_warnings: bool = yt_caption_params_flag(params.clone(), "no_warnings")
+    ie.extract_with_clients_full_params(url, [], include_translations, mark_watched, no_warnings, params)?
 }
 
-pub fn YoutubeIE.extract_with_clients(ie: YoutubeIE, url: str, requested_clients: Vec<str>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+pub fn YoutubeIE.extract_with_clients(ie: YoutubeIE, url: str, requested_clients: Vec<str>) -> Info needs { HttpClient, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     ie.extract_with_clients_full(url, requested_clients, false, false, false)?
 }
 
-pub fn YoutubeIE.extract_with_clients_opts(ie: YoutubeIE, url: str, requested_clients: Vec<str>, include_translations: bool) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+pub fn YoutubeIE.extract_with_clients_opts(ie: YoutubeIE, url: str, requested_clients: Vec<str>, include_translations: bool) -> Info needs { HttpClient, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     ie.extract_with_clients_full(url, requested_clients, include_translations, false, false)?
 }
 
@@ -2966,7 +3108,11 @@ priv fn yt_download_watch_html(url: str) -> Option<str> needs { HttpClient } {
     }
 }
 
-pub fn YoutubeIE.extract_with_clients_full(ie: YoutubeIE, url: str, requested_clients: Vec<str>, include_translations: bool, mark_watched: bool, no_warnings: bool) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+pub fn YoutubeIE.extract_with_clients_full(ie: YoutubeIE, url: str, requested_clients: Vec<str>, include_translations: bool, mark_watched: bool, no_warnings: bool) -> Info needs { HttpClient, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { DlpError } {
+    ie.extract_with_clients_full_params(url, requested_clients, include_translations, mark_watched, no_warnings, Option.None)?
+}
+
+pub fn YoutubeIE.extract_with_clients_full_params(ie: YoutubeIE, url: str, requested_clients: Vec<str>, include_translations: bool, mark_watched: bool, no_warnings: bool, params: Option<Info>) -> Info needs { HttpClient, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     if !ie.suitable(url) {
         fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
     }
@@ -2981,6 +3127,11 @@ pub fn YoutubeIE.extract_with_clients_full(ie: YoutubeIE, url: str, requested_cl
     }
     let work: YoutubeIE = ie.clone()
     let html_cfg: Option<Json> = yt_parse_ytcfg_json(html_text.clone())
+    let auth: YtCookieAuth = yt_auth_from_params(params)
+    yt_auth_apply_ytcfg(mut auth, html_cfg.clone())
+    work.auth = auth.clone()
+    let ie2: YoutubeIE = ie.clone()
+    ie2.auth = auth.clone()
     let html_cfg_sts: Option<i64> = match html_cfg.clone() {
         .Some(cfg) => match jget_int_any(cfg, "STS") {
             .Some(sts) => if sts > 0i64 { Option.Some(sts) } else { Option.None },
@@ -3022,7 +3173,7 @@ pub fn YoutubeIE.extract_with_clients_full(ie: YoutubeIE, url: str, requested_cl
     let prs: Vec<(Json, YoutubeIE)> = []
     let tv_loaded: bool = false
     let tv_sts: Option<i64> = Option.None
-    let tv_ie: YoutubeIE = ie.clone()
+    let tv_ie: YoutubeIE = ie2.clone()
     let web_sts_loaded: bool = false
     let web_sts: Option<i64> = Option.None
     while queue.len() > 0u64 {
@@ -3060,11 +3211,11 @@ pub fn YoutubeIE.extract_with_clients_full(ie: YoutubeIE, url: str, requested_cl
         }
         let pr_opt: Option<Json> = if client == "tv_samsung" {
             match tv_sts.clone() {
-                .Some(sts) => ie.extract_player_api_client(id.clone(), client.clone(), visitor.clone(), Option.Some(sts)),
+                .Some(sts) => ie2.extract_player_api_client(id.clone(), client.clone(), visitor.clone(), Option.Some(sts)),
                 .None => Option.None,
             }
         } else if client == "visionos" || client == "android" {
-            ie.extract_player_api_client(id.clone(), client.clone(), visitor.clone(), Option.None)
+            ie2.extract_player_api_client(id.clone(), client.clone(), visitor.clone(), Option.None)
         } else {
             if !web_sts_loaded {
                 web_sts_loaded = true
@@ -3077,7 +3228,7 @@ pub fn YoutubeIE.extract_with_clients_full(ie: YoutubeIE, url: str, requested_cl
                 }
             }
             match web_sts.clone() {
-                .Some(sts) => ie.extract_player_api_client(id.clone(), client.clone(), visitor.clone(), Option.Some(sts)),
+                .Some(sts) => ie2.extract_player_api_client(id.clone(), client.clone(), visitor.clone(), Option.Some(sts)),
                 .None => Option.None,
             }
         }
@@ -3116,7 +3267,7 @@ pub fn YoutubeIE.extract_with_clients_full(ie: YoutubeIE, url: str, requested_cl
         }
     }
     if !has_streaming && any_live && !used.contains("android".clone()) && !excluded.contains("android".clone()) {
-        let android_pr: Option<Json> = ie.extract_player_api_client(id.clone(), "android".clone(), visitor.clone(), Option.None)
+        let android_pr: Option<Json> = ie2.extract_player_api_client(id.clone(), "android".clone(), visitor.clone(), Option.None)
         match android_pr {
             .Some(pr) => {
                 let valid: bool = match jget(pr.clone(), "videoDetails") {

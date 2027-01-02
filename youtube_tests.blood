@@ -1216,3 +1216,71 @@ test "mark-watched: URL builder matches yt-dlp query shape" {
     let no_len: str = yt_mark_watched_url("https://s.youtube.com/api/stats/playback?docid=abc".clone(), "ABCDEFGHIJKLMNOP", false) ?? ""
     assert no_len.contains("cmt=0.5")
 }
+
+@timeout(ms: 20000)
+test "clients: player API request sends SAPISIDHASH auth headers from cookie file" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-yt-auth")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let cookie_path: str = "$dir/cookies.txt"
+        let content: str = "# Netscape HTTP Cookie File\n# test\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tsapisid123\n.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-1PAPISID\tone123\n.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-3PAPISID\tthree123\n.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tlogin123\n"
+        let _ = std.sys.Fs.write(cookie_path.clone(), std.bytes.of_str(content.clone()))?
+        let watch_html: str = load_fixture("youtube_tv/watch.html")?
+        let pr_json: str = load_fixture("youtube_tv/player.json")?
+        let jar: YoutubeDLCookieJar = YoutubeDLCookieJar.new()
+        jar.cookies.push(Cookie { name: "SAPISID", value: "sapisid123", domain: ".youtube.com", domain_specified: true })
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        cfg.cookie_jar = .Some(jar.clone())
+        provide { http.Client.Stub(.empty()), HttpClient.Configured(cfg.clone()) } {
+            http.ClientStubCtrl.on_get("/watch", 200u16, watch_html.clone())
+            http.ClientStubCtrl.on_post("/youtubei/v1/player", 200u16, pr_json.clone())
+            let params: Info = Info.new()
+            params.set("cookiefile", Json.str(cookie_path.clone()))
+            let ie: YoutubeIE = YoutubeIE.new()
+            let info: Info = ie.extract_opts("https://www.youtube.com/watch?v=jNQXAC9IVRw", Option.Some(params))?
+            assert info.contains("formats")
+            let saw_auth: bool = false
+            for req in http.ClientStubCtrl.requests() {
+                if req.url.contains("/youtubei/v1/player") {
+                    match req.headers.get("Authorization") {
+                        .Some(v) => {
+                            assert v.starts_with("SAPISIDHASH ")
+                            assert v.contains(" SAPISID1PHASH ")
+                            assert v.contains(" SAPISID3PHASH ")
+                            saw_auth = true
+                        },
+                        .None => {},
+                    }
+                    assert req.headers.get("X-Origin") == Option.Some("https://www.youtube.com")
+                }
+            }
+            assert saw_auth
+        }
+    }
+}
+
+test "clients: player response URLs keep ctier/pfa/hightc/siu params" {
+    provide { std.sys.Host } {
+        let pr_text: str = r#"{"videoDetails":{"videoId":"jNQXAC9IVRw","title":"t","lengthSeconds":"19","author":"a","channelId":"UC"},"playabilityStatus":{"status":"OK"},"streamingData":{"formats":[{"itag":251,"url":"https://example.invalid/videoplayback?itag=251&ctier=A&pfa=5&hightc=yes&siu=1&sparams=expire%2Cctier%2Cpfa%2Chightc%2Csiu&n=test123","mimeType":"audio/webm; codecs=\"opus\"","quality":"tiny","audioQuality":"AUDIO_QUALITY_MEDIUM","bitrate":130000,"approxDurationMs":"19000","audioChannels":2,"audioSampleRate":48000}],"adaptiveFormats":[{"itag":140,"signatureCipher":"url=https%3A%2F%2Fexample.invalid%2Fvideoplayback%3Fitag%3D140%26ctier%3DA%26pfa%3D5%26hightc%3Dyes%26siu%3D1%26sparams%3Dctier%26n%3Dtest123&s=test123&sp=sig","mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","quality":"tiny","audioQuality":"AUDIO_QUALITY_MEDIUM","bitrate":130000,"approxDurationMs":"19000","audioChannels":2,"audioSampleRate":44100}]}}"#
+        let pr: Json = yt_parse_json(pr_text)?
+        let ie: YoutubeIE = YoutubeIE.new()
+        let info: Info = ie.extract_from_player_response("https://www.youtube.com/watch?v=jNQXAC9IVRw", pr)?
+        let fmts: Vec<Json> = match info.get("formats") {
+            .Some(v) => v.as_list() ?? [],
+            .None => [],
+        }
+        assert fmts.len() == 2u64
+        let checked: u64 = 0u64
+        for f in fmts {
+            let url: str = jget_str(f, "url") ?? ""
+            assert url.contains("ctier=A")
+            assert url.contains("pfa=5")
+            assert url.contains("hightc=yes")
+            assert url.contains("siu=1")
+            assert url.contains("sparams=")
+            checked += 1u64
+        }
+        assert checked == 2u64
+    }
+}

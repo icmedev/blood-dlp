@@ -41,7 +41,12 @@ pub struct HttpFD {
     pub max_bytes: u64 = 0,
     pub resume: bool = false,
     pub nopart: bool = false,
+    /// Read block size in bytes (--buffer-size); auto-resized unless resize_buffer is false.
     pub chunk_size: u64 = 262_144,
+    /// Bounded Range window in bytes; 0 sends open-ended ranges.
+    pub range_window: u64 = 8_388_608,
+    pub resize_buffer: bool = true,
+    pub progress_delta_ms: u64 = 0,
     pub headers: Vec<(str, str)> = [],
     pub retries: u64 = 0,
 }
@@ -83,6 +88,42 @@ pub fn HttpFD.with_ratelimit(fd: HttpFD, rate: u64) -> HttpFD {
 pub fn HttpFD.with_retries(fd: HttpFD, retries: u64) -> HttpFD {
     let out: HttpFD = fd.clone()
     out.retries = retries
+    out
+}
+
+pub fn HttpFD.with_chunk_size(fd: HttpFD, chunk_size: u64) -> HttpFD {
+    let out: HttpFD = fd.clone()
+    out.chunk_size = chunk_size
+    out
+}
+
+pub fn HttpFD.with_range_window(fd: HttpFD, window: u64) -> HttpFD {
+    let out: HttpFD = fd.clone()
+    out.range_window = window
+    out
+}
+
+pub fn HttpFD.with_resize_buffer(fd: HttpFD, enabled: bool) -> HttpFD {
+    let out: HttpFD = fd.clone()
+    out.resize_buffer = enabled
+    out
+}
+
+pub fn HttpFD.with_progress_delta_ms(fd: HttpFD, ms: u64) -> HttpFD {
+    let out: HttpFD = fd.clone()
+    out.progress_delta_ms = ms
+    out
+}
+
+pub fn HttpFD.with_quiet(fd: HttpFD, quiet: bool) -> HttpFD {
+    let out: HttpFD = fd.clone()
+    out.base.quiet = quiet
+    out
+}
+
+pub fn HttpFD.with_noprogress(fd: HttpFD, noprogress: bool) -> HttpFD {
+    let out: HttpFD = fd.clone()
+    out.base.noprogress = noprogress
     out
 }
 
@@ -169,6 +210,120 @@ priv fn hfd_parse_content_range(headers: Vec<(str, str)>) -> (u64, u64, u64) {
     }
 }
 
+priv fn fd_pad2(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn fd_format_bytes(bytes: u64) -> str {
+    if bytes < 1024u64 {
+        return "${bytes}B"
+    }
+    let v: f64 = bytes.to_f64()
+    let unit: str = "KiB"
+    if v >= 1_099_511_627_776.0 {
+        v = v / 1_099_511_627_776.0
+        unit = "TiB"
+    } else if v >= 1_073_741_824.0 {
+        v = v / 1_073_741_824.0
+        unit = "GiB"
+    } else if v >= 1_048_576.0 {
+        v = v / 1_048_576.0
+        unit = "MiB"
+    } else {
+        v = v / 1024.0
+        unit = "KiB"
+    }
+    let scaled: u64 = (v * 100.0).to_u64()
+    let whole: u64 = scaled / 100u64
+    let frac: u64 = scaled % 100u64
+    let frac_s: str = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    "${whole}.${frac_s}${unit}"
+}
+
+priv fn fd_format_speed(bps: f64) -> str {
+    if bps <= 0.0 {
+        return "Unknown B/s"
+    }
+    "${fd_format_bytes(bps.to_u64())}/s"
+}
+
+priv fn fd_format_eta(remaining: u64, bps: f64) -> str {
+    if bps <= 0.0 {
+        return "--:--"
+    }
+    let secs: u64 = (remaining.to_f64() / bps).to_u64()
+    if secs >= 3600u64 {
+        let h: u64 = secs / 3600u64
+        let m: u64 = (secs % 3600u64) / 60u64
+        let s: u64 = secs % 60u64
+        return "${h}:${fd_pad2(m)}:${fd_pad2(s)}"
+    }
+    let m: u64 = secs / 60u64
+    let s: u64 = secs % 60u64
+    "${fd_pad2(m)}:${fd_pad2(s)}"
+}
+
+priv fn hfd_range_value(start: u64, window: u64) -> str {
+    if window == 0u64 {
+        return "bytes=${start}-"
+    }
+    let last: u64 = window - 1u64
+    if start > std.u64.MAX - last {
+        return "bytes=${start}-"
+    }
+    "bytes=${start}-${start + last}"
+}
+
+priv fn hfd_best_block_size(elapsed_ns: i64, bytes: u64) -> u64 {
+    let bf: f64 = bytes.to_f64()
+    let min_f: f64 = if bf / 2.0 > 1.0 { bf / 2.0 } else { 1.0 }
+    let double_f: f64 = if bf * 2.0 > 1.0 { bf * 2.0 } else { 1.0 }
+    let max_f: f64 = if double_f < 4_194_304.0 { double_f } else { 4_194_304.0 }
+    if elapsed_ns < 1_000_000i64 {
+        return max_f.to_u64()
+    }
+    let secs: f64 = elapsed_ns.to_f64() / 1_000_000_000.0
+    let rate: f64 = bf / secs
+    if rate > max_f {
+        return max_f.to_u64()
+    }
+    if rate < min_f {
+        return min_f.to_u64()
+    }
+    rate.to_u64()
+}
+
+priv struct HfdProgress {
+    pub enabled: bool = false,
+    pub total: u64 = 0,
+    pub resume_offset: u64 = 0,
+    pub transferred: u64 = 0,
+    pub start_ns: i64 = 0,
+    pub last_ns: i64 = 0,
+    pub delta_ms: u64 = 0,
+}
+
+priv fn hfd_report_progress(fd: HttpFD, progress: HfdProgress, now_ns: i64) needs { std.sys.Stdio } {
+    if !progress.enabled || fd.base.quiet || fd.base.noprogress {
+        return
+    }
+    let elapsed_ns: i64 = now_ns - progress.start_ns
+    let elapsed_s: f64 = if elapsed_ns > 0i64 { elapsed_ns.to_f64() / 1_000_000_000.0 } else { 0.0 }
+    let bps: f64 = if elapsed_s > 0.0 { progress.transferred.to_f64() / elapsed_s } else { 0.0 }
+    let downloaded: u64 = progress.resume_offset + progress.transferred
+    let line: str = ""
+    if progress.total > 0u64 {
+        let clamped: u64 = if downloaded > progress.total { progress.total } else { downloaded }
+        let tenths: u64 = (clamped * 1000u64) / progress.total
+        let pct: str = "${tenths / 10u64}.${tenths % 10u64}%"
+        let remaining: u64 = progress.total - clamped
+        line = "[download] ${pct} of ${fd_format_bytes(progress.total)} at ${fd_format_speed(bps)} ETA ${fd_format_eta(remaining, bps)}"
+    } else {
+        line = "[download] ${fd_format_bytes(downloaded)} at ${fd_format_speed(bps)}"
+    }
+    std.sys.Stdio.write_out("${line}\n") ?? ()
+}
+
 priv struct HfdPass {
     pub written: u64 = 0,
     pub next_offset: Option<u64> = .None,
@@ -176,21 +331,48 @@ priv struct HfdPass {
 
 /// Streams one response body into `out_fd` and reports how many bytes were written plus the
 /// offset to continue from when the server capped a 206 range before the end of the resource.
-priv fn hfd_stream_pass(fd: HttpFD, move stream: HttpStream, status: u16, offset: u64, cr_start: u64, cr_end: u64, cr_total: u64, out_fd: std.os.Fd, part: str) -> HfdPass needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
+/// `limit` bounds the bytes read from a bounded-range response (0 = read to the end).
+priv fn hfd_stream_pass(fd: HttpFD, move stream: HttpStream, status: u16, offset: u64, cr_start: u64, cr_end: u64, cr_total: u64, out_fd: std.os.Fd, part: str, limit: u64, mut progress: HfdProgress) -> HfdPass needs { HttpClient, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { DlpError } {
     let written: u64 = 0u64
     let read_err: Option<DlpError> = Option.None
     let start_ns: i64 = std.time.wall_ns()
+    let read_size: u64 = if fd.chunk_size == 0u64 { 65_536u64 } else { fd.chunk_size }
     loop {
-        let chunk_res: Result<StreamChunk, DlpError> = try HttpClient.read_stream(mut stream, fd.chunk_size)
+        if limit > 0u64 && written >= limit {
+            break
+        }
+        let ask: u64 = read_size
+        if limit > 0u64 {
+            let rem: u64 = limit - written
+            if rem < ask {
+                ask = rem
+            }
+        }
+        let read_start_ns: i64 = std.time.wall_ns()
+        let chunk_res: Result<StreamChunk, DlpError> = try HttpClient.read_stream(mut stream, ask)
         match chunk_res {
             .Ok(chunk) => {
                 let data: Vec<u8> = chunk.data
-                if data.len() > 0u64 {
+                let n: u64 = data.len()
+                if n > 0u64 {
                     let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(out_fd, data.view_of())
                     match wres {
                         .Ok(_) => {
-                            written += data.len()
-                            fd_slow_down(fd.base.ratelimit, start_ns, std.time.wall_ns(), written)
+                            written += n
+                            progress.transferred += n
+                            let now_ns: i64 = std.time.wall_ns()
+                            fd_slow_down(fd.base.ratelimit, start_ns, now_ns, written)
+                            if progress.enabled {
+                                let delta_ns: i64 = (progress.delta_ms * 1_000_000u64).to_i64()
+                                let due: bool = progress.delta_ms == 0u64 || progress.last_ns == 0i64 || now_ns - progress.last_ns >= delta_ns
+                                if due {
+                                    hfd_report_progress(fd, progress, now_ns)
+                                    progress.last_ns = now_ns
+                                }
+                            }
+                            if fd.resize_buffer {
+                                read_size = hfd_best_block_size(now_ns - read_start_ns, n)
+                            }
                         },
                         .Err(e) => {
                             read_err = .Some(DlpError.make(.Download, "Unable to write $part: ${std.text.show(e)}"))
@@ -215,45 +397,71 @@ priv fn hfd_stream_pass(fd: HttpFD, move stream: HttpStream, status: u16, offset
         .None => (),
     }
     let base: u64 = if status == 206u16 { offset } else { 0u64 }
-    let next: Option<u64> = if status == 206u16 && cr_total > 0u64 && written > 0u64 && base + written < cr_total && cr_start <= base {
-        Option.Some(base + written)
+    let next: Option<u64> = if status == 206u16 && written > 0u64 && cr_start <= base && (cr_total == 0u64 || base + written < cr_total) {
+        if cr_total > 0u64 {
+            Option.Some(base + written)
+        } else if limit > 0u64 && written >= limit {
+            Option.Some(base + written)
+        } else {
+            Option.None
+        }
     } else {
         Option.None
     }
     HfdPass { written: written, next_offset: next }
 }
 
-priv fn hfd_fetch_from(fd: HttpFD, url: str, offset: u64, out_fd: std.os.Fd, part: str) -> HfdPass needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
+priv fn hfd_content_length(headers: Vec<(str, str)>) -> u64 {
+    match hfd_header_value(headers, "Content-Length") {
+        .Some(v) => std.num.parse_u64(v.trim().clone()) ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn hfd_fetch_from(fd: HttpFD, url: str, offset: u64, out_fd: std.os.Fd, part: str, mut progress: HfdProgress) -> HfdPass needs { HttpClient, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { DlpError } {
     let req: HttpRequest = HttpRequest.get(url.clone())
     req.max_bytes = fd.max_bytes
     req.allow_error_status = true
     for h in fd.headers.clone() {
         req.headers.push((h.0.clone(), h.1.clone()))
     }
-    req.headers.push(("Range", "bytes=${offset}-"))
+    req.headers.push(("Range", hfd_range_value(offset, fd.range_window)))
     let stream: HttpStream = HttpClient.open_stream(req)?
     let status: u16 = stream.status
-    if status != 200u16 && status != 206u16 {
+    if status == 416u16 {
         let close_res: Result<(), DlpError> = try HttpClient.close_stream(move stream)
         let _ = close_res
+        return HfdPass { written: 0u64, next_offset: Option.None }
+    }
+    if status != 206u16 {
+        let close_res: Result<(), DlpError> = try HttpClient.close_stream(move stream)
+        let _ = close_res
+        if status == 200u16 {
+            fail DlpError.make(.Download, "HTTP Error 200: server ignored Range on continuation")
+        }
         fail DlpError.make(.Download, "HTTP Error $status")
     }
     let (cr_start, cr_end, cr_total): (u64, u64, u64) = hfd_parse_content_range(stream.headers.clone())
-    hfd_stream_pass(fd, move stream, status, offset, cr_start, cr_end, cr_total, out_fd, part)?
+    let limit: u64 = if fd.range_window > 0u64 {
+        if offset > std.u64.MAX - (fd.range_window - 1u64) { 0u64 } else { fd.range_window }
+    } else {
+        0u64
+    }
+    hfd_stream_pass(fd, move stream, status, offset, cr_start, cr_end, cr_total, out_fd, part, limit, mut progress)?
 }
 
-priv fn hfd_download_once(fd: HttpFD, url: str, dest: str, part: str) -> u64 needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
+priv fn hfd_download_once(fd: HttpFD, url: str, dest: str, part: str) -> u64 needs { HttpClient, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { DlpError } {
     let resume_len: u64 = if fd.resume { hfd_part_size(part.clone()) } else { 0u64 }
-    // Always send a Range request: YouTube's googlevideo throttles non-Range GETs to ~20 KB/s.
-    // Open-ended `bytes=<offset>-` returns the whole remainder (206) and is ignored (200) by
-    // servers without range support; partial 206 caps are followed by further range requests.
+    // Bounded Range requests avoid servers that pace open-ended bodies; the download walks
+    // the resource window by window until Content-Range total is reached. Servers without
+    // range support answer 200 with the whole body and are read to the end.
     let req: HttpRequest = HttpRequest.get(url.clone())
     req.max_bytes = fd.max_bytes
     req.allow_error_status = true
     for h in fd.headers.clone() {
         req.headers.push((h.0.clone(), h.1.clone()))
     }
-    req.headers.push(("Range", "bytes=${resume_len}-"))
+    req.headers.push(("Range", hfd_range_value(resume_len, fd.range_window)))
     let stream: HttpStream = HttpClient.open_stream(req)?
     let status: u16 = stream.status
     let is_resume: bool = status == 206u16 && resume_len > 0u64
@@ -287,7 +495,23 @@ priv fn hfd_download_once(fd: HttpFD, url: str, dest: str, part: str) -> u64 nee
     }
     let (cr_start, cr_end, cr_total): (u64, u64, u64) = hfd_parse_content_range(stream.headers.clone())
     let first_offset: u64 = if is_resume { resume_len } else { 0u64 }
-    let first_res: Result<HfdPass, DlpError> = try { .Ok(hfd_stream_pass(fd.clone(), move stream, status, first_offset, cr_start, cr_end, cr_total, out_fd, part.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
+    let progress: HfdProgress = HfdProgress {}
+    progress.enabled = !fd.base.quiet && !fd.base.noprogress
+    progress.start_ns = std.time.wall_ns()
+    progress.last_ns = progress.start_ns
+    progress.delta_ms = fd.progress_delta_ms
+    progress.resume_offset = first_offset
+    if status == 206u16 && cr_total > 0u64 {
+        progress.total = cr_total
+    } else if status == 200u16 {
+        progress.total = hfd_content_length(stream.headers.clone())
+    }
+    let limit: u64 = if status == 206u16 && fd.range_window > 0u64 {
+        if first_offset > std.u64.MAX - (fd.range_window - 1u64) { 0u64 } else { fd.range_window }
+    } else {
+        0u64
+    }
+    let first_res: Result<HfdPass, DlpError> = try { .Ok(hfd_stream_pass(fd.clone(), move stream, status, first_offset, cr_start, cr_end, cr_total, out_fd, part.clone(), limit, mut progress)?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
     let first: HfdPass = match first_res {
         .Ok(p) => p,
         .Err(e) => {
@@ -299,7 +523,7 @@ priv fn hfd_download_once(fd: HttpFD, url: str, dest: str, part: str) -> u64 nee
     let written: u64 = first.written
     let next: Option<u64> = first.next_offset
     while next is .Some(off) {
-        let pass_res: Result<HfdPass, DlpError> = try { .Ok(hfd_fetch_from(fd.clone(), url.clone(), off, out_fd, part.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
+        let pass_res: Result<HfdPass, DlpError> = try { .Ok(hfd_fetch_from(fd.clone(), url.clone(), off, out_fd, part.clone(), mut progress)?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
         match pass_res {
             .Ok(p) => {
                 written += p.written
@@ -320,7 +544,7 @@ priv fn hfd_download_once(fd: HttpFD, url: str, dest: str, part: str) -> u64 nee
     written
 }
 
-pub fn HttpFD.download(fd: HttpFD, url: str, dest: str) -> u64 needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
+pub fn HttpFD.download(fd: HttpFD, url: str, dest: str) -> u64 needs { HttpClient, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { DlpError } {
     let part: str = if fd.nopart { dest.clone() } else { "${dest}.part" }
     let attempts: u64 = if fd.retries >= 10u64 { 11u64 } else { fd.retries + 1u64 }
     loop (n: u64 = 0u64) {

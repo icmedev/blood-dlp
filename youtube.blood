@@ -1023,11 +1023,41 @@ priv fn yt_mime_codecs(mime: str) -> Option<str> {
     }
 }
 
-priv fn yt_build_format(fmt: Json, ie: YoutubeIE) -> Option<Info> {
+pub struct YtFormatSolveState {
+    pub n_failed: bool = false,
+    pub sig_failed: bool = false,
+}
+
+priv struct YtBuiltFormat {
+    pub info: Option<Info> = Option.None,
+    pub n_failed: bool = false,
+    pub sig_failed: bool = false,
+}
+
+priv const YT_NSIG_WARN: str = "n challenge solving failed: Some (or all) formats may be missing. The player JavaScript could not be solved"
+priv const YT_SIG_WARN: str = "Signature solving failed: Some (or all) formats may be missing. The player JavaScript could not be solved"
+priv const YT_WATCH_FALLBACK_WARN: str = "Falling back to the embedded watch page response: Some (or all) formats may be missing"
+
+priv fn yt_solve_warnings(st: YtFormatSolveState) -> Vec<str> {
+    let out: Vec<str> = []
+    if st.n_failed {
+        out.push(YT_NSIG_WARN.clone())
+    }
+    if st.sig_failed {
+        out.push(YT_SIG_WARN.clone())
+    }
+    out
+}
+
+priv fn yt_solve_reason(st: YtFormatSolveState) -> str {
+    std.text.join(yt_solve_warnings(st), "; ")
+}
+
+priv fn yt_build_format(fmt: Json, ie: YoutubeIE) -> YtBuiltFormat {
     let itag_opt: Option<i64> = jget_int_any(fmt.clone(), "itag")
     let itag: str = match itag_opt {
         .Some(v) => "${v}",
-        .None => return Option.None,
+        .None => return YtBuiltFormat {},
     }
     let is_drc: bool = jget_bool(fmt.clone(), "isDrc") ?? false
     let format_id: str = if is_drc { "${itag}-drc" } else { itag.clone() }
@@ -1204,9 +1234,13 @@ priv fn yt_build_format(fmt: Json, ie: YoutubeIE) -> Option<Info> {
     let direct_url: Option<str> = jget_str(fmt, "url")
     let sc: Option<str> = jget_str(fmt, "signatureCipher")
     let final_url: Option<str> = Option.None
+    let n_failed: bool = false
+    let sig_failed: bool = false
     match direct_url {
         .Some(u) => {
-            final_url = .Some(yt_apply_n_to_url(u, ie))
+            let (nu, nf) = yt_apply_n_to_url(u, ie)
+            if nf { n_failed = true }
+            final_url = .Some(nu)
         },
         .None => {
             match sc {
@@ -1230,15 +1264,22 @@ priv fn yt_build_format(fmt: Json, ie: YoutubeIE) -> Option<Info> {
                             match sig {
                                 .Some(sv) => {
                                     let base: str = if u.contains("?") { "${u}&${sc_sp}=${sv}" } else { "${u}?${sc_sp}=${sv}" }
-                                    final_url = .Some(yt_apply_n_to_url(base, ie))
+                                    let (nu, nf) = yt_apply_n_to_url(base, ie)
+                                    if nf { n_failed = true }
+                                    final_url = .Some(nu)
                                 },
                                 .None => {
-                                    final_url = .Some(yt_apply_n_to_url(u, ie))
+                                    sig_failed = true
+                                    let (nu, nf) = yt_apply_n_to_url(u, ie)
+                                    if nf { n_failed = true }
+                                    final_url = .Some(nu)
                                 },
                             }
                         },
                         (.Some(u), .None) => {
-                            final_url = .Some(yt_apply_n_to_url(u, ie))
+                            let (nu, nf) = yt_apply_n_to_url(u, ie)
+                            if nf { n_failed = true }
+                            final_url = .Some(nu)
                         },
                         _ => {},
                     }
@@ -1251,10 +1292,10 @@ priv fn yt_build_format(fmt: Json, ie: YoutubeIE) -> Option<Info> {
         .Some(u) => out.set("url", Json.str(u)),
         .None => {},
     }
-    Option.Some(out)
+    YtBuiltFormat { info: Option.Some(out), n_failed: n_failed, sig_failed: sig_failed }
 }
 
-priv fn yt_apply_n_to_url(url: str, ie: YoutubeIE) -> str {
+priv fn yt_apply_n_to_url(url: str, ie: YoutubeIE) -> (str, bool) {
     let qpos: Option<u64> = yt_find_opt(url, "?")
     match qpos {
         .Some(qi) => {
@@ -1262,19 +1303,20 @@ priv fn yt_apply_n_to_url(url: str, ie: YoutubeIE) -> str {
             match yt_query_get(query, "n") {
                 .Some(nval) => {
                     match ie.solve_nsig(nval) {
-                        .Some(new_n) => yt_query_set(url, "n", new_n),
-                        .None => url.clone(),
+                        .Some(new_n) => (yt_query_set(url, "n", new_n), false),
+                        .None => (url.clone(), true),
                     }
                 },
-                .None => url.clone(),
+                .None => (url.clone(), false),
             }
         },
-        .None => url.clone(),
+        .None => (url.clone(), false),
     }
 }
 
-priv fn yt_collect_formats(pr: Json, ie: YoutubeIE) -> Vec<Info> {
+priv fn yt_collect_formats(pr: Json, ie: YoutubeIE) -> (Vec<Info>, YtFormatSolveState) {
     let out: Vec<Info> = []
+    let solve: YtFormatSolveState = YtFormatSolveState {}
     let sd: Option<Json> = jget(pr, "streamingData")
     match sd {
         .None => {},
@@ -1289,7 +1331,10 @@ priv fn yt_collect_formats(pr: Json, ie: YoutubeIE) -> Vec<Info> {
                         .Some(tds) => if tds > 0i64 { continue },
                         .None => {},
                     }
-                    match yt_build_format(fmt, ie) {
+                    let built: YtBuiltFormat = yt_build_format(fmt, ie)
+                    if built.n_failed { solve.n_failed = true }
+                    if built.sig_failed { solve.sig_failed = true }
+                    match built.info {
                         .Some(f) => out.push(f),
                         .None => {},
                     }
@@ -1297,7 +1342,7 @@ priv fn yt_collect_formats(pr: Json, ie: YoutubeIE) -> Vec<Info> {
             }
         },
     }
-    out
+    (out, solve)
 }
 
 // ============================================================================
@@ -1311,6 +1356,7 @@ pub struct YtFormatCollectState {
     pub https_itags: Vec<str> = [],
     pub itag_q: Vec<(str, f64)> = [],
     pub res_q: Vec<(i64, f64)> = [],
+    pub solve_state: YtFormatSolveState = YtFormatSolveState {},
 }
 
 pub fn YtFormatCollectState.new() -> YtFormatCollectState {
@@ -1415,7 +1461,10 @@ pub fn YtFormatCollectState.add_https_from_pr_with_ie(mut st: YtFormatCollectSta
                         },
                         .None => {},
                     }
-                    match yt_build_format(fmt.clone(), ie) {
+                    let built: YtBuiltFormat = yt_build_format(fmt.clone(), ie)
+                    if built.n_failed { st.solve_state.n_failed = true }
+                    if built.sig_failed { st.solve_state.sig_failed = true }
+                    match built.info {
                         .Some(f) => {
                             let has_url: bool = match f.get("url") {
                                 .Some(u) => (u.as_str() ?? "").len() > 0u64,
@@ -1534,7 +1583,7 @@ pub fn YtFormatCollectState.add_hls_formats(mut st: YtFormatCollectState, hls_fo
     }
 }
 
-priv fn yt_collect_merged_formats(prs: Vec<(Json, YoutubeIE)>, video_id: str) -> (Vec<Info>, Info) needs { HttpClient } {
+priv fn yt_collect_merged_formats(prs: Vec<(Json, YoutubeIE)>, video_id: str) -> (Vec<Info>, Info, YtFormatSolveState) needs { HttpClient } {
     let st: YtFormatCollectState = YtFormatCollectState.new()
     let hls_subs_all: Info = Info.new()
     for item in prs {
@@ -1575,7 +1624,7 @@ priv fn yt_collect_merged_formats(prs: Vec<(Json, YoutubeIE)>, video_id: str) ->
             .None => {},
         }
     }
-    (st.formats, hls_subs_all)
+    (st.formats, hls_subs_all, st.solve_state)
 }
 
 // ============================================================================
@@ -1960,7 +2009,8 @@ pub fn yt_build_info_opts(pr: Json, url: str, fallback_id: str, include_translat
         .None => Option.None,
     }
     let (thumb_primary, thumbnails): (Option<str>, Vec<Json>) = yt_thumbnail_list(pr.clone(), vd.clone(), mf.clone())
-    let formats: Vec<Info> = yt_collect_formats(pr.clone(), ie)
+    let (formats, solve_state): (Vec<Info>, YtFormatSolveState) = yt_collect_formats(pr.clone(), ie)
+    let solve_reason: str = yt_solve_reason(solve_state)
     let duration_f: f64 = match duration { .Some(d) => d.to_f64(), .None => 0.0 }
     for sf in yt_build_storyboards(pr.clone(), duration_f) {
         formats.push(sf.clone())
@@ -2042,6 +2092,9 @@ pub fn yt_build_info_opts(pr: Json, url: str, fallback_id: str, include_translat
     let (captions_subs, captions_auto): (Info, Info) = yt_collect_captions(pr.clone(), include_translations)
     info.set("subtitles", captions_subs.to_json())
     info.set("automatic_captions", captions_auto.to_json())
+    if solve_reason.len() > 0u64 {
+        info.set("__format_warning", Json.str(solve_reason))
+    }
     info
 }
 
@@ -2885,16 +2938,17 @@ pub fn YoutubeIE.extract(ie: YoutubeIE, url: str) -> Info needs { HttpClient, st
 
 pub fn YoutubeIE.extract_opts(ie: YoutubeIE, url: str, params: Option<Info>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
     let include_translations: bool = yt_caption_params_flag(params.clone(), "writeautomaticsub") || yt_caption_params_flag(params.clone(), "listsubtitles")
-    let mark_watched: bool = yt_params_mark_watched(params)
-    ie.extract_with_clients_full(url, [], include_translations, mark_watched)?
+    let mark_watched: bool = yt_params_mark_watched(params.clone())
+    let no_warnings: bool = yt_caption_params_flag(params, "no_warnings")
+    ie.extract_with_clients_full(url, [], include_translations, mark_watched, no_warnings)?
 }
 
 pub fn YoutubeIE.extract_with_clients(ie: YoutubeIE, url: str, requested_clients: Vec<str>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
-    ie.extract_with_clients_full(url, requested_clients, false, false)?
+    ie.extract_with_clients_full(url, requested_clients, false, false, false)?
 }
 
 pub fn YoutubeIE.extract_with_clients_opts(ie: YoutubeIE, url: str, requested_clients: Vec<str>, include_translations: bool) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
-    ie.extract_with_clients_full(url, requested_clients, include_translations, false)?
+    ie.extract_with_clients_full(url, requested_clients, include_translations, false, false)?
 }
 
 priv const YT_WEB_UA: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -2912,7 +2966,7 @@ priv fn yt_download_watch_html(url: str) -> Option<str> needs { HttpClient } {
     }
 }
 
-pub fn YoutubeIE.extract_with_clients_full(ie: YoutubeIE, url: str, requested_clients: Vec<str>, include_translations: bool, mark_watched: bool) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+pub fn YoutubeIE.extract_with_clients_full(ie: YoutubeIE, url: str, requested_clients: Vec<str>, include_translations: bool, mark_watched: bool, no_warnings: bool) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
     if !ie.suitable(url) {
         fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
     }
@@ -3107,7 +3161,19 @@ pub fn YoutubeIE.extract_with_clients_full(ie: YoutubeIE, url: str, requested_cl
                     .None => {},
                 }
                 let info: Info = primary_ie.extract_from_player_response_opts(url.clone(), merged_pr.clone(), include_translations)?
-                let (all_formats_base, hls_subs): (Vec<Info>, Info) = yt_collect_merged_formats(prs.clone(), id.clone())
+                let (all_formats_base, hls_subs, solve_state): (Vec<Info>, Info, YtFormatSolveState) = yt_collect_merged_formats(prs.clone(), id.clone())
+                let solve_warnings: Vec<str> = yt_solve_warnings(solve_state.clone())
+                if !no_warnings {
+                    for w in solve_warnings.clone() {
+                        work.base.report_warning(w.clone())
+                    }
+                }
+                let solve_reason: str = yt_solve_reason(solve_state)
+                if solve_reason.len() > 0u64 {
+                    info.set("__format_warning", Json.str(solve_reason))
+                } else {
+                    let _ = info.remove("__format_warning")
+                }
                 let all_formats: Vec<Info> = all_formats_base.clone()
                 let duration_f: f64 = match info.get("duration") {
                     .Some(v) => v.as_f64() ?? 0.0,
@@ -3139,6 +3205,18 @@ pub fn YoutubeIE.extract_with_clients_full(ie: YoutubeIE, url: str, requested_cl
         .None => {},
     }
     let fallback_info: Info = work.extract_from_html_opts(url, html_text, include_translations)?
+    let fallback_reasons: Vec<str> = []
+    let prev_reason: str = fallback_info.get_str("__format_warning") ?? ""
+    if prev_reason.len() > 0u64 {
+        fallback_reasons.push(prev_reason)
+    }
+    fallback_reasons.push(YT_WATCH_FALLBACK_WARN.clone())
+    if !no_warnings {
+        for r in fallback_reasons.clone() {
+            work.base.report_warning(r.clone())
+        }
+    }
+    fallback_info.set("__format_warning", Json.str(std.text.join(fallback_reasons, "; ")))
     if mark_watched {
         let responses: Vec<Json> = []
         match html_pr_opt {

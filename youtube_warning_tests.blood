@@ -1,0 +1,95 @@
+namespace bdlp
+
+priv fn yw_find_format(formats: [Json], fid: str) -> Option<Json> {
+    for f in formats {
+        if (jget_str(f, "format_id") ?? "") == fid {
+            return .Some(f.clone())
+        }
+    }
+    Option.None
+}
+
+test "clients: n-sig solver failure warns and leaves the n parameter unresolved" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/youtube_nsig_fail") } {
+            std.sys.Stdio.Capture.clear_stderr()
+            let ie: YoutubeIE = YoutubeIE.new()
+            let info: Info = ie.extract_with_clients("https://www.youtube.com/watch?v=jNQXAC9IVRw", ["tv_samsung"])?
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("WARNING: n challenge solving failed: Some (or all) formats may be missing")
+            assert err.contains("WARNING: Signature solving failed: Some (or all) formats may be missing")
+            let fmts: Vec<Json> = match info.get("formats") {
+                .Some(v) => v.as_list() ?? [],
+                .None => [],
+            }
+            let f140: Json = yw_find_format(fmts, "140") ?? Json.Null
+            let url: str = jget_str(f140, "url") ?? ""
+            assert url.contains("n=test123")
+            assert !url.contains("sig=")
+            let params: Info = Info.new()
+            params.set("format", Json.str("251"))
+            params.set("simulate", Json.bool(true))
+            let ydl: YoutubeDL = YoutubeDL.from_params(params)
+            let res: Result<Info, DlpError> = try ydl.process_video_result_owned(info, false)
+            match res {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.msg.contains("Requested format is not available")
+                    assert e.msg.contains("n challenge solving failed: Some (or all) formats may be missing")
+                },
+            }
+            std.sys.Stdio.Capture.clear_stderr()
+            let quiet_params: Info = Info.new()
+            quiet_params.set("no_warnings", Json.bool(true))
+            let _ = ie.extract_opts("https://www.youtube.com/watch?v=jNQXAC9IVRw", Option.Some(quiet_params))?
+            let quiet_err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert quiet_err == ""
+        }
+    }
+}
+
+test "cli: -f 251 explains the missing format when n-sig solving failed" {
+    provide { std.sys.Host } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/youtube_nsig_fail") } {
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let args: Vec<str> = ["--ignore-config", "--simulate", "--format", "251", "https://www.youtube.com/watch?v=jNQXAC9IVRw"]
+            let code: u8 = run_cli(args)
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert code == 1u8
+            assert err.contains("WARNING: n challenge solving failed: Some (or all) formats may be missing")
+            assert err.contains("ERROR: Requested format is not available")
+            assert err.contains("n challenge solving failed: Some (or all) formats may be missing")
+        }
+    }
+}
+
+test "clients: watch page fallback warns when player responses fail" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/youtube_watch_fallback") } {
+            std.sys.Stdio.Capture.clear_stderr()
+            let ie: YoutubeIE = YoutubeIE.new()
+            let info: Info = ie.extract_with_clients("https://www.youtube.com/watch?v=jNQXAC9IVRw", ["tv_samsung"])?
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("WARNING: Falling back to the embedded watch page response: Some (or all) formats may be missing")
+            let fmts: Vec<Json> = match info.get("formats") {
+                .Some(v) => v.as_list() ?? [],
+                .None => [],
+            }
+            assert fmts.len() == 1u64
+            assert (jget_str(fmts[0].clone(), "format_id") ?? "") == "18"
+            let params: Info = Info.new()
+            params.set("format", Json.str("251"))
+            params.set("simulate", Json.bool(true))
+            let ydl: YoutubeDL = YoutubeDL.from_params(params)
+            let res: Result<Info, DlpError> = try ydl.process_video_result_owned(info, false)
+            match res {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.msg.contains("Requested format is not available")
+                    assert e.msg.contains("Falling back to the embedded watch page response")
+                },
+            }
+        }
+    }
+}

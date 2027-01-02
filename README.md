@@ -12,7 +12,7 @@ It runs 3 to 440 times faster.
 [![Blood tests](https://img.shields.io/badge/tests-1398%20passing-brightgreen?style=flat-square)](#tests--parity)
 [![CLI parity](https://img.shields.io/badge/CLI%20parity-15%2F15-blue?style=flat-square)](#tests--parity)
 [![Output](https://img.shields.io/badge/output-byte--identical-8b5cf6?style=flat-square)](#tests--parity)
-[![Blood](https://img.shields.io/badge/Blood-0.0.28-e34f26?style=flat-square)](https://blood-lang.org)
+[![Blood](https://img.shields.io/badge/Blood-0.0.30-e34f26?style=flat-square)](https://blood-lang.org)
 [![License](https://img.shields.io/badge/license-Unlicense-lightgrey?style=flat-square)](LICENSE)
 
 </div>
@@ -175,9 +175,9 @@ tests.
 
 ## Quick start
 
-To build from source: [Blood](https://blood-lang.org) 0.0.28 or newer and `ffmpeg` on `PATH` for
+To build from source: [Blood](https://blood-lang.org) 0.0.30 or newer and `ffmpeg` on `PATH` for
 video and audio merging or other post-processing. Blood is pre-alpha and moves fast, and
-`package.lock` pins this project to `v0.0.28`. blood-dlp needs no Python and has no runtime
+`package.lock` pins this project to `v0.0.30`. blood-dlp needs no Python and has no runtime
 dependencies.
 
 ```sh
@@ -401,7 +401,7 @@ blood-dlp/
 
 ## Development
 
-Every command runs through the Blood toolchain (`blood 0.0.28`):
+Every command runs through the Blood toolchain (`blood 0.0.30`):
 
 ```sh
 blood check                                # type/effect check

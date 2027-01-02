@@ -757,6 +757,18 @@ priv fn mt_loop_info_body(port: u16, id: str, title: str, duration: i64) -> str 
     "{\"_type\":\"video\",\"id\":\"$id\",\"title\":\"$title\",\"ext\":\"mp4\",\"duration\":$duration,\"extractor\":\"test\",\"extractor_key\":\"Test\",\"url\":\"http://127.0.0.1:$port/media\",\"protocol\":\"http\",\"formats\":[{\"format_id\":\"0\",\"url\":\"http://127.0.0.1:$port/media\",\"ext\":\"mp4\",\"protocol\":\"http\"}]}"
 }
 
+priv fn mt_playlist_entry_json(id: str, title: str, url: str) -> str {
+    "{\"_type\":\"video\",\"id\":\"$id\",\"title\":\"$title\",\"extractor\":\"test\",\"extractor_key\":\"Test\",\"webpage_url\":\"https://example.com/$id\",\"url\":\"$url\",\"ext\":\"mp4\",\"protocol\":\"http\",\"formats\":[{\"format_id\":\"0\",\"url\":\"$url\",\"ext\":\"mp4\",\"protocol\":\"http\"}]}"
+}
+
+priv fn mt_loop_playlist_body(title: str, entries: Vec<(str, str, str)>) -> str {
+    let parts: Vec<str> = []
+    for e in entries {
+        parts.push(mt_playlist_entry_json(e.0.clone(), e.1.clone(), e.2.clone()))
+    }
+    "{\"_type\":\"playlist\",\"id\":\"PLDL\",\"title\":\"$title\",\"webpage_url\":\"https://example.com/playlist?list=PLDL\",\"extractor\":\"test\",\"extractor_key\":\"Test\",\"entries\":[${std.text.join(parts, ",")}]}"
+}
+
 priv fn mt_sections1(spec: str) -> Result<DownloadSections, str> {
     let specs: Vec<str> = [spec.clone()]
     parse_download_sections(specs)
@@ -957,6 +969,157 @@ test "download-archive records completed loopback download and skips rerun" {
         assert !recreated
         let arc_text2: str = std.sys.Fs.read_text(arc.clone())?
         assert arc_text2 == "test tiny\n"
+    }
+}
+
+@timeout(ms: 20000)
+test "playlist download writes selected entries with per-entry templates and summary" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pldl")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let listener1: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener1)
+        let listener2: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener2)
+        let port1: u16 = std.sys.Net.local_port(listener1)?
+        let port2: u16 = std.sys.Net.local_port(listener2)?
+        let entries: Vec<(str, str, str)> = [
+            ("v1".clone(), "Video 1".clone(), "http://127.0.0.1:${port1}/one".clone()),
+            ("v2".clone(), "Video 2".clone(), "http://127.0.0.1:${port2}/two".clone()),
+            ("v3".clone(), "Video 3".clone(), "http://127.0.0.1:1/three".clone()),
+        ]
+        let body: str = mt_loop_playlist_body("Test Playlist".clone(), entries)
+        let info_path: str = "$dir/playlist.json"
+        std.sys.Fs.write(info_path.clone(), std.bytes.of_str(body.clone()))?
+        let outdir: str = "$dir/out"
+        let log1: str = "$dir/head1.txt"
+        let log2: str = "$dir/head2.txt"
+        let got_ok: bool = scope {
+            provide { std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+                let srv1 = fork { mt_serve_once(listener1, log1.clone(), "ONE")? }
+                let srv2 = fork { mt_serve_once(listener2, log2.clone(), "TWO")? }
+                let res: Result<bool, DlpError> = try {
+                    let args: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--yes-playlist", "--playlist-items", "1-2", "--load-info-json", info_path.clone(), "-o", "$outdir/%(title)s.%(ext)s"]
+                    let cap: Result<(u8, str, str), std.Malformed> = try mt_run_cli_capture(args)
+                    let (code, out, err) = match cap {
+                        .Ok(v) => v,
+                        .Err(_) => fail DlpError.make(.Io, "capture failed"),
+                    }
+                    assert code == 0u8
+                    assert err == ""
+                    assert out.contains("[download] Destination: $outdir/Video 1.mp4")
+                    assert out.contains("[download] Destination: $outdir/Video 2.mp4")
+                    assert !out.contains("Video 3")
+                    assert out.contains("[download] Finished downloading playlist: Test Playlist")
+                    true
+                }
+                let j1: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv1)
+                assert j1.is_ok()
+                let j2: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv2)
+                assert j2.is_ok()
+                match res {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+            }
+        }
+        assert got_ok
+        assert std.sys.Fs.read_text("$outdir/Video 1.mp4".clone())? == "ONE"
+        assert std.sys.Fs.read_text("$outdir/Video 2.mp4".clone())? == "TWO"
+        let v3_exists: bool = std.sys.Fs.exists("$outdir/Video 3.mp4".clone()) ?? false
+        assert !v3_exists
+    }
+}
+
+@timeout(ms: 20000)
+test "playlist download writes a single entry and summary" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-pldl1")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let entries: Vec<(str, str, str)> = [("solo".clone(), "Solo Video".clone(), "http://127.0.0.1:${port}/solo".clone())]
+        let body: str = mt_loop_playlist_body("Solo Playlist".clone(), entries)
+        let info_path: str = "$dir/playlist.json"
+        std.sys.Fs.write(info_path.clone(), std.bytes.of_str(body.clone()))?
+        let outdir: str = "$dir/out"
+        let log_path: str = "$dir/head.txt"
+        let got_ok: bool = scope {
+            provide { std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+                let srv = fork { mt_serve_once(listener, log_path.clone(), "SOLO")? }
+                let res: Result<bool, DlpError> = try {
+                    let args: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--yes-playlist", "--load-info-json", info_path.clone(), "-o", "$outdir/%(title)s.%(ext)s"]
+                    let cap: Result<(u8, str, str), std.Malformed> = try mt_run_cli_capture(args)
+                    let (code, out, err) = match cap {
+                        .Ok(v) => v,
+                        .Err(_) => fail DlpError.make(.Io, "capture failed"),
+                    }
+                    assert code == 0u8
+                    assert err == ""
+                    assert out.contains("[download] Destination: $outdir/Solo Video.mp4")
+                    assert out.contains("[download] Finished downloading playlist: Solo Playlist")
+                    true
+                }
+                let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+                assert joined.is_ok()
+                match res {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+            }
+        }
+        assert got_ok
+        assert std.sys.Fs.read_text("$outdir/Solo Video.mp4".clone())? == "SOLO"
+    }
+}
+
+test "playlist download with out-of-range --playlist-items warns and succeeds" {
+    provide { std.sys.Host } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            let td = std.r#test.TempDir.with_prefix("bdlp-pldlrange")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let dir: str = std.r#test.TempDir.path(td)
+            let entries: Vec<(str, str, str)> = [
+                ("v1".clone(), "Video 1".clone(), "https://example.com/v1.mp4".clone()),
+                ("v2".clone(), "Video 2".clone(), "https://example.com/v2.mp4".clone()),
+            ]
+            let body: str = mt_loop_playlist_body("Range Playlist".clone(), entries)
+            let info_path: str = "$dir/playlist.json"
+            std.sys.Fs.write(info_path.clone(), std.bytes.of_str(body.clone()))?
+            let outdir: str = "$dir/out"
+            let args: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--yes-playlist", "--playlist-items", "20", "--load-info-json", info_path.clone(), "-o", "$outdir/%(title)s.%(ext)s"]
+            let (code, out, err) = mt_run_cli_capture(args)?
+            assert code == 0u8
+            assert err.contains("WARNING:")
+            assert !out.contains("[download] Destination:")
+            assert out.contains("[download] Finished downloading playlist: Range Playlist")
+            let bad: bool = std.sys.Fs.exists("$outdir/Range Playlist.NA".clone()) ?? false
+            assert !bad
+        }
+    }
+}
+
+test "playlist --flat-playlist keeps listing only when downloading" {
+    provide { std.sys.Host } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Configured(cfg), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            let td = std.r#test.TempDir.with_prefix("bdlp-plflat")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let dir: str = std.r#test.TempDir.path(td)
+            let outdir: str = "$dir/out"
+            let args: Vec<str> = ["--ignore-config", "--no-clean-infojson", "--flat-playlist", "--load-info-json", "fixtures/playlist-flat-info.json", "-o", "$outdir/%(title)s.%(ext)s"]
+            let (code, out, err) = mt_run_cli_capture(args)?
+            assert code == 0u8
+            assert err == ""
+            assert !out.contains("[download] Destination:")
+            assert !out.contains("Finished downloading playlist")
+            let created: bool = std.sys.Fs.exists("$outdir/Flat 1.mp4".clone()) ?? false
+            assert !created
+        }
     }
 }
 

@@ -774,3 +774,69 @@ test "unit: net_client_get_bytes reads body in large chunks and enforces max_byt
         assert capped
     }
 }
+
+priv fn net_test_serve_fixed_body(listener: std.os.Fd, body_len: u64, delay_ms: i64) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let _head: str = net_test_read_head(conn)?
+    let head_out: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: $body_len\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(conn, std.bytes.of_str(head_out).view_of())?
+    if delay_ms > 0i64 {
+        std.time.sleep(std.time.millis(delay_ms))
+    }
+    let body: Vec<u8> = Vec.filled(body_len, 35u8)
+    let res: Result<(), std.sys.IoError> = try std.sys.Net.send(conn, body.view_of())
+    let _ = res
+}
+
+@timeout(ms: 15000)
+test "TestHttpFD.test_fetch_keeps_max_bytes_cap" {
+    let cfg: HttpClientConfig = HttpClientConfig.default()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 262_144u64 }), HttpClient.Configured(cfg) } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/page"
+        let got_ok: bool = scope {
+            let srv = fork { net_test_serve_fixed_body(listener, 4096u64, 0i64)? }
+            let req: HttpRequest = HttpRequest.get(url.clone()).with_cookies(false).with_max_bytes(1024u64)
+            let msg: str = try {
+                let _ = HttpClient.fetch(req)?
+                ""
+            } catch { DlpError { msg, .. } => msg }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            assert msg.contains("too large") || msg.contains("exceeds max_bytes")
+            true
+        }
+        assert got_ok
+    }
+}
+
+@timeout(ms: 15000)
+test "TestHttpFD.test_fetch_uses_config_timeout" {
+    let cfg: HttpClientConfig = HttpClientConfig.default()
+    cfg.timeout_ms = 300u64
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 262_144u64 }), HttpClient.Configured(cfg) } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/page"
+        let got_ok: bool = scope {
+            let srv = fork { net_test_serve_fixed_body(listener, 64u64, 1500i64)? }
+            let req: HttpRequest = HttpRequest.get(url.clone()).with_cookies(false)
+            let start_ns: i64 = std.time.wall_ns()
+            let msg: str = try {
+                let _ = HttpClient.fetch(req)?
+                ""
+            } catch { DlpError { msg, .. } => msg }
+            let elapsed_ms: i64 = (std.time.wall_ns() - start_ns) / 1_000_000i64
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            assert msg.contains("timed out")
+            assert elapsed_ms < 1200i64
+            true
+        }
+        assert got_ok
+    }
+}

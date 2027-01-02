@@ -1635,7 +1635,7 @@ priv fn download_target(options: Options, info: Info, fname: str) -> Result<u64,
             .with_ratelimit(rate)
         try { .Ok(FragmentFD.download(ffd, url.clone(), fname.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
     } else {
-        let hfd: HttpFD = HttpFD.new().with_resume(resume).with_nopart(nopart).with_ratelimit(rate)
+        let hfd: HttpFD = HttpFD.new().with_resume(resume).with_nopart(nopart).with_ratelimit(rate).with_retries(options.retries)
         try { .Ok(HttpFD.download(hfd, url.clone(), fname.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
     }
     match dl_res {
@@ -2523,7 +2523,7 @@ pub fn write_subtitles_full(ydl: YoutubeDL, options: Options, info: Info) -> Res
         let dl_res: Result<u64, DlpError> = if is_hls {
             try { .Ok(FragmentFD.new().download(url.clone(), sub_filename.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
         } else {
-            let fd: HttpFD = HttpFD.new()
+            let fd: HttpFD = HttpFD.new().with_retries(options.retries)
             try { .Ok(HttpFD.download(fd, url.clone(), sub_filename.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
         }
         let written: u64 = match dl_res {
@@ -2823,7 +2823,7 @@ priv fn run_downloads(ydl: YoutubeDL, options: Options, move info: Info, list_on
                 let dl_res: Result<(), str> = if proto == "http" || proto == "https" {
                     ffmpeg_section_download(options.clone(), merged.clone(), url.clone(), r, fname.clone())
                 } else {
-                    let hfd: HttpFD = HttpFD.new().with_resume(false).with_ratelimit(parse_rate_limit(options.limit_rate.clone()) ?? 0u64)
+                    let hfd: HttpFD = HttpFD.new().with_resume(false).with_ratelimit(parse_rate_limit(options.limit_rate.clone()) ?? 0u64).with_retries(options.retries)
                     let hfd_res: Result<u64, DlpError> = try HttpFD.download(hfd, url.clone(), fname.clone())
                     match hfd_res {
                         .Ok(_) => cut_file_section(options.clone(), fname.clone(), r),

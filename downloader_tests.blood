@@ -336,3 +336,259 @@ test "test_httphd_ratelimit_throttles" {
         assert elapsed_ms <= 10000i64
     }
 }
+
+priv fn dt_send_quiet(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    let res: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, data)
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn dt_serve_large(listener: std.os.Fd, total: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let _head: str = dt_read_head(conn)?
+    let head_out: str = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: $total\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(conn, std.bytes.of_str(head_out).view_of())?
+    let chunk: Vec<u8> = Vec.filled(262_144u64, 35u8)
+    let sent: u64 = 0u64
+    while sent < total {
+        let n: u64 = std.num.min<u64>(chunk.len(), total - sent)
+        if n == chunk.len() {
+            std.sys.Net.send(conn, chunk.view_of())?
+        } else {
+            std.sys.Net.send(conn, chunk.view_of()[0..n])?
+        }
+        sent += n
+    }
+}
+
+priv fn dt_serve_drip(listener: std.os.Fd, total: u64, gap_ms: i64) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let _head: str = dt_read_head(conn)?
+    let head_out: str = "HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nContent-Length: $total\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(conn, std.bytes.of_str(head_out).view_of())?
+    let sent: u64 = 0u64
+    while sent < total {
+        let one: Vec<u8> = [35u8]
+        std.sys.Net.send(conn, one.view_of())?
+        sent += 1u64
+        if sent < total {
+            std.time.sleep(std.time.millis(gap_ms))
+        }
+    }
+}
+
+priv fn dt_serve_delayed_body(listener: std.os.Fd, total: u64, delay_ms: i64) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let _head: str = dt_read_head(conn)?
+    let head_out: str = "HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nContent-Length: $total\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(conn, std.bytes.of_str(head_out).view_of())?
+    std.time.sleep(std.time.millis(delay_ms))
+    let body: Vec<u8> = Vec.filled(total, 35u8)
+    let _ok: bool = dt_send_quiet(conn, body.view_of())
+}
+
+priv fn dt_serve_interrupted_first(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let _head: str = dt_read_head(conn)?
+    let head_out: str = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: $DT_SIZE\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(conn, std.bytes.of_str(head_out).view_of())?
+    let first: Vec<u8> = Vec.filled(4096u64, 35u8)
+    std.sys.Net.send(conn, first.view_of())?
+}
+
+priv fn dt_serve_interrupt_then_resume(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    dt_serve_interrupted_first(listener)?
+    let conn2: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn2)
+    let head2_req: str = dt_read_head(conn2)?
+    let start: u64 = dt_range_start(head2_req) ?? 0u64
+    let len: u64 = DT_SIZE - start
+    let head2: str = "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes $start-${DT_SIZE - 1u64}/$DT_SIZE\r\nContent-Length: $len\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(conn2, std.bytes.of_str(head2).view_of())?
+    let rest: Vec<u8> = Vec.filled(len, 35u8)
+    std.sys.Net.send(conn2, rest.view_of())?
+}
+
+@timeout(ms: 30000)
+test "test_httphd_over_32mib" {
+    let cfg: HttpClientConfig = HttpClientConfig.default()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 262_144u64 }), HttpClient.Configured(cfg) } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hfd-large")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/file.mp4"
+        let total: u64 = 41_943_040u64
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/file"
+        let got_ok: bool = scope {
+            let srv = fork { dt_serve_large(listener, total)? }
+            let res: Result<bool, DlpError> = try {
+                let n: u64 = HttpFD.new().download(url.clone(), dest.clone())?
+                assert n == total
+                let data: Vec<u8> = std.sys.Fs.read(dest.clone()) ?? []
+                assert data.len() == total
+                assert data[0] == 35u8
+                assert data[total / 2u64] == 35u8
+                assert data[total - 1u64] == 35u8
+                let part_exists: bool = std.sys.Fs.exists("${dest}.part") catch { std.sys.IoError { .. } => false }
+                assert !part_exists
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}
+
+@timeout(ms: 35000)
+test "test_httphd_exceeds_default_total_deadline" {
+    let cfg: HttpClientConfig = HttpClientConfig.default()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 262_144u64 }), HttpClient.Configured(cfg) } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hfd-deadline")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/file.webm"
+        let total: u64 = 22u64
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/file"
+        let got_ok: bool = scope {
+            let srv = fork { dt_serve_drip(listener, total, 1000i64)? }
+            let res: Result<bool, DlpError> = try {
+                let start_ns: i64 = std.time.wall_ns()
+                let n: u64 = HttpFD.new().download(url.clone(), dest.clone())?
+                let elapsed_ms: i64 = (std.time.wall_ns() - start_ns) / 1_000_000i64
+                assert n == total
+                assert elapsed_ms >= 20000i64
+                let data: Vec<u8> = std.sys.Fs.read(dest.clone()) ?? []
+                assert data.len() == total
+                assert data[0] == 35u8 && data[total - 1u64] == 35u8
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}
+
+@timeout(ms: 10000)
+test "test_httphd_stream_uses_config_socket_timeout" {
+    let cfg: HttpClientConfig = HttpClientConfig.default()
+    cfg.timeout_ms = 300u64
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 262_144u64 }), HttpClient.Configured(cfg) } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hfd-sockto")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/file.webm"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/file"
+        let got_ok: bool = scope {
+            let srv = fork { dt_serve_delayed_body(listener, 64u64, 1500i64)? }
+            let start_ns: i64 = std.time.wall_ns()
+            let failed_msg: str = try {
+                let _ = HttpFD.new().download(url.clone(), dest.clone())?
+                ""
+            } catch { DlpError { msg, .. } => msg }
+            let elapsed_ms: i64 = (std.time.wall_ns() - start_ns) / 1_000_000i64
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            assert failed_msg.contains("timed out")
+            assert elapsed_ms < 1200i64
+            true
+        }
+        assert got_ok
+    }
+}
+
+@timeout(ms: 15000)
+test "test_httphd_stream_lifts_total_deadline" {
+    let cfg: HttpClientConfig = HttpClientConfig.default()
+    cfg.timeout_ms = 1000u64
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 262_144u64 }), HttpClient.Configured(cfg) } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hfd-total")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/file.webm"
+        let total: u64 = 15u64
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/file"
+        let got_ok: bool = scope {
+            let srv = fork { dt_serve_drip(listener, total, 150i64)? }
+            let res: Result<bool, DlpError> = try {
+                let start_ns: i64 = std.time.wall_ns()
+                let n: u64 = HttpFD.new().download(url.clone(), dest.clone())?
+                let elapsed_ms: i64 = (std.time.wall_ns() - start_ns) / 1_000_000i64
+                assert n == total
+                assert elapsed_ms >= 1000i64
+                let data: Vec<u8> = std.sys.Fs.read(dest.clone()) ?? []
+                assert data.len() == total
+                assert data[0] == 35u8 && data[total - 1u64] == 35u8
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}
+
+@timeout(ms: 20000)
+test "test_httphd_resume_after_interruption" {
+    let cfg: HttpClientConfig = HttpClientConfig.default()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 262_144u64 }), HttpClient.Configured(cfg) } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hfd-interrupt")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/file.mp4"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/file"
+        let got_ok: bool = scope {
+            let srv = fork { dt_serve_interrupt_then_resume(listener)? }
+            let res: Result<bool, DlpError> = try {
+                let fd: HttpFD = HttpFD { resume: true, retries: 1u64 }
+                let n: u64 = fd.download(url.clone(), dest.clone())?
+                assert n == DT_SIZE - 4096u64
+                assert dt_file_ok(dest.clone())
+                let part_exists: bool = std.sys.Fs.exists("${dest}.part") catch { std.sys.IoError { .. } => false }
+                assert !part_exists
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}

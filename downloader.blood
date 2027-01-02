@@ -3,7 +3,8 @@ namespace bdlp
 // File downloader core (port of yt_dlp/downloader/common.py + http.py subset).
 // HttpFD streams over HttpClient.open_stream/read_stream and
 // writes `<dest>.part`, resuming with Range when `resume` is set, then renames
-// the completed part file over `dest`.
+// the completed part file over `dest`. The stream has no byte cap or total
+// deadline by default; retries resume from the bytes already in the part file.
 
 pub struct FileDownloader {
     pub quiet: bool = false,
@@ -36,7 +37,8 @@ priv fn fd_slow_down(ratelimit: u64, start_ns: i64, now_ns: i64, bytes: u64) nee
 
 pub struct HttpFD {
     pub base: FileDownloader = FileDownloader {},
-    pub max_bytes: u64 = 33_554_432,
+    /// Body size cap in bytes; 0 (default) streams until the response ends.
+    pub max_bytes: u64 = 0,
     pub resume: bool = false,
     pub nopart: bool = false,
     pub chunk_size: u64 = 262_144,
@@ -75,6 +77,12 @@ pub fn HttpFD.with_max_bytes(fd: HttpFD, max_bytes: u64) -> HttpFD {
 pub fn HttpFD.with_ratelimit(fd: HttpFD, rate: u64) -> HttpFD {
     let out: HttpFD = fd.clone()
     out.base.ratelimit = rate
+    out
+}
+
+pub fn HttpFD.with_retries(fd: HttpFD, retries: u64) -> HttpFD {
+    let out: HttpFD = fd.clone()
+    out.retries = retries
     out
 }
 
@@ -234,8 +242,7 @@ priv fn hfd_fetch_from(fd: HttpFD, url: str, offset: u64, out_fd: std.os.Fd, par
     hfd_stream_pass(fd, move stream, status, offset, cr_start, cr_end, cr_total, out_fd, part)?
 }
 
-pub fn HttpFD.download(fd: HttpFD, url: str, dest: str) -> u64 needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
-    let part: str = if fd.nopart { dest.clone() } else { "${dest}.part" }
+priv fn hfd_download_once(fd: HttpFD, url: str, dest: str, part: str) -> u64 needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     let resume_len: u64 = if fd.resume { hfd_part_size(part.clone()) } else { 0u64 }
     // Always send a Range request: YouTube's googlevideo throttles non-Range GETs to ~20 KB/s.
     // Open-ended `bytes=<offset>-` returns the whole remainder (206) and is ignored (200) by
@@ -311,6 +318,23 @@ pub fn HttpFD.download(fd: HttpFD, url: str, dest: str) -> u64 needs { HttpClien
         hfd_rename_over(part.clone(), dest.clone())?
     }
     written
+}
+
+pub fn HttpFD.download(fd: HttpFD, url: str, dest: str) -> u64 needs { HttpClient, std.sys.Fs, std.sys.Clock } fails { DlpError } {
+    let part: str = if fd.nopart { dest.clone() } else { "${dest}.part" }
+    let attempts: u64 = if fd.retries >= 10u64 { 11u64 } else { fd.retries + 1u64 }
+    loop (n: u64 = 0u64) {
+        let res: Result<u64, DlpError> = try { .Ok(hfd_download_once(fd.clone(), url.clone(), dest.clone(), part.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
+        match res {
+            .Ok(written) => return written,
+            .Err(e) => {
+                if n + 1u64 < attempts && net_error_retryable(e.msg) {
+                    continue(n + 1u64)
+                }
+                fail e
+            },
+        }
+    }
 }
 
 pub struct FragmentFD {

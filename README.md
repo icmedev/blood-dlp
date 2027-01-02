@@ -5,11 +5,11 @@
 **yt-dlp, reimplemented in Blood.**
 
 A native YouTube downloader with yt-dlp's CLI: same flags, same output, same files.
-It runs 3 to 260 times faster.
+It runs 3 to 440 times faster.
 
 [![Tests](https://github.com/icmedev/blood-dlp/actions/workflows/tests.yml/badge.svg)](https://github.com/icmedev/blood-dlp/actions/workflows/tests.yml)
 [![Release](https://github.com/icmedev/blood-dlp/actions/workflows/release.yml/badge.svg)](https://github.com/icmedev/blood-dlp/actions/workflows/release.yml)
-[![Blood tests](https://img.shields.io/badge/tests-1393%20passing-brightgreen?style=flat-square)](#tests--parity)
+[![Blood tests](https://img.shields.io/badge/tests-1398%20passing-brightgreen?style=flat-square)](#tests--parity)
 [![CLI parity](https://img.shields.io/badge/CLI%20parity-15%2F15-blue?style=flat-square)](#tests--parity)
 [![Output](https://img.shields.io/badge/output-byte--identical-8b5cf6?style=flat-square)](#tests--parity)
 [![Blood](https://img.shields.io/badge/Blood-0.0.28-e34f26?style=flat-square)](https://blood-lang.org)
@@ -26,8 +26,8 @@ n-sig solver, the download engine, FFmpeg merging and post-processing, subtitles
 
 On YouTube, the CLI is a drop-in replacement. `--help` at 62,474 bytes, `--dump-json`,
 `--dump-single-json`, the `-F` format table and downloaded media are byte-identical to
-yt-dlp 2026.12.06. Startup is about 260 times faster, live downloads are 3.2 to 3.7 times faster,
-and peak memory is 1.8 to 12 times lower.
+yt-dlp 2026.12.06. Startup is about 375 times faster, live downloads are 3.2 to 3.7 times faster,
+and peak memory is 4.4 to 11.6 times lower.
 
 ```console
 $ blood-dlp --version
@@ -77,34 +77,34 @@ and report medians. Every row produced identical stdout or an identical file sha
 
 | Command | blood-dlp | yt-dlp | Speedup |
 |---|---:|---:|---:|
-| `--version` | 5.48 ms | 1,433.76 ms | **261.6×** |
-| `--help` | 5.62 ms | 1,453.51 ms | **258.6×** |
-| 40-flag option parse | 8.87 ms | 1,392.97 ms | **157.0×** |
-| `--dump-json --load-info-json` | 78.73 ms | 2,073.77 ms | **26.3×** |
-| `--print title --load-info-json` | 66.44 ms | 2,052.59 ms | **30.9×** |
-| Format selection (`-f … --print format_id`) | 65.17 ms | 1,965.75 ms | **30.2×** |
-| URL matching (per URL) | 3.37 µs | 80.9 µs | **~24×** |
+| `--version` | 4.60 ms | 1,726.20 ms | **375.4×** |
+| `--help` | 3.94 ms | 1,736.04 ms | **440.4×** |
+| 40-flag option parse | 3.80 ms | 1,719.08 ms | **452.5×** |
+| `--dump-json --load-info-json` | 11.94 ms | 2,595.85 ms | **217.5×** |
+| `--print title --load-info-json` | 12.76 ms | 2,537.07 ms | **198.9×** |
+| Format selection (`-f … --print format_id`) | 12.70 ms | 2,406.47 ms | **189.5×** |
+| URL matching (per URL) | 6.74 ms | 1.88 ms | **0.28×** |
 
 ### Live YouTube downloads
 
 | Case | blood-dlp | yt-dlp | Ratio |
 |---|---:|---:|---:|
-| Startup (`--version`) | 9.12 ms | 1,628.56 ms | **178×** |
+| Startup (`--version`) | 3.00 ms | 1,691.89 ms | **564×** |
 | `-f 160` (190.7 KiB) end-to-end | 1,081.5 ms | 3,434.9 ms | **3.18×** (extraction only 4.08×) |
 | `-f 251` (246.3 KiB) end-to-end | 1,024.3 ms | 3,806.6 ms | **3.72×** (extraction only 4.04×) |
-| Loopback 256 KiB transfer | 9.63 ms | 2,349.3 ms | **244×** |
+| Loopback 256 KiB transfer | 15.05 ms | 2,493.2 ms | **166×** |
 
 ### Memory: peak RSS
 
 | Case | blood-dlp | yt-dlp | Ratio |
 |---|---:|---:|---:|
-| `--version` | 5.2 MiB | 62.3 MiB | **12.0× lower** |
-| `--help` | 5.7 MiB | 62.3 MiB | **10.9× lower** |
-| `--dump-json --load-info-json` | 8.9 MiB | 79.3 MiB | **8.9× lower** |
+| `--version` | 5.4 MiB | 62.5 MiB | **11.6× lower** |
+| `--help` | 5.6 MiB | 62.4 MiB | **11.1× lower** |
+| `--dump-json --load-info-json` | 9.1 MiB | 79.2 MiB | **8.7× lower** |
 | Live `--dump-json` | 15.7 MiB | 80.5 MiB | **5.1× lower** |
 | Live `-f 160` download | 15.6 MiB | 80.9 MiB | **5.2× lower** |
-| 500-entry playlist `--dump-single-json` | 44.2 MiB | 79.2 MiB | **1.8× lower** |
-| 500-format video `--dump-json` | 32.1 MiB | 79.4 MiB | **2.5× lower** |
+| 500-entry playlist `--dump-single-json` | 18.1 MiB | 79.2 MiB | **4.4× lower** |
+| 500-format video `--dump-json` | 14.8 MiB | 79.3 MiB | **5.3× lower** |
 
 ### Concurrent fragments (`-N`)
 
@@ -112,24 +112,26 @@ and report medians. Every row produced identical stdout or an identical file sha
 
 | Case | Wall time | Speedup | Peak RSS |
 |---|---:|---:|---:|
-| blood-dlp `-N 1` | 1035.4 ms | 1.00× | 13.0 MiB |
-| blood-dlp `-N 2` | 529.5 ms | 1.96× | 13.8 MiB |
-| blood-dlp `-N 4` | 281.7 ms | 3.68× | 15.2 MiB |
-| blood-dlp `-N 8` (`--max-cpu-percent 200`) | 158.9 ms | **6.52×** | 15.8 MiB |
-| blood-dlp `-N 8` (governor clamps to 4 workers at default 100%) | 276.2 ms | 3.75× | 14.5 MiB |
-| yt-dlp `-N 1` | 4,272.8 ms | 1.00× | 79.3 MiB |
-| yt-dlp `-N 8` | 4,241.6 ms | 1.01× | 79.4 MiB |
+| blood-dlp `-N 1` | 1012.7 ms | 1.00× | 11.2 MiB |
+| blood-dlp `-N 2` | 536.9 ms | 1.89× | 12.4 MiB |
+| blood-dlp `-N 4` | 284.9 ms | 3.56× | 13.3 MiB |
+| blood-dlp `-N 8` (`--max-cpu-percent 200`) | 165.5 ms | **6.12×** | 15.8 MiB |
+| blood-dlp `-N 8` (governor clamps to 4 workers at default 100%) | 281.8 ms | 3.59× | 13.3 MiB |
+| yt-dlp `-N 1` | 4,224.1 ms | 1.00× | 79.3 MiB |
+| yt-dlp `-N 8` | 3,463.8 ms | 1.22× | 79.4 MiB |
 
 ### Large playlists and large info-json
 
 | Case | blood-dlp | yt-dlp | Ratio |
 |---|---:|---:|---:|
-| 500-entry playlist `--dump-single-json` | 161 ms / 31.7 MiB | 6.72 s / 79.3 MiB | **41.8× faster** |
-| 500-format video `--dump-json` | 94 ms / 27.1 MiB | 3.63 s / 79.2 MiB | **38.7× faster** |
+| 500-entry playlist `--dump-single-json` | 83 ms / 18.3 MiB | 7.72 s / 79.2 MiB | **93.1× faster** |
+| 500-format video `--dump-json` | 43 ms / 14.9 MiB | 4.10 s / 79.3 MiB | **95.2× faster** |
 
-> CLI numbers were measured on the release binary. Download and memory numbers were measured
-> on the release build; playlist and concurrency numbers were measured on the current build at
-> HEAD. Full tables and method notes are in [`tools/bench_*_results.md`](tools/).
+> CLI, memory, concurrency, playlist and hot-path numbers were measured on the release binary
+> built from `main` with `--release --opt z --strip-blame`. URL matching compares each tool
+> across its full extractor list. The two live YouTube download rows and the live memory rows
+> are from the last live measurement on 2026-12-30, because the test network returns bot-check
+> 429s. Full tables and method notes are in [`tools/bench_*_results.md`](tools/).
 
 ## Contents
 
@@ -168,7 +170,7 @@ tag is pushed, and the [Homebrew tap](https://github.com/icmedev/homebrew-blood-
 latest release. The Linux binary needs glibc 2.39 or newer (Ubuntu 24.04+, Debian 13+, Fedora 40+).
 
 GitHub Actions runs the full gate set on every push to `main` and every pull request: `blood
-check`, `blood lint`, the build, all 1393 tests, CLI parity, extractor validation and the tooling
+check`, `blood lint`, the build, all 1398 tests, CLI parity, extractor validation and the tooling
 tests.
 
 ## Quick start
@@ -341,7 +343,7 @@ flowchart TD
 
 ## Tests & parity
 
-- **1393 Blood tests pass.** `blood test` reports 1393 passed, 0 failed and 6 skipped.
+- **1398 Blood tests pass.** `blood test` reports 1398 passed, 0 failed and 6 skipped.
 - **448 / 448 of yt-dlp's offline test cases are mapped to Blood.** 442 pass, 6 are skipped and 0
   fail. Five skips match yt-dlp's own skips (`test_windows_escaping`, `test_comments`, `test_packed`,
   `test_replace`, `test_load_certifi`). The sixth is Python zipimport plugin loading, which does not
@@ -405,7 +407,7 @@ Every command runs through the Blood toolchain (`blood 0.0.28`):
 blood check                                # type/effect check
 blood lint                                 # lint (exit 0; 5 known advice-only notes in utils.blood)
 blood build bdlp.main -o blood-dlp         # build the binary (needed before blood test: some tests spawn it)
-blood test                                 # 1393 tests
+blood test                                 # 1398 tests
 python3 tools/parity.py                    # CLI parity vs /usr/bin/yt-dlp
 python3 tools/validate_extractor.py --all  # extractor fixtures vs yt-dlp reference
 python3 tools/gen_registry.py --check      # extractor registry is up to date

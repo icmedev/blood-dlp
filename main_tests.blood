@@ -1540,3 +1540,118 @@ test "CLI --get-url prints default-selected format URLs without -f" {
         }
     }
 }
+
+test "http_fd_from_options maps chunk size, buffer size and progress options" {
+    let o: Options = Options {
+        buffersize: "64K".clone(),
+        http_chunk_size: .Some("2M".clone()),
+        noresizebuffer: true,
+        noprogress: true,
+        quiet: true,
+        progress_delta: 0.5,
+        retries: 3u64,
+    }
+    let fd: HttpFD = http_fd_from_options(o, true, false)
+    assert fd.chunk_size == 65536u64
+    assert fd.range_window == 2097152u64
+    assert !fd.resize_buffer
+    assert fd.progress_delta_ms == 500u64
+    assert fd.base.quiet
+    assert fd.base.noprogress
+    assert fd.resume
+    assert !fd.nopart
+    assert fd.retries == 3u64
+    let d: HttpFD = http_fd_from_options(Options {}, false, false)
+    assert d.chunk_size == 1024u64
+    assert d.range_window == 8_388_608u64
+    assert d.resize_buffer
+    assert d.progress_delta_ms == 0u64
+    let z: HttpFD = http_fd_from_options(Options { http_chunk_size: .Some("0".clone()) }, false, false)
+    assert z.range_window == 0u64
+}
+
+test "validate_options rejects invalid buffer size and http chunk size" {
+    provide { std.sys.Host } {
+        match validate_options(Options { buffersize: "bogus".clone() }) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("invalid buffer size \"bogus\" given"),
+        }
+        match validate_options(Options { buffersize: "0".clone() }) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("buffer size \"0\" must be positive"),
+        }
+        match validate_options(Options { http_chunk_size: .Some("bogus".clone()) }) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("invalid http chunk size \"bogus\" given"),
+        }
+        match validate_options(Options { http_chunk_size: .Some("8M".clone()) }) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+    }
+}
+
+priv fn mt_serve_range_once(listener: std.os.Fd, log_path: str, total: u64) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let head: str = mt_read_head(conn)?
+    let _ = std.sys.Fs.write(log_path.clone(), std.bytes.of_str(head.clone()))?
+    let head_out: str = "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-${total - 1u64}/$total\r\nContent-Length: $total\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(conn, std.bytes.of_str(head_out).view_of())?
+    let body: Vec<u8> = Vec.filled(total, 35u8)
+    std.sys.Net.send(conn, body.view_of())?
+}
+
+@timeout(ms: 20000)
+test "CLI --http-chunk-size sets the bounded Range window and progress shows bytes over time" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-range-flag")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let log_path: str = "$dir/head.txt"
+        let total: u64 = 32_768u64
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let info_path: str = "$dir/info.json"
+        let body: str = mt_loop_info_body(port, "tiny".clone(), "Tiny".clone(), 3i64)
+        std.sys.Fs.write(info_path.clone(), std.bytes.of_str(body.clone()))?
+        let outdir: str = "$dir/out"
+        let got_ok: bool = scope {
+            provide { std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), HttpClient.Live } {
+                let srv = fork { mt_serve_range_once(listener, log_path.clone(), total)? }
+                let res: Result<bool, DlpError> = try {
+                    let args: Vec<str> = ["--ignore-config", "--http-chunk-size", "64K", "--buffer-size", "8K", "--load-info-json", info_path.clone(), "-o", "$outdir/tiny.%(ext)s"]
+                    let cap: Result<(u8, str, str), std.Malformed> = try mt_run_cli_capture(args)
+                    let (code, out, err) = match cap {
+                        .Ok(v) => v,
+                        .Err(_) => fail DlpError.make(.Io, "capture failed"),
+                    }
+                    assert code == 0u8
+                    assert err == ""
+                    assert out.contains("[download] Destination: $outdir/tiny.mp4")
+                    let saw_progress: bool = false
+                    for line in out.split("\n") {
+                        let t: str = line.trim()
+                        if t.starts_with("[download]") && t.contains("%") && t.contains(" at ") {
+                            saw_progress = true
+                        }
+                    }
+                    assert saw_progress
+                    true
+                }
+                let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+                assert joined.is_ok()
+                match res {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+            }
+        }
+        assert got_ok
+        let head_text: str = std.sys.Fs.read_text(log_path.clone())?
+        assert head_text.contains("Range: bytes=0-65535")
+        let data: Vec<u8> = std.sys.Fs.read("$outdir/tiny.mp4".clone())?
+        assert data.len() == total
+    }
+}

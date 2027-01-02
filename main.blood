@@ -1179,6 +1179,21 @@ pub fn validate_options(options: Options) -> Result<(), str> needs { std.sys.Clo
         },
         .None => (),
     }
+    match parse_rate_limit(Option.Some(options.buffersize.clone())) {
+        .Some(v) => if v == 0u64 {
+            return Result.Err("buffer size \"${options.buffersize}\" must be positive")
+        },
+        .None => return Result.Err("invalid buffer size \"${options.buffersize}\" given"),
+    }
+    match options.http_chunk_size.clone() {
+        .Some(raw) => if raw.len() > 0u64 {
+            match parse_rate_limit(Option.Some(raw.clone())) {
+                .Some(_) => (),
+                .None => return Result.Err("invalid http chunk size \"${raw}\" given"),
+            }
+        },
+        .None => (),
+    }
     match parse_download_sections(options.download_sections.clone()) {
         .Ok(_) => (),
         .Err(msg) => return Result.Err(msg),
@@ -1209,6 +1224,43 @@ priv fn print_optional_field(info: Info, actual: str) needs { std.sys.Stdio } {
         },
         .None => (),
     }
+}
+
+priv fn print_url_values(info: Info) needs { std.sys.Stdio } {
+    match info.get("requested_formats") {
+        .Some(v) => match v.as_list() {
+            .Some(items) => {
+                let printed: bool = false
+                for item in items {
+                    match item.as_object() {
+                        .Some(o) => {
+                            match o.get("url") {
+                                .Some(u) => {
+                                    let us: str = u.as_str() ?? ""
+                                    if us.len() > 0u64 {
+                                        let play: str = match o.get("play_path") {
+                                            .Some(pp) => pp.as_str() ?? "",
+                                            .None => "",
+                                        }
+                                        print_out("${us}${play}")
+                                        printed = true
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                if printed {
+                    return
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    print_optional_field(info, "url")
 }
 
 priv fn print_downloading_line(ydl: YoutubeDL, options: Options, eff_quiet: bool, info: Info) needs { std.sys.Stdio } {
@@ -1315,7 +1367,7 @@ priv fn emit_video_outputs(ydl: YoutubeDL, options: Options, mut info: Info) -> 
         print_optional_field(info, "id")
     }
     if options.get_url {
-        print_optional_field(info, "url")
+        print_url_values(info)
     }
     if options.get_thumbnail {
         print_optional_field(info, "thumbnail")
@@ -1459,7 +1511,7 @@ priv fn emit_outputs(ydl: YoutubeDL, options: Options, mut info: Info) -> Result
     }
 }
 
-priv fn resolve_playlist_entries(params: Info, info: Info, depth: u64) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+priv fn resolve_playlist_entries(params: Info, info: Info, depth: u64) -> Info needs { HttpClient, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     if depth > 4u64 {
         return info.clone()
     }
@@ -1600,7 +1652,35 @@ priv fn proto_supported(proto: str) -> bool {
     proto == "https" || proto == "http" || proto == "m3u8" || proto == "m3u8_native" || proto == "http_dash_segments"
 }
 
-priv fn download_target(options: Options, info: Info, fname: str) -> Result<u64, str> needs { HttpClient, http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn http_fd_from_options(options: Options, resume: bool, nopart: bool) -> HttpFD {
+    let rate: u64 = parse_rate_limit(options.limit_rate.clone()) ?? 0u64
+    let buffer_size: u64 = match parse_rate_limit(Option.Some(options.buffersize.clone())) {
+        .Some(v) => if v > 0u64 { v } else { 262_144u64 },
+        .None => 262_144u64,
+    }
+    let window: u64 = match options.http_chunk_size.clone() {
+        .Some(s) => parse_rate_limit(Option.Some(s)) ?? 8_388_608u64,
+        .None => 8_388_608u64,
+    }
+    let delta_ms: u64 = if options.progress_delta > 0.0 {
+        (options.progress_delta * 1000.0).to_u64()
+    } else {
+        0u64
+    }
+    HttpFD.new()
+        .with_resume(resume)
+        .with_nopart(nopart)
+        .with_ratelimit(rate)
+        .with_retries(options.retries)
+        .with_chunk_size(buffer_size)
+        .with_range_window(window)
+        .with_resize_buffer(!options.noresizebuffer)
+        .with_progress_delta_ms(delta_ms)
+        .with_quiet(options.quiet)
+        .with_noprogress(options.noprogress)
+}
+
+priv fn download_target(options: Options, info: Info, fname: str) -> Result<u64, str> needs { HttpClient, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let url: str = match info.get("url") {
         .Some(u) => u.as_str() ?? "",
         .None => "",
@@ -1635,7 +1715,7 @@ priv fn download_target(options: Options, info: Info, fname: str) -> Result<u64,
             .with_ratelimit(rate)
         try { .Ok(FragmentFD.download(ffd, url.clone(), fname.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
     } else {
-        let hfd: HttpFD = HttpFD.new().with_resume(resume).with_nopart(nopart).with_ratelimit(rate).with_retries(options.retries)
+        let hfd: HttpFD = http_fd_from_options(options.clone(), resume, nopart)
         try { .Ok(HttpFD.download(hfd, url.clone(), fname.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
     }
     match dl_res {
@@ -2506,7 +2586,7 @@ pub fn write_subtitles_full(ydl: YoutubeDL, options: Options, info: Info) -> Res
         let dl_res: Result<u64, DlpError> = if is_hls {
             try { .Ok(FragmentFD.new().download(url.clone(), sub_filename.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
         } else {
-            let fd: HttpFD = HttpFD.new().with_retries(options.retries)
+            let fd: HttpFD = http_fd_from_options(options.clone(), false, false)
             try { .Ok(HttpFD.download(fd, url.clone(), sub_filename.clone())?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Download, msg)) }
         }
         let written: u64 = match dl_res {
@@ -2875,7 +2955,7 @@ priv fn run_downloads(ydl: YoutubeDL, options: Options, move info: Info, list_on
                 let dl_res: Result<(), str> = if proto == "http" || proto == "https" {
                     ffmpeg_section_download(options.clone(), merged.clone(), url.clone(), r, fname.clone())
                 } else {
-                    let hfd: HttpFD = HttpFD.new().with_resume(false).with_ratelimit(parse_rate_limit(options.limit_rate.clone()) ?? 0u64).with_retries(options.retries)
+                    let hfd: HttpFD = http_fd_from_options(options.clone(), false, false)
                     let hfd_res: Result<u64, DlpError> = try HttpFD.download(hfd, url.clone(), fname.clone())
                     match hfd_res {
                         .Ok(_) => cut_file_section(options.clone(), fname.clone(), r),

@@ -252,23 +252,23 @@ pub fn suitable_extractor(url: str) -> Option<ExtractorDef> {
 }
 
 /// Dispatches extraction for a registered `ie_key` (TestURL is built in; YouTube/generic delegate).
-pub fn extract_with(ie_key: str, url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+pub fn extract_with(ie_key: str, url: str) -> Info needs { HttpClient, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     extract_with_all(ie_key, url, Option.None, [])?
 }
 
 /// Like `extract_with`, passing the resolved ydl params so extractors can honour
 /// request-scoped options (e.g. YouTube translated captions for `--write-auto-subs` / `--list-subs`).
-pub fn extract_with_opts(ie_key: str, url: str, params: Option<Info>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+pub fn extract_with_opts(ie_key: str, url: str, params: Option<Info>) -> Info needs { HttpClient, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     extract_with_all(ie_key, url, params, [])?
 }
 
 /// Same as `extract_with`, forwarding parsed --extractor-args to YouTube client selection.
-pub fn extract_with_args(ie_key: str, url: str, extractor_args: Vec<(str, Vec<(str, Vec<str>)>)>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+pub fn extract_with_args(ie_key: str, url: str, extractor_args: Vec<(str, Vec<(str, Vec<str>)>)>) -> Info needs { HttpClient, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     extract_with_all(ie_key, url, Option.None, extractor_args)?
 }
 
 /// Full dispatch: forwards both request-scoped params (subtitles) and --extractor-args (player clients).
-pub fn extract_with_all(ie_key: str, url: str, params: Option<Info>, extractor_args: Vec<(str, Vec<(str, Vec<str>)>)>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
+pub fn extract_with_all(ie_key: str, url: str, params: Option<Info>, extractor_args: Vec<(str, Vec<(str, Vec<str>)>)>) -> Info needs { HttpClient, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { DlpError } {
     if ie_key == "TestURL" {
         if !extractor_suitable("TestURL", url) {
             fail DlpError.make(.UnsupportedUrl, "Unsupported test URL: $url")
@@ -283,8 +283,8 @@ pub fn extract_with_all(ie_key: str, url: str, params: Option<Info>, extractor_a
         let req_clients: Vec<str> = yt_player_clients_from_extractor_args(extractor_args)
         let include_translations: bool = yt_caption_params_flag(params.clone(), "writeautomaticsub") || yt_caption_params_flag(params.clone(), "listsubtitles")
         let mark_watched: bool = yt_params_mark_watched(params.clone())
-        let no_warnings: bool = yt_caption_params_flag(params, "no_warnings")
-        return YoutubeIE.new().extract_with_clients_full(url, req_clients, include_translations, mark_watched, no_warnings)?
+        let no_warnings: bool = yt_caption_params_flag(params.clone(), "no_warnings")
+        return YoutubeIE.new().extract_with_clients_full_params(url, req_clients, include_translations, mark_watched, no_warnings, params)?
     }
     if ie_key == "YoutubeTab" {
         return YoutubeTabIE.new().extract_opts(url, params)?

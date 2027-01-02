@@ -91,3 +91,25 @@ test "nsig: solves tcl player variant with g.E constant table" {
         assert (nsig_solve_sig(js.clone(), p.clone(), "abcdefg".clone()) ?? "") == "gfedcbaT"
     }
 }
+
+test "nsig: solves legacy player variant with local pool and anti-tamper check" {
+    provide { std.sys.Host } {
+        let js: str = load_fixture("nsig-legacy-mini.js")?
+        let p: NsigPlayer = nsig_player(js.clone())
+        assert p.ok
+        assert p.pool_var == "aa"
+        assert p.ota_name == "zwa"
+        assert (nsig_solve_n(js.clone(), p.clone(), "test123".clone()) ?? "") == "321tsetL"
+        assert (nsig_solve_n(js.clone(), p.clone(), "abcdefg".clone()) ?? "") == "gfedcbaL"
+        assert (nsig_solve_sig(js.clone(), p.clone(), "test123".clone()) ?? "") == "321tsetT!"
+        assert (nsig_solve_sig(js.clone(), p.clone(), "abcdefg".clone()) ?? "") == "gfedcbaT!"
+    }
+}
+
+test "nsig: junk player script leaves transforms unsolved" {
+    let js: str = "function noop(a,b,c){return c}"
+    let p: NsigPlayer = nsig_player(js.clone())
+    assert !p.ok
+    assert nsig_solve_n(js.clone(), p.clone(), "test123").is_none()
+    assert nsig_solve_sig(js, p, "test123").is_none()
+}

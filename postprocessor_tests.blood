@@ -109,23 +109,6 @@ priv fn t_check_remove_marked(
     t_assert_removed_eq(expected_removed, actual_removed)
 }
 
-priv fn t_run_cmd(args: Vec<str>) -> bool needs { std.sys.Process } {
-    let cmd = std.sys.command(args[0].clone())
-    for i in 1..args.len() {
-        std.sys.arg(mut cmd, args[i].clone())
-    }
-    try {
-        let out = std.sys.Process.run(cmd)?
-        match out.status {
-            std.sys.Exit.Code { code } => code == 0u8,
-            _ => false,
-        }
-    } catch {
-        std.sys.Nonzero { .. } => false,
-        std.sys.IoError { .. } => false,
-    }
-}
-
 priv fn t_exec_err(ydl: YoutubeDL, cmd: str) -> Option<str> {
     let res: Result<ExecPP, DlpError> = try ExecPP.new_cmd(.Some(ydl.clone()), cmd.clone())
     match res {
@@ -178,26 +161,11 @@ test "TestConvertThumbnail.test_escaping" {
         let pp: FFmpegThumbnailsConvertorPP = FFmpegThumbnailsConvertorPP.new()
         if pp.available() {
             let test_data_dir: str = testdata_path("thumbnails")
-            let generated_file: str = "$test_data_dir/empty.webp"
-            let gen_args: Vec<str> = [
-                pp.executable(),
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=c=black:s=320x320",
-                "-c:v",
-                "libwebp",
-                "-pix_fmt",
-                "yuv420p",
-                "-vframes",
-                "1",
-                generated_file.clone(),
-            ]
-            assert t_run_cmd(gen_args)
             let file_tmpl: str = "$test_data_dir/foo %d bar/foo_%d.{}"
             let initial_file: str = file_tmpl.replace("{}", "webp")
-            std.sys.Fs.rename(generated_file.clone(), initial_file.clone())?
+            // A black 32x32 WebP keeps the test independent of the optional FFmpeg libwebp encoder.
+            let webp = std.enc.hex_decode_vec("524946461a000000574542505650384c0e0000002f1fc00700071011fd0f4444ff03")?
+            std.sys.Fs.write(initial_file.clone(), webp)?
             let inputs: Vec<str> = ["webp", "png"]
             let outputs: Vec<str> = ["png", "jpg"]
             for i in 0..inputs.len() {

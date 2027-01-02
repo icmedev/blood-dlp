@@ -257,6 +257,20 @@ test "TestExecution.test_main_exec" {
     }
 }
 
+test "mpv can parse -J output when a video has subtitles" {
+    provide { std.sys.Host } {
+        let out = run_blood_dlp([
+            "--ignore-config", "--no-warnings", "-J", "--flat-playlist",
+            "--sub-format", "ass/srt/best", "--format", "bestvideo*+bestaudio/bestvideo+bestaudio/best",
+            "--sub-langs", "all", "--write-srt", "--no-playlist", "--load-info-json", yt_info_fixture_path(),
+        ])?
+        assert exit_code(out) == 0u64
+        let info = parse_json(out.stdout, false)?.as_object() ?? Info.new()
+        assert ytdl_info_s_or(info, "id", "") == "jNQXAC9IVRw"
+        assert info.get("requested_subtitles") is .Some(_)
+    }
+}
+
 test "TestExecution.test_import" {
     // Python `import yt_dlp` has no Blood analog; adapted to invoking the binary entry directly.
     provide { std.sys.Host } {

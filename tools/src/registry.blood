@@ -1,0 +1,73 @@
+namespace dlptools
+
+struct Entry { key: str, name: str, url: str, file: str, suitable: str, extract: str }
+
+fn read_header(line: str, file: str) -> Entry needs { std.sys.Process, std.sys.Stdio } {
+    let fields = Map.new<str,str>()
+    for cap in pattern("(\\w+)=\"((?:[^\"\\\\]|\\\\.)*)\"").captures_all(line) {
+        fields.insert(cap.text(line,1) ?? "", cap.text(line,2) ?? "")
+    }
+    for name in ["ie_key","name","valid_url","extract","suitable"] {
+        check((fields.get(name) ?? "") != "","$file has missing metadata field $name")
+    }
+    let url = (fields.get("valid_url") ?? "").replace("\\\\","\\").replace("\\\"","\"")
+    Entry { key:fields.get("ie_key") ?? "", name:fields.get("name") ?? "", url, file:file.clone(),
+            suitable:fields.get("suitable") ?? "", extract:fields.get("extract") ?? "" }
+}
+
+fn registry_entries(dir: str) -> Vec<Entry> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let entries: Vec<Entry> = []
+    let seen_keys = Set.new<str>()
+    let seen_names = Set.new<str>()
+    for name in files(dir) {
+        if !name.ends_with(".blood") || name.ends_with("_tests.blood") { continue }
+        let path = "$dir/$name"
+        for line in read(path).lines() {
+            if !line.contains("@bdlp-extractor ") { continue }
+            let e = read_header(line,path)
+            check(seen_keys.insert(e.key.clone()),"Duplicate extractor key ${e.key}")
+            check(seen_names.insert(e.name.clone()),"Duplicate extractor name ${e.name}")
+            entries.push(e)
+        }
+    }
+    check(!entries.is_empty(),"No extractor headers in $dir")
+    entries
+}
+
+fn registry(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let entries = registry_entries(opt(a,"--extractor-dir","extractors"))
+    let rows: Vec<str> = []
+    let claims: Vec<str> = []
+    let dispatch: Vec<str> = []
+    for e in entries {
+        if a.contains("--list") {
+            say("${e.key}\t${e.name}\t${e.file}\t${e.url}")
+            continue
+        }
+        rows.push("    RegistryEntry { ie_key: ${encode(e.key)}, name: ${encode(e.name)}, valid_url: ${encode(e.url)}, source_file: ${encode(e.file)} },")
+        let prefix = "    if ie_key == ${encode(e.key)} {\n        return "
+        claims.push("$prefix${e.suitable}(url)\n    }")
+        dispatch.push("$prefix${e.extract}(url)?\n    }")
+    }
+    if a.contains("--list") { return 0u8 }
+    let path = opt(a,"--out","extractor_registry.blood")
+    let result = read("tools/registry.template").replace("@count@","${entries.len()}")
+        .replace("@entries@",std.text.join(rows,"\n"))
+        .replace("@suitable@",std.text.join(claims,"\n"))
+        .replace("@extract@",std.text.join(dispatch,"\n"))
+    if a.contains("--check") {
+        if read(path) != result { say("Stale $path, run tools/.blood/tools registry"); return 1u8 }
+    } else { write(path,result) }
+    say("$path (${entries.len()} extractors)")
+    0u8
+}
+
+test "registry headers accept both raw and Blood escaped regular expressions" {
+    provide { std.sys.Host } {
+        let prefix = "ie_key=\"X\" name=\"x\" suitable=\"x_suitable\" extract=\"x_extract\" valid_url="
+        let a = read_header("$prefix\"https?://example\\.com/(?P<id>\\d+)\"","x")
+        let b = read_header("$prefix\"https?://example\\\\.com/(?P<id>\\\\d+)\"","x")
+        assert a.url == b.url
+        assert a.url == "https?://example\\.com/(?P<id>\\d+)"
+    }
+}

@@ -2662,17 +2662,13 @@ priv fn net_proxy_open_hop(
     let connect_ms: u64 = if timeout.connect_ms > 0u64 { timeout.connect_ms } else { 20_000u64 }
     let fd: std.os.Fd = net_proxy_dial_tunnel(proxy, host.clone(), port, connect_ms, source_address)?
     let hs: http.HttpStream = if target_https {
-        let raw_fd: i32 = std.os.into_raw(move fd)
-        if raw_fd < 0i32 {
-            std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
-            fail DlpError.make(.Download, "invalid socket descriptor after proxy handshake")
-        }
-        let tls_res: Result<http.TlsStream, http.ClientError> = try http.Tls.connect_start(raw_fd.to_u64(), http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms: connect_ms })
-        let stream: http.TlsStream = match tls_res {
+        let stream: http.TlsStream = match http.Tls.connect_start(move fd, http.TlsConnectConfig {
+            server_name: host.clone(), alpn_h2: false, timeout_ms: connect_ms,
+        }) {
             .Ok(s) => s,
-            .Err(err) => {
-                std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
-                fail net_map_client_error(err)
+            .Err(http.TlsConnectError { fd: back, error }) => {
+                std.sys.Net.close_quiet(move back)
+                fail net_map_client_error(error)
             },
         }
         let alpn_res: Result<http.TlsAlpn, http.ClientError> = try {

@@ -4368,9 +4368,14 @@ pub fn XAttrMetadataPP.run_full(pp: XAttrMetadataPP, info: Info) -> (Vec<str>, I
                     if !std.os.macos() {
                         continue
                     }
+                    value = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
                     value = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<array>\n\t<string>${value}</string>\n</array>\n</plist>"
                 }
-                let res: ProcResult = pp_run_process(["setfattr", "-n", xattrname.clone(), "-v", value.clone(), filepath.clone()])
+                let res: ProcResult = if std.os.macos() {
+                    pp_run_process(["/usr/bin/xattr", "-w", xattrname.clone(), value.clone(), filepath.clone()])
+                } else {
+                    pp_run_process(["setfattr", "-n", xattrname.clone(), "-v", value.clone(), filepath.clone()])
+                }
                 if res.ok {
                     continue
                 }

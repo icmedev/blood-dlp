@@ -18,19 +18,11 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install ffmpeg and attr
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg attr
-      - name: Install Blood 0.0.28
+      - name: Install Blood 0.0.30
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o "$RUNNER_TEMP/blood-install.sh"
-          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.28
+          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.30
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.14"
-      - name: Install yt-dlp 2026.12.06
-        run: |
-          curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp -o "$RUNNER_TEMP/yt-dlp"
-          chmod +x "$RUNNER_TEMP/yt-dlp"
-          echo "YTDLP=$RUNNER_TEMP/yt-dlp" >> "$GITHUB_ENV"
       - name: Fetch packages
         run: blood pkg fetch
       - name: Check
@@ -38,12 +30,25 @@ jobs:
       - name: Lint
         run: blood lint
       - name: Build
-        run: blood build bdlp.main -o blood-dlp
+        run: blood build bdlp.main --release --frozen --offline -o blood-dlp
       - name: Test
         run: blood test < /dev/null
-      - name: CLI parity
-        run: python3 tools/parity.py --yt-dlp "$YTDLP"
-      - name: Extractor validation
-        run: python3 tools/validate_extractor.py --all
-      - name: Tooling tests
-        run: python3 tools/test_tools.py
+      - name: Check and build the Blood maintenance tools
+        working-directory: tools
+        run: |
+          blood pkg fetch
+          blood check
+          blood lint
+          blood test
+          mkdir -p .blood
+          blood build dlptools.main --release -o .blood/tools
+      - name: Check generated registry and extractor fixtures
+        run: |
+          tools/.blood/tools registry --check
+          tools/.blood/tools validate --all
+      - name: Compare the CLI with the pinned standalone reference
+        run: |
+          curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_linux -o "$RUNNER_TEMP/yt-dlp"
+          echo "babeaad74de6d6457ea026b3934fff8de57e0d65a353d93895957af07c427046  $RUNNER_TEMP/yt-dlp" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/yt-dlp"
+          tools/.blood/tools parity --yt-dlp "$RUNNER_TEMP/yt-dlp"

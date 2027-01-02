@@ -1,0 +1,119 @@
+namespace dlptools
+
+fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError {..} => return }
+}
+fn check(ok: bool, message: str) needs { std.sys.Process, std.sys.Stdio } {
+    if !ok {
+        std.sys.Stdio.eprintln(message)
+        std.sys.Process.exit(2u8)
+    }
+}
+
+fn values(args: Vec<str>, key: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for i in 0..args.len() {
+        if args[i] == key && i+1 < args.len() { found.push(args[i+1].clone()) }
+        if args[i].starts_with("$key=") { found.push(args[i][key.len()+1..].clone()) }
+    }
+    found
+}
+fn opt(args: Vec<str>, key: str, fallback: str) -> str {
+    let choices = values(args,key); choices.pop() ?? fallback.clone()
+}
+fn count(args: Vec<str>, key: str, fallback: u64) -> u64 {
+    std.num.parse_u64(opt(args,key,"")) ?? fallback
+}
+fn seconds(args: Vec<str>, fallback: f64) -> f64 {
+    std.num.parse_f64(opt(args,"--timeout","")) ?? fallback
+}
+
+fn read(path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    std.sys.Fs.read_text(path) catch { std.sys.IoError {..} => {check(false,"Cannot read $path");return ""}, std.Malformed {..} => {check(false,"Invalid UTF-8 in $path");return ""} }
+}
+fn write(path: str, text: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    check((try std.sys.write_text(path,text)).is_ok(),"Cannot write $path")
+}
+fn files(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let names: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError {..} => { check(false,"Cannot list $dir"); return [] } }
+    for entry in entries { names.push(entry.name.clone()) }
+    names.sort()
+    names
+}
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+fn get(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+fn field(v: std.json.Value, key: str) -> str { get(v,key).as_str() ?? "" }
+fn keys(v: std.json.Value) -> Vec<str> {
+    let result: Vec<str> = []
+    if v is .Object { keys: names, .. } {
+        for i in 0..names.len() { result.push(names[i].clone()) }
+    }
+    result.sort()
+    result
+}
+fn strings(v: std.json.Value) -> Vec<str> {
+    std.json.decode<Vec<str>>(v.encode()) ?? []
+}
+fn encode(s: str) -> str { std.json.encode(s) }
+fn pretty(v: str) -> str { let s = std.json.format_pretty(v) ?? v.clone(); "$s\n" }
+fn clip(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    "${s[0..s.floor_char_boundary(n)]}..."
+}
+
+fn pattern(text: str) -> regex.Matcher {
+    regex.Matcher.compile(text, regex.CompileOptions {}) catch { _ => { assert false; pattern("") } }
+}
+fn replace_re(s: str, re: str, replacement: str) -> str {
+    let out = ""
+    let i = 0u64
+    for m in pattern(re).captures_all(s) {
+        let (a,b) = m.group(0) ?? (i,i)
+        out.push(s[i..a]); out.push(replacement)
+        i = b
+    }
+    out.push(s[i..])
+    out
+}
+
+struct Output { code: i64, out: str, err: str, ms: f64 }
+fn run(args: Vec<str>, timeout: f64, dir: str = "") -> Output needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd,"NO_COLOR=1")
+    std.sys.arg(mut cmd,"PYTHONDONTWRITEBYTECODE=1")
+    for arg in args { std.sys.arg(mut cmd,arg) }
+    std.sys.timeout(mut cmd,(timeout*1000000000.0).to_u64())
+    if dir != "" { std.sys.in_dir(mut cmd,dir) }
+    let timer = std.time.Timer.start()
+    let .Ok(r) = try std.sys.Process.run_status(cmd) else { return Output { code: -1, out:"",err:"Unable to run ${args[0]}",ms:0.0 } }
+    let code = match r.status {
+        std.sys.Exit.Code {code} => code.to_i64(),
+        std.sys.Exit.Signal {number} => 128i64+number.to_i64(),
+        std.sys.Exit.Unknown => -1i64,
+    }
+    Output { code: if r.timed_out {124} else {code}, out:r.stdout, err:r.stderr,ms:timer.elapsed_ns().to_f64()/1000000.0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.is_empty() || a[0] == "--help" {
+            say("From the repository root, run tools/.blood/tools COMMAND [OPTIONS]\nregistry, validate, parity, capture, inventory, bench-hotpath, bench-memory, bench-downloads, bench-playlists, bench-concurrency")
+            return 0u8
+        }
+        check(exists("tools/registry.template"),"Run this command from the blood-dlp repository root")
+        match a[0] {
+            "registry" => registry(a),
+            "validate" => validate(a),
+            "parity" => parity(a),
+            "capture" => capture(a),
+            "_serve" => provide { std.tasks.PoolTasks } { serve(a) ?? 1u8 },
+            "bench-concurrency" | "bench-downloads" | "bench-playlists" | "bench-memory" | "bench-hotpath" => bench(a) ?? 1u8,
+            "inventory" => inventory(a),
+            _ => { say("Unknown tool"); 2u8 },
+        }
+    }
+}

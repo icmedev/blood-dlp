@@ -32,9 +32,9 @@ Serves 256.0 KiB from a 127.0.0.1 HTTP server, isolating startup + transfer from
 
 ## 4. Not benchmarked yet
 
-- Live HLS/m3u8 and DASH fragmented downloads against a public CDN: not fetched to keep live traffic tiny; fragment concurrency is measured on a loopback HLS stream in tools/bench_concurrency.py and its results.
+- Live HLS/m3u8 and DASH fragmented downloads against a public CDN: not fetched to keep live traffic tiny; fragment concurrency is measured on a loopback HLS stream by `tools/.blood/tools bench-concurrency`; see its results.
 - FFmpeg merge / postprocessing download step (requested_formats video+audio): handled by FFmpegMergerPP, not timed by this script.
-- Concurrent fragment downloads (`-N` / `--concurrent-fragments`): measured separately in tools/bench_concurrency.py on a loopback multi-fragment HLS stream.
+- Concurrent fragment downloads (`-N` / `--concurrent-fragments`): measured separately with `tools/.blood/tools bench-concurrency` on a loopback multi-fragment HLS stream.
 - Fragment transfer throughput under YouTube CDN throttling: not measured; loopback synthetic only.
 
 ## 5. Method / caveats

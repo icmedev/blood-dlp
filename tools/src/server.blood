@@ -1,0 +1,70 @@
+namespace dlptools
+
+fn payload(seed: u64, size: u64) -> Vec<u8> {
+    let result = Vec.with_capacity<u8>(size)
+    for i in 0..size { result.push(((i*(seed*2+7)+seed*13+3)%251).to_u8()) }
+    result
+}
+
+fn hash(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }
+
+fn hls_hash() -> str {
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(payload(1,4096))
+    for i in 0..16u64 { expected.push_bytes(payload(i+2,65536)) }
+    hash(expected)
+}
+
+fn handle(listener: std.os.Fd, size: u64) needs {std.sys.Net, std.sys.Clock} fails {std.sys.IoError} {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    while head.len()<32768 {
+        if std.sys.Net.recv_upto(fd,mut head,4096)?==0 {return}
+        if (head.to_str() ?? "").contains("\r\n\r\n") {break}
+    }
+    let path = (head.to_str() ?? "").split(" ").get(1) ?? ""
+    let body: Vec<u8> = []
+    let ct = "video/mp4"
+    if path=="/media.m3u8" {
+        ct = "application/vnd.apple.mpegurl"
+        let pl = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"init.mp4\"\n"
+        for i in 0..16u64 { pl.push("#EXTINF:2.0,\nseg$i.m4s\n") }
+        pl.push("#EXT-X-ENDLIST\n")
+        body = std.bytes.of_str(pl)
+    } else if path=="/init.mp4" {body=payload(1,4096)}
+    else if path=="/payload.mp4" {body=payload(0,size)}
+    else if path.starts_with("/seg") && path.ends_with(".m4s") {
+        let part = std.num.parse_u64(path[4..path.len()-4]) ?? 16
+        if part>=16 {return}
+        std.time.sleep(std.time.millis(60))
+        body=payload(part+2,65536)
+    } else {return}
+    let response = "HTTP/1.1 200 OK\r\nContent-Type: $ct\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd,response)?
+    std.sys.Net.send(fd,body)?
+}
+
+// Pipe lifetime is tied to the benchmark parent so interrupted runs leave no listener.
+fn serve(a: Vec<str>) -> u8 needs {std.sys.Net,std.sys.Clock,std.sys.Stdio,std.sys.Process,std.tasks.Tasks} fails {std.sys.IoError} {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16),std.sys.ListenOptions {backlog:32})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let size = count(a,"--local-bytes",262144)
+    say("$port")
+    let _ = std.tasks.for_n_bounded(16,16,|i| {
+        if i==0 {
+            let input = std.bytes.Bytes.new()
+            let _=std.sys.Stdio.read_in(mut input) ?? 0
+            std.sys.Process.exit(0u8)
+        }
+        while true { handle(listener,size) catch { std.sys.IoError {..} => break } }
+        0u8
+    })
+    0u8
+}
+
+test "synthetic payloads are deterministic" {
+    assert payload(0,4)==[3u8,10,17,24]
+    assert hls_hash()=="eb3294ae080411d8ef1929d35667c340efde734ef79bebe81244e1723485e78d"
+}

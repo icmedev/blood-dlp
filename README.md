@@ -31,7 +31,7 @@ and peak memory is 4.4 to 11.6 times lower.
 
 ```console
 $ blood-dlp --version
-2026.12.06
+2027.01.02
 
 $ blood-dlp -f 'bestvideo[height<=720]+bestaudio/best' --print format_id \
       'https://www.youtube.com/watch?v=jNQXAC9IVRw'
@@ -154,7 +154,7 @@ curl -fsSL https://raw.githubusercontent.com/icmedev/blood-dlp/main/install.sh |
 
 The script picks the release binary for Linux x86_64 or macOS arm64, verifies its SHA-256
 against the release's `SHA256SUMS.txt`, and installs it to `~/.local/bin/blood-dlp`. Set
-`BLOOD_DLP_VERSION=v2026.12.06` to pin a release, or `BLOOD_DLP_INSTALL_DIR=/usr/local/bin` to
+`BLOOD_DLP_VERSION=v2027.01.02` to pin a release, or `BLOOD_DLP_INSTALL_DIR=/usr/local/bin` to
 change the target directory. `ffmpeg` on `PATH` is still needed for merging and post-processing.
 
 Or with [Homebrew](https://brew.sh), on macOS arm64 and Linux x86_64:
@@ -185,7 +185,7 @@ dependencies.
 blood pkg fetch
 blood build bdlp.main -o blood-dlp
 
-./blood-dlp --version      # 2026.12.06
+./blood-dlp --version      # 2027.01.02
 ./blood-dlp --help         # 62,474 bytes, identical to yt-dlp's
 ```
 

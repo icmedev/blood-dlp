@@ -2133,49 +2133,32 @@ priv fn write_video_sidecars(ydl: YoutubeDL, options: Options, info: Info, eff_q
     Result.Ok(())
 }
 
+priv fn write_playlist_sidecars(ydl: YoutubeDL, info: Info, eff_quiet: bool) -> Result<(), str> needs { HttpClient, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    let pl_info_res: Result<str, DlpError> = try { .Ok(ydl.prepare_filename_type(info.clone(), "pl_infojson")?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Io, msg)) }
+    match pl_info_res {
+        .Ok(p) => if p.len() > 0u64 {
+            match write_info_json_file(ydl.clone(), info.clone(), "playlist", p.clone(), Option.None, eff_quiet) {
+                .Ok(_) => {},
+                .Err(msg) => return Result.Err(msg),
+            }
+        },
+        .Err(_) => (),
+    }
+    match write_description_file(ydl.clone(), info.clone(), "playlist", eff_quiet) {
+        .Ok(_) => {},
+        .Err(msg) => return Result.Err(msg),
+    }
+    match write_thumbnail_files(ydl.clone(), info.clone(), "playlist", eff_quiet) {
+        .Ok(_) => {},
+        .Err(msg) => return Result.Err(msg),
+    }
+    Result.Ok(())
+}
+
 priv fn write_sidecars(ydl: YoutubeDL, options: Options, info: Info, eff_quiet: bool) -> Result<(), str> needs { HttpClient, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
     let t: str = ytdl_info_s_or(info.clone(), "_type", "video")
     if t == "playlist" || t == "multi_video" {
-        let pl_info_res: Result<str, DlpError> = try { .Ok(ydl.prepare_filename_type(info.clone(), "pl_infojson")?) } catch { DlpError { kind: _, msg } => .Err(DlpError.make(.Io, msg)) }
-        match pl_info_res {
-            .Ok(p) => if p.len() > 0u64 {
-                match write_info_json_file(ydl.clone(), info.clone(), "playlist", p.clone(), Option.None, eff_quiet) {
-                    .Ok(_) => {},
-                    .Err(msg) => return Result.Err(msg),
-                }
-            },
-            .Err(_) => (),
-        }
-        match write_description_file(ydl.clone(), info.clone(), "playlist", eff_quiet) {
-            .Ok(_) => {},
-            .Err(msg) => return Result.Err(msg),
-        }
-        match write_thumbnail_files(ydl.clone(), info.clone(), "playlist", eff_quiet) {
-            .Ok(_) => {},
-            .Err(msg) => return Result.Err(msg),
-        }
-        let entries: Vec<Json> = ytdl_info_l(info.clone(), "entries") ?? []
-        for e in entries {
-            match e {
-                Json.Object { .. } => {
-                    let eo: Info = e.as_object() ?? Info.new()
-                    let et: str = ytdl_info_s_or(eo.clone(), "_type", "video")
-                    if et == "playlist" || et == "multi_video" {
-                        match write_sidecars(ydl.clone(), options.clone(), eo, eff_quiet) {
-                            .Ok(_) => {},
-                            .Err(msg) => return Result.Err(msg),
-                        }
-                    } else if et != "url" && et != "url_transparent" {
-                        match write_video_sidecars(ydl.clone(), options.clone(), eo, eff_quiet) {
-                            .Ok(_) => {},
-                            .Err(msg) => return Result.Err(msg),
-                        }
-                    }
-                },
-                _ => {},
-            }
-        }
-        return Result.Ok(())
+        return write_playlist_sidecars(ydl, info, eff_quiet)
     }
     if t == "url" || t == "url_transparent" {
         return Result.Ok(())
@@ -2693,8 +2676,77 @@ pub fn write_thumbnails(ydl: YoutubeDL, options: Options, info: Info) -> Result<
     .Ok(out_info)
 }
 
+priv fn playlist_display_title(info: Info) -> str {
+    match ytdl_info_s(info.clone(), "title") {
+        .Some(t) => if t.len() > 0u64 { return t },
+        .None => (),
+    }
+    match ytdl_info_s(info.clone(), "id") {
+        .Some(i) => if i.len() > 0u64 { return i },
+        .None => (),
+    }
+    "<Untitled>".clone()
+}
+
+priv fn extract_flat_enabled(params: Info) -> bool {
+    match ytdl_info_s(params.clone(), "extract_flat") {
+        .Some(v) => v == "in_playlist",
+        .None => ytdl_info_b_or(params, "extract_flat", false),
+    }
+}
+
+priv fn run_playlist_downloads(ydl: YoutubeDL, options: Options, move info: Info, list_only: bool, eff_simulate: bool, eff_quiet: bool, cfg: PostprocessConfig) -> Result<Info, str> needs { HttpClient, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let cur_info: Info = info
+    let title: str = playlist_display_title(cur_info.clone())
+    if !eff_simulate && !list_only {
+        match write_playlist_sidecars(ydl.clone(), cur_info.clone(), eff_quiet) {
+            .Ok(_) => {},
+            .Err(msg) => return Result.Err(msg),
+        }
+    }
+    let entries: Vec<Json> = ytdl_info_l(cur_info.clone(), "entries") ?? []
+    if entries.len() == 0u64 {
+        ydl.report_warning("Playlist has no entries: ${title}")
+    }
+    let flat_mode: bool = extract_flat_enabled(ydl.params.clone())
+    if flat_mode {
+        return Result.Ok(cur_info)
+    }
+    let do_download: bool = should_download(options.clone(), list_only)
+    for i in 0..entries.len() {
+        let item: Json = entries[i].clone()
+        let eo_opt: Option<Info> = item.as_object()
+        let eo: Info = match eo_opt {
+            .Some(o) => o,
+            .None => continue,
+        }
+        let et: str = ytdl_info_s_or(eo.clone(), "_type", "video")
+        if et == "url" || et == "url_transparent" {
+            continue
+        }
+        match run_downloads(ydl.clone(), options.clone(), eo, list_only, eff_simulate, eff_quiet, cfg.clone()) {
+            .Ok(_) => {},
+            .Err(msg) => {
+                if options.ignoreerrors {
+                    print_err("ERROR: $msg")
+                } else {
+                    return Result.Err(msg)
+                }
+            },
+        }
+    }
+    if do_download && !eff_quiet {
+        print_out("[download] Finished downloading playlist: ${title}")
+    }
+    Result.Ok(cur_info)
+}
+
 priv fn run_downloads(ydl: YoutubeDL, options: Options, move info: Info, list_only: bool, eff_simulate: bool, eff_quiet: bool, cfg: PostprocessConfig) -> Result<Info, str> needs { HttpClient, http.Client, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let cur_info: Info = info
+    let cur_type: str = ytdl_info_s_or(cur_info.clone(), "_type", "video")
+    if cur_type == "playlist" || cur_type == "multi_video" {
+        return run_playlist_downloads(ydl, options, cur_info, list_only, eff_simulate, eff_quiet, cfg)
+    }
     if options.sponsorblock && !options.no_sponsorblock && !list_only {
         cur_info = run_sponsorblock_stage(ydl.clone(), options.clone(), mut cur_info.clone())?
     }

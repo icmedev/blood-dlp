@@ -412,3 +412,18 @@ test "test_private_info_shortarg_eq" {
     assert serr.contains("-p")
     assert !serr.contains("my_secret_password")
 }
+
+@budget(max_heap_allocs: 0)
+priv fn option_specs_static_probe() -> u64 {
+    let specs: Vec<OptSpec> = option_specs()
+    let first: OptSpec = specs[0].clone()
+    let version: OptSpec = specs[32].clone()
+    assert specs.len() == 325u64
+    assert first.longs.len() == 1u64 && first.longs[0] == "--xattr-set-filesize"
+    assert version.longs.len() == 1u64 && version.longs[0] == "--version" && version.action == OptAction.Version
+    specs.len() + first.metavar.len() + version.dest.len()
+}
+
+test "option specs table is static and allocation-free" {
+    assert option_specs_static_probe() == 325u64
+}

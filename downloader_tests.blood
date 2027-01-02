@@ -592,3 +592,227 @@ test "test_httphd_resume_after_interruption" {
         assert got_ok
     }
 }
+
+
+priv fn dt_range_bounds(head: str) -> Option<(u64, Option<u64>)> {
+    let lines: Vec<str> = head.split("\r\n")
+    for i in 1..lines.len() {
+        let line: str = lines[i].clone()
+        let colon: u64 = line.find(":") ?? std.u64.MAX
+        if colon != std.u64.MAX {
+            let key: str = line[0..colon].clone()
+            if key.eq_ignore_ascii_case("Range") {
+                let val: str = line[colon + 1u64..].clone().trim()
+                if val.starts_with("bytes=") {
+                    let rest: str = val[6u64..val.len].clone()
+                    let dash: u64 = rest.find("-") ?? std.u64.MAX
+                    if dash != std.u64.MAX {
+                        let start: u64 = std.num.parse_u64(rest[0..dash].clone()) ?? std.u64.MAX
+                        if start == std.u64.MAX {
+                            return Option.None
+                        }
+                        let end_part: str = rest[dash + 1u64..].clone().trim()
+                        if end_part.len() == 0u64 {
+                            return Option.Some((start, Option.None))
+                        }
+                        let end: u64 = std.num.parse_u64(end_part) ?? std.u64.MAX
+                        if end == std.u64.MAX {
+                            return Option.Some((start, Option.None))
+                        }
+                        return Option.Some((start, Option.Some(end)))
+                    }
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn dt_send_body_bytes(conn: std.os.Fd, total: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let chunk: Vec<u8> = Vec.filled(262_144u64, 35u8)
+    let sent: u64 = 0u64
+    while sent < total {
+        let n: u64 = std.num.min<u64>(chunk.len(), total - sent)
+        std.sys.Net.send(conn, chunk.view_of()[0..n])?
+        sent += n
+    }
+}
+
+priv fn dt_build_bounded_response(head: str, total: u64) -> str {
+    match dt_range_bounds(head) {
+        .Some((start, Option.Some(req_end))) => {
+            if start >= total {
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */${total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                let end: u64 = std.num.min<u64>(req_end, total - 1u64)
+                let len: u64 = end - start + 1u64
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/webm\r\nContent-Range: bytes $start-$end/$total\r\nContent-Length: $len\r\nConnection: close\r\n\r\n"
+            }
+        },
+        _ => "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    }
+}
+
+priv fn dt_serve_bounded(listener: std.os.Fd, total: u64, requests: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let served: u64 = 0u64
+    while served < requests {
+        let conn: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let head: str = dt_read_head(conn)?
+        let resp_head: str = dt_build_bounded_response(head.clone(), total)
+        std.sys.Net.send(conn, std.bytes.of_str(resp_head.clone()).view_of())?
+        if resp_head.starts_with("HTTP/1.1 206") {
+            match dt_range_bounds(head) {
+                .Some((start, Option.Some(req_end))) => {
+                    let end: u64 = std.num.min<u64>(req_end, total - 1u64)
+                    dt_send_body_bytes(conn, end - start + 1u64)?
+                },
+                _ => {},
+            }
+        } else {
+            break
+        }
+        served += 1u64
+    }
+}
+
+priv fn dt_serve_bounded_drip(listener: std.os.Fd, total: u64, step: u64, gap_ms: i64) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move conn)
+    let head: str = dt_read_head(conn)?
+    let resp_head: str = dt_build_bounded_response(head, total)
+    std.sys.Net.send(conn, std.bytes.of_str(resp_head.clone()).view_of())?
+    if resp_head.starts_with("HTTP/1.1 206") {
+        let piece: Vec<u8> = Vec.filled(step, 35u8)
+        let sent: u64 = 0u64
+        while sent < total {
+            let n: u64 = std.num.min<u64>(step, total - sent)
+            std.sys.Net.send(conn, piece.view_of()[0..n])?
+            sent += n
+            if sent < total {
+                std.time.sleep(std.time.millis(gap_ms))
+            }
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "test_httphd_bounded_range_over_10mib" {
+    let cfg: HttpClientConfig = HttpClientConfig.default()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 262_144u64 }), HttpClient.Configured(cfg) } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hfd-bounded-large")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/audio.webm"
+        let total: u64 = 12_582_912u64
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/audio"
+        let got_ok: bool = scope {
+            let srv = fork { dt_serve_bounded(listener, total, 2u64)? }
+            let res: Result<bool, DlpError> = try {
+                let n: u64 = HttpFD.new().download(url.clone(), dest.clone())?
+                assert n == total
+                let data: Vec<u8> = std.sys.Fs.read(dest.clone()) ?? []
+                assert data.len() == total
+                assert data[0] == 35u8
+                assert data[total - 1u64] == 35u8
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}
+
+@timeout(ms: 30000)
+test "test_httphd_bounded_range_resume_over_10mib" {
+    let cfg: HttpClientConfig = HttpClientConfig.default()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 262_144u64 }), HttpClient.Configured(cfg) } {
+        let td = std.r#test.TempDir.with_prefix("bdlp-hfd-bounded-resume")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let dest: str = "$dir/audio.webm"
+        let part: str = "${dest}.part"
+        let total: u64 = 12_582_912u64
+        let resume_len: u64 = 5_242_880u64
+        let prefix: Vec<u8> = Vec.filled(resume_len, 35u8)
+        let _ = std.sys.Fs.write(part.clone(), prefix)?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = "http://127.0.0.1:$port/audio"
+        let got_ok: bool = scope {
+            let srv = fork { dt_serve_bounded(listener, total, 1u64)? }
+            let res: Result<bool, DlpError> = try {
+                let n: u64 = HttpFD.new().with_resume(true).download(url.clone(), dest.clone())?
+                assert n == total - resume_len
+                let data: Vec<u8> = std.sys.Fs.read(dest.clone()) ?? []
+                assert data.len() == total
+                assert data[0] == 35u8
+                assert data[resume_len - 1u64] == 35u8
+                assert data[resume_len] == 35u8
+                assert data[total - 1u64] == 35u8
+                let part_exists: bool = std.sys.Fs.exists(part.clone()) catch { std.sys.IoError { .. } => false }
+                assert !part_exists
+                true
+            }
+            let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+            assert joined.is_ok()
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        assert got_ok
+    }
+}
+
+@timeout(ms: 20000)
+test "test_httphd_bounded_range_progress" {
+    provide { std.sys.Host } {
+        let cfg: HttpClientConfig = HttpClientConfig.default()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.DnsLookup, tls.Unaudited, http.tls.Live, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, read_chunk_bytes: 65_536u64 }), HttpClient.Configured(cfg) } {
+            let td = std.r#test.TempDir.with_prefix("bdlp-hfd-progress")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let dir: str = std.r#test.TempDir.path(td)
+            let dest: str = "$dir/audio.webm"
+            let total: u64 = 1_048_576u64
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener)?
+            let url: str = "http://127.0.0.1:$port/audio"
+            std.sys.Stdio.Capture.clear_stdout()
+            let got_ok: bool = scope {
+                let srv = fork { dt_serve_bounded_drip(listener, total, 65_536u64, 60i64)? }
+                let res: Result<bool, DlpError> = try {
+                    let n: u64 = HttpFD.new().download(url.clone(), dest.clone())?
+                    assert n == total
+                    true
+                }
+                let joined: Result<(), std.sys.IoError> = std.tasks.Task.join(move srv)
+                assert joined.is_ok()
+                match res {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+            }
+            assert got_ok
+            let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+            let lines: u64 = 0u64
+            for line in out.split("\n") {
+                let t: str = line.trim()
+                if t.starts_with("[download]") && t.contains("%") && t.contains(" at ") {
+                    lines += 1u64
+                }
+            }
+            assert lines >= 2u64
+        }
+    }
+}

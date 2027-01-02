@@ -1502,3 +1502,41 @@ test "ytdl_make_archive_id formats extractor and id" {
     assert ydl.in_download_archive(info5.clone())
     assert !ydl.in_download_archive(info4.clone())
 }
+
+@timeout(ms: 20000)
+test "CLI --get-url prints default-selected format URLs without -f" {
+    provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Stdio.Capture, http.Client.Stub(.empty()), HttpClient.Fixture("fixtures/youtube_get_url"), http.DnsLookup, tls.Unaudited, http.tls.Live } {
+            let args: Vec<str> = ["--ignore-config", "--get-url", "https://www.youtube.com/watch?v=jNQXAC9IVRw"]
+            let (code, out, err) = mt_run_cli_capture(args)?
+            assert code == 0u8
+            assert err == ""
+            let lines: Vec<str> = mt_nonempty_lines(out)
+            assert lines.len() == 2u64
+            let saw_video: bool = false
+            let saw_audio: bool = false
+            for line in lines {
+                assert line.contains("ctier=A")
+                assert line.contains("pfa=5")
+                assert line.contains("hightc=yes")
+                assert line.contains("siu=1")
+                if line.contains("itag=137") {
+                    saw_video = true
+                }
+                if line.contains("itag=251") {
+                    saw_audio = true
+                }
+            }
+            assert saw_video
+            assert saw_audio
+            let args_pinned: Vec<str> = ["--ignore-config", "-f", "251", "--get-url", "https://www.youtube.com/watch?v=jNQXAC9IVRw"]
+            let (code2, out2, err2) = mt_run_cli_capture(args_pinned)?
+            assert code2 == 0u8
+            assert err2 == ""
+            let lines2: Vec<str> = mt_nonempty_lines(out2)
+            assert lines2.len() == 1u64
+            assert lines2[0].contains("itag=251")
+            assert lines2[0].contains("ctier=A")
+        }
+    }
+}

@@ -3293,6 +3293,25 @@ priv fn yt_tab_is_reserved_segment(seg: str) -> bool {
     reserved.contains(seg.clone())
 }
 
+priv fn yt_tab_mix_seed(pid: str) -> Option<str> {
+    if !pid.starts_with("RD") {
+        return Option.None
+    }
+    let prefixes: Vec<str> = ["RDAMVM".clone(), "RDAMV".clone(), "RD".clone()]
+    for pre in prefixes {
+        if pid.starts_with(pre.clone()) {
+            let start: u64 = pre.len()
+            if pid.len() == start + 11u64 {
+                let cand: str = pid[start..pid.len()].clone()
+                if yt_is_video_id(cand.clone()) {
+                    return Option.Some(cand)
+                }
+            }
+        }
+    }
+    Option.None
+}
+
 priv fn yt_tab_parse_url(url: str) -> Option<YtTabTarget> {
     let parts: Option<(str, str, str)> = yt_tab_split_url(url.clone())
     let (host, path, query) = match parts {
@@ -3324,6 +3343,10 @@ priv fn yt_tab_parse_url(url: str) -> Option<YtTabTarget> {
         target.video_id = video_id ?? ""
         target.not_channel_kind = "playlist".clone()
         target.request_url = "https://www.youtube.com/playlist?list=${pid}"
+        match yt_tab_mix_seed(pid.clone()) {
+            .Some(seed) => target.request_url = "https://www.youtube.com/watch?v=${seed}&list=${pid}",
+            .None => {},
+        }
         return Option.Some(target)
     }
     if seg0 == "watch" {
@@ -3335,8 +3358,22 @@ priv fn yt_tab_parse_url(url: str) -> Option<YtTabTarget> {
             target.item_id = pid.clone()
             target.playlist_id = pid.clone()
             target.not_channel_kind = "watch".clone()
-            target.video_id = video_id ?? ""
+            let vid: str = match video_id.clone() {
+                .Some(v) => v,
+                .None => "",
+            }
+            target.video_id = vid.clone()
             target.request_url = "https://www.youtube.com/playlist?list=${pid}"
+            if pid.starts_with("RD") {
+                if vid.len() > 0u64 {
+                    target.request_url = "https://www.youtube.com/watch?v=${vid}&list=${pid}"
+                } else {
+                    match yt_tab_mix_seed(pid.clone()) {
+                        .Some(seed) => target.request_url = "https://www.youtube.com/watch?v=${seed}&list=${pid}",
+                        .None => {},
+                    }
+                }
+            }
             return Option.Some(target)
         }
         let vid: str = video_id ?? ""
@@ -4736,7 +4773,8 @@ priv fn yt_tab_extract_initial_data(html_text: str) -> Option<Json> {
                     .Ok(v) => {
                         if jget(v.clone(), "contents") is .Some(_) || jget(v.clone(), "metadata") is .Some(_) ||
                             jget(v.clone(), "currentVideoEndpoint") is .Some(_) ||
-                            jget(v.clone(), "onResponseReceivedActions") is .Some(_) {
+                            jget(v.clone(), "onResponseReceivedActions") is .Some(_) ||
+                            jget(v.clone(), "alerts") is .Some(_) {
                             return Option.Some(v)
                         }
                     },
@@ -4784,6 +4822,16 @@ priv fn yt_tab_innertube_browse(browse_id: str, params: str) -> Option<Json> nee
         "{\"context\":${ctx},\"browseId\":\"${browse_id}\"}"
     }
     yt_tab_innertube_post("browse".clone(), body)
+}
+
+priv fn yt_tab_innertube_next(playlist_id: str, video_id: str, index: i64, params: str) -> Option<Json> needs { HttpClient } {
+    let ctx: str = yt_tab_innertube_context()
+    let pid_j: str = ec_json_escape(playlist_id.clone())
+    let vid_j: str = ec_json_escape(video_id.clone())
+    let params_j: str = ec_json_escape(params.clone())
+    let idx: str = std.text.show(index)
+    let body: str = "{\"context\":${ctx},\"playlistId\":${pid_j},\"videoId\":${vid_j},\"index\":${idx},\"params\":${params_j}}"
+    yt_tab_innertube_post("next".clone(), body)
 }
 
 priv fn yt_tab_innertube_resolve(url: str) -> Option<(str, str)> needs { HttpClient } {
@@ -5198,7 +5246,54 @@ priv fn yt_tab_collect_with_continuations(content: Json, max_entries: Option<u64
     entries
 }
 
-priv fn yt_tab_inline_playlist(target: YtTabTarget, data: Json, playlist: Json) -> Info {
+priv fn yt_tab_alerts(data: Json) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for alert_dict in jget_list(data, "alerts") {
+        match alert_dict.clone() {
+            Json.Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let alert: Json = values[i].clone()
+                    let alert_type: str = jget_str(alert.clone(), "type") ?? ""
+                    if alert_type.len() == 0u64 {
+                        continue
+                    }
+                    let msg: str = match jget(alert.clone(), "text") {
+                        .Some(t) => yt_tab_text(t),
+                        .None => "",
+                    }
+                    if msg.len() > 0u64 {
+                        out.push((alert_type, msg))
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn yt_tab_check_alerts(ie: YoutubeTabIE, data: Json) -> Option<str> needs { std.sys.Stdio } {
+    let errors: Vec<str> = []
+    for pair in yt_tab_alerts(data) {
+        let alert_type: str = pair.0.clone()
+        let msg: str = pair.1.clone()
+        if std.text.ascii_lower_str(alert_type.clone()) == "error" {
+            errors.push(msg)
+        } else if msg != "Unavailable videos will be hidden during playback" && msg != "Unavailable videos are hidden" {
+            ie.base.report_warning("YouTube said: ${alert_type} - ${msg}")
+        }
+    }
+    if errors.len() > 0u64 {
+        let last_idx: u64 = errors.len() - 1u64
+        for i in 0..last_idx {
+            ie.base.report_warning("YouTube said: ERROR - ${errors[i].clone()}")
+        }
+        return Option.Some(errors[last_idx].clone())
+    }
+    Option.None
+}
+
+priv fn yt_tab_inline_playlist(target: YtTabTarget, data: Json, playlist: Json, max_entries: Option<u64>) -> Info needs { HttpClient } {
     let info: Info = Info.new()
     info.set("_type", Json.str("playlist"))
     let pid: str = match jget_str(playlist.clone(), "playlistId") {
@@ -5216,8 +5311,80 @@ priv fn yt_tab_inline_playlist(target: YtTabTarget, data: Json, playlist: Json) 
     info.set("title", Json.str(title.clone()))
     info.set("webpage_url", Json.str(target.request_url.clone()))
     let entries: Vec<Info> = []
-    for c in jget_list(playlist.clone(), "contents") {
-        yt_tab_collect_from(c, mut entries)
+    let cur: Json = playlist.clone()
+    let last_id: str = ""
+    let done: bool = false
+    let pages: u64 = 0u64
+    while !done && pages < 50u64 {
+        let batch: Vec<Info> = []
+        for c in jget_list(cur.clone(), "contents") {
+            yt_tab_collect_from(c, mut batch)
+        }
+        let start: u64 = 0u64
+        if pages > 0u64 {
+            let pos: i64 = -1i64
+            for i in 0..batch.len() {
+                if ytdl_info_s_or(batch[i].clone(), "id", "") == last_id {
+                    pos = i.to_i64()
+                }
+            }
+            let next_start: i64 = pos + 1i64
+            if next_start > 0i64 {
+                start = next_start.to_u64()
+            }
+        }
+        if start >= batch.len() {
+            done = true
+        } else {
+            for i in start..batch.len() {
+                let e: Info = batch[i].clone()
+                last_id = ytdl_info_s_or(e.clone(), "id", "")
+                entries.push(e)
+            }
+        }
+        if !done {
+            let is_infinite: bool = jget_bool(cur.clone(), "isInfinite") ?? false
+            match max_entries {
+                .Some(lim) => if entries.len() >= lim { done = true },
+                .None => if is_infinite { done = true },
+            }
+        }
+        if !done {
+            let items: Vec<Json> = jget_list(cur.clone(), "contents")
+            let vid: str = last_id.clone()
+            let index: i64 = entries.len().to_i64()
+            let params: str = "OAE%3D".clone()
+            if items.len() > 0u64 {
+                let last_item: Json = items[items.len() - 1u64].clone()
+                match yt_tab_jget_path(last_item, ["playlistPanelVideoRenderer", "navigationEndpoint", "watchEndpoint"].to_vec()) {
+                    .Some(we) => {
+                        let v: str = jget_str(we.clone(), "videoId") ?? ""
+                        if v.len() > 0u64 {
+                            vid = v
+                        }
+                        match jget_int_any(we.clone(), "index") {
+                            .Some(n) => index = n,
+                            .None => {},
+                        }
+                        let p: str = jget_str(we, "params") ?? ""
+                        if p.len() > 0u64 {
+                            params = p
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            match yt_tab_innertube_next(pid.clone(), vid.clone(), index, params.clone()) {
+                .Some(resp) => match yt_tab_jget_path(resp, ["contents", "twoColumnWatchNextResults", "playlist", "playlist"].to_vec()) {
+                    .Some(pl) => {
+                        cur = pl
+                        pages += 1u64
+                    },
+                    .None => done = true,
+                },
+                .None => done = true,
+            }
+        }
     }
     let entries_json: Vec<Json> = []
     for e in entries {
@@ -5227,11 +5394,11 @@ priv fn yt_tab_inline_playlist(target: YtTabTarget, data: Json, playlist: Json) 
     info
 }
 
-pub fn YoutubeTabIE.extract(ie: YoutubeTabIE, url: str) -> Info needs { HttpClient } fails { DlpError } {
+pub fn YoutubeTabIE.extract(ie: YoutubeTabIE, url: str) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
     ie.extract_opts(url, Option.None)?
 }
 
-pub fn YoutubeTabIE.extract_opts(ie: YoutubeTabIE, url: str, params: Option<Info>) -> Info needs { HttpClient } fails { DlpError } {
+pub fn YoutubeTabIE.extract_opts(ie: YoutubeTabIE, url: str, params: Option<Info>) -> Info needs { HttpClient, std.sys.Stdio } fails { DlpError } {
     if !ie.suitable(url.clone()) {
         fail DlpError.make(.UnsupportedUrl, "Unsupported URL: $url")
     }
@@ -5270,9 +5437,19 @@ pub fn YoutubeTabIE.extract_opts(ie: YoutubeTabIE, url: str, params: Option<Info
         .Some(d) => d,
         .None => fail DlpError.make(.Extractor, "Unable to extract YouTube tab data for $url"),
     }
+    match yt_tab_check_alerts(ie, data.clone()) {
+        .Some(reason) => fail DlpError.make(.Extractor, "YouTube said: ${reason}"),
+        .None => {},
+    }
     if from_html && target.playlist_id.len() > 0u64 {
         match yt_tab_reload_with_unavailable(target.item_id.clone(), data.clone()) {
-            .Some(rd) => data = rd,
+            .Some(rd) => {
+                data = rd
+                match yt_tab_check_alerts(ie, data.clone()) {
+                    .Some(reason) => fail DlpError.make(.Extractor, "YouTube said: ${reason}"),
+                    .None => {},
+                }
+            },
             .None => {},
         }
     }
@@ -5316,7 +5493,7 @@ pub fn YoutubeTabIE.extract_opts(ie: YoutubeTabIE, url: str, params: Option<Info
         return metadata
     }
     match yt_tab_jget_path(data.clone(), ["contents", "twoColumnWatchNextResults", "playlist", "playlist"].to_vec()) {
-        .Some(playlist) => return yt_tab_inline_playlist(target.clone(), data.clone(), playlist),
+        .Some(playlist) => return yt_tab_inline_playlist(target.clone(), data.clone(), playlist, max_entries),
         .None => {},
     }
     let vid: str = target.video_id.clone()

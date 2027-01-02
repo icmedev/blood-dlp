@@ -1,0 +1,289 @@
+namespace dlptools
+
+fn pad(num: u64, width: u64) -> str {
+    let digits = "$num"
+    let zeros = std.text.repeat("0",width-std.num.min(width,digits.len()))
+    "$zeros$digits"
+}
+fn synthetic_playlist(n: u64) -> str {
+    let entries: Vec<str> = []
+    for i in 0..n {
+        let id = "synth${pad(i,6)}"
+        let url = "https://example.invalid/v$i.mp4"
+        entries.push("{\"_type\":\"video\",\"id\":\"$id\",\"title\":\"Synthetic video $i\",\"url\":\"$url\",\"ext\":\"mp4\",\"protocol\":\"https\",\"duration\":${10+i%60},\"webpage_url\":\"https://www.youtube.com/watch?v=$id\",\"uploader\":\"Synthetic Channel\",\"uploader_id\":\"UC0000000000000000000000\",\"channel\":\"Synthetic Channel\",\"channel_id\":\"UC0000000000000000000000\",\"view_count\":${1000+i},\"formats\":[{\"format_id\":\"0\",\"url\":\"$url\",\"ext\":\"mp4\",\"protocol\":\"https\"}]}")
+    }
+    "{\"_type\":\"playlist\",\"id\":\"PLSYNTH00000000000000000000000000000001\",\"title\":\"Synthetic playlist $n\",\"webpage_url\":\"https://www.youtube.com/playlist?list=PLSYNTH00000000000000000000000000000001\",\"extractor\":\"youtube:tab\",\"extractor_key\":\"YoutubeTab\",\"entries\":[${std.text.join(entries,",")}],\"playlist_count\":$n,\"entry_count\":$n}"
+}
+fn synthetic_video(n: u64) -> str needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let info = json(read("fixtures/yt-info.json"))
+    let template = get(info,"formats").at(0) ?? .Null
+    let format = std.json.decode<Map<str,std.json.Value>>(template.encode()) ?? Map.new<str,std.json.Value>()
+    let rows: Vec<str> = []
+    for i in 0..n {
+        let id = pad(i,4)
+        format.insert("format_id",.Str {value:"f$id"})
+        format.insert("url",.Str {value:"https://example.invalid/v$id.mp4"})
+        format.insert("ext",.Str {value:"mp4"})
+        format.insert("protocol",.Str {value:"https"})
+        format.insert("filesize",.from_u64(100000+i))
+        format.insert("tbr",.from_u64(100+i%900))
+        rows.push(std.json.encode(format))
+    }
+    "{\"_type\":\"video\",\"id\":\"synthvideo01\",\"title\":\"Synthetic large-format video\",\"webpage_url\":\"https://www.youtube.com/watch?v=synthvideo01\",\"extractor\":\"youtube\",\"extractor_key\":\"Youtube\",\"duration\":120,\"formats\":[${std.text.join(rows,",")}]}"
+}
+
+struct Case { name: str, args: Vec<str>, live: bool=false, output: str="", expected: str="", loopback: bool=false }
+fn benchmarks(a: Vec<str>, dir: str, host: str) -> Vec<Case> needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let mode = a[0].clone()
+    let cases: Vec<Case> = []
+    let live = !a.contains("--skip-live")
+    let url = opt(a,"--url","https://www.youtube.com/watch?v=jNQXAC9IVRw")
+    let out = "$dir/media.mp4"
+    if mode=="bench-concurrency" || mode=="bench-downloads" {
+        let hls = mode=="bench-concurrency"
+        if !hls {
+            cases.push(Case {name:"version",args:["--version"]})
+            if live {
+                for fmt in opt(a,"--formats","160,251").split(",") {
+                    cases.push(Case {name:"simulate_$fmt",live:true,args:["--simulate","--print","%(id)s","-f",fmt.clone(),url.clone()]})
+                    cases.push(Case {name:"download_$fmt",live:true,args:["-f",fmt.clone(),"-o",out.clone(),url.clone()],output:out.clone()})
+                }
+            }
+            if a.contains("--skip-local") {return cases}
+        }
+        let info = "$dir/local.json"
+        let media = if hls {"$host/media.m3u8"} else {"$host/payload.mp4"}
+        let protocol = if hls {"m3u8_native"} else {"http"}
+        write(info,"{\"_type\":\"video\",\"id\":\"local\",\"title\":\"Local payload\",\"url\":\"$media\",\"ext\":\"mp4\",\"protocol\":\"$protocol\",\"webpage_url\":\"$media\",\"duration\":32}")
+        if hls {
+            let expected = hls_hash()
+            for n in opt(a,"--ns","1,2,4,8").split(",") {
+                check((std.num.parse_u64(n) ?? 0)>0,"Invalid concurrency")
+                cases.push(Case {name:"N$n",loopback:true,args:["-N",n.clone(),"--load-info-json",info.clone(),"-o",out.clone()],output:out.clone(),expected:expected.clone()})
+            }
+        } else {
+            cases.push(Case {name:"local_simulate",loopback:true,args:["--simulate","--print","%(id)s","--load-info-json",info.clone()]})
+            cases.push(Case {name:"local_download",loopback:true,args:["--load-info-json",info,"-o",out.clone()],output:out,expected:hash(payload(0,count(a,"--local-bytes",262144)))})
+        }
+        return cases
+    }
+    let playlist = "$dir/playlist.json"
+    let video = "$dir/video.json"
+    write(playlist,synthetic_playlist(count(a,"--playlist-entries",500)))
+    write(video,synthetic_video(count(a,"--video-formats",500)))
+    if mode=="bench-memory" {
+        cases.push(Case {name:"version",args:["--version"]})
+        cases.push(Case {name:"help",args:["--help"]})
+        if live {
+            cases.push(Case {name:"live_dump_json",args:["--simulate","--dump-json",url.clone()],live:true})
+            cases.push(Case {name:"download_160",args:["-f","160","-o",out.clone(),url.clone()],output:out,live:true})
+        }
+    }
+    if mode=="bench-playlists" {
+        if live {
+            cases.push(Case {name:"real_playlist_flat",args:["--flat-playlist","--print","%(id)s",opt(a,"--playlist-url","https://www.youtube.com/@veritasium/videos")],live:true})
+        }
+        cases.push(Case {name:"playlist_dump_json",args:["--simulate","--no-clean-info-json","--load-info-json",playlist.clone(),"--dump-json"]})
+    } else {
+        cases.push(Case {name:"yt_info_dump_json",args:["--simulate","--dump-json","--load-info-json","fixtures/yt-info.json"]})
+    }
+    if mode=="bench-hotpath" {
+        cases.push(Case {name:"video_formats_dump_json_noclean",args:["--no-clean-info-json","--simulate","--dump-json","--load-info-json",video.clone()]})
+    }
+    cases.push(Case {name:"video_formats_dump_json",args:["--simulate","--dump-json","--load-info-json",video]})
+    cases.push(Case {name:"playlist_dump_single_json",args:["--no-clean-info-json","--simulate","--load-info-json",playlist,"--dump-single-json"]})
+    cases
+}
+
+fn median(nums: Vec<u64>) -> f64 {
+    if nums.is_empty() {return 0.0}
+    let data=nums.clone()
+    data.sort()
+    (data[data.len()/2]+data[(data.len()-1)/2]).to_f64()/2.0
+}
+fn peak_kb(err: str) -> u64 {
+    for line in err.lines() {
+        if line.contains("maximum resident set size") {
+            return (std.num.parse_u64(line.trim().split(" ")[0]) ?? 0)/1024
+        }
+        if line.contains("Maximum resident set size (kbytes):") {
+            return std.num.parse_u64((line.split(":").get(1) ?? "").trim()) ?? 0
+        }
+    }
+    0
+}
+
+@derive(std.Json)
+struct ResultRow {
+    wall_ms: Vec<f64> = [], peak_rss_kb: Vec<u64> = [],
+    wall_ms_median: f64 = 0.0, peak_rss_kb_median: f64 = 0.0,
+    sha256: str = "", bytes: u64 = 0, errors: Vec<str> = []
+}
+
+// Check the child output after timing it. A zero exit code alone can hide a
+// skipped extraction or an empty playlist and make the benchmark look faster.
+fn valid_output(name: str, text: str, args: Vec<str>) -> bool {
+    let out = text.trim()
+    if out=="" {return false}
+    if name=="version" {return out.contains(".") && (std.num.parse_u64(out.split(".")[0]) ?? 0)>0}
+    if name=="help" {return out.contains("Usage:") && out.contains("--help")}
+    if name=="local_simulate" {return out=="local"}
+    if name=="real_playlist_flat" || name.starts_with("simulate_") {
+        for line in out.lines() {
+            if line.trim()=="" || line=="NA" || line.contains(" ") || line.starts_with("{") {return false}
+        }
+        return true
+    }
+    if name=="playlist_dump_json" {
+        let i=0u64
+        for line in out.lines() {
+            if field(json(line),"id")!="synth${pad(i,6)}" {return false}
+            i+=1
+        }
+        return i==count(args,"--playlist-entries",500)
+    }
+    let value=json(out)
+    let id=field(value,"id")
+    if name=="playlist_dump_single_json" {
+        let entries=get(value,"entries")
+        if id!="PLSYNTH00000000000000000000000000000001" || !entries.is_array() || entries.len()!=count(args,"--playlist-entries",500) {return false}
+        for i in 0..entries.len() {
+            if field(entries.at(i) ?? .Null,"id")!="synth${pad(i,6)}" {return false}
+        }
+        return true
+    }
+    if name=="yt_info_dump_json" {return id=="jNQXAC9IVRw"}
+    if name=="live_dump_json" {return id.trim()!=""}
+    if name.starts_with("video_formats_dump_json") {
+        let formats=get(value,"formats")
+        return id=="synthvideo01" && formats.is_array() && formats.len()==count(args,"--video-formats",500)
+    }
+    false
+}
+
+fn measure(a: Vec<str>, sample: Case, binary: str, local: bool) -> ResultRow needs {std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Clock} {
+    let cmd: Vec<str> = ["LC_ALL=C"]
+    if sample.loopback {cmd.push("BLOOD_DLP_ALLOW_LOOPBACK_HTTP=1")}
+    if exists("/usr/bin/time") {
+        cmd.push("/usr/bin/time")
+        cmd.push(if std.os.macos() {"-l"} else {"-v"})
+    }
+    cmd.push(binary.clone()); cmd.push("--ignore-config")
+    if local && a[0]=="bench-concurrency" {cmd.push("--max-cpu-percent");cmd.push("200")}
+    for arg in sample.args {cmd.push(arg.clone())}
+    let default_runs = if a[0]=="bench-hotpath" {5u64} else {3u64}
+    let runs = if sample.live && a[0]!="bench-downloads" {count(a,"--live-runs",2)} else {count(a,"--runs",default_runs)}
+    check(runs>0,"Provide a positive run count")
+    let sleep = std.num.parse_f64(opt(a,"--sleep","2")) ?? 2.0
+    let r = ResultRow {}
+    let micros: Vec<u64> = []
+    for i in 0..runs {
+        if i>0 && sample.live {std.time.sleep(std.time.millis((sleep*1000.0).to_i64()))}
+        if sample.output!="" && exists(sample.output) {
+            check((try std.sys.Fs.remove(sample.output)).is_ok(),"Could not clear prior output")
+        }
+        let out = run(cmd,seconds(a,180.0))
+        if out.code!=0 {
+            r.errors.push("exit ${out.code}"); continue
+        }
+        let digest = ""
+        if sample.output!="" {
+            let bytes = std.sys.Fs.read(sample.output) ?? []
+            digest=hash(bytes)
+            r.bytes=bytes.len()
+            if bytes.is_empty() || (sample.expected!="" && digest!=sample.expected) {r.errors.push("payload mismatch");continue}
+        } else {
+            if !valid_output(sample.name,out.out,a) {r.errors.push("unexpected output from ${sample.name}");continue}
+            r.bytes=out.out.len()
+            let normalized = replace_re(out.out,"\"epoch\": [0-9]+","\"epoch\": 0")
+            digest=hash(normalized)
+        }
+        if a[0]=="bench-hotpath" && r.sha256!="" && r.sha256!=digest {r.errors.push("unstable output")}
+        r.sha256=digest
+        r.wall_ms.push(out.ms); micros.push((out.ms*1000.0).to_u64())
+        r.peak_rss_kb.push(peak_kb(out.err))
+    }
+    r.wall_ms_median=median(micros)/1000.0
+    r.peak_rss_kb_median=median(r.peak_rss_kb)
+    r
+}
+
+fn benchmark(a: Vec<str>, dir: str, host: str) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Clock} {
+    let tools: Vec<(str,str)> = [("blood-dlp",opt(a,"--blood-dlp","./blood-dlp"))]
+    if a[0]=="bench-hotpath" {
+        let baseline=opt(a,"--baseline","")
+        if baseline!="" {tools.push(("baseline",baseline))}
+    } else if !a.contains("--skip-yt-dlp") {tools.push(("yt-dlp",opt(a,"--yt-dlp","yt-dlp")))}
+    let results = Map.new<str,Map<str,ResultRow>>()
+    let md = "# ${a[0]}\n\n| Workload | Binary | Median ms | Peak KiB (median) | Failures |\n| --- | --- | ---: | ---: | ---: |\n"
+    let failed = false
+    for sample in benchmarks(a,dir,host) {
+        let row = Map.new<str,ResultRow>()
+        for (label,binary) in tools {
+            let result = measure(a,sample,binary,label=="blood-dlp")
+            if !result.errors.is_empty() {failed=true}
+            md.push("| ${sample.name} | $label | ${std.json.encode(result.wall_ms_median)} | ${std.json.encode(result.peak_rss_kb_median)} | ${result.errors.len()} |\n")
+            row.insert(label.clone(),result)
+        }
+        results.insert(sample.name.clone(),row)
+    }
+    let base="tools/${a[0].replace("-","_")}_results"
+    let hot = a[0]=="bench-hotpath"
+    let out_json = opt(a,"--out-json",if hot {""} else {"$base.json"})
+    let out_md = opt(a,"--out-md",if hot {""} else {"$base.md"})
+    let date=std.time.format_rfc3339(std.sys.Clock.wall())
+    let report="{\"meta\":{\"date\":${encode(date)},\"benchmark\":${encode(a[0])}},\"cases\":${std.json.encode(results)}}"
+    if out_md!="" {write(out_md,md)}
+    if out_json!="" {write(out_json,pretty(report))}
+    say(md)
+    if failed {1u8} else {0u8}
+}
+
+fn bench(a: Vec<str>) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Env} fails {std.sys.IoError} {
+    let td = std.r#test.TempDir.with_prefix("bdlp-bench")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let dir = std.r#test.TempDir.path(td)
+    if a[0]=="bench-concurrency" || (a[0]=="bench-downloads" && !a.contains("--skip-local")) {
+        let cmd=std.sys.command(std.sys.Process.self_path()?)
+        for arg in ["_serve","--local-bytes",opt(a,"--local-bytes","262144")] {std.sys.arg(mut cmd,arg)}
+        let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        let out = std.bytes.Bytes.new()
+        let _ = child.read_stdout_within(mut out,10000000000)?
+        let port = std.num.parse_u64((out.to_str() ?? "").trim()) ?? 0
+        if port==0 {say("Could not start loopback benchmark server");return 1u8}
+        return benchmark(a,dir,"http://127.0.0.1:$port")
+    }
+    benchmark(a,dir,"")
+}
+
+test "benchmark medians" {
+    assert median([30,40,10,20])==25.0
+    assert peak_kb("  2048 maximum resident set size\n")==2
+}
+
+test "benchmark checks the synthetic entries in both playlist output modes" {
+    let args: Vec<str>=["--playlist-entries","2"]
+    let lines="{\"id\":\"synth000000\"}\n{\"id\":\"synth000001\"}\n"
+    assert valid_output("playlist_dump_json",lines,args)
+    assert !valid_output("playlist_dump_json",lines,["--playlist-entries","3"])
+    assert !valid_output("playlist_dump_json",lines.replace("000001","000000"),args)
+    assert valid_output("playlist_dump_single_json",synthetic_playlist(2),args)
+    assert !valid_output("playlist_dump_single_json",synthetic_playlist(1),args)
+    assert !valid_output("playlist_dump_single_json","{}",args)
+}
+
+test "benchmark rejects empty extractions and unrelated video dumps" {
+    assert valid_output("real_playlist_flat","first\nsecond\n",[])
+    assert !valid_output("real_playlist_flat","  \n",[])
+    assert !valid_output("simulate_160","NA\n",[])
+    assert valid_output("local_simulate","local\n",[])
+    assert !valid_output("live_dump_json","{}",[])
+    assert valid_output("yt_info_dump_json","{\"id\":\"jNQXAC9IVRw\"}",[])
+    assert !valid_output("yt_info_dump_json","{\"id\":\"wrong\"}",[])
+    let video="{\"id\":\"synthvideo01\",\"formats\":[{}]}"
+    assert valid_output("video_formats_dump_json",video,["--video-formats","1"])
+    assert !valid_output("video_formats_dump_json_noclean",video,["--video-formats","2"])
+    assert valid_output("version","2026.12.06\n",[])
+    assert !valid_output("help","",[])
+}

@@ -1,0 +1,85 @@
+namespace dlptools
+
+fn normalize(text: str, root: str, flags: Vec<str>) -> str {
+    let s = text.replace(root,"<ROOT>")
+    if flags.contains("prog") { s = replace_re(s,r"\b(?:yt-dlp|blood-dlp)\b","<PROG>") }
+    if flags.contains("version") { s = replace_re(s,r"\b\d{4}\.\d{2}\.\d{2}(?:\.\d+)?\b","<VERSION>") }
+    if flags.contains("whitespace") {
+        s = replace_re(s,r"[ \t]+"," ")
+        s = replace_re(s,r"\n{3,}","\n\n")
+    }
+    s
+}
+
+fn diff_text(stream: str, before: str, after: str, limit: u64) -> str {
+    if before == after { return "" }
+    let a = before.lines()
+    let b = after.lines()
+    let out = "--- yt-dlp $stream\n+++ blood-dlp $stream\n"
+    let changes = 0u64
+    for i in 0..std.num.max(a.len(),b.len()) {
+        let x = a.get(i) ?? ""
+        let y = b.get(i) ?? ""
+        if x==y {continue}
+        if changes >= limit {out.push("... truncated\n"); break}
+        out.push("@@ line ${i+1} @@\n-$x\n+$y\n")
+        changes+=1
+    }
+    if changes==0 { out.push("Trailing newline differs\n") }
+    out
+}
+
+@derive(std.Json)
+struct Comparison { name: str, ok: bool, diffs: str }
+
+fn parity(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let root = run(["pwd","-P"],5.0).out.trim()
+    let cases = json(read(opt(args,"--cases","tools/parity_cases.json")))
+    if cases.is_object() { cases=get(cases,"cases") }
+    let results: Vec<Comparison> = []
+    let filters = values(args,"--only")
+    let passed = 0u64
+    for i in 0..cases.len() {
+        let item = cases.at(i) ?? .Null
+        let name = field(item,"name")
+        let selected = filters.is_empty()
+        for filter in filters { if name.contains(filter) { selected=true } }
+        if !selected {continue}
+        let options = strings(get(item,"args"))
+        if args.contains("--list") {say("$name\t${std.text.join(options," ")}"); continue}
+        let flags: Vec<str> = if item.get_view("normalize").is_some() {strings(get(item,"normalize"))} else {["prog","version"]}
+        let cmd: Vec<str> = [opt(args,"--yt-dlp","yt-dlp")]
+        for arg in options {cmd.push(arg.replace("{root}",root))}
+        let timeout = get(item,"timeout").as_f64() ?? seconds(args,60.0)
+        let ref = run(cmd,timeout)
+        cmd[0]=opt(args,"--blood-dlp","./blood-dlp")
+        let local = run(cmd,timeout)
+        let changes = ""
+        if ref.code!=local.code || ref.code==124 || ref.code<0 || ref.code==127 {
+            changes.push("exit statuses ${ref.code}/${local.code}\n")
+        }
+        for (stream,x,y) in [("stdout",ref.out.clone(),local.out.clone()),("stderr",ref.err.clone(),local.err.clone())] {
+            changes.push(diff_text(stream,normalize(x,root,flags),normalize(y,root,flags),count(args,"--max-diff",60)))
+        }
+        let ok = changes==""
+        if ok { passed+=1 }
+        if !args.contains("--json") {
+            let status = if ok {"PASS"} else {"FAIL"}
+            say("[$status] $name")
+            if !ok { say(changes) }
+            else if args.contains("--verbose") || args.contains("-v") { say("exit ${local.code} stdout ${local.out.len()}B stderr ${local.err.len()}B") }
+        }
+        results.push(Comparison {name,ok,diffs:changes})
+    }
+    if args.contains("--list") {return 0u8}
+    check(!results.is_empty(),"No parity cases matched")
+    let failed = results.len()-passed
+    if args.contains("--json") {say("{\"passed\":$passed,\"failed\":$failed,\"results\":${std.json.encode(results)}}")}
+    else {say("parity $passed/${results.len()} passed")}
+    if failed==0 {0u8} else {1u8}
+}
+
+test "parity ignores only explicitly normalized output" {
+    assert normalize("blood-dlp   2026.12.06\n\n\n", "/tmp/test", ["prog","version","whitespace"]) == "<PROG> <VERSION>\n\n"
+    assert normalize("yt-dlp", "/tmp/test", [])=="yt-dlp"
+}

@@ -1,0 +1,131 @@
+namespace dlptools
+
+@derive(std.Json)
+struct Row { level: str, field: str, ok: bool, detail: str }
+@derive(std.Json)
+struct Report { label: str, ok: bool = true, passed: u64 = 0, failed: u64 = 0, rows: Vec<Row> = [] }
+
+fn equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() && b.is_number() {
+        let x = a.as_f64() ?? 0.0
+        let y = b.as_f64() ?? 0.0
+        return std.f64.abs(x-y) <= std.num.max(0.01,std.f64.abs(x)*1e-9)
+    }
+    if a.is_array() && b.is_array() && a.len() == b.len() {
+        for i in 0..a.len() {
+            if !equal(a.at(i) ?? .Null,b.at(i) ?? .Null) { return false }
+        }
+        return true
+    }
+    a == b
+}
+fn compare(mut report: Report, name: str, a: std.json.Value, b: std.json.Value) {
+    let ok = equal(a,b)
+    let detail = if ok { clip(b.encode(),90) } else { "got=${clip(b.encode(),90)} want=${clip(a.encode(),90)}" }
+    if ok { report.passed+=1 } else { report.failed+=1; report.ok=false }
+    report.rows.push(Row {level:if ok {"PASS"} else {"FAIL"},field:name.clone(),ok,detail})
+}
+fn fields(mut r: Report, names: str, path: str, a: std.json.Value, b: std.json.Value) {
+    for name in names.split(" ") {
+        if a.get_view(name).is_some() || b.get_view(name).is_some() {
+            compare(mut r,"$path$name",get(a,name),get(b,name))
+        }
+    }
+}
+fn exts(v: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { out.push(get(v.at(i) ?? .Null,"ext")) }
+    json(std.json.encode(out))
+}
+fn compare_info(mut r: Report, a: std.json.Value, b: std.json.Value) {
+    if !a.is_object() || !b.is_object() {
+        compare(mut r,"expected object",json("true"),json("false"))
+        return
+    }
+    let x = field(a,"_type")
+    let y = field(b,"_type")
+    compare(mut r,"_type",.Str {value:if x=="" {"video"} else {x}},.Str {value:if y=="" {"video"} else {y}})
+    fields(mut r,"id title duration uploader uploader_id upload_date timestamp description ext thumbnail license view_count display_id webpage_url categories tags","",a,b)
+    for (key,names) in [("formats","format_id ext width height tbr vcodec acodec protocol format_note quality filesize url"),("entries","_type id title url ie_key ext thumbnail description")] {
+        let left = get(a,key)
+        let right = get(b,key)
+        if !left.is_array() { continue }
+        compare(mut r,"$key.count",.from_u64(left.len()),if right.is_array() {.from_u64(right.len())} else {.Null})
+        for i in 0..std.num.min(left.len(),right.len()) {
+            fields(mut r,names,"$key[$i].",left.at(i) ?? .Null,right.at(i) ?? .Null)
+        }
+    }
+    let sa = get(a,"subtitles")
+    let sb = get(b,"subtitles")
+    if sa.is_object() {
+        compare(mut r,"subtitles.count",.from_u64(sa.len()),.from_u64(sb.len()))
+        compare(mut r,"subtitles.languages",json(std.json.encode(keys(sa))),json(std.json.encode(keys(sb))))
+        for lang in keys(sa) {
+            if sb.get_view(lang).is_none() {continue}
+            let l = get(sa,lang)
+            let g = get(sb,lang)
+            compare(mut r,"subtitles.$lang.count",.from_u64(l.len()),.from_u64(g.len()))
+            compare(mut r,"subtitles.$lang.exts",exts(l),exts(g))
+        }
+    }
+}
+fn dump(binary: str, url: str, dir: str, flat: bool, timeout: f64) -> Output needs { std.sys.Process, std.sys.Clock } {
+    let cmd: Vec<str> = []
+    if dir != "" { cmd.push("BDLP_FIXTURE_DIR=$dir") }
+    for item in [binary.clone(),"--ignore-config","--simulate","--skip-download","--dump-single-json","--no-warnings"] {cmd.push(item.clone())}
+    if flat {cmd.push("--flat-playlist")}
+    cmd.push("--"); cmd.push(url.clone())
+    run(cmd,timeout)
+}
+
+fn validate(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let root = "fixtures/extractors"
+    let dirs = values(args,"--fixture")
+    if args.contains("--all") {
+        for name in files(root) { if exists("$root/$name/manifest.json") {dirs.push(name.clone())} }
+    }
+    let cases: Vec<(str,str,bool)> = []
+    for name in dirs {
+        let dir = if exists("$name/manifest.json") {name.clone()} else {"$root/$name"}
+        let m = json(read("$dir/manifest.json"))
+        cases.push((dir,field(m,"url"),get(get(m,"flags"),"flat_playlist").as_bool() ?? false))
+    }
+    for url in values(args,"--url") { cases.push(("",url.clone(),args.contains("--flat-playlist"))) }
+    check(!cases.is_empty(),"validate --all | --fixture NAME | --url URL")
+    let results: Vec<Report> = []
+    let passed = 0u64
+    let timeout = seconds(args,90.0)
+    for (dir,url,flat) in cases {
+        let ref = if dir=="" { dump(opt(args,"--yt-dlp","yt-dlp"),url,"",flat,timeout) }
+            else { Output {code:0,out:read("$dir/reference.json"),err:"",ms:0.0} }
+        let local = dump(opt(args,"--binary","./blood-dlp"),url,dir,flat,timeout)
+        let label = if dir=="" {url.clone()} else {dir.clone()}
+        let r = Report {label:label.clone()}
+        if ref.code!=0 || local.code!=0 {
+            r.ok=false; r.failed=1
+            r.rows.push(Row {level:"FAIL",field:"error",ok:false,detail:"exit ${local.code}/${ref.code} ${clip(local.err,500)} ${clip(ref.err,500)}"})
+        } else { compare_info(mut r,json(ref.out),json(local.out)) }
+        if args.contains("--write-validation") && dir!="" {
+            let extractor = field(json(read("$dir/manifest.json")),"extractor")
+            write("$dir/validation.json",pretty("{\"ok\":${r.ok},\"passed\":${r.passed},\"failed\":${r.failed},\"extractor\":${encode(extractor)},\"url\":${encode(url)},\"fields\":${std.json.encode(r.rows)}}"))
+        }
+        if r.ok { passed+=1 }
+        if !args.contains("--json") {
+            say("$label (${r.passed} passed, ${r.failed} failed)")
+            for row in r.rows {
+                if !row.ok || args.contains("--verbose") || args.contains("-v") {say("[${row.level}] ${row.field}  ${row.detail}")}
+            }
+        }
+        results.push(r)
+    }
+    let ok = passed == results.len()
+    if args.contains("--json") {say("{\"ok\":$ok,\"results\":${std.json.encode(results)}}")}
+    else {say("validation $passed/${results.len()} passed")}
+    if ok {0u8} else {1u8}
+}
+
+test "validation tolerates small float error and checks subtitle extensions" {
+    let r = Report {label:"case"}
+    compare_info(mut r,json("{\"duration\":0.001,\"subtitles\":{\"en\":[{\"ext\":\"vtt\"}]}}"),json("{\"duration\":0,\"subtitles\":{\"en\":[{\"ext\":\"srt\"}]}}"))
+    assert !r.ok && r.failed == 1
+}

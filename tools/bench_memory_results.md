@@ -5,7 +5,7 @@ Date: 2027-01-02T00:37:11Z · Device: `icmecodes-acer-aspiree5` (x86_64, Linux 7
 - blood-dlp: `blood-dlp` (dev/default)
 - yt-dlp: `/usr/bin/yt-dlp` (2026.12.06)
 - Peak RSS = `VmHWM` polled from `/proc/<pid>/status` after exec (KiB); median of 3 runs (live: 0 runs, 2.0s apart).
-- All children ran under a resource cap (capped). Wall time here is polled every 5 ms (secondary to `bench_downloads.py`).
+- All children ran under a resource cap (capped). Wall time here is polled every 5 ms (secondary to `tools/.blood/tools bench-downloads`).
 
 | Case | blood-dlp peak RSS (KiB) | blood-dlp wall (ms) | yt-dlp peak RSS (KiB) | yt-dlp wall (ms) | RSS ratio (yt/blood) | RSS saved |
 |---|---:|---:|---:|---:|---:|---:|

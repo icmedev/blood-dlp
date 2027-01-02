@@ -1,0 +1,222 @@
+namespace dlptools
+
+// Only keep the host, request line, simple POST body and replay headers.
+// yt-dlp interleaves buffered traffic lines and page dumps in either order.
+struct Page {
+    url: str, method: str = "GET", status: u64 = 0, location: str = "",
+    content_type: str = "", headers: Vec<str> = [], request_body: str = "", body: Vec<u8> = [], dumped: bool = false
+}
+
+fn media_content(ct: str) -> bool {
+    ct.starts_with("video/") || ct.starts_with("audio/") || ct.starts_with("image/") || ct.starts_with("application/octet-stream")
+}
+
+fn record_page(mut pages: Vec<Page>, p: Page) {
+    for i in 0..pages.len() {
+        if pages[i].url==p.url && pages[i].method==p.method && pages[i].request_body==p.request_body {
+            if !pages[i].dumped || p.dumped { pages[i]=p.clone() }
+            return
+        }
+    }
+    pages.push(p.clone())
+}
+
+fn captured_pages(log: str, initial: str) -> Vec<Page> {
+    let pages: Vec<Page> = []
+    let page = Page {url:""}
+    let dump = ""
+    let scheme = initial.split(":")[0].clone()
+    let marker = "Dumping request to "
+    for line in log.lines() {
+        if line.starts_with("[") && (try line.find(marker)).is_ok() {
+            if dump!="" { return [] }
+            let i = line.find(marker) ?? 0
+            dump=line[i+marker.len()..].trim()
+        } else if line.starts_with("send: b") && line.len()>9 {
+            let s = line[8..line.len()-1].clone()
+            if s.contains(" HTTP/") {
+                if page.url!="" { record_page(mut pages,page) }
+                let path = s.split(" ").get(1) ?? ""
+                let url = dump.clone()
+                for part in s.split("\\r\\n") {
+                    if std.text.ascii_lower_str(part).starts_with("host: ") { url="$scheme://${part[6..]}$path"; break }
+                }
+                if path.starts_with("http://") || path.starts_with("https://") { url=path.clone() }
+                if url=="" {return []}
+                page = Page {url, method:s.split(" ")[0].clone()}
+            } else {
+                if s.contains("\\x") { return [] }
+                page.request_body = s.replace("\\'","'").replace("\\\"","\"").replace("\\n","\n").replace("\\r","\r").replace("\\\\","\\")
+            }
+        } else if line.starts_with("reply: ") {
+            page.status = std.num.parse_u64(line.split(" ").get(2) ?? "") ?? 0
+        } else if line.starts_with("header: ") {
+            let lower = std.text.ascii_lower_str(line)
+            if lower.starts_with("header: content-type:") { page.content_type=lower[21..].trim() }
+            for key in ["date","last-modified","x-bz-upload-timestamp"] {
+                if lower.starts_with("header: $key:") {
+                    page.headers.push(",${encode(key)}:${encode(line[9+key.len()..].trim())}")
+                }
+            }
+            if lower.starts_with("header: location:") {
+                page.location=line[17..].trim()
+                if page.location.starts_with("http://") || page.location.starts_with("https://") {
+                    scheme=page.location.split(":")[0].clone()
+                }
+            }
+        } else if dump!="" && line.len()%4==0 {
+            let .Ok(data) = try std.enc.base64_decode_vec(line,.Standard) else {continue}
+            if page.url=="" || page.method=="HEAD" || page.location!="" {return []}
+            page.url=dump.clone()
+            page.dumped=true
+            page.body=data
+            record_page(mut pages,page)
+            page=Page {url:""}
+            dump=""
+        }
+    }
+    if dump!="" { return [] }
+    if page.url!="" { record_page(mut pages,page) }
+    for p in pages {
+        if p.status==0 {return []}
+        if p.status>=300 && p.status<400 {
+            if p.location=="" {return []}
+            let .Ok(url)=try std.url.resolve(p.url,p.location) else {return []}
+            let target=std.url.Url.href(url)
+            let found=for next in pages { if next.url==target { break true } } else {false}
+            if !found { return [] }
+        }
+        if p.method!="HEAD" && p.status<300 && !p.dumped && !media_content(p.content_type) {return []}
+    }
+    pages
+}
+
+// Never treat a path from a previous manifest as an arbitrary removal target.
+fn obsolete_files(old: std.json.Value, keep: Vec<str>) -> Vec<str> {
+    let cleanup: Vec<str> = ["validation.json"]
+    let requests=get(old,"requests")
+    let generated=pattern("^req-[0-9]{2,}\\.[a-z0-9]{1,5}$")
+    for i in 0..requests.len() {
+        let name=field(requests.at(i) ?? .Null,"file")
+        if keep.contains(name) || cleanup.contains(name) { continue }
+        for _ in generated.captures_all(name) { cleanup.push(name); break }
+    }
+    cleanup
+}
+
+fn slim(v: std.json.Value) -> std.json.Value {
+    let omit: Vec<str> = ["cookies","http_headers","requested_downloads","requested_subtitles","_version","epoch","__files_to_move","_has_drm","release_year","webpage_url_basename","webpage_url_domain","format","resolution","duration_string","aspect_ratio","dynamic_range","video_ext","audio_ext","vbr","abr","filesize_approx","fulltitle"]
+    if v.is_object() {
+        let ob = std.json.object()
+        for key in keys(v) {
+            if !omit.contains(key) { ob.push(key,slim(get(v,key))) }
+        }
+        return std.json.ObjectBuilder.finish(move ob)
+    }
+    if v.is_array() {
+        let arr: Vec<std.json.Value> = []
+        for i in 0..v.len() {arr.push(slim(v.at(i) ?? .Null))}
+        return json(std.json.encode(arr))
+    }
+    v.clone()
+}
+
+fn capture(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    check(a.len()>1 && (a[1].starts_with("https://") || a[1].starts_with("http://")),"capture URL [--name NAME] [--yt-dlp PATH]")
+    let flat = a.contains("--flat-playlist")
+    let timeout = seconds(a,60.0)
+    let cmd: Vec<str> = [opt(a,"--yt-dlp","yt-dlp"),"--ignore-config","--no-cache-dir","--simulate","--no-warnings","--print-traffic","--dump-pages","--dump-single-json","--no-quiet","--socket-timeout",std.json.encode(timeout)]
+    if flat {cmd.push("--flat-playlist")}
+    cmd.push("--"); cmd.push(a[1].clone())
+    let result = run(cmd,timeout)
+    check(result.code==0,"Reference capture failed (${result.code})")
+    let ref = json("null")
+    for line in result.out.lines() { if line.starts_with("{") {ref=json(line)} }
+    let pages = captured_pages(result.out,a[1])
+    check(ref.is_object() && !pages.is_empty(),"Incomplete reference or traffic dump. Check missing responses, redirect targets and unsupported binary POST bodies.")
+    let raw = std.text.ascii_lower_str(opt(a,"--name",field(ref,"extractor_key")))
+    let name = replace_re(replace_re(raw,"[^a-z0-9]+","_"),"^_|_$","")
+    check(name!="","Specify --name")
+    let dir = "${opt(a,"--out","fixtures/extractors")}/$name"
+    check(!exists(dir) || a.contains("--force"),"Fixture already exists. Use --force to overwrite its recorded files.")
+    let limit = count(a,"--max-bytes",1000000)
+    let ref_text = slim(ref).encode()
+    check(ref_text.len()<=limit,"Reference is over --max-bytes")
+    let requests: Vec<str> = []
+    let keep: Vec<str> = []
+    for i in 0..pages.len() {
+        let p = pages[i]
+        let ct = p.content_type.clone()
+        let media = media_content(ct)
+        let truncated = p.body.len()>limit && !media
+        check(!truncated || a.contains("--allow-truncate"),"Page exceeds --max-bytes")
+        let size = if media {0u64} else {std.num.min(limit,p.body.len())}
+        let ext = if ct.contains("json") {"json"} else if ct.contains("html") {"html"} else if ct.contains("xml") {"xml"} else {"txt"}
+        let filename = if size==0 {""} else if i<9 {"req-0${i+1}.$ext"} else {"req-${i+1}.$ext"}
+        if filename!="" { keep.push(filename.clone()) }
+        let headers=std.text.join(p.headers,"")
+        if p.location!="" {headers.push(",\"location\":${encode(p.location)}")}
+        requests.push("{\"url\":${encode(p.url)},\"method\":${encode(p.method)},\"status\":${p.status},\"content_type\":${encode(ct)},\"headers\":{\"content-type\":${encode(ct)}$headers},\"request_body\":${encode(p.request_body)},\"file\":${encode(filename)},\"size\":$size,\"truncated\":$truncated}")
+    }
+    check((try std.sys.Fs.make_dir_all(dir)).is_ok(),"Creating $dir")
+    let .Ok(info)=try std.sys.Fs.stat(dir) else { check(false,"Cannot inspect $dir"); return 2u8 }
+    check(info.kind is .Dir,"Refusing to overwrite a symlink at $dir")
+    let manifest="$dir/manifest.json"
+    if exists(manifest) {
+        let .Ok(previous)=try std.sys.Fs.stat(manifest) else { check(false,"Cannot inspect $manifest"); return 2u8 }
+        check(previous.kind is .File,"Refusing to follow a symlink at $manifest")
+    }
+    let old=json(if exists(manifest) { read(manifest) } else {"{\"requests\":[]}"})
+    check(get(old,"requests").is_array(),"Cannot safely replace invalid manifest at $dir")
+    let cleanup=obsolete_files(old,keep)
+    for file in cleanup {
+        let path="$dir/$file"
+        if exists(path) { check((try std.sys.Fs.remove(path)).is_ok(),"Cannot remove stale $path") }
+    }
+    for i in 0..pages.len() {
+        let r = json(requests[i])
+        let name = field(r,"file")
+        let size = get(r,"size").as_u64() ?? 0
+        if size>0 {
+            check((try std.sys.Fs.write_atomic("$dir/$name",pages[i].body.slice(0,size))).is_ok(),"Saving response")
+        }
+    }
+    let date = std.time.format_rfc3339(std.sys.Clock.wall())
+    let ver = field(get(ref,"_version"),"version")
+    write("$dir/reference.json","$ref_text\n")
+    write("$dir/manifest.json",pretty("{\"schema\":1,\"extractor\":${encode(name)},\"url\":${encode(a[1])},\"yt_dlp_version\":${encode(ver)},\"captured_at\":${encode(date)},\"flags\":{\"flat_playlist\":$flat},\"reference\":\"reference.json\",\"requests\":[${std.text.join(requests,",")}],\"warnings\":[]}"))
+    say("Captured ${pages.len()} requests in $dir. Review response data before sharing.")
+    0u8
+}
+
+test "capture keeps POST requests with distinct bodies and deduplicates retries" {
+    let log = ""
+    for body in ["a","b","a"] { log.push("[test] Dumping request to https://test.invalid/\nsend: b'POST / HTTP/1.1'\nsend: b'$body'\nreply: 'HTTP/1.1 200 OK'\nheader: Content-Type: text/plain\nYWJj\n") }
+    let pages = captured_pages(log,"https://test.invalid/")
+    assert pages.len()==2 && pages[0].request_body=="a" && pages[1].request_body=="b"
+    assert pages[1].body == std.bytes.of_str("abc")
+    assert pages[1].content_type=="text/plain"
+}
+
+test "capture preserves redirects and HEAD probes without page dumps" {
+    let log="send: b'GET / HTTP/1.1\\r\\nHost: test.invalid\\r\\n'\nreply: 'HTTP/1.1 302 Found'\nheader: Location: /Next\n"
+    assert captured_pages(log,"https://test.invalid/").is_empty()
+    log.push("send: b'GET /Next HTTP/1.1\\r\\nHost: test.invalid\\r\\n'\nreply: 'HTTP/1.1 200 OK'\n[test] Dumping request to https://test.invalid/Next\nYWJj\n")
+    log.push("send: b'HEAD /probe HTTP/1.1\\r\\nHost: test.invalid\\r\\n'\nreply: 'HTTP/1.1 400 Error'\n")
+    log.push("header: X-Bz-Upload-Timestamp: 1234\nheader: Set-Cookie: ignored\n")
+    let pages=captured_pages(log,"https://test.invalid/")
+    assert pages.len()==3
+    assert pages[0].url=="https://test.invalid/" && pages[0].location=="/Next" && pages[0].status==302
+    assert pages[1].url=="https://test.invalid/Next" && pages[1].body==std.bytes.of_str("abc")
+    assert pages[2].method=="HEAD" && pages[2].status==400 && pages[2].url=="https://test.invalid/probe"
+    assert pages[2].headers.len()==1 && pages[2].headers[0]==",\"x-bz-upload-timestamp\":\"1234\""
+    log.push("send: b'GET /missing HTTP/1.1\\r\\nHost: test.invalid\\r\\n'\nreply: 'HTTP/1.1 200 OK'\n")
+    assert captured_pages(log,"https://test.invalid/").is_empty()
+}
+
+test "capture invalidates validation and only deletes obsolete recorded filenames" {
+    let prior=json("{\"requests\":[{\"file\":\"req-01.html\"},{\"file\":\"req-02.m3u8\"},{\"file\":\"../req-03.txt\"},{\"file\":\"custom.json\"},{\"file\":\"req-123.json\"},{\"file\":\"req-04.tmp/../a\"}]}")
+    let stale=obsolete_files(prior,["req-01.html"])
+    assert stale.len()==3
+    assert stale.contains("validation.json") && stale.contains("req-02.m3u8") && stale.contains("req-123.json")
+}

@@ -8,21 +8,22 @@ The reference extractors in `extractors/` verify everything here: Freesound, Pyv
 | Piece | Path | Role |
 |---|---|---|
 | Extractor modules | `extractors/<name>.blood` | One file per upstream extractor module. Declares an `@bdlp-extractor` metadata header, `<name>_suitable(url)`, `<name>_extract(url)`, and optional pure `<name>_extract_from_html` / `_from_json` helpers. |
-| Generated registry | `extractor_registry.blood` | Emitted by `tools/gen_registry.py` from the metadata headers. Holds the `RegistryEntry` list and the `registry_suitable` / `registry_extract` dispatch. Never edit by hand. |
+| Generated registry | `extractor_registry.blood` | Emitted by `tools/.blood/tools registry` from the metadata headers. Holds the `RegistryEntry` list and the `registry_suitable` / `registry_extract` dispatch. Never edit by hand. |
 | Registry integration | `extractors.blood` | `gen_extractors()`, `get_info_extractor()`, `find_extractor_by_name()`, `extractor_suitable()`, `suitable_extractor()` and `extract_with()` include the generated registry. Order: built-in YouTube family and TestURL, then registry entries in filename order, then Generic last. |
 | Offline HTTP replay | `fixture_replay.blood` | `HttpClient.Fixture(dir)` layer: serves recorded responses from `fixtures/extractors/<name>/manifest.json` (exact/normalized URL match, follows recorded redirects, supports HEAD). `main.blood` selects it when `BDLP_FIXTURE_DIR` is set. It replays metadata only and does not stream downloads. |
-| Fixture capture | `tools/capture_fixture.py` | Runs yt-dlp in-process, records every metadata request/response into `fixtures/extractors/<name>/` and saves the sanitized yt-dlp info dict as `reference.json`. |
-| Validator | `tools/validate_extractor.py` | Runs the built `blood-dlp` against a fixture (offline) or a live URL and compares it with the yt-dlp reference field by field. `--write-validation` stores `validation.json` in the fixture dir. |
-| Compatibility tracker | `tools/extractor_inventory.py` writes `EXTRACTOR_COMPAT.md` and `EXTRACTOR_COMPAT.json` | Inventory of all yt-dlp extractor classes: module, `_VALID_URL` count, upstream tests, framework readiness, ported, fixture-validated. |
+| Fixture capture | `tools/.blood/tools capture` | Runs the reference CLI and records emitted metadata page dumps into `fixtures/extractors/<name>/` and saves the sanitized yt-dlp info dict as `reference.json`. |
+| Validator | `tools/.blood/tools validate` | Runs the built `blood-dlp` against a fixture (offline) or a live URL and compares it with the yt-dlp reference field by field. `--write-validation` stores `validation.json` in the fixture dir. |
+| Compatibility tracker | `tools/.blood/tools inventory` writes `EXTRACTOR_COMPAT.md` and `EXTRACTOR_COMPAT.json` | Inventory of all yt-dlp extractor classes: module, `_VALID_URL` count, upstream tests, framework readiness, ported, fixture-validated. |
 
 Gates:
 
 ```sh
 blood check
 blood lint
-blood test < /dev/null
 blood build bdlp.main -o blood-dlp
-python3 tools/parity.py
+blood test < /dev/null
+(cd tools && blood pkg fetch && mkdir -p .blood && blood build dlptools.main --release -o .blood/tools && blood test)
+tools/.blood/tools parity
 ```
 
 ## 2. Module convention
@@ -51,7 +52,7 @@ pub fn vocaroo_extract(url: str) -> Info needs { HttpClient } fails { DlpError }
 ```
 
 Rules:
-- The metadata header is a `//` line comment, not `///`, because `///` must attach to the next item with no blank line. `valid_url` may be written as a raw regex with single backslashes, for example `\.`, or already Blood-escaped with double backslashes. `tools/gen_registry.py` normalizes either spelling into a proper Blood string literal in `extractor_registry.blood`.
+- The metadata header is a `//` line comment, not `///`, because `///` must attach to the next item with no blank line. `valid_url` may be written as a raw regex with single backslashes, for example `\.`, or already Blood-escaped with double backslashes. `tools/.blood/tools registry` normalizes either spelling into a proper Blood string literal in `extractor_registry.blood`.
 - `ie_key` equals yt-dlp's `ie_key()`, which is the class name minus the trailing `IE`: `VocarooIE` becomes `Vocaroo`. `name` equals yt-dlp's `IE_NAME`, for example `wikimedia.org` or `soundgasm`. `ie_key` and `name` must be unique across the registry.
 - `suitable(url)` is a regex match on `_VALID_URL` using `re_is_match`. For embed-only extractors with `_VALID_URL = False`, use the embed regex or `false`.
 - `extract(url)` returns `Info needs { HttpClient } fails { DlpError }`. Add `std.sys.Stdio` to its `needs` if it calls helpers that need it (`extract_m3u8_formats*`, `parse_mpd_formats*`, `report_warning`). `registry_extract` provides both `HttpClient` and `std.sys.Stdio`. It should reject non-matching URLs with `DlpError.make(.UnsupportedUrl, ...)`.
@@ -63,8 +64,8 @@ Adding an extractor:
 
 ```sh
 # 1. write extractors/<name>.blood (+ extractors/<name>_tests.blood)
-python3 tools/gen_registry.py          # regenerates extractor_registry.blood
-python3 tools/gen_registry.py --check  # CI-style staleness check
+tools/.blood/tools registry          # regenerates extractor_registry.blood
+tools/.blood/tools registry --check  # CI-style staleness check
 ```
 
 ## 3. Mapping yt-dlp to Blood
@@ -171,13 +172,13 @@ For login/geo responses: detect the marker (e.g. JSON error code / HTML text), t
 
 ```sh
 # 1. capture: one run, no retries; bodies capped at 1 MB
-python3 tools/capture_fixture.py "https://example.com/video/123" --name example
+tools/.blood/tools capture "https://example.com/video/123" --name example
 #   writes fixtures/extractors/example/{manifest.json, reference.json, req-NN.*}
 #   playlist extractors: add --flat-playlist (records the flag in manifest.json)
-#   yt-dlp source: a yt-dlp checkout (set YTDLP_SRC or pass --yt-dlp-src)
+#   use --yt-dlp PATH to select the reference executable
 
 # 2. port extractors/example.blood, add extractors/example_tests.blood, regenerate registry
-python3 tools/gen_registry.py
+tools/.blood/tools registry
 
 # 3. gates
 blood check
@@ -185,12 +186,12 @@ blood test extractors/example_tests.blood < /dev/null
 blood build bdlp.main -o blood-dlp
 
 # 4. validate offline against the yt-dlp reference
-python3 tools/validate_extractor.py --fixture example --write-validation
-python3 tools/validate_extractor.py --all          # every fixture
-python3 tools/validate_extractor.py --url URL      # live comparison against /usr/bin/yt-dlp
+tools/.blood/tools validate --fixture example --write-validation
+tools/.blood/tools validate --all          # every fixture
+tools/.blood/tools validate --url URL      # live comparison against yt-dlp
 
 # 5. refresh compat tracker
-python3 tools/extractor_inventory.py
+tools/.blood/tools inventory
 ```
 
 Fixture layout:
@@ -201,10 +202,10 @@ fixtures/extractors/<name>/
                      requests: [{url, method, status, content_type, headers, file, size}], warnings }
   reference.json   sanitized yt-dlp info dict (no cookies/http_headers/requested_downloads/epoch)
   req-NN.<ext>     captured response bodies (<= 1 MB each; media bodies are never saved)
-  validation.json  written by validate_extractor.py --write-validation (ok/passed/failed/fields)
+  validation.json  written by tools/.blood/tools validate --write-validation (ok/passed/failed/fields)
 ```
 
-`capture_fixture.py` records redirect hops (`301`/`302`/`307`/`308` with `Location`) and the final 200 under its final URL; `HttpClient.Fixture` replays the chain. `HEAD` responses keep headers (e.g. Vocaroo's `x-bz-upload-timestamp`). Bodies over `--max-bytes` (default 1 MB) fail unless `--allow-truncate`; media content types are recorded without a body. POST/PUT/PATCH requests are deduplicated by `(method, url, request body)` and the body is stored as `request_body` in the manifest; `HttpClient.Fixture` matches `request_body` so per-video POST responses replay distinctly.
+The [capture tool](tools/README.md) reads page dumps from the reference CLI, omits media bodies and limits metadata to 1 MB per file by default. Review every recorded file for sensitive data. Check any redirect, HEAD or custom header dependencies manually before replay. The fixture layer can also match POST requests by `request_body`.
 
 Offline test pattern (see `extractors/*_tests.blood`):
 
@@ -225,11 +226,11 @@ test "example: parser against captured fixture" {
 }
 ```
 
-`validate_extractor.py` compares: `_type`, `id`, `title`, `duration`, `uploader`, `uploader_id`, `upload_date`, `timestamp`, `description`, `ext`, `thumbnail`, `license`, `view_count`, `display_id`, `webpage_url`, `categories`, `tags`; `formats` count + per-format `format_id/ext/width/height/tbr/vcodec/acodec/protocol/format_note/quality/filesize/url`; `subtitles` languages + ext lists; playlist `entries` count + per-entry `_type/id/title/url/ie_key/ext/thumbnail/description`. Floats compare within 0.01.
+`tools/.blood/tools validate` compares: `_type`, `id`, `title`, `duration`, `uploader`, `uploader_id`, `upload_date`, `timestamp`, `description`, `ext`, `thumbnail`, `license`, `view_count`, `display_id`, `webpage_url`, `categories`, `tags`; `formats` count + per-format `format_id/ext/width/height/tbr/vcodec/acodec/protocol/format_note/quality/filesize/url`; `subtitles` languages + ext lists; playlist `entries` count + per-entry `_type/id/title/url/ie_key/ext/thumbnail/description`. Floats compare within 0.01.
 
 ## 5. Compatibility tracking
 
-`python3 tools/extractor_inventory.py` scans a yt-dlp source checkout with Python's abstract syntax tree parser. It reads `yt_dlp/extractor/**/*.py` from `--yt-dlp-src` or `YTDLP_SRC` and writes:
+`tools/.blood/tools inventory` scans a yt-dlp source checkout using static declaration and literal scanning in Blood. It reads `yt_dlp/extractor/**/*.py` from `--yt-dlp-src` or `YTDLP_SRC` and writes:
 
 - `EXTRACTOR_COMPAT.json`: per-IE `{ie_key, ie_name, class, module, valid_urls, module_tests, url_match_tests, upstream_tests, framework_ready, missing_helpers, direct_base, ported, ported_file, fixture, fixture_validated, notes}` plus a summary.
 - `EXTRACTOR_COMPAT.md`: summary table, ported table, candidate shortlist (framework-ready, tested and unported, top 50 by test count), and full inventory table.
@@ -245,12 +246,12 @@ Snapshot (yt-dlp 2026.12.12): 2042 IE classes across 943 modules, 1775 `_VALID_U
 ## 6. Porting recipe
 
 1. Pick targets from the **Candidate shortlist** in `EXTRACTOR_COMPAT.md` where `framework_ready = yes`, `upstream_tests > 0` and the extractor is not ported. Prefer single-page HTML/JSON extractors with a live upstream test URL.
-2. Capture: `python3 tools/capture_fixture.py <url> --name <name>`; confirm `reference.json` has the fields you expect and every `req-NN.*` is <= 1 MB. If the upstream test URL is dead/403/404, pick another extractor or another test case in the same module.
+2. Capture: `tools/.blood/tools capture <url> --name <name>`; confirm `reference.json` has the fields you expect and every `req-NN.*` is <= 1 MB. If the upstream test URL is dead/403/404, pick another extractor or another test case in the same module.
 3. Port into `extractors/<name>.blood` following sections 2 and 3. Name functions and constants `<snake>_suitable`, `<snake>_extract`, `<SNAKE>_IE_KEY` and so on. Use `snake` from the upstream module or IE name.
 4. Write `extractors/<name>_tests.blood` with URL matching for positive and negative cases, a pure parser test against the fixture file, a full `extract` test under `HttpClient.Fixture`, and registry dispatch where `suitable_extractor(url)` returns the expected `ie_key`.
-5. `python3 tools/gen_registry.py`; run `blood check`, `blood test extractors/<name>_tests.blood < /dev/null`, `blood build bdlp.main -o blood-dlp`; run `python3 tools/validate_extractor.py --fixture <name> --write-validation` until PASS.
-6. `python3 tools/extractor_inventory.py` to refresh the compatibility tracker (include the fixture directory and `validation.json` in your change).
-7. Run the full gates before submitting: `blood check`; `blood lint`, which exits 0 with only the 5 pre-existing utils.blood advices; `blood test < /dev/null` with all tests passing; the build; and `python3 tools/parity.py` at 15/15.
+5. `tools/.blood/tools registry`; run `blood check`, `blood test extractors/<name>_tests.blood < /dev/null`, `blood build bdlp.main -o blood-dlp`; run `tools/.blood/tools validate --fixture <name> --write-validation` until PASS.
+6. `tools/.blood/tools inventory` to refresh the compatibility tracker (include the fixture directory and `validation.json` in your change).
+7. Run the full gates before submitting: `blood check`; `blood lint`, which exits 0 with only the 5 pre-existing utils.blood advices; `blood test < /dev/null` with all tests passing; the build; and `tools/.blood/tools parity` at 15/15.
 
 Do not:
 - edit `extractor_registry.blood` by hand (regenerate);
@@ -283,4 +284,3 @@ Do not:
 | `Soundgasm` (`soundgasm`) | `fixtures/extractors/soundgasm` | PASS | HTML regex, `http` to `https` redirect replay |
 | `Vocaroo` (`Vocaroo`) | `fixtures/extractors/vocaroo` | PASS | HEAD request headers (`x-bz-upload-timestamp`), timestamp and upload_date |
 | `Wikimedia` (`wikimedia.org`) | `fixtures/extractors/wikimedia` | PASS | MediaWiki API JSON, 7 formats with codecs/ext/tbr, 3 subtitle languages, extmetadata, 16 categories |
-

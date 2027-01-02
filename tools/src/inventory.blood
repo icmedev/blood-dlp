@@ -1,0 +1,250 @@
+namespace dlptools
+
+// Read upstream declarations as text. Never import code from a checkout.
+struct Upstream {
+    name: str, module: str, bases: Vec<str>, ie_name: str, urls: u64, tests: u64, missing: Vec<str>
+}
+
+fn modules(dir: str, prefix: str, mut out: Vec<str>) needs {std.sys.Fs} {
+    for f in std.sys.Fs.list(dir) ?? [] {
+        if f.name.starts_with("__") || f.name=="common.py" || f.name=="lazy_extractors.py" {continue}
+        if f.kind is .Dir { modules("$dir/${f.name}","$prefix${f.name}/",mut out) }
+        else if f.kind is .File && f.name.ends_with(".py") {out.push("$prefix${f.name}")}
+    }
+}
+
+fn literal_count(text: str) -> u64 {
+    if !text.starts_with("[") && !text.starts_with("(") {
+        if text=="" || text.starts_with("None") {return 0}
+        return 1
+    }
+    let depth=1u64
+    let quote=0u8
+    let triple=false
+    let first=true
+    let n=0u64
+    let i=1u64
+    while i<text.len() {
+        let ch=text.byte(i)
+        i+=1
+        let three=i+1<text.len() && text.byte(i)==ch && text.byte(i+1)==ch
+        if quote!=0 {
+            if ch==92 {i+=1}
+            else if quote==ch && (!triple || three) {
+                if triple {i+=2}
+                quote=0
+            }
+            continue
+        }
+        if ch==35 {
+            while i<text.len() && text.byte(i)!=10 {i+=1}
+            continue
+        }
+        if ch<=32 {continue}
+        if ch==93 || ch==41 || ch==125 {
+            depth-=1
+            if depth==0 {break}
+            continue
+        }
+        if ch==44 && depth==1 {first=true;continue}
+        if first {first=false; n+=1}
+        if ch==34 || ch==39 {
+            quote=ch;triple=three
+            if triple {i+=2}
+        } else if ch==91 || ch==40 || ch==123 {depth+=1}
+    }
+    n
+}
+
+fn declarations(src: str, module: str, available: Set<str>, mut all: Vec<Upstream>) {
+    let class_re = pattern(r"(?m)^class (\w+)\(([^)]*)\):")
+    let attrs = pattern(r"(?m)^    (IE_NAME|_TEST|_TESTS|_WEBPAGE_TESTS|_VALID_URL) *= *")
+    let helper = pattern(r"\bself\.(_[a-zA-Z]\w*)\s*\(")
+    let classes = class_re.captures_all(src)
+    for i in 0..classes.len() {
+        let name = classes[i].text(src,1) ?? ""
+        let (_,lo) = classes[i].group(0) ?? (0u64,0u64)
+        let hi = src.len()
+        if i+1<classes.len() {
+            let (pos,_) = classes[i+1].group(0) ?? (hi,hi)
+            hi=pos
+        }
+        let body = src[lo..hi].clone()
+        let bases: Vec<str> = []
+        for raw in (classes[i].text(src,2) ?? "").split(",") {
+            let components = raw.trim().split(".")
+            let base = components.pop() ?? ""
+            if base!="" {bases.push(base)}
+        }
+        let row = Upstream {name,module:module.clone(),bases,ie_name:"",urls:0,tests:0,missing:[]}
+        for attr in attrs.captures_all(body) {
+            let (_,start)=attr.group(0) ?? (0u64,0u64)
+            let value = body[start..].clone()
+            let key = attr.text(body,1) ?? ""
+            if key=="IE_NAME" {
+                for q in ["'","\""] {
+                    if value.starts_with(q) {row.ie_name=value.split(q).get(1) ?? ""}
+                }
+            } else if key=="_VALID_URL" {row.urls=literal_count(value)}
+            else if value.starts_with("[") || value.starts_with("{") || value.starts_with("(") {row.tests+=literal_count(value)}
+        }
+        for m in helper.captures_all(body) {
+            let key = m.text(body,1) ?? ""
+            if key!="" && !available.contains(key[1..]) && !body.contains("def $key(") && !row.missing.contains(key) {row.missing.push(key)}
+        }
+        row.missing.sort()
+        all.push(row)
+    }
+}
+
+@derive(std.Json)
+struct Extractor {
+    ie_key: str, ie_name: str, class: str, module: str, valid_urls: u64, module_tests: u64,
+    url_match_tests: u64, upstream_tests: u64, framework_ready: str, missing_helpers: Vec<str>,
+    direct_base: str, ported: bool, ported_file: Option<str>, fixture: Option<str>, fixture_validated: Option<bool>, notes: str
+}
+@derive(std.Json)
+struct Fixture { fixture: str, fixture_name: str, url: str, validated: Option<bool>, passed: u64, failed: u64 }
+@derive(std.Json)
+struct Ported { name: str, source_file: str }
+@derive(std.Json)
+struct Summary {
+    yt_dlp_version: str, yt_dlp_source: str, total_ie_classes: u64=0, total_modules: u64=0,
+    total_valid_url_patterns: u64=0, total_upstream_tests: u64=0, total_module_tests: u64=0,
+    total_url_match_tests: u64=0, test_all_urls_methods: u64=0, framework_ready_counts: Map<str,u64>,
+    supported_helpers: u64, ported_count: u64=0, fixture_count: u64, fixture_validated_count: u64=0,
+    fixture_failing_count: u64=0, ready_with_tests_unported: u64=0
+}
+@derive(std.Json)
+struct Inventory { summary: Summary, ported: Map<str,Ported>, fixtures: Map<str,Fixture>, extractors: Vec<Extractor> }
+
+fn report_inventory(inv: Inventory) -> str {
+    let s = inv.summary
+    let out = "# Extractor compatibility\n\nScanned yt-dlp ${s.yt_dlp_version}. Found ${s.total_ie_classes} classes in ${s.total_modules} modules, ${s.ported_count} ported and ${s.fixture_validated_count} validated.\n\n"
+    let candidates: Vec<Extractor> = []
+    for row in inv.extractors {
+        if row.framework_ready=="yes" && row.upstream_tests>0 && !row.ported {candidates.push(row.clone())}
+    }
+    candidates.sort_by_key(|r| std.u64.MAX-r.upstream_tests)
+    for section in ["Ported","Top 50 candidates","All classes"] {
+        out.push("## $section\n\n| Key | Module | Readiness | Tests | Ported | Fixture | Notes |\n| --- | --- | --- | ---: | --- | --- | --- |\n")
+        let items = if section=="Top 50 candidates" {candidates[0..std.num.min(50,candidates.len())]} else {inv.extractors.view_of()}
+        for row in items {
+            if section=="Ported" && !row.ported {continue}
+            let status = match row.fixture_validated { .Some(v) => if v {"pass"} else {"fail"}, .None => "—" }
+            out.push("| ${row.ie_key} | ${row.module} | ${row.framework_ready} | ${row.upstream_tests} | ${row.ported} | $status | ${row.notes} |\n")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+fn inventory(a: Vec<str>) -> u8 needs {std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio} {
+    let home = std.sys.home_dir() ?? ""
+    let source=opt(a,"--yt-dlp-src",std.sys.Env.var("YTDLP_SRC") ?? "$home/yt-dlp-src")
+    let root="$source/yt_dlp/extractor"
+    let paths: Vec<str> = []
+    modules(root,"",mut paths)
+    check(!paths.is_empty(),"No extractor modules at $root")
+    paths.sort()
+    let available=Set.new<str>()
+    for name in "suitable extract match_valid_url match_id url_result playlist_result parse_m3u8_formats_and_subtitles extract_m3u8_formats extract_m3u8_formats_and_subtitles parse_mpd_formats_and_subtitles extract_mpd_formats extract_mpd_formats_and_subtitles parse_ism_formats_and_subtitles extract_ism_formats_and_subtitles parse_f4m_formats extract_f4m_formats parse_xspf extract_xspf_playlist parse_smil_formats sort_formats check_formats remove_duplicate_formats raise_geo_restricted raise_login_required raise_no_formats raise_unsupported_url report_warning report_error to_screen get_netrc_login_info download_webpage download_webpage_handle download_json download_webpage_opts download_webpage_handle_opts download_json_opts search_regex search_regex_group html_search_regex search_json html_search_meta html_search_meta_any html_extract_title hidden_inputs og_search_property og_search_property_any og_search_title og_search_description og_search_thumbnail og_search_video_url yield_json_ld search_json_ld request_webpage yield_json_ld_opts search_json_ld_opts search_nextjs_data search_nextjs_v13_data search_nuxt_json search_nextjs_data_opts search_nextjs_v13_data_opts search_nuxt_json_opts parse_json parse_json_lenient parse_xml".split(" ") {let _=available.insert(name.clone())}
+    for file in ["extractor_common.blood","extractor_formats.blood"] {
+        for line in read(file).lines() {
+            if line.starts_with("pub fn InfoExtractor.") {let _=available.insert(line[21..].clone().split("(")[0].clone())}
+        }
+    }
+    let ports=Map.new<str,Ported>()
+    for entry in registry_entries("extractors") {ports.insert(entry.key.clone(),Ported {name:entry.name.clone(),source_file:entry.file.clone()})}
+    let fixtures=Map.new<str,Fixture>()
+    for name in files("fixtures/extractors") {
+        let dir="fixtures/extractors/$name"
+        if !exists("$dir/manifest.json") || !exists("$dir/reference.json") {continue}
+        let ref=json(read("$dir/reference.json"))
+        let manifest=json(read("$dir/manifest.json"))
+        let val=json(std.sys.Fs.read_text("$dir/validation.json") ?? "null")
+        let key=field(ref,"extractor_key")
+        if key=="" {key=field(ref,"extractor")}
+        if key=="" {key=name.clone()}
+        fixtures.insert(key,Fixture {fixture:dir,fixture_name:name.clone(),url:field(manifest,"url"),validated:get(val,"ok").as_bool(),passed:get(val,"passed").as_u64() ?? 0,failed:get(val,"failed").as_u64() ?? 0})
+    }
+    let version = "unknown"
+    for line in (std.sys.Fs.read_text("$source/yt_dlp/version.py") ?? "").lines() {
+        if line.starts_with("__version__") {version=line.replace("\"","'").split("'").get(1) ?? version.clone()}
+    }
+    let parts=source.split("/")
+    let s=Summary {yt_dlp_version:version,yt_dlp_source:parts.pop() ?? "",framework_ready_counts:Map.new<str,u64>(),supported_helpers:available.len(),fixture_count:fixtures.len()}
+    let urls=Map.new<str,u64>()
+    let match_name=pattern("\\b([A-Z][A-Za-z0-9_]*IE)\\b|['\"]([A-Za-z0-9_:.\\-]+)['\"]")
+    let source_tests=std.sys.Fs.read_text("$source/test/test_all_urls.py") ?? ""
+    let per_test = Set.new<str>()
+    let active=false
+    for line in source_tests.lines() {
+        if line.starts_with("class ") {active=line.starts_with("class TestAllURLsMatching");continue}
+        if !active {continue}
+        if line.starts_with("    def ") {
+            per_test=Set.new<str>()
+            if line.starts_with("    def test_") {s.test_all_urls_methods+=1}
+            continue
+        }
+        for capture in match_name.captures_all(line) {
+            let key=capture.text(line,1) ?? std.text.ascii_lower_str(capture.text(line,2) ?? "")
+            if per_test.insert(key.clone()) {urls.insert(key.clone(),(urls.get(key) ?? 0)+1)}
+        }
+    }
+    let classes: Vec<Upstream> = []
+    for file in paths {
+        declarations(read("$root/$file"),file[0..file.len()-3].clone().replace("/","."),available,mut classes)
+    }
+    let children=Set.new<str>()
+    let ie=Set.new<str>()
+    let _=ie.insert("InfoExtractor")
+    for c in classes { for b in c.bases {let _=children.insert(b.clone())} }
+    for _ in 0..12 {
+        let before=ie.len()
+        for c in classes {
+            for b in c.bases {
+                if ie.contains(b) || b.ends_with("IE") {let _=ie.insert(c.name.clone())}
+            }
+        }
+        if ie.len()==before {break}
+    }
+    let rows: Vec<Extractor> = []
+    let seen=Set.new<str>()
+    for c in classes {
+        if c.bases.is_empty() || !ie.contains(c.name) {continue}
+        let _=seen.insert(c.module.clone())
+        let key=if c.name.ends_with("IE") {c.name[0..c.name.len()-2].clone()} else {c.name.clone()}
+        let name=if c.ie_name!="" {c.ie_name.clone()} else {key.clone()}
+        let base=c.bases[0].clone()
+        let abstract=c.name.ends_with("BaseIE") || (base!="InfoExtractor" && children.contains(c.name) && c.urls==0)
+        let status=if abstract {"base"} else if base!="InfoExtractor" {"needs-base"} else if c.missing.is_empty() {"yes"} else {"partial"}
+        let ported=ports.contains(key)
+        let file=ports.lookup(key).map({ move p => p.source_file })
+        let fx=fixtures.lookup(key)
+        let validated: Option<bool> = if fx is .Some(f) {f.validated} else {Option.None}
+        let hits=urls.get(c.name) ?? urls.get(std.text.ascii_lower_str(name)) ?? 0
+        let total=hits+c.tests
+        let note=if !c.missing.is_empty() {"Missing ${std.text.join(c.missing,", ")}"} else if status!="yes" {"Extends $base"} else {""}
+        rows.push(Extractor {ie_key:key,ie_name:name,class:c.name.clone(),module:c.module.clone(),valid_urls:c.urls,module_tests:c.tests,url_match_tests:hits,upstream_tests:total,framework_ready:status.clone(),missing_helpers:c.missing.clone(),direct_base:base,ported,ported_file:file,fixture:fx.map({ move f => f.fixture }),fixture_validated:validated,notes:note})
+        s.framework_ready_counts.insert(status.clone(),(s.framework_ready_counts.get(status) ?? 0)+1)
+        s.total_valid_url_patterns+=c.urls; s.total_module_tests+=c.tests; s.total_url_match_tests+=hits; s.total_upstream_tests+=total
+        if ported {s.ported_count+=1}
+        if status=="yes" && !ported && total>0 {s.ready_with_tests_unported+=1}
+        if validated is .Some(ok) {if ok {s.fixture_validated_count+=1} else {s.fixture_failing_count+=1}}
+    }
+    s.total_ie_classes=rows.len(); s.total_modules=seen.len()
+    rows.sort_by_key(|r| std.text.ascii_lower_str(r.ie_key))
+    let report=Inventory {summary:s.clone(),ported:ports,fixtures,extractors:rows}
+    write(opt(a,"--json-out","EXTRACTOR_COMPAT.json"),pretty(std.json.encode(report)))
+    write(opt(a,"--md-out","EXTRACTOR_COMPAT.md"),report_inventory(report))
+    if !a.contains("--quiet") {say(pretty(std.json.encode(s)))}
+    0u8
+}
+
+test "static inventory counts only top-level test entries" {
+    assert literal_count("[{'url':'x, ]', 'tags':[1,2]}, # ignore ]\n {'x': 1},]")==2
+    let all: Vec<Upstream> = []
+    declarations("class SampleIE(InfoExtractor):\n    _VALID_URL = r'url'\n    _TESTS = [{},{}]\n    def _real_extract(self): self._helper()\n","sample",Set.new<str>(),mut all)
+    assert all.len()==1 && all[0].tests==2 && all[0].urls==1 && all[0].missing.len()==1
+}

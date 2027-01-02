@@ -229,6 +229,10 @@ priv fn fs_json_f64(j: Json) -> Option<f64> {
 }
 
 priv fn fs_json_truthy(j: Json) -> bool {
+    fs_json_truthy_view(j)
+}
+
+priv fn fs_json_truthy_view(j: view Json) -> bool {
     match j {
         Json.Null => false,
         Json.Bool { v } => v,
@@ -248,8 +252,8 @@ priv fn fs_json_text(j: Json) -> Option<str> {
 }
 
 priv fn fs_get_str(info: Info, key: str) -> Option<str> {
-    match info.get(key) {
-        .Some(Json.Str { v }) => .Some(v),
+    match info.get_view(key) {
+        .Some(Json.Str { v }) => .Some(v.clone()),
         _ => Option.None,
     }
 }
@@ -269,7 +273,7 @@ priv fn fs_get_str_nonempty(info: Info, key: str) -> Option<str> {
 }
 
 priv fn fs_info_bool(info: Info, key: str, default: bool) -> bool {
-    match info.get(key) {
+    match info.get_view(key) {
         .Some(Json.Bool { v }) => v,
         _ => default,
     }
@@ -277,14 +281,14 @@ priv fn fs_info_bool(info: Info, key: str, default: bool) -> bool {
 
 /// Value only if the key holds a JSON number (Python arithmetic semantics: no str coercion).
 priv fn fs_get_num_exact(info: Info, key: str) -> Option<f64> {
-    match info.get(key) {
+    match info.get_view(key) {
         .Some(Json.Num { text, .. }) => fs_parse_f64_opt(text),
         _ => Option.None,
     }
 }
 
 priv fn fs_is_none_value(info: Info, key: str) -> bool {
-    match info.get(key) {
+    match info.get_view(key) {
         .None => true,
         .Some(Json.Null) => true,
         _ => false,
@@ -293,15 +297,15 @@ priv fn fs_is_none_value(info: Info, key: str) -> bool {
 
 priv fn fs_set_opt_num(mut info: Info, key: str, v: Option<f64>) {
     match v {
-        .Some(x) => info.set(key, fs_num_json(x)),
-        .None => info.set(key, Json.Null),
+        .Some(x) => info.set_owned(key, fs_num_json(x)),
+        .None => info.set_owned(key, Json.Null),
     }
 }
 
 priv fn fs_set_opt_str(mut info: Info, key: str, v: Option<str>) {
     match v {
-        .Some(x) => info.set(key, Json.str(x)),
-        .None => info.set(key, Json.Null),
+        .Some(x) => info.set_owned(key, Json.str(x)),
+        .None => info.set_owned(key, Json.Null),
     }
 }
 
@@ -595,7 +599,7 @@ priv fn fs_regex_ok(pattern: str) -> bool {
 // ---------- format field helpers ----------
 
 priv fn fs_codec_is_none(info: Info, field: str) -> bool {
-    match info.get(field) {
+    match info.get_view(field) {
         .Some(Json.Str { v }) => v == "none",
         _ => false,
     }
@@ -1839,9 +1843,9 @@ priv struct RawVal {
 }
 
 priv fn fs_raw(fmt: Info, key: str) -> RawVal {
-    match fmt.get(key) {
-        .Some(Json.Num { text, .. }) => RawVal { kind: 1u8, num: fs_parse_f64_opt(text) ?? 0.0, text: text },
-        .Some(Json.Str { v }) => RawVal { kind: 2u8, num: 0.0, text: v },
+    match fmt.get_view(key) {
+        .Some(Json.Num { text, .. }) => RawVal { kind: 1u8, num: fs_parse_f64_opt(text) ?? 0.0, text: text.clone() },
+        .Some(Json.Str { v }) => RawVal { kind: 2u8, num: 0.0, text: v.clone() },
         .Some(Json.Bool { v }) => RawVal { kind: 1u8, num: if v { 1.0 } else { 0.0 }, text: "" },
         _ => RawVal { kind: 0u8, num: 0.0, text: "" },
     }
@@ -2036,7 +2040,7 @@ priv fn fs_cmp_prefs(a: Vec<PrefItem>, b: Vec<PrefItem>) -> i64 {
 
 priv fn fs_fill_sorting_fields(mut fmt: Info) {
     // protocol
-    let proto_need: bool = match fmt.get("protocol") {
+    let proto_need: bool = match fmt.get_view("protocol") {
         .None => true,
         .Some(Json.Null) => true,
         .Some(Json.Str { v }) => v.len() == 0,
@@ -2044,10 +2048,10 @@ priv fn fs_fill_sorting_fields(mut fmt: Info) {
     }
     if proto_need {
         let p: str = fs_determine_protocol(fmt)
-        fmt.set("protocol", Json.str(p))
+        fmt.set_owned("protocol", Json.str_owned(p))
     }
     // ext
-    let ext_missing: bool = match fmt.get("ext") {
+    let ext_missing: bool = match fmt.get_view("ext") {
         .None => true,
         .Some(Json.Null) => true,
         .Some(Json.Str { v }) => v.len() == 0,
@@ -2056,34 +2060,32 @@ priv fn fs_fill_sorting_fields(mut fmt: Info) {
     if ext_missing && fmt.contains("url") {
         let url: str = fs_get_str_or(fmt, "url", "")
         let det: str = fs_ascii_lower(fs_determine_ext(url, "unknown_video"))
-        fmt.set("ext", Json.str(det))
+        fmt.set_owned("ext", Json.str_owned(det))
     }
     let ext: str = fs_get_str_or(fmt, "ext", "unknown_video")
-    let vcodec_opt: Option<str> = fs_get_str(fmt, "vcodec")
-    let acodec_opt: Option<str> = fs_get_str(fmt, "acodec")
-    let v_none: bool = match vcodec_opt { .Some(v) => v == "none", .None => false }
-    let a_none: bool = match acodec_opt { .Some(v) => v == "none", .None => false }
+    let v_none: bool = fs_codec_is_none(fmt, "vcodec")
+    let a_none: bool = fs_codec_is_none(fmt, "acodec")
     if v_none {
         let audio_ext: str = if !a_none { ext.clone() } else { "none" }
-        fmt.set("audio_ext", Json.str(audio_ext))
-        fmt.set("video_ext", Json.str("none"))
+        fmt.set_owned("audio_ext", Json.str_owned(audio_ext))
+        fmt.set_owned("video_ext", Json.Str { v: "none" })
     } else {
-        fmt.set("video_ext", Json.str(ext.clone()))
-        fmt.set("audio_ext", Json.str("none"))
+        fmt.set_owned("video_ext", Json.str_owned(ext.clone()))
+        fmt.set_owned("audio_ext", Json.Str { v: "none" })
     }
     if fs_is_none_value(fmt, "preference") && ext == "flv" {
         let vc: str = fs_get_str_or(fmt, "vcodec", "")
         if fs_hevc_prefix(vc) {
-            fmt.set("preference", Json.int(-100))
+            fmt.set_owned("preference", Json.int(-100))
         }
     }
     if v_none {
-        fmt.set("vbr", Json.int(0))
+        fmt.set_owned("vbr", Json.int(0))
     }
     if a_none {
-        fmt.set("abr", Json.int(0))
+        fmt.set_owned("abr", Json.int(0))
     }
-    let vbr_truthy: bool = match fmt.get("vbr") { .Some(j) => fs_json_truthy(j), .None => false }
+    let vbr_truthy: bool = match fmt.get_view("vbr") { .Some(j) => fs_json_truthy_view(j), .None => false }
     if !vbr_truthy && !v_none {
         let t: Option<f64> = fs_get_num_exact(fmt, "tbr")
         let a: Option<f64> = fs_get_num_exact(fmt, "abr")
@@ -2096,7 +2098,7 @@ priv fn fs_fill_sorting_fields(mut fmt: Info) {
         }
         fs_set_opt_num(mut fmt, "vbr", computed)
     }
-    let abr_truthy: bool = match fmt.get("abr") { .Some(j) => fs_json_truthy(j), .None => false }
+    let abr_truthy: bool = match fmt.get_view("abr") { .Some(j) => fs_json_truthy_view(j), .None => false }
     if !abr_truthy && !a_none {
         let t: Option<f64> = fs_get_num_exact(fmt, "tbr")
         let v: Option<f64> = fs_get_num_exact(fmt, "vbr")
@@ -2109,7 +2111,7 @@ priv fn fs_fill_sorting_fields(mut fmt: Info) {
         }
         fs_set_opt_num(mut fmt, "abr", computed)
     }
-    let tbr_truthy: bool = match fmt.get("tbr") { .Some(j) => fs_json_truthy(j), .None => false }
+    let tbr_truthy: bool = match fmt.get_view("tbr") { .Some(j) => fs_json_truthy_view(j), .None => false }
     if !tbr_truthy {
         let v: Option<f64> = fs_get_num_exact(fmt, "vbr")
         let a: Option<f64> = fs_get_num_exact(fmt, "abr")
@@ -2183,6 +2185,9 @@ priv fn fs_sort_formats_cfg(move formats: Vec<Info>, cfg: SortCfg, prefer_free: 
     for i in 0..n {
         fs_fill_sorting_fields(mut src[i])
     }
+    if n <= 1u64 {
+        return src
+    }
     let keys: Vec<Vec<PrefItem>> = []
     for i in 0..n {
         let key: Vec<PrefItem> = []
@@ -2190,9 +2195,6 @@ priv fn fs_sort_formats_cfg(move formats: Vec<Info>, cfg: SortCfg, prefer_free: 
             key.push(fs_calc_pref(src[i], cfg.items[j], prefer_free))
         }
         keys.push(key)
-    }
-    if n <= 1u64 {
-        return src
     }
     let idx: Vec<u64> = []
     for i in 0..n {
@@ -2325,14 +2327,16 @@ priv fn fs_filesize_from_tbr(tbr: Option<f64>, duration: Option<f64>) -> Option<
     }
 }
 
-priv fn fs_preprocess_format(mut fmt: Info, info: Info) {
-    fs_fill_sorting_fields(mut fmt)
+priv fn fs_preprocess_format(mut fmt: Info, info: Info, fill: bool) {
+    if fill {
+        fs_fill_sorting_fields(mut fmt)
+    }
     if fs_is_none_value(fmt, "resolution") {
         let res: Option<str> = fs_format_resolution(fmt, Option.None)
         fs_set_opt_str(mut fmt, "resolution", res)
     }
     if fs_is_none_value(fmt, "dynamic_range") && !fs_codec_is_none(fmt, "vcodec") {
-        fmt.set("dynamic_range", Json.str("SDR"))
+        fmt.set_owned("dynamic_range", Json.Str { v: "SDR" })
     }
     if fs_is_none_value(fmt, "aspect_ratio") {
         let w: Option<f64> = fs_get_num_exact(fmt, "width")
@@ -2342,12 +2346,12 @@ priv fn fs_preprocess_format(mut fmt: Info, info: Info) {
             _ => Option.None,
         }
         match ar {
-            .Some(x) => fmt.set("aspect_ratio", fs_num_json(x)),
-            .None => fmt.set("aspect_ratio", Json.Null),
+            .Some(x) => fmt.set_owned("aspect_ratio", fs_num_json(x)),
+            .None => fmt.set_owned("aspect_ratio", Json.Null),
         }
     }
-    let has_manifest: bool = match fmt.get("manifest_url") {
-        .Some(j) => fs_json_truthy(j),
+    let has_manifest: bool = match fmt.get_view("manifest_url") {
+        .Some(j) => fs_json_truthy_view(j),
         .None => false,
     }
     if !has_manifest && fs_is_none_value(fmt, "filesize") && fs_is_none_value(fmt, "filesize_approx") {
@@ -2355,8 +2359,8 @@ priv fn fs_preprocess_format(mut fmt: Info, info: Info) {
         let dur: Option<f64> = fs_get_num_exact(info, "duration")
         let approx: Option<i64> = fs_filesize_from_tbr(tbr, dur)
         match approx {
-            .Some(x) => fmt.set("filesize_approx", Json.int(x)),
-            .None => fmt.set("filesize_approx", Json.Null),
+            .Some(x) => fmt.set_owned("filesize_approx", Json.int(x)),
+            .None => fmt.set_owned("filesize_approx", Json.Null),
         }
     }
 }
@@ -3439,7 +3443,7 @@ pub fn select_formats(info: Info, opts: FormatSelectOptions) -> Vec<Info> fails 
     let pre: Vec<Info> = []
     for i in 0..formats.len() {
         let f: Info = formats[i].clone()
-        fs_preprocess_format(mut f, out_info)
+        fs_preprocess_format(mut f, out_info, true)
         pre.push(f)
     }
     // legacy __sort_fields on first format
@@ -3541,7 +3545,7 @@ pub fn select_formats_prepared(move formats: Vec<Info>, info: Info, opts: Format
         fail DlpError.make(.Extractor, "No video formats found!")
     }
     for i in 0..formats2.len() {
-        fs_preprocess_format(mut formats2[i], info)
+        fs_preprocess_format(mut formats2[i], info, false)
     }
     let legacy: Vec<str> = []
     if formats2.len() > 0 {

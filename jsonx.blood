@@ -37,8 +37,16 @@ pub fn Json.str(v: str) -> Json {
     Json.Str { v: v.clone() }
 }
 
+pub fn Json.str_owned(move v: str) -> Json {
+    Json.Str { v: v }
+}
+
 pub fn Json.list(items: Vec<Json>) -> Json {
     Json.List { items: items.clone() }
+}
+
+pub fn Json.list_owned(move items: Vec<Json>) -> Json {
+    Json.List { items: items }
 }
 
 pub fn Json.empty_list() -> Json {
@@ -128,6 +136,28 @@ pub fn Json.as_object(value: Json) -> Option<Info> {
     }
 }
 
+pub fn Json.as_object_owned(move value: Json) -> Option<Info> {
+    match move value {
+        Json.Object { keys, values } => {
+            let info: Info = Info.new()
+            for i in 0..keys.len() {
+                let k: str = std.mem.take(mut keys[i])
+                let v: Json = std.mem.replace(mut values[i], Json.Null)
+                info.set_owned(k, v)
+            }
+            .Some(info)
+        },
+        _ => .None,
+    }
+}
+
+pub fn Json.into_list(move value: Json) -> Option<Vec<Json>> {
+    match move value {
+        Json.List { items } => .Some(items),
+        _ => Option.None,
+    }
+}
+
 pub fn Json.as_info_list(value: Json) -> Option<Vec<Info>> {
     match value {
         Json.List { items } => {
@@ -185,15 +215,7 @@ priv fn Info.find_index(info: Info, key: str) -> Option<u64> {
 
 /// Sets `key`; an existing key keeps its position and gets the new value.
 pub fn Info.set(mut info: Info, key: str, value: Json) {
-    match info.find_index(key) {
-        .Some(i) => {
-            info.values[i] = value.clone()
-        },
-        .None => {
-            info.keys.push(key.clone())
-            info.values.push(value.clone())
-        },
-    }
+    info.set_owned(key, value.clone())
 }
 
 /// Like `set` but moves an owned value instead of cloning it.
@@ -210,23 +232,23 @@ pub fn Info.set_owned(mut info: Info, key: str, move value: Json) {
 }
 
 pub fn Info.set_str(mut info: Info, key: str, v: str) {
-    info.set(key, Json.str(v))
+    info.set_owned(key, Json.str(v))
 }
 
 pub fn Info.set_int(mut info: Info, key: str, v: i64) {
-    info.set(key, Json.int(v))
+    info.set_owned(key, Json.int(v))
 }
 
 pub fn Info.set_bool(mut info: Info, key: str, v: bool) {
-    info.set(key, Json.bool(v))
+    info.set_owned(key, Json.bool(v))
 }
 
 pub fn Info.set_float(mut info: Info, key: str, v: f64) {
-    info.set(key, Json.float(v))
+    info.set_owned(key, Json.float(v))
 }
 
 pub fn Info.set_null(mut info: Info, key: str) {
-    info.set(key, Json.Null)
+    info.set_owned(key, Json.Null)
 }
 
 pub fn Info.get_view(info: Info, key: str) -> Option<view Json> {
@@ -304,6 +326,40 @@ pub fn Info.entries(info: Info) -> Vec<(str, Json)> {
 
 pub fn Info.to_json(info: Info) -> Json {
     Json.Object { keys: info.keys.clone(), values: info.values.clone() }
+}
+
+/// Consumes the Info into a Json object without cloning keys or values.
+pub fn Info.into_json(move info: Info) -> Json {
+    Json.Object { keys: info.keys, values: info.values }
+}
+
+/// Consumes the Info into `(key, value)` pairs without cloning.
+pub fn Info.into_entries(move info: Info) -> Vec<(str, Json)> {
+    let out: Vec<(str, Json)> = []
+    for i in 0..info.keys.len() {
+        let k: str = std.mem.take(mut info.keys[i])
+        let v: Json = std.mem.replace(mut info.values[i], Json.Null)
+        out.push((k, v))
+    }
+    out
+}
+
+/// Moves the value at `key` out, leaving a null in its place so the key keeps its position.
+pub fn Info.take_value(mut info: Info, key: str) -> Option<Json> {
+    match info.find_index(key) {
+        .Some(i) => .Some(std.mem.replace(mut info.values[i], Json.Null)),
+        .None => Option.None,
+    }
+}
+
+/// Moves the value at `i` out, leaving a null in its place.
+pub fn Info.take_value_at(mut info: Info, i: u64) -> Json {
+    std.mem.replace(mut info.values[i], Json.Null)
+}
+
+/// Moves the key at `i` out, leaving an empty string in its place.
+pub fn Info.take_key_at(mut info: Info, i: u64) -> str {
+    std.mem.take(mut info.keys[i])
 }
 
 pub fn Info.dump_json(info: Info) -> str {
